@@ -1,0 +1,478 @@
+use std::{
+    collections::HashMap,
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use accordcode_connections::{FileConnectionStore, validate_profile};
+use accordcode_domain::{
+    AccordError, ApiProtocol, Auth, ClientProfile, ConnectionId, ConnectionProfile,
+    ConnectionStore, ErrorKind, Result, SecretRef, SecretStore, SecretValue,
+};
+
+const FIRST: &[u8] = b"dummy-first-api-key";
+const SECOND: &[u8] = b"dummy-second-api-key";
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "accordcode-storage-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        Self(directory)
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Default)]
+struct FakeState {
+    values: Mutex<HashMap<SecretRef, SecretValue>>,
+    fail_read: AtomicBool,
+    fail_write: AtomicBool,
+    fail_delete: AtomicBool,
+    partial_write: AtomicBool,
+    move_after_write: Mutex<Option<(PathBuf, PathBuf)>>,
+}
+
+#[derive(Clone, Default)]
+struct FakeSecretStore(Arc<FakeState>);
+
+fn backend_error() -> AccordError {
+    AccordError {
+        kind: ErrorKind::Storage,
+        message: "dummy-first-api-key backend error".to_owned(),
+    }
+}
+
+impl SecretStore for FakeSecretStore {
+    fn read(&self, reference: &SecretRef) -> Result<Option<SecretValue>> {
+        if self.0.fail_read.load(Ordering::Relaxed) {
+            return Err(backend_error());
+        }
+        self.0
+            .values
+            .lock()
+            .unwrap()
+            .get(reference)
+            .map(|value| SecretValue::from_bytes(value.expose().to_vec()))
+            .transpose()
+    }
+
+    fn write(&self, reference: &SecretRef, value: &SecretValue) -> Result<()> {
+        let fail = self.0.fail_write.load(Ordering::Relaxed);
+        if !fail || self.0.partial_write.load(Ordering::Relaxed) {
+            self.0.values.lock().unwrap().insert(
+                reference.clone(),
+                SecretValue::from_bytes(value.expose().to_vec())?,
+            );
+        }
+        if let Some((source, destination)) = self.0.move_after_write.lock().unwrap().take() {
+            fs::rename(&source, destination).unwrap();
+            fs::write(source, b"simulated inaccessible directory").unwrap();
+        }
+        if fail { Err(backend_error()) } else { Ok(()) }
+    }
+
+    fn delete(&self, reference: &SecretRef) -> Result<()> {
+        if self.0.fail_delete.load(Ordering::Relaxed) {
+            return Err(backend_error());
+        }
+        self.0.values.lock().unwrap().remove(reference);
+        Ok(())
+    }
+}
+
+fn key(bytes: &[u8]) -> SecretValue {
+    SecretValue::from_bytes(bytes.to_vec()).unwrap()
+}
+
+fn create(store: &FileConnectionStore<FakeSecretStore>, value: &[u8]) -> ConnectionProfile {
+    store
+        .create(
+            "Same name".to_owned(),
+            "https://api.example.test/v1".to_owned(),
+            ApiProtocol::OpenAiResponses,
+            vec!["manual-model/v9".to_owned()],
+            &key(value),
+        )
+        .unwrap()
+        .profile
+}
+
+#[test]
+fn independent_connections_restart_defaults_and_redaction() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let first = create(&store, FIRST);
+    let mut second = create(&store, SECOND);
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.auth, second.auth);
+    assert_eq!(first.base_url, second.base_url);
+    assert_eq!(first.client_profile, ClientProfile::Default);
+    second.client_profile = ClientProfile::ClaudeCode;
+    second.protocol = ApiProtocol::AnthropicMessages;
+    store.put(&second).unwrap();
+    assert_eq!(store.acquire(&first.id).unwrap().secret().expose(), FIRST);
+    assert_eq!(store.acquire(&second.id).unwrap().secret().expose(), SECOND);
+    let metadata = fs::read_to_string(directory.data().join("connections.json")).unwrap();
+    let diagnostics = format!(
+        "{first:?} {second:?} {:?} {:?}",
+        key(FIRST),
+        store.acquire(&first.id).unwrap()
+    );
+    for value in [FIRST, SECOND] {
+        let text = std::str::from_utf8(value).unwrap();
+        assert!(!metadata.contains(text));
+        assert!(!diagnostics.contains(text));
+    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&metadata).unwrap()["version"],
+        1
+    );
+    assert_eq!(
+        fs::metadata(directory.data()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(directory.data().join("connections.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(FileConnectionStore::open(directory.data(), secrets.clone()).is_err());
+    drop(store);
+    let store = FileConnectionStore::open(directory.data(), secrets).unwrap();
+    assert_eq!(store.get(&first.id).unwrap(), Some(first));
+    assert_eq!(store.get(&second.id).unwrap(), Some(second));
+    assert_eq!(store.list().unwrap().len(), 2);
+}
+
+#[test]
+fn edits_rotation_and_active_tasks_keep_independent_snapshots() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let mut profile = create(&store, FIRST);
+    let original_auth = profile.auth.clone();
+    profile.name = "Renamed".to_owned();
+    profile.client_profile = ClientProfile::Codex;
+    assert_eq!(
+        store.save(&profile, None).unwrap().profile.auth,
+        original_auth
+    );
+    let first_task = store.acquire(&profile.id).unwrap();
+    let second_task = store.acquire(&profile.id).unwrap();
+    let saved = store.save(&profile, Some(&key(SECOND))).unwrap();
+    assert!(!saved.cleanup_pending);
+    assert_eq!(saved.profile.id, profile.id);
+    assert_ne!(saved.profile.auth, original_auth);
+    assert_eq!(secrets.0.values.lock().unwrap().len(), 1);
+    assert_eq!(first_task.secret().expose(), FIRST);
+    assert_eq!(
+        store.acquire(&profile.id).unwrap().secret().expose(),
+        SECOND
+    );
+    assert!(
+        store
+            .delete(&profile.id)
+            .unwrap_err()
+            .message
+            .contains("active")
+    );
+    drop(first_task);
+    assert!(store.delete(&profile.id).is_err());
+    drop(second_task);
+    store.delete(&profile.id).unwrap();
+    store.delete(&profile.id).unwrap();
+    assert!(store.get(&profile.id).unwrap().is_none());
+    assert!(secrets.0.values.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unavailable_store_never_persists_plaintext_and_partial_writes_are_recoverable() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    secrets.0.fail_write.store(true, Ordering::Relaxed);
+    secrets.0.partial_write.store(true, Ordering::Relaxed);
+    secrets.0.fail_delete.store(true, Ordering::Relaxed);
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let error = store
+        .create(
+            "Name".to_owned(),
+            "https://example.test".to_owned(),
+            ApiProtocol::OpenAiChatCompletions,
+            vec!["manual".to_owned()],
+            &key(FIRST),
+        )
+        .unwrap_err();
+    assert!(!format!("{error:?} {error}").contains(std::str::from_utf8(FIRST).unwrap()));
+    assert!(store.list().unwrap().is_empty());
+    assert!(store.cleanup_pending().unwrap());
+    assert_eq!(secrets.0.values.lock().unwrap().len(), 1);
+    let bytes = fs::read(directory.data().join("connections.json")).unwrap();
+    assert!(
+        !String::from_utf8(bytes)
+            .unwrap()
+            .contains(std::str::from_utf8(FIRST).unwrap())
+    );
+    drop(store);
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    assert!(store.retry_cleanup().is_err());
+    secrets.0.fail_delete.store(false, Ordering::Relaxed);
+    store.retry_cleanup().unwrap();
+    assert!(!store.cleanup_pending().unwrap());
+    assert!(secrets.0.values.lock().unwrap().is_empty());
+}
+
+#[test]
+fn failed_rotation_keeps_the_original_key() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let profile = create(&store, FIRST);
+    secrets.0.fail_write.store(true, Ordering::Relaxed);
+    assert!(store.save(&profile, Some(&key(SECOND))).is_err());
+    assert_eq!(store.get(&profile.id).unwrap(), Some(profile.clone()));
+    assert_eq!(store.acquire(&profile.id).unwrap().secret().expose(), FIRST);
+    assert_eq!(secrets.0.values.lock().unwrap().len(), 1);
+    assert!(!store.cleanup_pending().unwrap());
+}
+
+#[test]
+fn metadata_failure_after_key_write_recovers_using_the_journal() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let profile = create(&store, FIRST);
+    let moved = directory.0.join("moved");
+    *secrets.0.move_after_write.lock().unwrap() = Some((directory.data(), moved.clone()));
+    assert!(store.save(&profile, Some(&key(SECOND))).is_err());
+    assert_eq!(store.get(&profile.id).unwrap(), Some(profile.clone()));
+    assert_eq!(secrets.0.values.lock().unwrap().len(), 2);
+    drop(store);
+    let store = FileConnectionStore::open(moved, secrets.clone()).unwrap();
+    assert_eq!(store.get(&profile.id).unwrap(), Some(profile.clone()));
+    assert!(store.cleanup_pending().unwrap());
+    store.retry_cleanup().unwrap();
+    assert_eq!(store.acquire(&profile.id).unwrap().secret().expose(), FIRST);
+    assert_eq!(secrets.0.values.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn metadata_write_failure_preserves_the_previous_file_and_does_not_write_keys() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let mut profile = create(&store, FIRST);
+    let original = fs::read(directory.data().join("connections.json")).unwrap();
+    let moved = directory.0.join("moved");
+    fs::rename(directory.data(), &moved).unwrap();
+    fs::write(directory.data(), b"simulated directory failure").unwrap();
+    profile.name = "Changed".to_owned();
+    assert!(store.save(&profile, Some(&key(SECOND))).is_err());
+    assert_eq!(fs::read(moved.join("connections.json")).unwrap(), original);
+    assert_ne!(store.get(&profile.id).unwrap().unwrap().name, profile.name);
+    assert_eq!(secrets.0.values.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn cleanup_failures_are_explicit_and_survive_restart() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let profile = create(&store, FIRST);
+    secrets.0.fail_delete.store(true, Ordering::Relaxed);
+    let saved = store.save(&profile, Some(&key(SECOND))).unwrap();
+    assert!(saved.cleanup_pending);
+    assert_eq!(
+        store.acquire(&profile.id).unwrap().secret().expose(),
+        SECOND
+    );
+    drop(store);
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    assert!(store.cleanup_pending().unwrap());
+    let error = store.delete(&profile.id).unwrap_err();
+    assert!(error.message.contains("Connection deleted"));
+    assert!(!error.message.contains(std::str::from_utf8(FIRST).unwrap()));
+    assert!(store.get(&profile.id).unwrap().is_none());
+    secrets.0.fail_delete.store(false, Ordering::Relaxed);
+    store.retry_cleanup().unwrap();
+    assert!(secrets.0.values.lock().unwrap().is_empty());
+}
+
+#[test]
+fn missing_and_unavailable_keys_do_not_break_metadata_edits() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let mut profile = create(&store, FIRST);
+    secrets.0.fail_read.store(true, Ordering::Relaxed);
+    assert!(
+        !store
+            .acquire(&profile.id)
+            .unwrap_err()
+            .message
+            .contains(std::str::from_utf8(FIRST).unwrap())
+    );
+    profile.name = "Offline edit".to_owned();
+    store.put(&profile).unwrap();
+    secrets.0.fail_read.store(false, Ordering::Relaxed);
+    secrets.0.values.lock().unwrap().clear();
+    assert!(
+        store
+            .acquire(&profile.id)
+            .unwrap_err()
+            .message
+            .contains("missing")
+    );
+}
+
+#[test]
+fn references_cannot_be_shared_or_changed_without_a_new_key() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets).unwrap();
+    let first = create(&store, FIRST);
+    let mut second = first.clone();
+    second.id = ConnectionId::try_from("another-connection".to_owned()).unwrap();
+    assert!(store.put(&second).is_err());
+    let mut changed = first.clone();
+    changed.auth = Auth::ApiKey(SecretRef::try_from("forged-reference".to_owned()).unwrap());
+    assert!(store.put(&changed).is_err());
+    assert_eq!(store.list().unwrap(), vec![first]);
+}
+
+#[test]
+fn validates_urls_models_protocols_profiles_and_keys_without_echoing_inputs() {
+    let directory = TestDirectory::new();
+    let store = FileConnectionStore::open(directory.data(), FakeSecretStore::default()).unwrap();
+    let profile = create(&store, FIRST);
+    for url in [
+        "not a URL",
+        "https:///",
+        "https:example.test",
+        "file:///tmp/key",
+        "https://user:dummy-first-api-key@example.test",
+        "https://example.test?key=dummy-first-api-key",
+        "https://example.test#dummy-first-api-key",
+        "http://api.example.test",
+        "https://example.test/\n",
+        "https://example.test/\\path",
+    ] {
+        let mut invalid = profile.clone();
+        invalid.base_url = url.to_owned();
+        let error = store.put(&invalid).unwrap_err();
+        assert!(!format!("{error:?} {error}").contains(std::str::from_utf8(FIRST).unwrap()));
+    }
+    for url in [
+        "https://example.test:9443/custom/v1",
+        "http://127.0.0.1:8123/v1",
+        "http://[::1]:8123",
+        "http://localhost:8123",
+    ] {
+        let mut valid = profile.clone();
+        valid.base_url = url.to_owned();
+        validate_profile(&valid).unwrap();
+    }
+    for models in [
+        vec![],
+        vec!["".to_owned()],
+        vec![" ".to_owned()],
+        vec!["model\n".to_owned()],
+    ] {
+        let mut invalid = profile.clone();
+        invalid.model_ids = models;
+        assert!(store.put(&invalid).is_err());
+    }
+    let mut json = serde_json::to_value(&profile).unwrap();
+    json.as_object_mut().unwrap().remove("client_profile");
+    assert_eq!(
+        serde_json::from_value::<ConnectionProfile>(json.clone())
+            .unwrap()
+            .client_profile,
+        ClientProfile::Default
+    );
+    json["protocol"] = serde_json::json!("unknown_protocol");
+    assert!(serde_json::from_value::<ConnectionProfile>(json.clone()).is_err());
+    json["protocol"] = serde_json::json!("open_ai_responses");
+    json["client_profile"] = serde_json::json!("unknown_profile");
+    assert!(serde_json::from_value::<ConnectionProfile>(json).is_err());
+    for bytes in [
+        b" ".as_slice(),
+        b"dummy\nheader".as_slice(),
+        b"dummy\0header".as_slice(),
+    ] {
+        assert!(store.save(&profile, Some(&key(bytes))).is_err());
+    }
+    assert!(store.save(&profile, Some(&key(&vec![b'x'; 8192]))).is_err());
+    assert!(SecretValue::from_bytes(Vec::new()).is_err());
+}
+
+#[test]
+fn corrupt_unknown_versions_and_live_cleanup_references_are_not_overwritten() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let profile = create(&store, FIRST);
+    drop(store);
+    let documents = [
+        "{dummy-first-api-key".to_owned(),
+        serde_json::json!({"version": 999, "connections": [], "pending_cleanup": []}).to_string(),
+        serde_json::json!({"version": 1, "connections": [profile.clone(), profile.clone()], "pending_cleanup": []}).to_string(),
+        serde_json::json!({"version": 1, "connections": [profile.clone()], "pending_cleanup": [match &profile.auth { Auth::ApiKey(reference) => reference.as_str(), _ => unreachable!() }]}).to_string(),
+    ];
+    for document in documents {
+        let path = directory.data().join("connections.json");
+        fs::write(&path, &document).unwrap();
+        let error = match FileConnectionStore::open(directory.data(), secrets.clone()) {
+            Err(error) => error,
+            Ok(_) => panic!("invalid metadata accepted"),
+        };
+        assert!(!error.message.contains(std::str::from_utf8(FIRST).unwrap()));
+        assert_eq!(fs::read_to_string(path).unwrap(), document);
+    }
+}
+
+#[test]
+fn leases_hold_the_process_lock_and_private_files_are_required() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let profile = create(&store, FIRST);
+    let lease = store.acquire(&profile.id).unwrap();
+    drop(store);
+    assert!(FileConnectionStore::open(directory.data(), secrets.clone()).is_err());
+    drop(lease);
+    let path = directory.data().join("connections.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(FileConnectionStore::open(directory.data(), secrets.clone()).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let linked = directory.0.join("linked");
+    std::os::unix::fs::symlink(directory.data(), &linked).unwrap();
+    assert!(FileConnectionStore::open(linked, secrets).is_err());
+}

@@ -1,0 +1,17 @@
+/target/
+/.local/
+/.claude/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+**/.credentials.json
+**/credentials.json
+**/secrets.json
+**/.claude-plugin/types/
+
+
+/.serena/
+/HANDOFF-next-session.md
+/docs/version-control.md

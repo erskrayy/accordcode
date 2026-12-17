@@ -1,0 +1,816 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use accordcode_connections::FileConnectionStore;
+use accordcode_domain::{
+    AccordError, ApiProtocol, Cancellation, ClientProfile, ConnectionProfile, ConnectionStore,
+    ContentBlock, ErrorKind, FinishReason, Message, MessageRole, ModelRef, ModelTransport,
+    NormalizedRequest, RequestLimits, Result, SecretRef, SecretStore, SecretValue, StreamEvent,
+    ToolDefinition, Usage,
+};
+use accordcode_gateway::HttpModelTransport;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+    task::JoinHandle,
+};
+
+const KEY: &[u8] = b"dummy-transport-key";
+const ROTATED: &[u8] = b"dummy-rotated-key";
+const CHAT: &str = include_str!("../../../tests/fixtures/protocols/openai_chat.sse");
+const ANTHROPIC: &str = include_str!("../../../tests/fixtures/protocols/anthropic.sse");
+const RESPONSES: &str = include_str!("../../../tests/fixtures/protocols/openai_responses.sse");
+const TEXT: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first\"}}]}\n\n";
+
+#[derive(Default)]
+struct FakeSecrets {
+    values: Mutex<HashMap<SecretRef, SecretValue>>,
+    read_delay: Arc<AtomicU64>,
+    read_started: Arc<AtomicBool>,
+    read_finished: Arc<AtomicBool>,
+}
+
+impl SecretStore for FakeSecrets {
+    fn read(&self, reference: &SecretRef) -> Result<Option<SecretValue>> {
+        self.read_started.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(
+            self.read_delay.load(Ordering::Relaxed),
+        ));
+        let result = self
+            .values
+            .lock()
+            .unwrap()
+            .get(reference)
+            .map(|value| SecretValue::from_bytes(value.expose().to_vec()))
+            .transpose();
+        self.read_finished.store(true, Ordering::Release);
+        result
+    }
+
+    fn write(&self, reference: &SecretRef, value: &SecretValue) -> Result<()> {
+        self.values.lock().unwrap().insert(
+            reference.clone(),
+            SecretValue::from_bytes(value.expose().to_vec())?,
+        );
+        Ok(())
+    }
+
+    fn delete(&self, reference: &SecretRef) -> Result<()> {
+        self.values.lock().unwrap().remove(reference);
+        Ok(())
+    }
+}
+
+struct Setup {
+    directory: PathBuf,
+    store: Arc<FileConnectionStore<FakeSecrets>>,
+    profile: ConnectionProfile,
+    transport: HttpModelTransport<FakeSecrets>,
+    read_delay: Arc<AtomicU64>,
+    read_started: Arc<AtomicBool>,
+    read_finished: Arc<AtomicBool>,
+}
+
+impl Setup {
+    fn new(url: String, protocol: ApiProtocol, client_profile: ClientProfile) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "accordcode-transport-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let secrets = FakeSecrets::default();
+        let read_delay = secrets.read_delay.clone();
+        let read_started = secrets.read_started.clone();
+        let read_finished = secrets.read_finished.clone();
+        let store =
+            Arc::new(FileConnectionStore::open(directory.join("storage"), secrets).unwrap());
+        let mut profile = store
+            .create(
+                "mock".to_owned(),
+                url,
+                protocol,
+                vec!["dummy-model".to_owned()],
+                &SecretValue::from_bytes(KEY.to_vec()).unwrap(),
+            )
+            .unwrap()
+            .profile;
+        profile.client_profile = client_profile;
+        store.save(&profile, None).unwrap();
+        let transport = HttpModelTransport::new(store.clone()).unwrap();
+        Self {
+            directory,
+            store,
+            profile,
+            transport,
+            read_delay,
+            read_started,
+            read_finished,
+        }
+    }
+
+    fn request(&self) -> NormalizedRequest {
+        NormalizedRequest {
+            model: ModelRef {
+                connection_id: self.profile.id.clone(),
+                model_id: "dummy-model".to_owned(),
+            },
+            system: Some("dummy instructions".to_owned()),
+            messages: vec![
+                Message {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::Text {
+                        text: "dummy prompt".to_owned(),
+                    }],
+                },
+                Message {
+                    role: MessageRole::Assistant,
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "checking".to_owned(),
+                        },
+                        ContentBlock::ToolUse {
+                            id: "old_call".to_owned(),
+                            name: "weather".to_owned(),
+                            input: json!({"city": "Москва"}),
+                        },
+                    ],
+                },
+                Message {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "old_call".to_owned(),
+                        content: "dummy result".to_owned(),
+                        is_error: false,
+                    }],
+                },
+            ],
+            tools: vec![ToolDefinition {
+                name: "weather".to_owned(),
+                description: "dummy tool".to_owned(),
+                input_schema: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+            }],
+            limits: RequestLimits {
+                max_output_tokens: 100,
+                timeout_ms: 2000,
+            },
+        }
+    }
+
+    async fn run(
+        &self,
+        request: &NormalizedRequest,
+        cancellation: Cancellation,
+    ) -> (Vec<StreamEvent>, Result<()>) {
+        let mut events = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            self.transport.stream(request, cancellation, &mut |event| {
+                events.push(event);
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+        (events, result)
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[derive(Clone)]
+struct Captured {
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Value,
+}
+
+enum End {
+    Complete,
+    Disconnect,
+    Hold,
+}
+
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    end: End,
+}
+
+impl Reply {
+    fn sse(body: &str) -> Self {
+        Self {
+            status: 200,
+            headers: vec![(
+                "Content-Type".to_owned(),
+                "text/event-stream; charset=utf-8".to_owned(),
+            )],
+            body: body.as_bytes().to_vec(),
+            end: End::Complete,
+        }
+    }
+
+    fn status(status: u16) -> Self {
+        Self {
+            status,
+            headers: vec![("Retry-After".to_owned(), "0".to_owned())],
+            body: KEY.to_vec(),
+            end: End::Complete,
+        }
+    }
+}
+
+struct MockServer {
+    url: String,
+    requests: Arc<Mutex<Vec<Captured>>>,
+    received: Arc<Notify>,
+    closed: Arc<AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+async fn capture(socket: &mut TcpStream) -> Captured {
+    let mut bytes = Vec::new();
+    let header_end = loop {
+        let mut buffer = [0; 1024];
+        let size = socket.read(&mut buffer).await.unwrap();
+        assert!(size > 0);
+        bytes.extend_from_slice(&buffer[..size]);
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+        assert!(bytes.len() < 64 * 1024);
+    };
+    let header = std::str::from_utf8(&bytes[..header_end]).unwrap();
+    let path = header
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let headers: BTreeMap<_, _> = header
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let length: usize = headers["content-length"].parse().unwrap();
+    while bytes.len() < header_end + length {
+        let mut buffer = [0; 1024];
+        let size = socket.read(&mut buffer).await.unwrap();
+        assert!(size > 0);
+        bytes.extend_from_slice(&buffer[..size]);
+    }
+    Captured {
+        path,
+        headers,
+        body: serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap(),
+    }
+}
+
+impl MockServer {
+    async fn new(replies: Vec<Reply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::new(Notify::new());
+        let captured = requests.clone();
+        let signal = received.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let peer_closed = closed.clone();
+        let task = tokio::spawn(async move {
+            let mut replies = replies.into_iter();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = capture(&mut socket).await;
+                captured.lock().unwrap().push(request);
+                signal.notify_one();
+                let reply = replies.next().unwrap_or_else(|| Reply::status(500));
+                let mut header = format!(
+                    "HTTP/1.1 {} Mock\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
+                    reply.status
+                );
+                for (name, value) in reply.headers {
+                    header.push_str(&format!("{name}: {value}\r\n"));
+                }
+                header.push_str("\r\n");
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    continue;
+                }
+                for chunk in reply.body.chunks(7) {
+                    let mut encoded = format!("{:x}\r\n", chunk.len()).into_bytes();
+                    encoded.extend_from_slice(chunk);
+                    encoded.extend_from_slice(b"\r\n");
+                    if socket.write_all(&encoded).await.is_err() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                match reply.end {
+                    End::Complete => {
+                        let _ = socket.write_all(b"0\r\n\r\n").await;
+                    }
+                    End::Disconnect => {}
+                    End::Hold => {
+                        let mut buffer = [0; 1];
+                        let _ = socket.read(&mut buffer).await;
+                        peer_closed.store(true, Ordering::Release);
+                    }
+                }
+            }
+        });
+        Self {
+            url,
+            requests,
+            received,
+            closed,
+            task,
+        }
+    }
+
+    async fn wait_for_request(&self) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self.requests.lock().unwrap().is_empty() {
+                self.received.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn requests(&self) -> Vec<Captured> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    async fn wait_for_close(&self) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !self.closed.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn assert_terminal(events: &[StreamEvent], result: &Result<()>) {
+    let terminals: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                StreamEvent::Finished(_) | StreamEvent::Error(_) | StreamEvent::Cancelled
+            )
+        })
+        .collect();
+    assert_eq!(terminals.len(), 1);
+    match result {
+        Ok(()) => assert!(matches!(terminals[0], StreamEvent::Finished(_))),
+        Err(error) if error.kind == ErrorKind::Cancelled => {
+            assert_eq!(terminals[0], &StreamEvent::Cancelled)
+        }
+        Err(error) => assert_eq!(terminals[0], &StreamEvent::Error(error.clone())),
+    }
+    for event in events {
+        if let StreamEvent::Error(error) = event {
+            assert!(!error.message.contains(std::str::from_utf8(KEY).unwrap()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn three_wire_protocols_encode_history_headers_and_default_without_emulation() {
+    for (protocol, fixture, endpoint) in [
+        (ApiProtocol::AnthropicMessages, ANTHROPIC, "/v1/messages"),
+        (
+            ApiProtocol::OpenAiChatCompletions,
+            CHAT,
+            "/v1/chat/completions",
+        ),
+        (ApiProtocol::OpenAiResponses, RESPONSES, "/v1/responses"),
+    ] {
+        let server = MockServer::new(vec![Reply::sse(fixture), Reply::sse(fixture)]).await;
+        let mut setup = Setup::new(server.url.clone(), protocol, ClientProfile::Default);
+        let request = setup.request();
+        let (events, result) = setup.run(&request, Cancellation::default()).await;
+        assert_terminal(&events, &result);
+        result.unwrap();
+        assert_eq!(
+            &events[events.len() - 2..],
+            &[
+                StreamEvent::Usage(Usage {
+                    input_tokens: 9,
+                    output_tokens: 7
+                }),
+                StreamEvent::Finished(FinishReason::ToolUse)
+            ]
+        );
+        let first = server.requests().remove(0);
+        assert_eq!(first.path, endpoint);
+        assert_eq!(first.headers["accept"], "text/event-stream");
+        assert_eq!(first.body["model"], "dummy-model");
+        assert_eq!(first.body["stream"], true);
+        assert!(!first.headers.contains_key("user-agent"));
+        match protocol {
+            ApiProtocol::AnthropicMessages => {
+                assert_eq!(first.headers["x-api-key"].as_bytes(), KEY);
+                assert_eq!(first.headers["anthropic-version"], "2023-06-01");
+                assert!(!first.headers.contains_key("authorization"));
+                assert_eq!(first.body["system"], "dummy instructions");
+                assert_eq!(first.body["max_tokens"], 100);
+                assert_eq!(
+                    first.body["messages"][1]["content"][1]["input"],
+                    json!({"city": "Москва"})
+                );
+                assert_eq!(
+                    first.body["messages"][2]["content"][0]["tool_use_id"],
+                    "old_call"
+                );
+                assert_eq!(
+                    first.body["tools"][0]["input_schema"],
+                    request.tools[0].input_schema
+                );
+            }
+            ApiProtocol::OpenAiChatCompletions => {
+                assert_eq!(first.headers["authorization"], "Bearer dummy-transport-key");
+                assert_eq!(first.body["max_completion_tokens"], 100);
+                assert_eq!(first.body["messages"][0]["content"], "dummy instructions");
+                assert_eq!(first.body["messages"][2]["tool_calls"][0]["id"], "old_call");
+                assert_eq!(first.body["messages"][3]["role"], "tool");
+                assert_eq!(first.body["messages"][3]["content"], "dummy result");
+                assert_eq!(first.body["stream_options"]["include_usage"], true);
+                assert_eq!(
+                    first.body["tools"][0]["function"]["parameters"],
+                    request.tools[0].input_schema
+                );
+            }
+            ApiProtocol::OpenAiResponses => {
+                assert_eq!(first.headers["authorization"], "Bearer dummy-transport-key");
+                assert_eq!(first.body["instructions"], "dummy instructions");
+                assert_eq!(first.body["max_output_tokens"], 100);
+                assert_eq!(first.body["store"], false);
+                assert_eq!(first.body["input"][2]["type"], "function_call");
+                assert_eq!(first.body["input"][3]["type"], "function_call_output");
+                assert_eq!(first.body["input"][3]["output"], "dummy result");
+                assert_eq!(
+                    first.body["tools"][0]["parameters"],
+                    request.tools[0].input_schema
+                );
+            }
+        }
+        setup.profile.client_profile = ClientProfile::ClaudeCode;
+        setup.store.save(&setup.profile, None).unwrap();
+        let (_, result) = setup.run(&request, Cancellation::default()).await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
+        assert_eq!(server.requests().len(), 1);
+
+        let other = Setup::new(server.url.clone(), protocol, ClientProfile::Default);
+        let (_, result) = other.run(&other.request(), Cancellation::default()).await;
+        result.unwrap();
+        let second = server.requests().remove(1);
+        assert_eq!(first.path, second.path);
+        assert_eq!(first.body, second.body);
+        assert_eq!(first.headers, second.headers);
+        setup.store.delete(&setup.profile.id).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn http_errors_are_redacted_and_retry_is_bounded_before_output() {
+    for status in [401, 429, 503] {
+        let server = MockServer::new(vec![Reply::status(status), Reply::sse(CHAT)]).await;
+        let setup = Setup::new(
+            format!("{}/custom/v1/", server.url),
+            ApiProtocol::OpenAiChatCompletions,
+            ClientProfile::Default,
+        );
+        let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
+        assert_terminal(&events, &result);
+        if status == 401 {
+            assert!(result.unwrap_err().message.contains("401"));
+            assert_eq!(server.requests().len(), 1);
+            assert_eq!(events.len(), 1);
+        } else {
+            result.unwrap();
+            assert_eq!(server.requests().len(), 2);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, StreamEvent::ToolStart { .. }))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, StreamEvent::TextDelta { .. }))
+                    .count(),
+                1
+            );
+        }
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|request| request.path == "/custom/v1/chat/completions")
+        );
+        setup.store.delete(&setup.profile.id).unwrap();
+    }
+    let server = MockServer::new(vec![
+        Reply::status(429),
+        Reply::status(503),
+        Reply::sse(CHAT),
+    ])
+    .await;
+    let setup = Setup::new(
+        server.url.clone(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
+    assert_terminal(&events, &result);
+    assert!(result.unwrap_err().message.contains("503"));
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn partial_output_errors_eof_and_disconnect_never_replay() {
+    for (body, end) in [
+        (TEXT.to_owned(), End::Complete),
+        (TEXT.to_owned(), End::Disconnect),
+        (
+            format!("{TEXT}data: {{\"error\":{{\"message\":\"dummy-transport-key\"}}}}\n\n"),
+            End::Complete,
+        ),
+        (format!("{TEXT}data: {{"), End::Complete),
+    ] {
+        let mut reply = Reply::sse(&body);
+        reply.end = end;
+        let server = MockServer::new(vec![reply, Reply::sse(CHAT)]).await;
+        let setup = Setup::new(
+            server.url.clone(),
+            ApiProtocol::OpenAiChatCompletions,
+            ClientProfile::Default,
+        );
+        let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
+        assert_terminal(&events, &result);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Transport);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            StreamEvent::TextDelta {
+                block_index: 0,
+                text: "first".to_owned()
+            }
+        );
+        assert_eq!(server.requests().len(), 1);
+        setup.store.delete(&setup.profile.id).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn redirects_never_send_credentials_to_another_origin() {
+    let target = MockServer::new(vec![Reply::sse(CHAT)]).await;
+    let mut redirect = Reply::status(307);
+    redirect
+        .headers
+        .push(("Location".to_owned(), format!("{}/stolen", target.url)));
+    let origin = MockServer::new(vec![redirect]).await;
+    let setup = Setup::new(
+        origin.url.clone(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
+    assert_terminal(&events, &result);
+    assert!(result.unwrap_err().message.contains("307"));
+    assert_eq!(origin.requests().len(), 1);
+    assert!(target.requests().is_empty());
+}
+
+#[tokio::test]
+async fn timeout_and_cancel_stop_io_release_lease_and_have_one_terminal() {
+    for cancel in [false, true] {
+        let mut reply = Reply::sse("");
+        reply.end = End::Hold;
+        let server = MockServer::new(vec![reply]).await;
+        let setup = Setup::new(
+            server.url.clone(),
+            ApiProtocol::OpenAiChatCompletions,
+            ClientProfile::Default,
+        );
+        let mut request = setup.request();
+        request.limits.timeout_ms = if cancel { 2000 } else { 100 };
+        let cancellation = Cancellation::default();
+        let (outcome, ()) = tokio::join!(setup.run(&request, cancellation.clone()), async {
+            server.wait_for_request().await;
+            assert!(setup.store.delete(&setup.profile.id).is_err());
+            if cancel {
+                cancellation.cancel();
+            }
+        });
+        let (events, result) = outcome;
+        assert_terminal(&events, &result);
+        let error = result.unwrap_err();
+        if cancel {
+            assert_eq!(error.kind, ErrorKind::Cancelled);
+        } else {
+            assert!(error.message.contains("timed out"));
+        }
+        assert_eq!(server.requests().len(), 1);
+        server.wait_for_close().await;
+        setup.store.delete(&setup.profile.id).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rotation_keeps_request_snapshot_through_retry_then_uses_new_key() {
+    let mut unavailable = Reply::status(503);
+    unavailable.headers.clear();
+    let server = MockServer::new(vec![unavailable, Reply::sse(CHAT), Reply::sse(CHAT)]).await;
+    let setup = Setup::new(
+        server.url.clone(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let request = setup.request();
+    let (outcome, ()) = tokio::join!(setup.run(&request, Cancellation::default()), async {
+        server.wait_for_request().await;
+        assert!(setup.store.delete(&setup.profile.id).is_err());
+        setup
+            .store
+            .save(
+                &setup.profile,
+                Some(&SecretValue::from_bytes(ROTATED.to_vec()).unwrap()),
+            )
+            .unwrap();
+    });
+    assert_terminal(&outcome.0, &outcome.1);
+    outcome.1.unwrap();
+    setup
+        .run(&request, Cancellation::default())
+        .await
+        .1
+        .unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].headers["authorization"],
+        "Bearer dummy-transport-key"
+    );
+    assert_eq!(
+        requests[1].headers["authorization"],
+        "Bearer dummy-transport-key"
+    );
+    assert_eq!(
+        requests[2].headers["authorization"],
+        "Bearer dummy-rotated-key"
+    );
+    setup.store.delete(&setup.profile.id).unwrap();
+}
+
+#[tokio::test]
+async fn preflight_cancel_sink_failure_and_cancel_after_text_do_not_replay() {
+    let server = MockServer::new(vec![Reply::sse(CHAT), Reply::sse(CHAT)]).await;
+    let setup = Setup::new(
+        server.url.clone(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let request = setup.request();
+    let cancellation = Cancellation::default();
+    cancellation.cancel();
+    let (events, result) = setup.run(&request, cancellation).await;
+    assert_terminal(&events, &result);
+    assert_eq!(events, vec![StreamEvent::Cancelled]);
+    assert!(server.requests().is_empty());
+    let mut events = Vec::new();
+    let error = AccordError::invalid("dummy sink failed");
+    let result = setup
+        .transport
+        .stream(&request, Cancellation::default(), &mut |event| {
+            events.push(event);
+            Err(error.clone())
+        })
+        .await;
+    assert_eq!(result, Err(error));
+    assert_eq!(events.len(), 1);
+    let cancellation = Cancellation::default();
+    let mut events = Vec::new();
+    let result = setup
+        .transport
+        .stream(&request, cancellation.clone(), &mut |event| {
+            if matches!(event, StreamEvent::TextDelta { .. }) {
+                cancellation.cancel();
+            }
+            events.push(event);
+            Ok(())
+        })
+        .await;
+    assert_terminal(&events, &result);
+    assert_eq!(events.len(), 2);
+    assert_eq!(server.requests().len(), 2);
+    setup.store.delete(&setup.profile.id).unwrap();
+}
+
+#[tokio::test]
+async fn invalid_requests_unsupported_tool_results_and_content_type_fail_explicitly() {
+    let mut reply = Reply::sse(CHAT);
+    reply.headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+    let server = MockServer::new(vec![reply]).await;
+    let setup = Setup::new(
+        server.url.clone(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let mut invalid = setup.request();
+    invalid.tools[0].input_schema = json!(false);
+    let (events, result) = setup.run(&invalid, Cancellation::default()).await;
+    assert_terminal(&events, &result);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidInput);
+    let mut unsupported = setup.request();
+    if let ContentBlock::ToolResult { is_error, .. } = &mut unsupported.messages[2].content[0] {
+        *is_error = true;
+    }
+    let (events, result) = setup.run(&unsupported, Cancellation::default()).await;
+    assert_terminal(&events, &result);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
+    assert!(server.requests().is_empty());
+    let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
+    assert_terminal(&events, &result);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Transport);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn blocking_secret_read_does_not_block_request_timeout_or_cancellation() {
+    for cancel in [false, true] {
+        let server = MockServer::new(vec![]).await;
+        let setup = Setup::new(
+            server.url.clone(),
+            ApiProtocol::OpenAiChatCompletions,
+            ClientProfile::Default,
+        );
+        setup.read_delay.store(500, Ordering::Relaxed);
+        setup.read_started.store(false, Ordering::Release);
+        setup.read_finished.store(false, Ordering::Release);
+        let mut request = setup.request();
+        request.limits.timeout_ms = if cancel { 2000 } else { 40 };
+        let cancellation = Cancellation::default();
+        let started = std::time::Instant::now();
+        let (outcome, ()) = tokio::join!(setup.run(&request, cancellation.clone()), async {
+            if cancel {
+                while !setup.read_started.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                cancellation.cancel();
+            }
+        });
+        assert!(started.elapsed() < Duration::from_millis(350));
+        assert_terminal(&outcome.0, &outcome.1);
+        assert_eq!(
+            outcome.1.unwrap_err().kind,
+            if cancel {
+                ErrorKind::Cancelled
+            } else {
+                ErrorKind::Transport
+            }
+        );
+        assert!(server.requests().is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !setup.read_finished.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        setup.store.delete(&setup.profile.id).unwrap();
+    }
+}

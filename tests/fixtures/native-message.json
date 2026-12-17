@@ -1,0 +1,14 @@
+{
+  "model": "dummy-model",
+  "max_tokens": 128,
+  "stream": true,
+  "system": [{"type":"text","text":"Native instructions","cache_control":{"type":"ephemeral"}}],
+  "thinking": {"type":"enabled","budget_tokens":1024},
+  "metadata": {"user_id":"dummy-user"},
+  "tools": [{"name":"Read","description":"Native Read","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"cache_control":{"type":"ephemeral"}}],
+  "messages": [
+    {"role":"assistant","content":[{"type":"thinking","thinking":"native","signature":"dummy-signature"},{"type":"tool_use","id":"call-native","name":"Read","input":{"path":"dummy.txt"}}]},
+    {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-native","is_error":true,"content":[{"type":"text","text":"denied"}]}]}
+  ],
+  "future_native_field": {"preserve":[1,2,3]}
+}

@@ -1,0 +1,339 @@
+use std::collections::BTreeMap;
+
+use accordcode_domain::{
+    ContentBlock, FinishReason, NormalizedRequest, Result, StreamEvent, Usage,
+};
+use serde_json::{Value, json};
+
+use crate::{
+    sse::Frame,
+    transport::{
+        ToolCall, counter, failure, finish_reason, index, invalid_stream, parse, text, unsupported,
+    },
+};
+
+pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
+    let mut input = Vec::new();
+    for message in &request.messages {
+        for block in &message.content {
+            input.push(match block {
+                ContentBlock::Text { text } => json!({"role": message.role, "content": text}),
+                ContentBlock::ToolUse { id, name, input } => json!({"type": "function_call", "call_id": id, "name": name, "arguments": input.to_string()}),
+                ContentBlock::ToolResult { tool_use_id, content, .. } => json!({"type": "function_call_output", "call_id": tool_use_id, "output": content}),
+            });
+        }
+    }
+    let mut body = json!({"model": request.model.model_id, "input": input, "max_output_tokens": request.limits.max_output_tokens, "stream": true, "store": false});
+    if let Some(system) = &request.system {
+        body["instructions"] = json!(system);
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = json!(request.tools.iter().map(|tool| json!({"type": "function", "name": tool.name, "description": tool.description, "parameters": tool.input_schema, "strict": false})).collect::<Vec<_>>());
+    }
+    Ok(body)
+}
+
+struct Part {
+    block_index: u32,
+    text: String,
+    ended: bool,
+}
+
+enum ItemContent {
+    Message(BTreeMap<u32, Part>),
+    Tool { block_index: u32, tool: ToolCall },
+}
+
+struct Item {
+    id: String,
+    content: ItemContent,
+    ended: bool,
+}
+
+impl Item {
+    fn validate(&self, value: &Value) -> Result<()> {
+        if text(value, "id")? != self.id {
+            return Err(invalid_stream());
+        }
+        match &self.content {
+            ItemContent::Tool { tool, .. } => {
+                if text(value, "type")? != "function_call" {
+                    return Err(unsupported());
+                }
+                if !tool.ended
+                    || text(value, "arguments")? != tool.arguments
+                    || text(value, "call_id")? != tool.id
+                    || text(value, "name")? != tool.name
+                {
+                    return Err(invalid_stream());
+                }
+            }
+            ItemContent::Message(parts) => {
+                if text(value, "type")? != "message" || text(value, "role")? != "assistant" {
+                    return Err(unsupported());
+                }
+                if parts.values().any(|part| !part.ended) {
+                    return Err(invalid_stream());
+                }
+                let final_parts = value["content"].as_array().ok_or_else(invalid_stream)?;
+                if final_parts.len() != parts.len() {
+                    return Err(invalid_stream());
+                }
+                for (content_index, final_part) in final_parts.iter().enumerate() {
+                    let part = parts
+                        .get(&(content_index as u32))
+                        .ok_or_else(invalid_stream)?;
+                    if text(final_part, "type")? != "output_text"
+                        || text(final_part, "text")? != part.text
+                        || final_part["annotations"]
+                            .as_array()
+                            .is_some_and(|values| !values.is_empty())
+                    {
+                        return Err(unsupported());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Decoder {
+    items: BTreeMap<u32, Item>,
+    next_block: u32,
+    sequence: Option<u64>,
+}
+
+impl Decoder {
+    fn block(&mut self) -> Result<u32> {
+        let block = self.next_block;
+        self.next_block = block.checked_add(1).ok_or_else(invalid_stream)?;
+        Ok(block)
+    }
+
+    fn item(&mut self, value: &Value) -> Result<&mut Item> {
+        let item = self
+            .items
+            .get_mut(&index(value, "output_index")?)
+            .ok_or_else(invalid_stream)?;
+        if item.ended || item.id != text(value, "item_id")? {
+            return Err(invalid_stream());
+        }
+        Ok(item)
+    }
+
+    pub fn push(&mut self, frame: &Frame) -> Result<Vec<StreamEvent>> {
+        let value = parse(frame)?;
+        let kind = text(&value, "type")?;
+        if !frame.event.is_empty() && frame.event != kind {
+            return Err(invalid_stream());
+        }
+        if let Some(sequence) = value.get("sequence_number") {
+            let sequence = sequence.as_u64().ok_or_else(invalid_stream)?;
+            if self.sequence.is_some_and(|previous| sequence <= previous) {
+                return Err(invalid_stream());
+            }
+            self.sequence = Some(sequence);
+        }
+        let mut events = Vec::new();
+        match kind {
+            "response.created" | "response.in_progress" | "response.queued" => {}
+            "error" | "response.failed" => {
+                return Err(failure(
+                    "OpenAI Responses stream reported an error; details withheld",
+                ));
+            }
+            "response.output_item.added" => {
+                let output_index = index(&value, "output_index")?;
+                let item = &value["item"];
+                let id = text(item, "id")?.to_owned();
+                if self.items.contains_key(&output_index)
+                    || self.items.values().any(|item| item.id == id)
+                    || self.items.len() >= 1024
+                {
+                    return Err(invalid_stream());
+                }
+                let content = match text(item, "type")? {
+                    "message" => {
+                        if text(item, "role")? != "assistant"
+                            || item["content"]
+                                .as_array()
+                                .is_none_or(|parts| !parts.is_empty())
+                        {
+                            return Err(unsupported());
+                        }
+                        ItemContent::Message(BTreeMap::new())
+                    }
+                    "function_call" => {
+                        let block_index = self.block()?;
+                        let mut tool = ToolCall {
+                            id: text(item, "call_id")?.to_owned(),
+                            name: text(item, "name")?.to_owned(),
+                            ..ToolCall::default()
+                        };
+                        if self.items.values().any(|item| matches!(&item.content, ItemContent::Tool { tool: previous, .. } if previous.id == tool.id)) { return Err(invalid_stream()); }
+                        events.push(tool.start(block_index)?);
+                        let arguments = text(item, "arguments")?;
+                        if !arguments.is_empty() {
+                            events.push(tool.delta(block_index, arguments)?);
+                        }
+                        ItemContent::Tool { block_index, tool }
+                    }
+                    _ => return Err(unsupported()),
+                };
+                self.items.insert(
+                    output_index,
+                    Item {
+                        id,
+                        content,
+                        ended: false,
+                    },
+                );
+            }
+            "response.content_part.added" => {
+                let content_index = index(&value, "content_index")?;
+                let part = &value["part"];
+                if text(part, "type")? != "output_text"
+                    || !text(part, "text")?.is_empty()
+                    || part
+                        .get("annotations")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| !values.is_empty())
+                {
+                    return Err(unsupported());
+                }
+                let block_index = self.block()?;
+                let ItemContent::Message(parts) = &mut self.item(&value)?.content else {
+                    return Err(invalid_stream());
+                };
+                if parts
+                    .insert(
+                        content_index,
+                        Part {
+                            block_index,
+                            text: String::new(),
+                            ended: false,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(invalid_stream());
+                }
+            }
+            "response.output_text.delta" | "response.output_text.done" => {
+                let content_index = index(&value, "content_index")?;
+                let ItemContent::Message(parts) = &mut self.item(&value)?.content else {
+                    return Err(invalid_stream());
+                };
+                let part = parts.get_mut(&content_index).ok_or_else(invalid_stream)?;
+                if part.ended {
+                    return Err(invalid_stream());
+                }
+                if kind.ends_with(".delta") {
+                    let delta = text(&value, "delta")?;
+                    if part.text.len() + delta.len() > 8 * 1024 * 1024 {
+                        return Err(invalid_stream());
+                    }
+                    part.text.push_str(delta);
+                    events.push(StreamEvent::TextDelta {
+                        block_index: part.block_index,
+                        text: delta.to_owned(),
+                    });
+                } else {
+                    if text(&value, "text")? != part.text {
+                        return Err(invalid_stream());
+                    }
+                    part.ended = true;
+                }
+            }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let ItemContent::Tool { block_index, tool } = &mut self.item(&value)?.content
+                else {
+                    return Err(invalid_stream());
+                };
+                if kind.ends_with(".delta") {
+                    events.push(tool.delta(*block_index, text(&value, "delta")?)?);
+                } else {
+                    let arguments = text(&value, "arguments")?;
+                    if tool.arguments.is_empty() && !arguments.is_empty() {
+                        events.push(tool.delta(*block_index, arguments)?);
+                    }
+                    if arguments != tool.arguments {
+                        return Err(invalid_stream());
+                    }
+                    events.extend(tool.end(*block_index)?);
+                }
+            }
+            "response.content_part.done" => {
+                let content_index = index(&value, "content_index")?;
+                let ItemContent::Message(parts) = &mut self.item(&value)?.content else {
+                    return Err(invalid_stream());
+                };
+                let part = parts.get(&content_index).ok_or_else(invalid_stream)?;
+                if !part.ended
+                    || text(&value["part"], "type")? != "output_text"
+                    || text(&value["part"], "text")? != part.text
+                    || value["part"]["annotations"]
+                        .as_array()
+                        .is_some_and(|values| !values.is_empty())
+                {
+                    return Err(unsupported());
+                }
+            }
+            "response.output_item.done" => {
+                let item = self
+                    .items
+                    .get_mut(&index(&value, "output_index")?)
+                    .ok_or_else(invalid_stream)?;
+                if item.ended {
+                    return Err(invalid_stream());
+                }
+                item.validate(&value["item"])?;
+                item.ended = true;
+            }
+            "response.completed" | "response.incomplete" => {
+                let response = &value["response"];
+                let expected_status = if kind == "response.completed" {
+                    "completed"
+                } else {
+                    "incomplete"
+                };
+                if text(response, "status")? != expected_status
+                    || self.items.values().any(|item| !item.ended)
+                {
+                    return Err(invalid_stream());
+                }
+                let output = response["output"].as_array().ok_or_else(invalid_stream)?;
+                if output.len() != self.items.len() {
+                    return Err(invalid_stream());
+                }
+                for (output_index, output) in output.iter().enumerate() {
+                    let item = self
+                        .items
+                        .get(&(output_index as u32))
+                        .ok_or_else(invalid_stream)?;
+                    item.validate(output)?;
+                }
+                let reason = if kind == "response.incomplete" {
+                    finish_reason(text(&response["incomplete_details"], "reason")?)?
+                } else if self
+                    .items
+                    .values()
+                    .any(|item| matches!(item.content, ItemContent::Tool { .. }))
+                {
+                    FinishReason::ToolUse
+                } else {
+                    FinishReason::Stop
+                };
+                events.push(StreamEvent::Usage(Usage {
+                    input_tokens: counter(&response["usage"], "input_tokens")?,
+                    output_tokens: counter(&response["usage"], "output_tokens")?,
+                }));
+                events.push(StreamEvent::Finished(reason));
+            }
+            _ => return Err(unsupported()),
+        }
+        Ok(events)
+    }
+}

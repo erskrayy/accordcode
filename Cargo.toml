@@ -1,0 +1,28 @@
+[workspace]
+members = ["crates/domain", "crates/cli", "crates/connections", "crates/gateway", "crates/claude-bridge", "crates/council"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+accordcode-domain = { path = "crates/domain" }
+accordcode-connections = { path = "crates/connections" }
+accordcode-gateway = { path = "crates/gateway" }
+accordcode-claude-bridge = { path = "crates/claude-bridge" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.154"
+url = "=2.5.9"
+zeroize = "=1.9.2"
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls"] }
+tokio = { version = "=1.54.2", features = ["rt", "macros", "time", "net", "io-util", "sync", "process", "signal"] }
+hyper = { version = "=1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
+http-body-util = "=0.1.5"
+nix = { version = "=0.31.4", features = ["signal", "term", "process"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

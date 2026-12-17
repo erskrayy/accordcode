@@ -1,0 +1,276 @@
+use std::collections::BTreeMap;
+
+use accordcode_domain::{ApiProtocol, ErrorKind, FinishReason, Result, StreamEvent, Usage};
+use serde_json::{Value, json};
+
+use crate::{
+    sse::SseDecoder,
+    transport::{Decoder, invalid_stream},
+};
+
+const FIXTURES: [(ApiProtocol, &str); 3] = [
+    (
+        ApiProtocol::AnthropicMessages,
+        include_str!("../../../tests/fixtures/protocols/anthropic.sse"),
+    ),
+    (
+        ApiProtocol::OpenAiChatCompletions,
+        include_str!("../../../tests/fixtures/protocols/openai_chat.sse"),
+    ),
+    (
+        ApiProtocol::OpenAiResponses,
+        include_str!("../../../tests/fixtures/protocols/openai_responses.sse"),
+    ),
+];
+
+fn decode<'chunk>(
+    protocol: ApiProtocol,
+    chunks: impl IntoIterator<Item = &'chunk [u8]>,
+) -> (Vec<StreamEvent>, Result<()>) {
+    let mut events = Vec::new();
+    let result = (|| {
+        let mut sse = SseDecoder::default();
+        let mut decoder = Decoder::new(protocol);
+        for chunk in chunks {
+            for frame in sse.push(chunk) {
+                for event in decoder.push(&frame?)? {
+                    let done = matches!(event, StreamEvent::Finished(_));
+                    events.push(event);
+                    if done {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        sse.eof()?;
+        Err(invalid_stream())
+    })();
+    (events, result)
+}
+
+fn check_output(events: &[StreamEvent]) {
+    let mut text = String::new();
+    let mut tools = BTreeMap::new();
+    for event in events {
+        match event {
+            StreamEvent::TextDelta { text: delta, .. } => text.push_str(delta),
+            StreamEvent::ToolStart {
+                block_index,
+                id,
+                name,
+            } => {
+                assert!(
+                    tools
+                        .insert(
+                            *block_index,
+                            (id.clone(), name.clone(), String::new(), false)
+                        )
+                        .is_none()
+                );
+            }
+            StreamEvent::ToolInputDelta {
+                block_index,
+                partial_json,
+            } => {
+                let tool = tools.get_mut(block_index).unwrap();
+                assert!(!tool.3);
+                tool.2.push_str(partial_json);
+            }
+            StreamEvent::ToolEnd { block_index } => {
+                let tool = tools.get_mut(block_index).unwrap();
+                assert!(!tool.3);
+                tool.3 = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(text, "Привет 🌍");
+    assert_eq!(tools.len(), 2);
+    let calls: BTreeMap<_, _> = tools
+        .into_values()
+        .map(|(id, name, arguments, ended)| {
+            assert!(ended);
+            (
+                id,
+                (name, serde_json::from_str::<Value>(&arguments).unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls["call_a"],
+        ("weather".to_owned(), json!({"city": "Москва"}))
+    );
+    assert_eq!(calls["call_b"], ("clock".to_owned(), json!({})));
+    assert_eq!(
+        &events[events.len() - 2..],
+        &[
+            StreamEvent::Usage(Usage {
+                input_tokens: 9,
+                output_tokens: 7
+            }),
+            StreamEvent::Finished(FinishReason::ToolUse)
+        ]
+    );
+}
+
+#[test]
+fn all_protocols_preserve_tools_usage_and_every_byte_boundary() {
+    for (protocol, fixture) in FIXTURES {
+        let bytes = fixture.as_bytes();
+        let (expected, result) = decode(protocol, [bytes]);
+        result.unwrap();
+        check_output(&expected);
+        for split in 0..=bytes.len() {
+            let (events, result) = decode(protocol, [&bytes[..split], &bytes[split..]]);
+            result.unwrap();
+            assert_eq!(events, expected, "{protocol:?}, split {split}");
+        }
+        let (events, result) = decode(protocol, bytes.chunks(1));
+        result.unwrap();
+        assert_eq!(events, expected);
+        for separator in ["\r\n", "\r"] {
+            let crlf = fixture.replace('\n', separator);
+            let (events, result) = decode(protocol, crlf.as_bytes().chunks(7));
+            result.unwrap();
+            assert_eq!(events, expected);
+        }
+    }
+}
+
+#[test]
+fn unfinished_streams_json_and_utf8_fail_without_finished() {
+    for (protocol, fixture) in FIXTURES {
+        let last_event = fixture.trim_end().rfind("\n\n").unwrap();
+        for bytes in [
+            &fixture.as_bytes()[..last_event + 2],
+            b"data: {\n\n",
+            b"data: {\"text\":\"\xf0\x9f",
+        ] {
+            let (events, result) = decode(protocol, bytes.chunks(1));
+            assert!(result.is_err());
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, StreamEvent::Finished(_)))
+            );
+        }
+    }
+}
+
+#[test]
+fn valid_events_before_bad_utf8_are_independent_of_chunk_boundaries() {
+    let bytes =
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first\"}}]}\n\ndata: \xff\n\n";
+    let expected = vec![StreamEvent::TextDelta {
+        block_index: 0,
+        text: "first".to_owned(),
+    }];
+    for split in 0..=bytes.len() {
+        let (events, result) = decode(
+            ApiProtocol::OpenAiChatCompletions,
+            [&bytes[..split], &bytes[split..]],
+        );
+        assert!(result.is_err());
+        assert_eq!(events, expected);
+    }
+}
+
+#[test]
+fn unsupported_capabilities_and_provider_errors_are_explicit() {
+    for (protocol, payload) in [
+        (
+            ApiProtocol::AnthropicMessages,
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+        ),
+        (
+            ApiProtocol::OpenAiChatCompletions,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"}}]}\n\n",
+        ),
+        (
+            ApiProtocol::OpenAiResponses,
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"reason\",\"type\":\"reasoning\"}}\n\n",
+        ),
+    ] {
+        assert_eq!(
+            decode(protocol, [payload.as_bytes()]).1.unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+    }
+    for (protocol, payload) in [
+        (
+            ApiProtocol::AnthropicMessages,
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"dummy-private-key\"}}\n\n",
+        ),
+        (
+            ApiProtocol::OpenAiChatCompletions,
+            "data: {\"error\":{\"message\":\"dummy-private-key\"}}\n\n",
+        ),
+        (
+            ApiProtocol::OpenAiResponses,
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":\"dummy-private-key\"}}\n\n",
+        ),
+    ] {
+        let error = decode(protocol, [payload.as_bytes()]).1.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Transport);
+        assert!(!error.message.contains("dummy-private-key"));
+    }
+}
+
+#[test]
+fn duplicate_tool_ids_bad_arguments_and_missing_usage_fail() {
+    for (protocol, fixture) in FIXTURES {
+        for damaged in [
+            fixture.replace("call_b", "call_a"),
+            fixture.replace("сква\\\"}", "сква"),
+        ] {
+            assert!(decode(protocol, [damaged.as_bytes()]).1.is_err());
+        }
+    }
+    let chat = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    assert!(
+        decode(ApiProtocol::OpenAiChatCompletions, [chat.as_bytes()])
+            .1
+            .is_err()
+    );
+    let responses = FIXTURES[2]
+        .1
+        .replace("\"sequence_number\":3", "\"sequence_number\":2");
+    assert!(
+        decode(ApiProtocol::OpenAiResponses, [responses.as_bytes()])
+            .1
+            .is_err()
+    );
+}
+
+#[test]
+fn responses_validate_final_aggregate_and_normalize_token_limit() {
+    for inconsistent in [false, true] {
+        let mut decoder = Decoder::new(ApiProtocol::OpenAiResponses);
+        let frames = SseDecoder::default().push(FIXTURES[2].1.as_bytes());
+        let mut last = Vec::new();
+        for frame in frames {
+            let mut frame = frame.unwrap();
+            if frame.event == "response.completed" {
+                let mut value: Value = serde_json::from_str(&frame.data).unwrap();
+                if inconsistent {
+                    value["response"]["output"][0]["content"][0]["text"] = json!("different text");
+                    frame.data = value.to_string();
+                    assert!(decoder.push(&frame).is_err());
+                    break;
+                }
+                frame.event = "response.incomplete".to_owned();
+                value["type"] = json!(frame.event);
+                value["response"]["status"] = json!("incomplete");
+                value["response"]["incomplete_details"] = json!({"reason": "max_output_tokens"});
+                frame.data = value.to_string();
+            }
+            last = decoder.push(&frame).unwrap();
+        }
+        if !inconsistent {
+            assert_eq!(
+                last.last(),
+                Some(&StreamEvent::Finished(FinishReason::Length))
+            );
+        }
+    }
+}
