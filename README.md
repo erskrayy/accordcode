@@ -65,13 +65,15 @@ Claude помечены `ignored`. Тесты и локальные smoke-сце
 (`version: 1`, профили, `pending_cleanup`, выбранное подключение).
 Секреты хранятся только в OS Secret Service через
 `/usr/bin/secret-tool` и `/usr/bin/gdbus`; открытого fallback нет.
-Реальные ключи не использовались: CRUD с фиктивным ключом через
-`SecretToolStore` прошёл, но блокировка/шифрование конкретного keyring и
-live-провайдеры не принимались. До отдельной приёмки реальные ключи
-вводить не следует. Перед использованием проверьте `cleanup_pending` и
-`retry-cleanup` после ошибок очистки. Контракты, блокировки и
-восстановление журнала — в [docs/contracts.md](docs/contracts.md) и
-[docs/session-format.md](docs/session-format.md).
+Приёмка с фиктивными ключами в изолированном GNOME Keyring через
+отдельный D-Bus прошла: добавление, хранение, чтение, выбор и удаление,
+отсутствие ключей и auth-записей в `connections.json`, права 0700/0600.
+Заблокированный или пользовательский keyring, шифрование at rest, сбои
+vault/backups и live-провайдеры не проверялись; реальные ключи до
+отдельной приёмки вводить не следует. Перед использованием проверьте
+`cleanup_pending` и `retry-cleanup` после ошибок очистки. Контракты,
+блокировки и восстановление журнала — в [docs/contracts.md](docs/contracts.md)
+и [docs/session-format.md](docs/session-format.md).
 
 ## Claude Code (необязательно)
 
@@ -101,8 +103,12 @@ native Anthropic-маршрут, а `Codex` и `OpenCode` не проверен�
 установленными клиентами и возвращают `Unsupported` при исполнении.
 Обычный чат и Council принимают `Default` и `ClaudeCode` на Anthropic
 Messages. OAuth не реализован и вынесен в [docs/backlog.md](docs/backlog.md).
-Полный сценарий в нативной панели Claude Code, реальные ключи, live API и
-Rust 1.89 остаются ручной приёмкой.
+Ручная приёмка нативных панелей Claude Code 2.1.346
+(`/accord-connections`, `/accord-council`, permissions, handoff и
+восстановление после перезапуска) выполнена на Linux с Rust 1.99.1,
+изолированным GNOME Keyring, фиктивными ключами и loopback mock.
+Реальные ключи и live API, заблокированный/пользовательский keyring и
+шифрование at rest, Rust 1.89 и другие ОС остаются непроверенными.
 
 AccordCode — самостоятельный проект: исходный OpenCode и отдельно
 устанавливаемый Claude Code не входят в workspace. Собственный код

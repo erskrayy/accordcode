@@ -42,7 +42,7 @@ cargo test -p accordcode-claude-bridge --test lifecycle installed_claude_uses_ga
 
 Отдельный ignored `inherited_terminal_foreground_and_attributes_are_restored` требует controlling TTY; проверен через стандартный `script -q -e -c '<собранный lifecycle test binary> --exact inherited_terminal_foreground_and_attributes_are_restored --ignored --nocapture' /dev/null`. В обычном tool stdin без TTY assert ожидаемо не проходит; это не live проверка Claude.
 
-Opt-in live smoke пока **не запускать**: сначала отдельная приёмка настоящего OS vault и безопасного ввода. После явного разрешения пользователя выбрать сохранённый Anthropic Messages ConnectionId/model и запустить CLI в отдельном проекте; проверить одну текстовую реплику, native чтение dummy файла с обычными permissions, отмену и выход. Не передавать ключ в argv/чат и не менять глобальные настройки. Native backend обязан поддерживать запрашиваемые beta/tool/thinking возможности; 501 для других API является ожидаемым пределом.
+Opt-in live smoke не запускался: реальные ключи и live API не использовались. Запускать его только после отдельного явного разрешения пользователя: выбрать сохранённый Anthropic Messages ConnectionId/model и запустить CLI в отдельном проекте; проверить одну текстовую реплику, native чтение dummy файла с обычными permissions, отмену и выход. Не передавать ключ в argv/чат и не менять глобальные настройки. Native backend обязан поддерживать запрашиваемые beta/tool/thinking возможности; 501 для других API является ожидаемым пределом. Приёмка OS vault с фиктивными секретами и безопасного ввода описана ниже; она не заменяет проверку с реальными ключами.
 
 Официальные process gateway/settings сведения проверены через Context7: [gateway](https://code.claude.com/docs/en/llm-gateway-connect), [settings precedence](https://code.claude.com/docs/en/settings), [env precedence](https://code.claude.com/docs/en/settings-reference). Повторного широкого исследования 00 не было.
 
@@ -68,10 +68,12 @@ Unix-сокет в каталоге сеанса с правами 0700. При 
 через `accordcode connections <storage> add` и
 `accordcode connections <storage> rekey <id>`. Ключ вводится в терминале
 со скрытым эхом. Нативное поле userConfig для API-ключей остаётся
-нерешённым из-за поведения, зафиксированного в задаче 00. Открытие
-обеих панелей (`/accord-connections` и `/accord-council`) через
-настоящий Rust RPC в Claude Code 2.1.346 проверено в PTY; полный CRUD
-и потоковый сценарий внутри нативной панели не выполнялись.
+нерешённым из-за поведения, зафиксированного в задаче 00.
+
+Обе панели (`/accord-connections` и `/accord-council`) проверены в
+настоящем Claude Code 2.1.346 под Linux с Rust 1.99.1, отдельным
+D-Bus, временным GNOME Keyring, фиктивными ключами `fixture-a`/`fixture-b`
+и loopback HTTP mock. Реальные ключи и live API не использовались.
 
 
 ### Ручной сценарий без inference
@@ -98,9 +100,36 @@ Unix-сокет в каталоге сеанса с правами 0700. При 
 Проверка соединения отправляет только явный GET к model-list endpoint.
 Успех относится к доступу к этому endpoint. Ручные model ID управляются
 отдельно, а провайдеры без этого endpoint остаются доступны для ручной
-настройки. Сценарий подготовлен; полный ручной проход в нативной панели
-ещё не выполнялся. Автономный TUI-сценарий с фиктивными ключами и
-loopback mock пройден отдельно.
+настройки.
+
+Сценарий выполнен. В нативной панели проверены список из двух подключений,
+выбор и `Check connection`, `Edit` с переименованием без потери ключа,
+смена профиля Default→Claude Code→Codex→Default (для Codex панель
+сообщает о несовместимости до HTTP-запроса), изменение порядка моделей
+и выбор второго подключения. После перезапуска `accordcode claude
+<storage>` без явного ID панель показывает второе подключение активным,
+Claude использует его профиль Claude Code и модель `model-b-2`, а mock
+получает запрос с ключом `fixture-b` по пути `/b/...`. Пока Claude
+запущен, `accordcode connections` сообщает о занятой блокировке
+хранилища; после выхода временный каталог сессии удаляется. Tab-фокус
+начинается с первого элемента панели, мышь работает, Esc закрывает
+панель, состояние сохраняется при повторном открытии. Добавление,
+изменение профиля и удаление тестовых подключений выполнялись через CLI
+со скрытым вводом ключа из `/dev/tty` после выхода из Claude; `rekey` и
+удаление с подтверждением в панели реализованы, но в этой ручной
+приёмке отдельно не проверялись.
+
+Аудит OS vault: после добавления двух подключений
+`secret-tool search --all application accordcode` показывал две записи
+`AccordCode API key` с фиктивными секретами, а в `connections.json`
+хранились только 32-символьные ссылки без ключей. После удаления
+подключений поиск в keyring пуст, `connections.json` содержит только
+`version`, пустые `connections`/`pending_cleanup`; права каталога 0700,
+файлов metadata и сессий Council — 0600. Проверялся временный
+разблокированный GNOME Keyring в отдельном D-Bus. Шифрование at rest,
+заблокированный или пользовательский keyring, сбои vault и backups
+не проверялись. Автономный TUI-сценарий с фиктивными ключами и loopback
+mock пройден отдельно.
 
 
 ## Панель Council
@@ -151,8 +180,35 @@ Claude Code на Anthropic Messages или два подключения Default
    и обычный чат через тот же mock. Для проверки permissions используйте
    лишь фиктивный файл и штатный диалог Claude.
 
-Сценарий подготовлен; полная ручная приёмка в нативной панели не
-проводилась. Автономный Council (разные профили Default/Claude Code,
-смешанные протоколы, handoff и перезапуск) покрыт тестом
-`crates/claude-bridge/tests/council_session.rs` и smoke-сценарием TUI с
-loopback mock.
+Сценарий выполнен в том же изолированном окружении. Tab начинает фокус
+с первого элемента панели, поле ввода не инвертируется, мышь работает,
+Esc закрывает панель, состояние сохраняется при повторном открытии. Для
+двух Anthropic-подключений (Default и Claude Code) с двумя раундами
+Refresh показывал промежуточные дельты `Mock reply[model-a-1]` и
+`Mock reply[model-b-2]`, смену раундов, статусы участников и итог.
+При ошибке 400 для `model-b-2` панель показала ошибку участника и
+Resume; после снятия сбоя Resume не запросил повторно уже завершённый
+ответ `model-a-1` (по журналу mock). Stop во время задержки mock
+перевёл статус в stopped; Resume завершил обсуждение, в журнале видны
+разрывы и новые запросы. Load full transcript по ID предыдущего
+обсуждения загрузил checkpoint (2 раунда, 84 токена). Pass to execution
+при существующем черновике `DRAFT_CLICK_TEST` сохранил его и добавил
+Original task, Council summary, Council discussion ID и Handoff ID без
+полного transcript; в JSON сессии handoff стал confirmed. После выхода
+и повторного запуска без явного ID Claude использовал активное
+подключение Claude Code, а восстановление того же обсуждения показало
+«Draft insertion confirmed» без кнопки Pass; поле ввода осталось пустым,
+повторной вставки не произошло. Штатный диалог permissions на Read для
+фиктивного файла проверен с отказом и разрешением: при разрешении Claude
+прочитал `READ_DUMMY_SECRET_CONTENT_7f3a`, что подтверждено журналом и
+transcript; обычный чат и отправленный черновик прошли через mock.
+
+Пределы приёмки: использованы только фиктивные ключи, loopback mock и
+временный разблокированный GNOME Keyring; реальные ключи и live API,
+шифрование и блокировка пользовательского keyring, сбои и backup vault,
+Rust 1.89, другие ОС и установленные клиенты Codex/OpenCode не
+проверялись. Совместимость с реальными beta/tool/thinking требованиями
+провайдеров не доказана. Автономный Council (разные профили
+Default/Claude Code, смешанные протоколы, handoff и перезапуск) покрыт
+тестом `crates/claude-bridge/tests/council_session.rs` и smoke-сценарием
+TUI с loopback mock.
