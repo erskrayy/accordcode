@@ -640,7 +640,7 @@ impl App {
     fn render(&self, frame: &mut Frame) {
         let [header, body, status, hints] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Min(8),
+            Constraint::Min(6),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -654,17 +654,17 @@ impl App {
         self.render_status(frame, status);
         let footer = match self.page {
             Page::Chat => tui_theme::hint_bar(&[
-                ("Enter", "Send"),
-                ("Ctrl+J", "New line"),
-                ("Esc", "Stop"),
-                ("/", "Commands"),
+                ("enter", "send"),
+                ("ctrl+j", "new line"),
+                ("esc", "stop"),
+                ("/", "commands"),
             ]),
             Page::Connections => self.settings.hints(),
             Page::Council => tui_theme::hint_bar(&[
-                ("Enter", "Run"),
-                ("Esc", "Chat"),
-                ("PgUp/PgDn", "Scroll"),
-                ("help", "Commands"),
+                ("enter", "run"),
+                ("esc", "chat"),
+                ("pgup/pgdn", "scroll"),
+                ("help", "commands"),
             ]),
         };
         render_hints(frame, hints, footer);
@@ -679,7 +679,12 @@ impl App {
                 " ◆ ",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("AccordCode", tui_theme::accent_bold()),
+            Span::styled(
+                "AccordCode",
+                Style::default()
+                    .fg(tui_theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("   "),
         ];
         let tabs = [
@@ -689,27 +694,17 @@ impl App {
         ];
         for (index, (key, label, page)) in tabs.iter().enumerate() {
             if index > 0 {
-                spans.push(Span::raw("  "));
+                spans.push(Span::raw("   "));
             }
             if self.page == *page {
                 spans.push(Span::styled(
-                    format!(" {key} {label} "),
+                    format!("{key} {label}"),
                     Style::default()
-                        .fg(Color::Black)
-                        .bg(ACCENT)
-                        .add_modifier(Modifier::BOLD),
+                        .fg(ACCENT)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                 ));
             } else {
-                spans.push(Span::styled(
-                    format!(" {key} "),
-                    Style::default()
-                        .fg(Color::Gray)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                spans.push(Span::styled(
-                    format!("{label} "),
-                    Style::default().fg(Color::Gray),
-                ));
+                spans.push(Span::styled(format!("{key} {label}"), tui_theme::muted()));
             }
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -723,7 +718,19 @@ impl App {
         } else {
             self.active_summary()
         };
-        frame.render_widget(Paragraph::new(line), area);
+        let mut spans = line.spans;
+        if self.scroll > 0 {
+            let left = spans.iter().map(|span| span.width()).sum::<usize>();
+            let right = " ↑ scrolled · PgDn to return";
+            let right_width = Span::raw(right).width();
+            if left + right_width < usize::from(area.width) {
+                spans.push(Span::raw(
+                    " ".repeat(usize::from(area.width) - left - right_width),
+                ));
+                spans.push(Span::styled(right.to_owned(), tui_theme::muted()));
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn active_summary(&self) -> Line<'static> {
@@ -739,12 +746,12 @@ impl App {
                     .model_ids
                     .first()
                     .map_or_else(|| "no models".to_owned(), |model| clean_text(model));
-                Line::from(vec![
+                let mut spans = vec![
                     Span::styled(" ● ", Style::default().fg(ACTIVE)),
                     Span::styled(
                         clean_text(&profile.name),
                         Style::default()
-                            .fg(Color::Gray)
+                            .fg(tui_theme::TEXT)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
@@ -755,70 +762,50 @@ impl App {
                         ),
                         tui_theme::muted(),
                     ),
-                ])
+                ];
+                if let Some(pending) = &self.pending {
+                    let elapsed = pending.started.elapsed();
+                    spans.push(Span::styled(
+                        format!(
+                            "  {} {:.1}s",
+                            tui_theme::spinner(elapsed.as_millis() as u64 / 80),
+                            elapsed.as_secs_f32()
+                        ),
+                        Style::default().fg(ACCENT),
+                    ));
+                }
+                Line::from(spans)
             }
             None => Line::from(Span::styled(" ○ No active connection", tui_theme::muted())),
         }
     }
 
     fn render_chat(&self, frame: &mut Frame, area: Rect) {
-        let [content_area, composer_area] =
-            Layout::vertical([Constraint::Min(3), Constraint::Length(5)])
+        let column = tui_theme::column(area, 104);
+        let composer_height = composer_height(&self.input, column.width, column.height);
+        let [conversation, composer] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)])
                 .spacing(1)
-                .areas(area);
-        let connection = match &self.profile {
-            Some(profile) => format!(
-                "{} · {}",
-                clean_text(&profile.name),
-                profile
-                    .model_ids
-                    .first()
-                    .map_or_else(|| "no models".to_owned(), |model| clean_text(model))
-            ),
-            None => "No active connection".to_owned(),
-        };
-        let mut details = vec![connection];
-        if self.scroll > 0 {
-            details.push("scrolled up".to_owned());
-        }
-        if let Some(pending) = &self.pending {
-            let elapsed = pending.started.elapsed();
-            details.push(format!(
-                "{} responding · {:.1}s",
-                tui_theme::spinner(elapsed.as_millis() as u64 / 80),
-                elapsed.as_secs_f32()
-            ));
-        }
-        let detail = details.join(" · ");
-        let block = tui_theme::panel("Chat", Some(&detail), false);
-        let inner = block.inner(content_area);
+                .areas(column);
+        let content = tui_theme::inset(conversation, 1, 1, 0);
         if self.history.is_empty() && self.pending.is_none() {
-            frame.render_widget(block, content_area);
-            self.render_chat_empty(frame, inner);
+            self.render_chat_empty(frame, content);
         } else {
-            let paragraph =
-                Paragraph::new(self.chat_text(usize::from(inner.width))).wrap(Wrap { trim: false });
-            let total = paragraph.line_count(inner.width);
-            let bottom = total.saturating_sub(usize::from(inner.height));
+            let width = usize::from(content.width).max(1);
+            let paragraph = Paragraph::new(self.chat_text(width)).wrap(Wrap { trim: false });
+            let total = paragraph.line_count(content.width);
+            let bottom = total.saturating_sub(usize::from(content.height));
             let follow = bottom.saturating_sub(usize::from(self.scroll));
             frame.render_widget(
-                paragraph
-                    .block(block)
-                    .scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
-                content_area,
+                paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
+                content,
             );
         }
-        self.render_chat_palette(frame, content_area);
-        let status = if self.pending.is_some() {
-            "Responding · Esc to stop"
-        } else {
-            "Enter to send · Ctrl+J new line"
-        };
-        self.render_composer(
+        self.render_chat_palette(frame, conversation);
+        render_composer(
             frame,
-            composer_area,
-            "Message",
-            Some(status),
+            composer,
+            "❯",
             &self.input,
             "Ask anything… type / for commands",
         );
@@ -828,18 +815,18 @@ impl App {
         if inner.height < 12 {
             let lines = if self.profile.is_some() {
                 vec![
-                    Line::styled("Welcome to AccordCode", tui_theme::accent_bold()),
+                    Line::styled("AccordCode", tui_theme::label()),
                     Line::styled(
                         "Type a message to begin — / opens commands.",
-                        Style::default().fg(Color::Gray),
+                        tui_theme::muted(),
                     ),
                 ]
             } else {
                 vec![
-                    Line::styled("No active connection", tui_theme::accent_bold()),
+                    Line::styled("No active connection", tui_theme::label()),
                     Line::styled(
                         "Press F2 to choose or add a connection.",
-                        Style::default().fg(Color::Gray),
+                        tui_theme::muted(),
                     ),
                 ]
             };
@@ -854,47 +841,49 @@ impl App {
             vec![
                 Line::styled("◆", tui_theme::accent_bold()),
                 Line::from(""),
-                Line::styled("Welcome to AccordCode", tui_theme::accent_bold()),
                 Line::styled(
-                    "Chat with your API connection, or open Council for a structured discussion.",
-                    Style::default().fg(Color::Gray),
+                    "AccordCode",
+                    Style::default()
+                        .fg(tui_theme::TEXT)
+                        .add_modifier(Modifier::BOLD),
                 ),
+                Line::styled("API chat and Council for your terminal", tui_theme::muted()),
                 Line::from(""),
                 Line::from(vec![
                     Span::styled("● ", Style::default().fg(ACTIVE)),
                     Span::styled(
                         clean_text(&profile.name),
                         Style::default()
-                            .fg(Color::White)
+                            .fg(tui_theme::TEXT)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!(
-                            "  {} · {} · {model}",
-                            profile_name(profile.client_profile),
-                            protocol_name(profile.protocol)
-                        ),
-                        tui_theme::muted(),
-                    ),
                 ]),
+                Line::styled(
+                    format!(
+                        "{} · {} · {model}",
+                        profile_name(profile.client_profile),
+                        protocol_name(profile.protocol)
+                    ),
+                    tui_theme::muted(),
+                ),
                 Line::from(""),
-                tui_theme::hint_bar(&[("/", "Commands"), ("F2", "Connections"), ("F3", "Council")]),
+                tui_theme::hint_bar(&[("/", "commands"), ("F2", "connections"), ("F3", "council")]),
             ]
         } else {
             vec![
                 Line::styled("◆", tui_theme::accent_bold()),
                 Line::from(""),
-                Line::styled("No active connection", tui_theme::accent_bold()),
+                Line::styled("No active connection", tui_theme::label()),
                 Line::styled(
                     "Choose a saved connection or add a new one in Connections.",
-                    Style::default().fg(Color::Gray),
+                    tui_theme::muted(),
                 ),
                 Line::styled(
                     "API keys stay in the system keyring — never in connections.json.",
                     tui_theme::muted(),
                 ),
                 Line::from(""),
-                tui_theme::hint_bar(&[("F2", "Open Connections")]),
+                tui_theme::hint_bar(&[("F2", "open connections")]),
             ]
         };
         tui_theme::centered(frame, inner, lines);
@@ -1014,41 +1003,33 @@ impl App {
     }
 
     fn render_council(&self, frame: &mut Frame, area: Rect) {
-        let [content_area, composer_area] =
-            Layout::vertical([Constraint::Min(3), Constraint::Length(5)])
+        let column = tui_theme::column(area, 104);
+        let composer_height = composer_height(&self.council_input, column.width, column.height);
+        let [conversation, composer] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)])
                 .spacing(1)
-                .areas(area);
+                .areas(column);
+        let content = tui_theme::inset(conversation, 1, 1, 0);
         let trimmed = self.council_output.trim();
         let empty = trimmed.is_empty() || trimmed == "No Council discussion selected";
-        let detail = if self.scroll > 0 {
-            "scrolled up".to_owned()
-        } else if trimmed.starts_with('{') {
-            "Full transcript".to_owned()
-        } else if empty {
-            "No discussion yet".to_owned()
-        } else if !self.council_live {
-            "Command output".to_owned()
-        } else {
-            "Live status".to_owned()
-        };
-        let block = tui_theme::panel("Council", Some(&detail), false);
-        let inner = block.inner(content_area);
         if empty {
-            frame.render_widget(block, content_area);
-            let lines = if inner.height >= 8 {
+            let lines = if content.height >= 10 {
                 vec![
-                    Line::styled("◆", tui_theme::accent_bold()),
+                    Line::from(vec![
+                        Span::styled("◆ ", tui_theme::accent_bold()),
+                        Span::styled("Council", tui_theme::label()),
+                    ]),
                     Line::from(""),
-                    Line::styled("Start a structured discussion", tui_theme::accent_bold()),
+                    Line::styled("Start a structured discussion", tui_theme::label()),
                     Line::styled(
-                        "Pick 2–4 connections on the F2 screen; the first participant leads.",
-                        Style::default().fg(Color::Gray),
+                        "Pick 2–4 connections in Connections; the first participant leads.",
+                        tui_theme::muted(),
                     ),
                     Line::from(""),
                     Line::styled(
                         "start 1 <id>:<model> <id>:<model> -- <task>",
                         Style::default()
-                            .fg(Color::White)
+                            .fg(tui_theme::TEXT)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Line::styled(
@@ -1058,88 +1039,32 @@ impl App {
                 ]
             } else {
                 vec![
-                    Line::styled("Start a structured discussion", tui_theme::accent_bold()),
+                    Line::styled("Start a structured discussion", tui_theme::label()),
                     Line::styled(
                         "Type help for commands, or start 1 <id> <id> -- <task>.",
-                        Style::default().fg(Color::Gray),
+                        tui_theme::muted(),
                     ),
                 ]
             };
-            tui_theme::centered(frame, inner, lines);
+            tui_theme::centered(frame, content, lines);
         } else {
             let paragraph = Paragraph::new(Text::from(council_lines(&self.council_output)))
                 .wrap(Wrap { trim: false });
-            let total = paragraph.line_count(inner.width);
-            let bottom = total.saturating_sub(usize::from(inner.height));
+            let total = paragraph.line_count(content.width);
+            let bottom = total.saturating_sub(usize::from(content.height));
             let follow = bottom.saturating_sub(usize::from(self.scroll));
             frame.render_widget(
-                paragraph
-                    .block(block)
-                    .scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
-                content_area,
+                paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
+                content,
             );
         }
-        self.render_composer(
+        render_composer(
             frame,
-            composer_area,
-            "Council command",
-            Some("Enter run · empty Enter refreshes status"),
+            composer,
+            "❯",
             &self.council_input,
             "Type a command, or help for the list…",
         );
-    }
-
-    fn render_composer(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        title: &str,
-        detail: Option<&str>,
-        editor: &Editor,
-        placeholder: &str,
-    ) {
-        let block = tui_theme::panel(title, detail, true);
-        let inner = block.inner(area);
-        if inner.width == 0 || inner.height == 0 {
-            frame.render_widget(block, area);
-            return;
-        }
-        if editor.is_empty() {
-            let paragraph = Paragraph::new(Line::from(Span::styled(
-                placeholder.to_owned(),
-                tui_theme::muted(),
-            )))
-            .wrap(Wrap { trim: false });
-            frame.render_widget(paragraph.block(block), area);
-            frame.set_cursor_position((inner.x, inner.y));
-            return;
-        }
-        let layout = editor.visual_lines(usize::from(inner.width));
-        let visible = usize::from(inner.height);
-        let scroll = layout.cursor_row.saturating_sub(visible.saturating_sub(1));
-        let lines: Vec<Line<'static>> = layout
-            .lines
-            .iter()
-            .cloned()
-            .map(|line| Line::from(Span::styled(line, Style::default().fg(Color::White))))
-            .collect();
-        let paragraph = Paragraph::new(Text::from(lines))
-            .block(block)
-            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0));
-        frame.render_widget(paragraph, area);
-        let x = inner
-            .x
-            .saturating_add(u16::try_from(layout.cursor_col).unwrap_or(u16::MAX))
-            .min(inner.right().saturating_sub(1));
-        let row = layout
-            .cursor_row
-            .saturating_sub(scroll)
-            .min(visible.saturating_sub(1));
-        let y = inner
-            .y
-            .saturating_add(u16::try_from(row).unwrap_or(u16::MAX))
-            .min(inner.bottom().saturating_sub(1));
-        frame.set_cursor_position((x, y));
     }
 
     fn render_help(&self, frame: &mut Frame, area: Rect) {
@@ -1174,6 +1099,92 @@ impl App {
             popup,
         );
     }
+}
+
+fn composer_height(editor: &Editor, width: u16, available: u16) -> u16 {
+    let text_width = usize::from(width.saturating_sub(3)).max(1);
+    let lines = editor.visual_lines(text_width).lines.len().max(1);
+    let cap = usize::from(available.saturating_sub(6).max(1)).min(8);
+    u16::try_from(lines.min(cap).max(1) + 2).unwrap_or(u16::MAX)
+}
+
+fn render_composer(
+    frame: &mut Frame,
+    area: Rect,
+    prompt: &str,
+    editor: &Editor,
+    placeholder: &str,
+) {
+    if area.width == 0 || area.height < 3 {
+        return;
+    }
+    let rule_top = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1,
+    };
+    let rule_bottom = Rect {
+        x: area.x,
+        y: area.y + area.height - 1,
+        width: area.width,
+        height: 1,
+    };
+    let rule = Paragraph::new(tui_theme::rule(usize::from(area.width)));
+    frame.render_widget(rule.clone(), rule_top);
+    frame.render_widget(rule, rule_bottom);
+    let inner = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height - 2,
+    };
+    let prompt_span = Span::styled(format!(" {prompt} "), tui_theme::accent_bold());
+    let text_width = usize::from(inner.width.saturating_sub(3)).max(1);
+    if editor.is_empty() {
+        let line = Line::from(vec![
+            prompt_span,
+            Span::styled(placeholder.to_owned(), tui_theme::muted()),
+        ]);
+        frame.render_widget(Paragraph::new(line), inner);
+        frame.set_cursor_position((
+            inner
+                .x
+                .saturating_add(3)
+                .min(inner.right().saturating_sub(1)),
+            inner.y,
+        ));
+        return;
+    }
+    let layout = editor.visual_lines(text_width);
+    let visible = usize::from(inner.height).max(1);
+    let scroll = layout.cursor_row.saturating_sub(visible.saturating_sub(1));
+    let mut lines = Vec::new();
+    for (index, line) in layout.lines.iter().enumerate().skip(scroll).take(visible) {
+        let mut spans = Vec::new();
+        if index == 0 {
+            spans.push(prompt_span.clone());
+        } else {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(line.clone(), tui_theme::text()));
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    let x = inner
+        .x
+        .saturating_add(3)
+        .saturating_add(u16::try_from(layout.cursor_col).unwrap_or(u16::MAX))
+        .min(inner.right().saturating_sub(1));
+    let row = layout
+        .cursor_row
+        .saturating_sub(scroll)
+        .min(visible.saturating_sub(1));
+    let y = inner
+        .y
+        .saturating_add(u16::try_from(row).unwrap_or(u16::MAX))
+        .min(inner.bottom().saturating_sub(1));
+    frame.set_cursor_position((x, y));
 }
 
 fn chat_palette_matches(text: &str) -> Vec<(&'static str, &'static str)> {
@@ -1277,12 +1288,12 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
 fn render_hints(frame: &mut Frame, area: Rect, left: Line<'static>) {
     let right = Line::from(vec![
         Span::styled(
-            "Ctrl+Q",
+            "ctrl+q",
             Style::default()
-                .fg(Color::Gray)
+                .fg(tui_theme::TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Quit ", tui_theme::muted()),
+        Span::styled(" quit ", tui_theme::muted()),
     ]);
     let left_width = left.width();
     let right_width = right.width();
@@ -1303,34 +1314,25 @@ fn push_message(
     pending_label: Option<&str>,
     width: usize,
 ) {
-    let (marker, label, style, bar) = match role {
-        MessageRole::User => ("●", "You", tui_theme::accent_bold(), ACCENT),
+    let (marker, style) = match role {
+        MessageRole::User => ("❯", tui_theme::accent_bold()),
         MessageRole::Assistant => (
-            "◆",
-            "Assistant",
+            "⏺",
             Style::default().fg(ACTIVE).add_modifier(Modifier::BOLD),
-            ACTIVE,
         ),
     };
-    let mut header = vec![
-        Span::styled(format!("  {marker} "), style),
-        Span::styled(label.to_owned(), style),
-    ];
     if let Some(pending_label) = pending_label {
-        header.push(Span::styled(
-            format!("  {pending_label}"),
-            Style::default().fg(ACCENT),
-        ));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(pending_label.to_owned(), Style::default().fg(ACCENT)),
+        ]));
+        lines.push(Line::from(""));
     }
-    lines.push(Line::from(header));
     let cleaned = clean_text(text);
-    let (prefix, prefix_width) = if width >= 8 {
-        ("  │ ", 4usize)
-    } else {
-        ("│ ", 2usize)
-    };
+    let prefix_width = 3usize;
     let body_width = width.saturating_sub(prefix_width).max(1);
     let mut in_code = false;
+    let mut first_row = true;
     for raw in cleaned.split('\n') {
         let expanded = expand_tabs(raw);
         let trimmed = expanded.trim_start();
@@ -1347,8 +1349,21 @@ fn push_message(
             parse_inline(&expanded)
         };
         for row in wrap_styled_chars(&tokens, body_width) {
-            let mut spans = vec![Span::styled(prefix.to_owned(), Style::default().fg(bar))];
+            let mut spans = Vec::new();
+            if first_row {
+                spans.push(Span::styled(format!(" {marker} "), style));
+                first_row = false;
+            } else {
+                spans.push(Span::raw("   "));
+            }
+            let used = row.iter().map(|(ch, _)| display_width(*ch)).sum::<usize>();
             spans.extend(row_spans(row));
+            if in_code {
+                spans.push(Span::styled(
+                    " ".repeat(body_width.saturating_sub(used)),
+                    tui_theme::code_block(),
+                ));
+            }
             lines.push(Line::from(spans));
         }
     }
@@ -1372,7 +1387,7 @@ fn parse_inline(line: &str) -> Vec<(char, Style)> {
         let style = if inline {
             tui_theme::inline_code()
         } else {
-            Style::default()
+            tui_theme::text()
         };
         tokens.push((ch, style));
     }
@@ -1464,64 +1479,87 @@ fn display_width(ch: char) -> usize {
 fn council_lines(output: &str) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut saved = false;
+    let mut member_text = false;
     for line in output.split('\n') {
         let raw = clean_text(line);
         if saved && raw.starts_with("  ") {
             lines.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(raw.trim().to_owned(), Style::default().fg(Color::Gray)),
+                Span::styled(raw.trim().to_owned(), tui_theme::muted()),
             ]));
             continue;
         }
         saved = false;
-        let (line, is_command) = match raw.strip_prefix("/council ") {
-            Some(command) => (command.to_owned(), true),
-            None => (raw, false),
-        };
-        if line == "Saved discussions:" {
+        let cleaned = raw.strip_prefix("/council ").unwrap_or(&raw);
+        if raw == "Saved discussions:" {
             saved = true;
-            lines.push(Line::styled("Saved discussions", tui_theme::label()));
-        } else if line == "Council status" || line == "No Council discussion selected" {
-            lines.push(Line::styled(line, Style::default().fg(Color::Gray)));
-        } else if is_command {
-            lines.push(Line::styled(format!("  {line}"), tui_theme::accent_bold()));
-        } else if line.starts_with("    ") {
+            lines.push(Line::from(""));
+            lines.push(Line::styled("Saved discussions", tui_theme::muted()));
+            continue;
+        }
+        if raw.starts_with("    ") {
+            member_text = false;
             lines.push(Line::styled(
-                format!("  {}", line.trim()),
-                Style::default().fg(Color::Gray),
+                format!("  {}", raw.trim()),
+                tui_theme::muted(),
             ));
-        } else if line.matches(" · ").count() >= 2 {
-            let status = line
-                .split(" · ")
-                .nth(1)
-                .and_then(|part| part.split_whitespace().next())
-                .unwrap_or("");
-            let color = council_status_color(status);
-            lines.push(Line::styled(
-                line,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ));
-        } else if let Some((left, right)) = line
+            continue;
+        }
+        if raw.starts_with("/council ") {
+            member_text = false;
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(cleaned.to_owned(), tui_theme::accent_bold()),
+            ]));
+            continue;
+        }
+        if cleaned.matches(" · ").count() >= 2 {
+            member_text = false;
+            let mut parts = cleaned.split(" · ");
+            let id = parts.next().unwrap_or("");
+            let status = parts.next().unwrap_or("");
+            let rest = parts.collect::<Vec<_>>().join(" · ");
+            let token = status.split_whitespace().next().unwrap_or("");
+            let color = council_status_color(token);
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(id.to_owned(), tui_theme::label()),
+                Span::styled(" · ", tui_theme::muted()),
+                Span::styled(
+                    status.to_owned(),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" · {rest}"), tui_theme::muted()),
+            ]));
+            continue;
+        }
+        if let Some((left, right)) = cleaned
             .split_once(" · ")
             .filter(|(left, _)| left.contains(':'))
         {
+            member_text = true;
             let status = right.split_whitespace().next().unwrap_or("");
             let color = council_status_color(status);
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {left}"),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::raw("  "),
+                Span::styled(left.to_owned(), tui_theme::text()),
                 Span::styled(" · ", tui_theme::muted()),
-                Span::styled(
-                    right.to_owned(),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(right.to_owned(), Style::default().fg(color)),
             ]));
+            continue;
+        }
+        if member_text && !raw.trim().is_empty() {
+            lines.push(Line::styled(
+                format!("    {}", raw.trim_end()),
+                tui_theme::muted(),
+            ));
+            continue;
+        }
+        member_text = false;
+        if raw == "Council status" || raw == "No Council discussion selected" {
+            lines.push(Line::styled(raw, tui_theme::muted()));
         } else {
-            lines.push(Line::from(line));
+            lines.push(Line::styled(raw, tui_theme::text()));
         }
     }
     lines

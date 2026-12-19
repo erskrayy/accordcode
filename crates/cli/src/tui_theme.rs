@@ -6,13 +6,16 @@ use ratatui::{
     widgets::{Block, BorderType, Padding, Paragraph, Wrap},
 };
 
-pub const ACCENT: Color = Color::Cyan;
-pub const ACTIVE: Color = Color::Green;
-pub const WARNING: Color = Color::Yellow;
-pub const ERROR: Color = Color::Red;
-pub const MUTED: Color = Color::DarkGray;
-pub const SELECTED_BG: Color = Color::Indexed(237);
-const CODE_BG: Color = Color::Indexed(235);
+pub const ACCENT: Color = Color::Rgb(217, 119, 87);
+pub const ACTIVE: Color = Color::Rgb(137, 180, 146);
+pub const WARNING: Color = Color::Rgb(229, 192, 123);
+pub const ERROR: Color = Color::Rgb(224, 108, 117);
+pub const MUTED: Color = Color::Rgb(128, 132, 140);
+pub const BORDER: Color = Color::Rgb(72, 75, 82);
+pub const TEXT: Color = Color::Rgb(220, 223, 228);
+pub const SELECTED_BG: Color = Color::Rgb(38, 40, 46);
+const CODE_BG: Color = Color::Rgb(30, 32, 38);
+const INLINE_CODE: Color = Color::Rgb(229, 192, 123);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -20,6 +23,10 @@ pub enum Tone {
     Success,
     Warning,
     Error,
+}
+
+pub fn text() -> Style {
+    Style::default().fg(TEXT)
 }
 
 pub fn accent_bold() -> Style {
@@ -31,9 +38,7 @@ pub fn muted() -> Style {
 }
 
 pub fn label() -> Style {
-    Style::default()
-        .fg(Color::Gray)
-        .add_modifier(Modifier::BOLD)
+    Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
 }
 
 pub fn selected_row() -> Style {
@@ -41,11 +46,11 @@ pub fn selected_row() -> Style {
 }
 
 pub fn inline_code() -> Style {
-    Style::default().fg(Color::LightYellow)
+    Style::default().fg(INLINE_CODE)
 }
 
 pub fn code_block() -> Style {
-    Style::default().fg(Color::Gray).bg(CODE_BG)
+    Style::default().fg(TEXT).bg(CODE_BG)
 }
 
 pub fn spinner(frame: u64) -> &'static str {
@@ -53,15 +58,34 @@ pub fn spinner(frame: u64) -> &'static str {
     FRAMES[(frame % FRAMES.len() as u64) as usize]
 }
 
+pub fn rule(width: usize) -> Line<'static> {
+    Line::from(Span::styled("─".repeat(width), Style::default().fg(BORDER)))
+}
+
+/// Centered reading column used by the full-screen views.
+pub fn column(area: Rect, max_width: u16) -> Rect {
+    let width = area.width.min(max_width);
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y,
+        width,
+        height: area.height,
+    }
+}
+
+/// Inset a rectangle by a fixed horizontal margin and top margin.
+pub fn inset(area: Rect, horizontal: u16, top: u16, bottom: u16) -> Rect {
+    Rect {
+        x: area.x.saturating_add(horizontal),
+        y: area.y.saturating_add(top),
+        width: area.width.saturating_sub(horizontal.saturating_mul(2)),
+        height: area.height.saturating_sub(top.saturating_add(bottom)),
+    }
+}
+
 pub fn panel(title: &str, detail: Option<&str>, focused: bool) -> Block<'static> {
-    let border = if focused { ACCENT } else { MUTED };
-    let title_style = if focused {
-        accent_bold()
-    } else {
-        Style::default()
-            .fg(Color::Gray)
-            .add_modifier(Modifier::BOLD)
-    };
+    let border = if focused { ACCENT } else { BORDER };
+    let title_style = if focused { accent_bold() } else { label() };
     panel_styled(title, detail, border, title_style)
 }
 
@@ -76,7 +100,7 @@ pub fn panel_styled(
         spans.push(Span::styled(format!("· {detail} "), muted()));
     }
     Block::bordered()
-        .border_type(BorderType::Rounded)
+        .border_type(BorderType::Plain)
         .border_style(Style::default().fg(border))
         .padding(Padding::horizontal(1))
         .title(Line::from(spans))
@@ -86,20 +110,13 @@ pub fn hint_bar(items: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
     for (index, (key, action)) in items.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::raw("  "));
+            spans.push(Span::styled("  ·  ", muted()));
         }
         spans.push(Span::styled(
-            format!(" {key} "),
-            Style::default()
-                .fg(Color::Black)
-                .bg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            (*key).to_owned(),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            (*action).to_owned(),
-            Style::default().fg(Color::Gray),
-        ));
+        spans.push(Span::styled(format!(" {action}"), muted()));
     }
     Line::from(spans)
 }

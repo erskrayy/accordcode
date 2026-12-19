@@ -217,6 +217,42 @@ fn unsupported_capabilities_and_provider_errors_are_explicit() {
 }
 
 #[test]
+fn chat_stream_ignores_reasoning_and_accepts_repeated_identical_usage() {
+    let stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"internal\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (events, result) = decode(ApiProtocol::OpenAiChatCompletions, [stream.as_bytes()]);
+    result.unwrap();
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::TextDelta {
+                block_index: 0,
+                text: "Hello".to_owned()
+            },
+            StreamEvent::Usage(Usage {
+                input_tokens: 3,
+                output_tokens: 1
+            }),
+            StreamEvent::Finished(FinishReason::Stop),
+        ]
+    );
+    let conflicting = stream.replace(
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1}}",
+    );
+    assert!(
+        decode(ApiProtocol::OpenAiChatCompletions, [conflicting.as_bytes()])
+            .1
+            .is_err()
+    );
+}
+
+#[test]
 fn duplicate_tool_ids_bad_arguments_and_missing_usage_fail() {
     for (protocol, fixture) in FIXTURES {
         for damaged in [

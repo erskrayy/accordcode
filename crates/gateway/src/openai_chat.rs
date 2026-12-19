@@ -70,13 +70,18 @@ impl Decoder {
             ));
         }
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-            if self.usage.is_some() {
-                return Err(invalid_stream());
-            }
-            self.usage = Some(Usage {
+            let parsed = Usage {
                 input_tokens: counter(usage, "prompt_tokens")?,
                 output_tokens: counter(usage, "completion_tokens")?,
-            });
+            };
+            if self
+                .usage
+                .as_ref()
+                .is_some_and(|existing| existing != &parsed)
+            {
+                return Err(invalid_stream());
+            }
+            self.usage = Some(parsed);
         }
         let choices = value["choices"].as_array().ok_or_else(invalid_stream)?;
         if choices.len() > 1 {
@@ -92,13 +97,7 @@ impl Decoder {
         if !delta.is_object() {
             return Err(invalid_stream());
         }
-        for key in [
-            "function_call",
-            "refusal",
-            "audio",
-            "reasoning_content",
-            "reasoning",
-        ] {
+        for key in ["function_call", "refusal", "audio"] {
             if delta.get(key).is_some_and(|value| !value.is_null()) {
                 return Err(unsupported());
             }

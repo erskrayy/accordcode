@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Clear, Paragraph, Wrap},
 };
@@ -251,7 +251,7 @@ impl Form {
         let label_style = if focused {
             tui_theme::accent_bold()
         } else {
-            Style::default().fg(Color::Gray)
+            tui_theme::muted()
         };
         let marker_style = if focused {
             tui_theme::accent_bold()
@@ -259,7 +259,7 @@ impl Form {
             tui_theme::muted()
         };
         let mut spans = vec![
-            Span::styled(if focused { "▸ " } else { "  " }, marker_style),
+            Span::styled(if focused { "❯ " } else { "  " }, marker_style),
             Span::styled(format!("{:<LABEL_WIDTH$}", FIELDS[index]), label_style),
         ];
         let mut cursor = None;
@@ -277,10 +277,10 @@ impl Form {
                 };
                 let value_style = if focused {
                     Style::default()
-                        .fg(Color::White)
+                        .fg(tui_theme::TEXT)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    tui_theme::text()
                 };
                 spans.push(Span::styled("‹ ", arrow_style));
                 spans.push(Span::styled(current.to_owned(), value_style));
@@ -309,10 +309,10 @@ impl Form {
                     let (display, column) = text_view(value, index == 5, value_width);
                     let style = if focused {
                         Style::default()
-                            .fg(Color::White)
+                            .fg(tui_theme::TEXT)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(Color::Gray)
+                        tui_theme::text()
                     };
                     spans.push(Span::styled(display, style));
                     cursor = Some(column);
@@ -393,25 +393,25 @@ impl Settings {
     pub fn hints(&self) -> Line<'static> {
         match &self.screen {
             Screen::List => tui_theme::hint_bar(&[
-                ("A", "Add"),
-                ("E", "Edit"),
-                ("M", "Model"),
-                ("Enter", "Use"),
-                ("D", "Delete"),
-                ("Esc", "Chat"),
+                ("a", "add"),
+                ("e", "edit"),
+                ("m", "model"),
+                ("enter", "use"),
+                ("d", "delete"),
+                ("esc", "chat"),
             ]),
             Screen::Form(_) => tui_theme::hint_bar(&[
-                ("Tab", "Next field"),
-                ("←/→", "Change"),
-                ("Ctrl+S", "Save"),
-                ("Esc", "Cancel"),
+                ("tab", "next field"),
+                ("←/→", "change"),
+                ("ctrl+s", "save"),
+                ("esc", "cancel"),
             ]),
             Screen::Models(_) => tui_theme::hint_bar(&[
-                ("↑/↓", "Choose"),
-                ("Enter", "Set default"),
-                ("Esc", "Cancel"),
+                ("↑/↓", "choose"),
+                ("enter", "set default"),
+                ("esc", "cancel"),
             ]),
-            Screen::Delete => tui_theme::hint_bar(&[("Y", "Confirm delete"), ("Esc", "Cancel")]),
+            Screen::Delete => tui_theme::hint_bar(&[("y", "confirm delete"), ("esc", "cancel")]),
         }
     }
 
@@ -440,7 +440,11 @@ impl Settings {
         profiles: &[ConnectionProfile],
         active: Option<&accordcode_domain::ConnectionId>,
     ) {
-        let selected = self.selected.min(profiles.len().saturating_sub(1));
+        let column = tui_theme::column(area, 100);
+        let inner = tui_theme::inset(column, 2, 1, 0);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
         let detail = if profiles.is_empty() {
             "No saved connections".to_owned()
         } else if let Some(profile) =
@@ -454,33 +458,50 @@ impl Settings {
         } else {
             format!("{} saved · none active", profiles.len())
         };
-        let block = tui_theme::panel("Connections", Some(&detail), true);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width == 0 || inner.height == 0 {
+        let title = Line::from(vec![
+            Span::styled("Connections", tui_theme::label()),
+            Span::styled(format!("  {detail}"), tui_theme::muted()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(title),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        if inner.height <= 2 {
             return;
         }
+        let list_area = Rect {
+            x: inner.x,
+            y: inner.y + 2,
+            width: inner.width,
+            height: inner.height - 2,
+        };
         if profiles.is_empty() {
             let lines = vec![
                 Line::styled("◆", tui_theme::accent_bold()),
                 Line::from(""),
-                Line::styled("No connections yet", tui_theme::accent_bold()),
+                Line::styled("No connections yet", tui_theme::label()),
                 Line::styled(
                     "Save an API endpoint to start chatting.",
-                    Style::default().fg(Color::Gray),
+                    tui_theme::muted(),
                 ),
                 Line::styled(
                     "API keys stay in the system keyring, never in connections.json.",
                     tui_theme::muted(),
                 ),
                 Line::from(""),
-                tui_theme::hint_bar(&[("A", "Add connection")]),
+                tui_theme::hint_bar(&[("A", "add connection")]),
             ];
-            tui_theme::centered(frame, inner, lines);
+            tui_theme::centered(frame, list_area, lines);
             return;
         }
+        let selected = self.selected.min(profiles.len().saturating_sub(1));
         let slot_height = 4usize;
-        let visible = (usize::from(inner.height).saturating_add(1) / slot_height).max(1);
+        let visible = (usize::from(list_area.height).saturating_add(1) / slot_height).max(1);
         let start = selected.saturating_sub(visible - 1);
         let mut lines = Vec::new();
         for (offset, (index, profile)) in profiles
@@ -497,42 +518,57 @@ impl Settings {
                 profile,
                 active == Some(&profile.id),
                 index == selected,
-                usize::from(inner.width),
+                usize::from(list_area.width),
             ));
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(lines), list_area);
     }
 
     fn render_form(&self, frame: &mut Frame<'_>, area: Rect, form: &Form) {
+        let column = tui_theme::column(area, 100);
+        let inner = tui_theme::inset(column, 2, 1, 0);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
         let (title, detail) = match &form.previous {
             Some(profile) => ("Edit connection", format!("ID {}", profile.id.as_str())),
             None => ("Add connection", "New API endpoint".to_owned()),
         };
-        let block = tui_theme::panel(title, Some(&detail), true);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
-        let compact = inner.height < 13;
-        let spacing = if compact { 0 } else { 1 };
+        let title_line = Line::from(vec![
+            Span::styled(title, tui_theme::label()),
+            Span::styled(format!("  {detail}"), tui_theme::muted()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(title_line),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        let compact = inner.height < 15;
         let help_style = tui_theme::muted();
+        let help_line = Line::from(vec![
+            Span::raw("  "),
+            Span::styled(field_help(form.field, form.previous.is_some()), help_style),
+        ]);
         if !compact {
-            let line = Line::from(vec![
-                Span::raw("  "),
-                Span::styled(field_help(form.field, form.previous.is_some()), help_style),
-            ]);
             frame.render_widget(
-                Paragraph::new(line),
+                Paragraph::new(help_line.clone()),
                 Rect {
                     x: inner.x,
-                    y: inner.y,
+                    y: inner.y + 1,
                     width: inner.width,
                     height: 1,
                 },
             );
         }
-        let fields_y = if compact { inner.y } else { inner.y + 2 };
+        let (fields_y, spacing) = if compact {
+            (inner.y + 1, 0)
+        } else {
+            (inner.y + 3, 1)
+        };
         for index in 0..FIELDS.len() {
             let Some(row_offset) = u16::try_from(index * (1 + spacing)).ok() else {
                 break;
@@ -565,12 +601,8 @@ impl Settings {
         if compact {
             let tip_y = fields_y.saturating_add(u16::try_from(FIELDS.len()).unwrap_or(0) + 1);
             if tip_y < inner.bottom() {
-                let line = Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(field_help(form.field, form.previous.is_some()), help_style),
-                ]);
                 frame.render_widget(
-                    Paragraph::new(line),
+                    Paragraph::new(help_line),
                     Rect {
                         x: inner.x,
                         y: tip_y,
@@ -589,33 +621,54 @@ impl Settings {
         profile: Option<&ConnectionProfile>,
         selected: usize,
     ) {
+        let column = tui_theme::column(area, 100);
+        let inner = tui_theme::inset(column, 2, 1, 0);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
         let detail = profile.map_or_else(
             || "Unknown connection".to_owned(),
             |profile| clean_text(&profile.name),
         );
-        let block = tui_theme::panel("Default model", Some(&detail), true);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width == 0 || inner.height == 0 {
+        let title_line = Line::from(vec![
+            Span::styled("Default model", tui_theme::label()),
+            Span::styled(format!("  {detail}"), tui_theme::muted()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(title_line),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        if inner.height <= 2 {
             return;
         }
+        let list_area = Rect {
+            x: inner.x,
+            y: inner.y + 2,
+            width: inner.width,
+            height: inner.height - 2,
+        };
         let Some(profile) = profile else {
             return;
         };
         if profile.model_ids.is_empty() {
             tui_theme::centered(
                 frame,
-                inner,
+                list_area,
                 vec![Line::styled(
                     "This connection has no configured models.",
-                    Style::default().fg(Color::Gray),
+                    tui_theme::muted(),
                 )],
             );
             return;
         }
         let selected = selected.min(profile.model_ids.len() - 1);
         let slot_height = 2usize;
-        let visible = usize::from(inner.height).div_ceil(slot_height).max(1);
+        let visible = usize::from(list_area.height).div_ceil(slot_height).max(1);
         let start = selected.saturating_sub(visible - 1);
         let mut lines = Vec::new();
         for (offset, (index, model)) in profile
@@ -656,11 +709,13 @@ impl Settings {
                 ),
                 Span::styled(
                     clean_text(model),
-                    Style::default().fg(Color::White).add_modifier(if chosen {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
+                    Style::default()
+                        .fg(tui_theme::TEXT)
+                        .add_modifier(if chosen {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ),
             ];
             if index == 0 {
@@ -671,12 +726,12 @@ impl Settings {
             }
             let line = tui_theme::pad_line(
                 Line::from(spans).style(base),
-                usize::from(inner.width),
+                usize::from(list_area.width),
                 base,
             );
             lines.push(line);
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(lines), list_area);
     }
 
     fn render_delete(&self, frame: &mut Frame<'_>, area: Rect, profile: &ConnectionProfile) {
@@ -692,14 +747,11 @@ impl Settings {
             ]),
             Line::styled(
                 "Its API key will be removed from the system keyring.",
-                Style::default().fg(Color::Gray),
+                tui_theme::muted(),
             ),
-            Line::styled(
-                "This action cannot be undone.",
-                Style::default().fg(Color::Gray),
-            ),
+            Line::styled("This action cannot be undone.", tui_theme::muted()),
             Line::from(""),
-            tui_theme::hint_bar(&[("Y", "Delete"), ("Esc", "Cancel")]),
+            tui_theme::hint_bar(&[("y", "delete"), ("esc", "cancel")]),
         ];
         let needed = lines.iter().map(Line::width).max().unwrap_or(0) + 4;
         let width = u16::try_from(needed)
@@ -857,14 +909,14 @@ fn connection_card(
         Style::default()
     };
     let primary = Style::default()
-        .fg(Color::White)
+        .fg(tui_theme::TEXT)
         .add_modifier(Modifier::BOLD);
-    let secondary = Style::default().fg(Color::Gray);
-    let tertiary = Style::default().fg(if selected {
-        Color::Gray
+    let secondary = if selected {
+        tui_theme::text()
     } else {
-        tui_theme::MUTED
-    });
+        tui_theme::muted()
+    };
+    let tertiary = tui_theme::muted();
     let first_model = profile
         .model_ids
         .first()
@@ -914,7 +966,6 @@ fn connection_card(
         Line::from(vec![Span::raw("    "), Span::styled(detail, secondary)]),
         Line::from(vec![
             Span::raw("    "),
-            Span::styled("ID ", Style::default().fg(tui_theme::MUTED)),
             Span::styled(profile.id.as_str().to_owned(), tertiary),
         ]),
     ];
