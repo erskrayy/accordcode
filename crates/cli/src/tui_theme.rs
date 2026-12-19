@@ -12,6 +12,7 @@ pub const WARNING: Color = Color::Yellow;
 pub const ERROR: Color = Color::Red;
 pub const MUTED: Color = Color::DarkGray;
 pub const SELECTED_BG: Color = Color::Indexed(237);
+const CODE_BG: Color = Color::Indexed(235);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -37,6 +38,19 @@ pub fn label() -> Style {
 
 pub fn selected_row() -> Style {
     Style::default().bg(SELECTED_BG)
+}
+
+pub fn inline_code() -> Style {
+    Style::default().fg(Color::LightYellow)
+}
+
+pub fn code_block() -> Style {
+    Style::default().fg(Color::Gray).bg(CODE_BG)
+}
+
+pub fn spinner(frame: u64) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[(frame % FRAMES.len() as u64) as usize]
 }
 
 pub fn panel(title: &str, detail: Option<&str>, focused: bool) -> Block<'static> {

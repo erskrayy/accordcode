@@ -121,7 +121,7 @@ Native stdin/stdout/stderr наследуются без PTY-копии. Child �
 | Council | `crates/council/src/{lib,rounds,state,persistence}.rs`; `crates/council/tests/{rounds,persistence}.rs`. |
 | Claude bridge | `crates/claude-bridge/src/{lib,process,connections_ui,council_ui,handoff}.rs`; `crates/claude-bridge/tests/{lifecycle,council_session}.rs`. |
 | Собственный mod | `plugin/.claude-plugin/plugin.json`, `plugin/hooks/hooks.json`, `plugin/hooks/register.js`; generated `plugin/.claude-plugin/types/` исключён из Git. |
-| CLI и TUI | `crates/cli/src/{main,terminal,terminal_council,connections,tui,tui_connections}.rs`; `docs/quickstart.md`, `docs/claude-integration.md`. |
+| CLI и TUI | `crates/cli/src/{main,terminal,terminal_council,connections,tui,tui_input,tui_theme,tui_connections}.rs`; `docs/quickstart.md`, `docs/claude-integration.md`. |
 | CI | `.github/workflows/ci.yml`: fmt, clippy, node --check, workspace tests без live API. |
 
 Изменения domain затрагивают всех перечисленных потребителей. Не менять исходный OpenCode или установку Claude.

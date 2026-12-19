@@ -3,6 +3,7 @@ mod terminal;
 mod terminal_council;
 mod tui;
 mod tui_connections;
+mod tui_input;
 mod tui_theme;
 
 use std::{

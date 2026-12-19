@@ -1,6 +1,6 @@
 use accordcode_domain::{
-    AccordError, ApiProtocol, ClientProfile, ConnectionProfile, ConnectionStore, Result,
-    SecretValue,
+    AccordError, ApiProtocol, ClientProfile, ConnectionId, ConnectionProfile, ConnectionStore,
+    Result, SecretValue,
 };
 use ratatui::{
     Frame,
@@ -41,6 +41,21 @@ const FIELDS: [&str; 6] = [
     "API key",
 ];
 const LABEL_WIDTH: usize = 18;
+const FIELD_HELP: [&str; 6] = [
+    "Name · shown in the connection list and status bar",
+    "Base URL · absolute HTTPS endpoint (HTTP is allowed for localhost only)",
+    "Protocol · API format for this endpoint (use ←/→ to change)",
+    "Models · comma-separated; the first model becomes the default",
+    "Client profile · compatibility rules (use ←/→ to change)",
+    "API key · stored in the system keyring, never in connections.json",
+];
+
+fn field_help(index: usize, editing: bool) -> &'static str {
+    match index {
+        5 if editing => "API key · leave empty to keep the current key, or type to replace it",
+        _ => FIELD_HELP[index],
+    }
+}
 
 pub(crate) fn protocol_name(protocol: ApiProtocol) -> &'static str {
     match protocol {
@@ -178,7 +193,7 @@ impl Form {
         }
     }
 
-    fn save(&self, store: &Store) -> Result<String> {
+    fn save(&self, store: &Store) -> Result<(String, ConnectionId)> {
         let models = self
             .models
             .split(',')
@@ -218,11 +233,12 @@ impl Form {
         if store.selected_connection()?.is_none() {
             store.select_connection(&outcome.profile.id)?;
         }
-        Ok(if outcome.cleanup_pending {
+        let message = if outcome.cleanup_pending {
             "Saved. Secret cleanup is pending.".to_owned()
         } else {
             "Connection saved".to_owned()
-        })
+        };
+        Ok((message, outcome.profile.id))
     }
 
     fn field_line(&self, index: usize, width: usize) -> (Line<'static>, Option<u16>) {
@@ -464,7 +480,7 @@ impl Settings {
             return;
         }
         let slot_height = 4usize;
-        let visible = usize::from(inner.height).div_ceil(slot_height).max(1);
+        let visible = (usize::from(inner.height).saturating_add(1) / slot_height).max(1);
         let start = selected.saturating_sub(visible - 1);
         let mut lines = Vec::new();
         for (offset, (index, profile)) in profiles
@@ -500,11 +516,12 @@ impl Settings {
         }
         let compact = inner.height < 13;
         let spacing = if compact { 0 } else { 1 };
+        let help_style = tui_theme::muted();
         if !compact {
-            let line = Line::from(Span::styled(
-                "  API key is masked and stored in the system keyring.",
-                tui_theme::muted(),
-            ));
+            let line = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(field_help(form.field, form.previous.is_some()), help_style),
+            ]);
             frame.render_widget(
                 Paragraph::new(line),
                 Rect {
@@ -543,6 +560,24 @@ impl Settings {
                     .saturating_add(2 + u16::try_from(LABEL_WIDTH).unwrap_or(0))
                     .saturating_add(column);
                 frame.set_cursor_position((x.min(inner.right().saturating_sub(1)), y));
+            }
+        }
+        if compact {
+            let tip_y = fields_y.saturating_add(u16::try_from(FIELDS.len()).unwrap_or(0) + 1);
+            if tip_y < inner.bottom() {
+                let line = Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(field_help(form.field, form.previous.is_some()), help_style),
+                ]);
+                frame.render_widget(
+                    Paragraph::new(line),
+                    Rect {
+                        x: inner.x,
+                        y: tip_y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
             }
         }
     }
@@ -749,8 +784,14 @@ impl Settings {
                     && key.modifiers.contains(KeyModifiers::CONTROL))
                     || (key.code == KeyCode::Enter && form.field == 5)
                 {
-                    self.message = form.save(store)?;
+                    let (message, id) = form.save(store)?;
+                    self.message = message;
                     self.screen = Screen::List;
+                    self.selected = store
+                        .list()?
+                        .iter()
+                        .position(|profile| profile.id == id)
+                        .unwrap_or(0);
                 } else {
                     form.key(key);
                 }
@@ -764,6 +805,7 @@ impl Settings {
                                 (*selected + 1).min(profile.model_ids.len().saturating_sub(1))
                         }
                         KeyCode::Enter if !profile.model_ids.is_empty() => {
+                            let id = profile.id.clone();
                             let mut profile = profile.clone();
                             let selected_model = profile.model_ids.remove(*selected);
                             profile.model_ids.insert(0, selected_model);
@@ -775,6 +817,11 @@ impl Settings {
                             }
                             .to_owned();
                             self.screen = Screen::List;
+                            self.selected = store
+                                .list()?
+                                .iter()
+                                .position(|profile| profile.id == id)
+                                .unwrap_or(0);
                         }
                         _ => {}
                     }
@@ -785,10 +832,12 @@ impl Settings {
                     && let Some(profile) = current
                 {
                     let result = store.delete(&profile.id);
-                    self.selected = 0;
                     self.screen = Screen::List;
+                    if result.is_ok() {
+                        self.selected = self.selected.min(profiles.len().saturating_sub(2));
+                        self.message = "Connection deleted".to_owned();
+                    }
                     result?;
-                    self.message = "Connection deleted".to_owned();
                 }
             }
         }
@@ -820,10 +869,10 @@ fn connection_card(
         .model_ids
         .first()
         .map_or_else(String::new, |model| clean_text(model));
-    let model_summary = if profile.model_ids.len() > 1 {
-        format!("{first_model} +{} more", profile.model_ids.len() - 1)
-    } else {
-        first_model
+    let model_summary = match profile.model_ids.len() {
+        0 => "no models".to_owned(),
+        1 => first_model,
+        count => format!("{first_model} +{} more", count - 1),
     };
     let marker = if selected {
         Span::styled(
