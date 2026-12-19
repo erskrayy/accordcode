@@ -781,7 +781,7 @@ impl App {
     }
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
-        let mut brand = vec![
+        let brand = vec![
             Span::styled(
                 " ◆ ",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -797,37 +797,6 @@ impl App {
                 tui_theme::muted(),
             ),
         ];
-        let mut tabs = Vec::new();
-        let pages = [
-            ("/chat", Page::Chat),
-            ("/connections", Page::Connections),
-            ("/council", Page::Council),
-        ];
-        for (index, (label, page)) in pages.iter().enumerate() {
-            if index > 0 {
-                tabs.push(Span::raw("   "));
-            }
-            if self.page == *page {
-                tabs.push(Span::styled(
-                    *label,
-                    Style::default()
-                        .fg(ACCENT)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                ));
-            } else {
-                tabs.push(Span::styled(*label, tui_theme::muted()));
-            }
-        }
-        let width = usize::from(area.width);
-        let brand_width = brand.iter().map(|span| span.width()).sum::<usize>();
-        let tabs_width = tabs.iter().map(|span| span.width()).sum::<usize>();
-        let first_line = if brand_width + tabs_width + 2 <= width {
-            brand.push(Span::raw(" ".repeat(width - brand_width - tabs_width)));
-            brand.extend(tabs);
-            brand
-        } else {
-            brand
-        };
         let active = self
             .store
             .selected_connection()
@@ -860,7 +829,7 @@ impl App {
             Span::styled(self.cwd.clone(), tui_theme::muted()),
         ]);
         frame.render_widget(
-            Paragraph::new(Line::from(first_line)),
+            Paragraph::new(Line::from(brand)),
             Rect {
                 x: area.x,
                 y: area.y,
@@ -993,11 +962,8 @@ impl App {
         let composer_width = area.width.saturating_sub(2).max(1);
         let composer_height = composer_height(&self.input, composer_width, area.height);
         let [conversation, composer] =
-            Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)])
-                .spacing(1)
-                .areas(area);
-        let column = tui_theme::column(conversation, 104);
-        let content = tui_theme::inset(column, 1, 0, 0);
+            Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
+        let content = tui_theme::inset(conversation, 1, 2, 1);
         if !self.history.is_empty() || self.pending.is_some() {
             let width = usize::from(content.width).max(1);
             let paragraph = Paragraph::new(self.chat_text(width)).wrap(Wrap { trim: false });
@@ -1023,6 +989,9 @@ impl App {
     fn chat_text(&self, width: usize) -> Text<'static> {
         let mut lines = Vec::new();
         for message in &self.history {
+            if message.role != MessageRole::Assistant {
+                continue;
+            }
             for block in &message.content {
                 if let ContentBlock::Text { text } = block {
                     push_message(&mut lines, &message.role, text, None, width);
@@ -1030,13 +999,6 @@ impl App {
             }
         }
         if let Some(pending) = &self.pending {
-            push_message(
-                &mut lines,
-                &MessageRole::User,
-                &pending.request,
-                None,
-                width,
-            );
             let elapsed = pending.started.elapsed();
             let label = format!(
                 "{} responding · {:.1}s",
@@ -1065,22 +1027,16 @@ impl App {
             return;
         }
         let selected = self.command_index.min(matches.len() - 1);
-        let available_height = content_area
-            .height
-            .saturating_sub(1)
-            .max(3)
-            .min(content_area.height);
-        let rows_capacity = usize::from(available_height.saturating_sub(2)).max(1);
+        let rows_capacity = usize::from(content_area.height.saturating_sub(2)).max(1);
         let start = selected.saturating_sub(rows_capacity - 1);
         let visible = matches.len().min(rows_capacity);
         let height = u16::try_from(visible + 2)
             .unwrap_or(u16::MAX)
-            .min(available_height);
-        let width = content_area.width.saturating_sub(4).clamp(1, 76);
+            .min(content_area.height);
         let popup = Rect {
-            x: content_area.x + content_area.width.saturating_sub(width) / 2,
-            y: content_area.y + content_area.height.saturating_sub(height.saturating_add(1)),
-            width,
+            x: content_area.x,
+            y: content_area.y + content_area.height.saturating_sub(height),
+            width: content_area.width,
             height,
         };
         frame.render_widget(Clear, popup);
@@ -1116,13 +1072,13 @@ impl App {
                 tui_theme::accent_bold()
             } else {
                 Style::default()
-                    .fg(Color::White)
+                    .fg(tui_theme::TEXT)
                     .add_modifier(Modifier::BOLD)
             };
             let spans = vec![
                 marker,
                 Span::styled(format!("{command:<14}"), command_style),
-                Span::styled((*description).to_owned(), Style::default().fg(Color::Gray)),
+                Span::styled((*description).to_owned(), tui_theme::muted()),
             ];
             lines.push(tui_theme::pad_line(
                 Line::from(spans).style(base),
@@ -1137,11 +1093,8 @@ impl App {
         let composer_width = area.width.saturating_sub(2).max(1);
         let composer_height = composer_height(&self.council_input, composer_width, area.height);
         let [conversation, composer] =
-            Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)])
-                .spacing(1)
-                .areas(area);
-        let column = tui_theme::column(conversation, 104);
-        let content = tui_theme::inset(column, 2, 0, 0);
+            Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
+        let content = tui_theme::inset(conversation, 2, 2, 1);
         let trimmed = self.council_output.trim();
         let empty = trimmed.is_empty() || trimmed == "No Council discussion selected";
         if empty {
