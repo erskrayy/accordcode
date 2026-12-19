@@ -942,9 +942,6 @@ impl App {
     fn chat_text(&self, width: usize) -> Text<'static> {
         let mut lines = Vec::new();
         for message in &self.history {
-            if message.role != MessageRole::Assistant {
-                continue;
-            }
             for block in &message.content {
                 if let ContentBlock::Text { text } = block {
                     push_message(&mut lines, &message.role, text, None, width);
@@ -952,6 +949,13 @@ impl App {
             }
         }
         if let Some(pending) = &self.pending {
+            push_message(
+                &mut lines,
+                &MessageRole::User,
+                &pending.request,
+                None,
+                width,
+            );
             let elapsed = pending.started.elapsed();
             let label = format!(
                 "{} responding · {:.1}s",
