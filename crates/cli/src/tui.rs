@@ -962,18 +962,20 @@ impl App {
                 tui_theme::spinner(elapsed.as_millis() as u64 / 80),
                 elapsed.as_secs_f32()
             );
-            let body = if pending.text.is_empty() {
-                "Waiting for the first token…"
+            if pending.text.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(label, Style::default().fg(ACCENT)),
+                ]));
             } else {
-                &pending.text
-            };
-            push_message(
-                &mut lines,
-                &MessageRole::Assistant,
-                body,
-                Some(&label),
-                width,
-            );
+                push_message(
+                    &mut lines,
+                    &MessageRole::Assistant,
+                    &pending.text,
+                    Some(&label),
+                    width,
+                );
+            }
         }
         Text::from(lines)
     }
