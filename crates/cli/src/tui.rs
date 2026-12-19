@@ -8,8 +8,8 @@ use std::{
 use accordcode_claude_bridge::CouncilUi;
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
-    AccordError, Cancellation, ConnectionProfile, ConnectionStore, ContentBlock, Message,
-    MessageRole, Result,
+    AccordError, Cancellation, ConnectionProfile, ConnectionStore, ContentBlock, ErrorKind,
+    Message, MessageRole, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 use ratatui::{
@@ -24,7 +24,7 @@ use ratatui::{
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -33,10 +33,9 @@ use crate::{
     connections::Store,
     terminal::{clean_text, exchange},
     terminal_council,
-    tui_connections::Settings,
+    tui_connections::{Settings, profile_name, protocol_name},
+    tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, Tone, WARNING},
 };
-
-const ACCENT: Color = Color::Cyan;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -63,6 +62,11 @@ impl Drop for Pending {
     }
 }
 
+struct Notice {
+    text: String,
+    tone: Tone,
+}
+
 struct App {
     page: Page,
     settings: Settings,
@@ -72,12 +76,13 @@ struct App {
     council_output: String,
     council_input: String,
     council_poll: Instant,
+    council_live: bool,
     input: String,
     history: Vec<Message>,
     profile: Option<ConnectionProfile>,
     pending: Option<Pending>,
     scroll: u16,
-    notice: String,
+    notice: Option<Notice>,
 }
 
 pub async fn run(storage: &Path) -> Result<()> {
@@ -100,12 +105,13 @@ pub async fn run(storage: &Path) -> Result<()> {
         council_output: String::new(),
         council_input: String::new(),
         council_poll: Instant::now(),
+        council_live: false,
         profile: active,
         history: Vec::new(),
         pending: None,
         input: String::new(),
         scroll: 0,
-        notice: String::new(),
+        notice: None,
     };
     let mut terminal = ratatui::try_init().map_err(terminal_error)?;
     let result = match execute!(io::stdout(), EnableBracketedPaste) {
@@ -149,11 +155,34 @@ async fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()>
 }
 
 impl App {
+    fn set_notice(&mut self, text: impl Into<String>, tone: Tone) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            tone,
+        });
+    }
+
+    fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
     fn paste(&mut self, text: &str) {
         match self.page {
             Page::Connections => self.settings.paste(text),
             Page::Chat => {
-                for ch in text.chars().filter(|ch| !ch.is_control() || *ch == '\n') {
+                let mut chars = text.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    let ch = if ch == '\r' {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        '\n'
+                    } else {
+                        ch
+                    };
+                    if ch != '\n' && ch.is_control() {
+                        continue;
+                    }
                     if self.input.len() + ch.len_utf8() > 32 * 1024 {
                         break;
                     }
@@ -179,7 +208,7 @@ impl App {
         if control && key.code == KeyCode::Char('c') {
             if let Some(pending) = &self.pending {
                 pending.cancel.cancel();
-                self.notice = "Stopping response…".into();
+                self.set_notice("Stopping response…", Tone::Info);
                 return false;
             }
             return true;
@@ -199,13 +228,14 @@ impl App {
             },
         };
         if let Err(error) = result {
-            self.notice = clean_text(&error.message);
+            self.set_notice(clean_text(&error.message), Tone::Error);
         }
         false
     }
 
     fn open(&mut self, page: Page) -> Result<()> {
-        self.notice.clear();
+        self.clear_notice();
+        self.settings.clear_message();
         self.scroll = 0;
         self.page = page;
         if page == Page::Chat && self.pending.is_none() {
@@ -215,6 +245,7 @@ impl App {
             self.council_output =
                 terminal_council::output(&mut self.council, &self.store, "status")?;
             self.council_poll = Instant::now();
+            self.council_live = true;
         }
         Ok(())
     }
@@ -238,7 +269,7 @@ impl App {
         {
             self.history.clear();
             self.scroll = 0;
-            self.notice = "Chat history cleared.".into();
+            self.set_notice("Chat history cleared.", Tone::Success);
             return Ok(());
         }
         match key.code {
@@ -246,6 +277,7 @@ impl App {
             KeyCode::Esc => {
                 if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
+                    self.set_notice("Stopping response…", Tone::Info);
                 }
                 Ok(())
             }
@@ -269,6 +301,7 @@ impl App {
             KeyCode::Enter => {
                 let command = std::mem::take(&mut self.council_input);
                 let command = command.trim();
+                let operation = command.split_whitespace().next().unwrap_or("");
                 self.council_output = terminal_council::output(
                     &mut self.council,
                     &self.store,
@@ -278,13 +311,18 @@ impl App {
                         command
                     },
                 )?;
+                self.council_live = !matches!(operation, "help" | "transcript");
                 self.scroll = 0;
-                self.notice.clear();
+                self.clear_notice();
                 self.council_poll = Instant::now();
             }
             KeyCode::Esc => return self.open(Page::Chat),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(12),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(12),
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_add(12);
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_sub(12);
+            }
             _ => edit_input(&mut self.council_input, key),
         }
         Ok(())
@@ -330,13 +368,16 @@ impl App {
             cancel,
             replies,
         });
-        self.notice.clear();
+        self.clear_notice();
         self.scroll = 0;
         Ok(())
     }
 
     fn tick(&mut self) -> bool {
-        if self.page != Page::Council || self.council_poll.elapsed() < Duration::from_millis(200) {
+        if self.page != Page::Council
+            || !self.council_live
+            || self.council_poll.elapsed() < Duration::from_millis(200)
+        {
             return false;
         }
         self.council_poll = Instant::now();
@@ -347,9 +388,12 @@ impl App {
                 changed
             }
             Err(error) => {
-                let notice = clean_text(&error.message);
-                let changed = notice != self.notice;
-                self.notice = notice;
+                let text = clean_text(&error.message);
+                let changed = self
+                    .notice
+                    .as_ref()
+                    .is_none_or(|notice| notice.tone != Tone::Error || notice.text != text);
+                self.set_notice(text, Tone::Error);
                 changed
             }
         }
@@ -371,7 +415,18 @@ impl App {
                             if self.input.is_empty() {
                                 self.input = std::mem::take(&mut pending.request);
                             }
-                            self.notice = clean_text(&error.message);
+                            self.notice = Some(Notice {
+                                text: if error.kind == ErrorKind::Cancelled {
+                                    "Response stopped.".to_owned()
+                                } else {
+                                    clean_text(&error.message)
+                                },
+                                tone: if error.kind == ErrorKind::Cancelled {
+                                    Tone::Info
+                                } else {
+                                    Tone::Error
+                                },
+                            });
                         }
                     }
                     self.pending = None;
@@ -383,147 +438,492 @@ impl App {
     }
 
     fn render(&self, frame: &mut Frame) {
-        let [header, body, footer] = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(1),
+        let [header, body, status, hints] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(8),
+            Constraint::Length(1),
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        let title = [
-            ("F1 Chat", Page::Chat),
-            ("F2 Connections", Page::Connections),
-            ("F3 Council", Page::Council),
-        ];
-        let mut tabs = vec![Span::styled(
-            " AccordCode   ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        )];
-        for (label, page) in title {
-            let style = if self.page == page {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            tabs.extend([Span::styled(label, style), Span::raw("   ")]);
+        self.render_header(frame, header);
+        match self.page {
+            Page::Chat => self.render_chat(frame, body),
+            Page::Connections => self.settings.render(frame, body, &self.store),
+            Page::Council => self.render_council(frame, body),
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(tabs)).block(Block::default().borders(Borders::BOTTOM)),
-            header,
-        );
+        self.render_status(frame, status);
+        let footer = match self.page {
+            Page::Chat => tui_theme::hint_bar(&[
+                ("Enter", "Send"),
+                ("Esc", "Stop"),
+                ("PgUp/PgDn", "Scroll"),
+                ("Ctrl+L", "Clear"),
+            ]),
+            Page::Connections => self.settings.hints(),
+            Page::Council => tui_theme::hint_bar(&[
+                ("Enter", "Run"),
+                ("Esc", "Chat"),
+                ("PgUp/PgDn", "Scroll"),
+                ("help", "Commands"),
+            ]),
+        };
+        render_hints(frame, hints, footer);
+    }
 
-        if self.page == Page::Connections {
-            self.settings.render(frame, body, &self.store);
-        } else {
-            let [content, composer] =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(4)]).areas(body);
-            let (text, label, input, hint) = if self.page == Page::Chat {
-                (
-                    self.chat_text(),
-                    self.chat_title(),
-                    self.input.as_str(),
-                    "Enter Send · Esc Stop · PgUp/PgDn Scroll · Ctrl+L Clear",
-                )
+    fn render_header(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        let mut spans = vec![
+            Span::styled(
+                " ◆ ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("AccordCode", tui_theme::accent_bold()),
+            Span::raw("   "),
+        ];
+        let tabs = [
+            ("F1", "Chat", Page::Chat),
+            ("F2", "Connections", Page::Connections),
+            ("F3", "Council", Page::Council),
+        ];
+        for (index, (key, label, page)) in tabs.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw("  "));
+            }
+            if self.page == *page {
+                spans.push(Span::styled(
+                    format!(" {key} {label} "),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ));
             } else {
-                (
-                    Text::from(self.council_output.as_str()),
-                    "Council".to_owned(),
-                    self.council_input.as_str(),
-                    "Enter Run · empty Enter Refresh · help Commands",
-                )
-            };
-            let panel = Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(label));
-            let bottom = panel
-                .line_count(content.width)
-                .saturating_sub(usize::from(content.height));
-            let follow = if self.page == Page::Chat {
-                u16::try_from(bottom)
-                    .unwrap_or(u16::MAX)
-                    .saturating_sub(self.scroll)
-            } else {
-                self.scroll.min(u16::try_from(bottom).unwrap_or(u16::MAX))
-            };
-            frame.render_widget(panel.scroll((follow, 0)), content);
-            let editor = Paragraph::new(input)
-                .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(hint));
-            let lines = editor.line_count(composer.width).saturating_sub(2).max(1);
-            let visible = usize::from(composer.height.saturating_sub(2));
-            let scroll = u16::try_from(lines.saturating_sub(visible)).unwrap_or(u16::MAX);
-            frame.render_widget(editor.scroll((scroll, 0)), composer);
-            let width = usize::from(composer.width.saturating_sub(2));
-            if width > 1 && visible > 0 {
-                let last = input.rsplit('\n').next().unwrap_or("");
-                let column = Line::from(last).width() % width;
-                frame.set_cursor_position((
-                    composer.x + 1 + u16::try_from(column).unwrap_or_default(),
-                    composer.y
-                        + 1
-                        + u16::try_from(lines.saturating_sub(1).min(visible - 1))
-                            .unwrap_or_default(),
+                spans.push(Span::styled(
+                    format!(" {key} "),
+                    Style::default()
+                        .fg(Color::Gray)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    format!("{label} "),
+                    Style::default().fg(Color::Gray),
                 ));
             }
         }
-        let footer_text = if self.notice.is_empty() {
-            " Ctrl+Q Exit"
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn render_status(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        let line = if let Some(notice) = &self.notice {
+            tui_theme::status_line(&notice.text, notice.tone)
+        } else if self.page == Page::Connections && !self.settings.message().is_empty() {
+            tui_theme::status_line(self.settings.message(), self.settings.message_tone())
         } else {
-            &self.notice
+            self.active_summary()
         };
-        frame.render_widget(
-            Paragraph::new(footer_text).style(Style::default().fg(Color::Gray)),
-            footer,
+        frame.render_widget(Paragraph::new(line), area);
+    }
+
+    fn active_summary(&self) -> Line<'static> {
+        let active = self
+            .store
+            .selected_connection()
+            .ok()
+            .flatten()
+            .and_then(|id| self.store.get(&id).ok().flatten());
+        match active {
+            Some(profile) => {
+                let model = profile
+                    .model_ids
+                    .first()
+                    .map_or_else(|| "no models".to_owned(), |model| clean_text(model));
+                Line::from(vec![
+                    Span::styled(" ● ", Style::default().fg(ACTIVE)),
+                    Span::styled(
+                        clean_text(&profile.name),
+                        Style::default()
+                            .fg(Color::Gray)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  {} · {} · {model}",
+                            profile_name(profile.client_profile),
+                            protocol_name(profile.protocol)
+                        ),
+                        tui_theme::muted(),
+                    ),
+                ])
+            }
+            None => Line::from(Span::styled(" ○ No active connection", tui_theme::muted())),
+        }
+    }
+
+    fn render_chat(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        let [content_area, composer_area] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(5)])
+                .spacing(1)
+                .areas(area);
+        let connection = match &self.profile {
+            Some(profile) => format!(
+                "{} · {}",
+                clean_text(&profile.name),
+                profile
+                    .model_ids
+                    .first()
+                    .map_or_else(|| "no models".to_owned(), |model| clean_text(model))
+            ),
+            None => "No active connection".to_owned(),
+        };
+        let detail = if self.scroll > 0 {
+            format!("{connection} · scrolled up")
+        } else if self.pending.is_some() {
+            format!("{connection} · responding")
+        } else {
+            connection
+        };
+        let block = tui_theme::panel("Chat", Some(&detail), false);
+        let inner = block.inner(content_area);
+        if self.history.is_empty() && self.pending.is_none() {
+            frame.render_widget(block, content_area);
+            self.render_chat_empty(frame, inner);
+        } else {
+            let paragraph = Paragraph::new(self.chat_text()).wrap(Wrap { trim: false });
+            let total = paragraph.line_count(inner.width);
+            let bottom = total.saturating_sub(usize::from(inner.height));
+            let follow = bottom.saturating_sub(usize::from(self.scroll));
+            frame.render_widget(
+                paragraph
+                    .block(block)
+                    .scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
+                content_area,
+            );
+        }
+        let status = if self.pending.is_some() {
+            "Responding · Esc to stop"
+        } else {
+            "Enter to send"
+        };
+        self.render_composer(
+            frame,
+            composer_area,
+            "Message",
+            Some(status),
+            &self.input,
+            "Write a message and press Enter…",
         );
     }
 
-    fn chat_title(&self) -> String {
-        match &self.profile {
-            Some(profile) => format!(" {} · {} ", profile.name, clean_text(&profile.model_ids[0])),
-            None => " Chat · choose a connection in F2 ".to_owned(),
+    fn render_chat_empty(&self, frame: &mut Frame, inner: ratatui::layout::Rect) {
+        if self.profile.is_none() {
+            let lines = vec![
+                Line::styled("◆", tui_theme::accent_bold()),
+                Line::from(""),
+                Line::styled("No active connection", tui_theme::accent_bold()),
+                Line::styled(
+                    "Choose a saved connection or add a new one to start chatting.",
+                    Style::default().fg(Color::Gray),
+                ),
+                Line::from(""),
+                tui_theme::hint_bar(&[("F2", "Open Connections")]),
+            ];
+            tui_theme::centered(frame, inner, lines);
+        } else {
+            let lines = vec![
+                Line::styled("◆", tui_theme::accent_bold()),
+                Line::from(""),
+                Line::styled("No messages yet", tui_theme::accent_bold()),
+                Line::styled(
+                    "Type a message below and press Enter to start chatting.",
+                    Style::default().fg(Color::Gray),
+                ),
+            ];
+            tui_theme::centered(frame, inner, lines);
         }
     }
 
     fn chat_text(&self) -> Text<'static> {
         let mut lines = Vec::new();
-        if self.history.is_empty() && self.pending.is_none() {
-            lines.push(Line::from(" Type a message to start."));
-        }
         for message in &self.history {
-            let label = if message.role == MessageRole::User {
-                "You"
-            } else {
-                "Model"
-            };
             for block in &message.content {
                 if let ContentBlock::Text { text } = block {
-                    add_message(&mut lines, label, text);
+                    push_message(&mut lines, &message.role, text, None);
                 }
             }
         }
         if let Some(pending) = &self.pending {
-            add_message(&mut lines, "You", &pending.request);
-            let text = if pending.text.is_empty() {
-                "Waiting for response…"
+            push_message(&mut lines, &MessageRole::User, &pending.request, None);
+            let body = if pending.text.is_empty() {
+                "Waiting for the first token…"
             } else {
                 &pending.text
             };
-            add_message(&mut lines, "Model", text);
+            push_message(
+                &mut lines,
+                &MessageRole::Assistant,
+                body,
+                Some("responding…"),
+            );
         }
         Text::from(lines)
     }
+
+    fn render_council(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        let [content_area, composer_area] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(5)])
+                .spacing(1)
+                .areas(area);
+        let trimmed = self.council_output.trim();
+        let empty = trimmed.is_empty() || trimmed == "No Council discussion selected";
+        let detail = if self.scroll > 0 {
+            "scrolled up".to_owned()
+        } else if trimmed.starts_with('{') {
+            "Full transcript".to_owned()
+        } else if empty {
+            "No discussion yet".to_owned()
+        } else {
+            "Discussion status".to_owned()
+        };
+        let block = tui_theme::panel("Council", Some(&detail), false);
+        let inner = block.inner(content_area);
+        if empty {
+            frame.render_widget(block, content_area);
+            let lines = vec![
+                Line::styled("◆", tui_theme::accent_bold()),
+                Line::from(""),
+                Line::styled("Start a structured discussion", tui_theme::accent_bold()),
+                Line::styled(
+                    "Pick 2–4 connections on the F2 screen; the first participant leads.",
+                    Style::default().fg(Color::Gray),
+                ),
+                Line::from(""),
+                Line::styled(
+                    "start 1 <id>:<model> <id>:<model> -- <task>",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    "Type help in the command box for all Council commands.",
+                    tui_theme::muted(),
+                ),
+            ];
+            tui_theme::centered(frame, inner, lines);
+        } else {
+            let paragraph = Paragraph::new(Text::from(council_lines(&self.council_output)))
+                .wrap(Wrap { trim: false });
+            let total = paragraph.line_count(inner.width);
+            let bottom = total.saturating_sub(usize::from(inner.height));
+            let follow = bottom.saturating_sub(usize::from(self.scroll));
+            frame.render_widget(
+                paragraph
+                    .block(block)
+                    .scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
+                content_area,
+            );
+        }
+        self.render_composer(
+            frame,
+            composer_area,
+            "Council command",
+            Some("Enter run · empty Enter refresh"),
+            &self.council_input,
+            "help · start 1 <id>:<model> <id>:<model> -- <task>",
+        );
+    }
+
+    fn render_composer(
+        &self,
+        frame: &mut Frame,
+        area: ratatui::layout::Rect,
+        title: &str,
+        detail: Option<&str>,
+        input: &str,
+        placeholder: &str,
+    ) {
+        let block = tui_theme::panel(title, detail, true);
+        let inner = block.inner(area);
+        if inner.width == 0 || inner.height == 0 {
+            frame.render_widget(block, area);
+            return;
+        }
+        let text = if input.is_empty() {
+            Text::from(Line::from(Span::styled(
+                placeholder.to_owned(),
+                tui_theme::muted(),
+            )))
+        } else {
+            Text::from(
+                input
+                    .split('\n')
+                    .map(|line| Line::from(line.to_owned()))
+                    .collect::<Vec<Line<'static>>>(),
+            )
+        };
+        let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+        let total = paragraph.line_count(inner.width);
+        let visible = usize::from(inner.height);
+        let scroll = total.saturating_sub(visible);
+        frame.render_widget(
+            paragraph
+                .block(block)
+                .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+            area,
+        );
+        let (column, row) = if input.is_empty() {
+            (0, 0)
+        } else {
+            let last = input.rsplit('\n').next().unwrap_or("");
+            let column = Line::from(last).width() % usize::from(inner.width);
+            (
+                column,
+                total
+                    .saturating_sub(1)
+                    .saturating_sub(scroll)
+                    .min(visible - 1),
+            )
+        };
+        frame.set_cursor_position((
+            inner
+                .x
+                .saturating_add(u16::try_from(column).unwrap_or(0))
+                .min(inner.right().saturating_sub(1)),
+            inner
+                .y
+                .saturating_add(u16::try_from(row).unwrap_or(0))
+                .min(inner.bottom().saturating_sub(1)),
+        ));
+    }
 }
 
-fn add_message(lines: &mut Vec<Line<'static>>, label: &'static str, text: &str) {
-    lines.push(Line::styled(
-        label,
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-    ));
-    lines.extend(
-        clean_text(text)
-            .split('\n')
-            .map(|line| Line::from(line.to_owned())),
-    );
-    lines.push(Line::default());
+fn render_hints(frame: &mut Frame, area: ratatui::layout::Rect, left: Line<'static>) {
+    let right = Line::from(vec![
+        Span::styled(
+            "Ctrl+Q",
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Quit ", tui_theme::muted()),
+    ]);
+    let left_width = left.width();
+    let right_width = right.width();
+    let mut spans = left.spans;
+    if left_width + right_width + 2 <= usize::from(area.width) {
+        spans.push(Span::raw(
+            " ".repeat(usize::from(area.width) - left_width - right_width),
+        ));
+        spans.extend(right.spans);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn push_message(
+    lines: &mut Vec<Line<'static>>,
+    role: &MessageRole,
+    text: &str,
+    pending_label: Option<&str>,
+) {
+    let (marker, label, style) = match role {
+        MessageRole::User => ("●", "You", tui_theme::accent_bold()),
+        MessageRole::Assistant => (
+            "◆",
+            "Assistant",
+            Style::default().fg(ACTIVE).add_modifier(Modifier::BOLD),
+        ),
+    };
+    let mut header = vec![
+        Span::styled(format!("  {marker} "), style),
+        Span::styled(label.to_owned(), style),
+    ];
+    if let Some(pending_label) = pending_label {
+        header.push(Span::styled(
+            format!("  {pending_label}"),
+            tui_theme::muted(),
+        ));
+    }
+    lines.push(Line::from(header));
+    let cleaned = clean_text(text);
+    for line in cleaned.split('\n') {
+        lines.push(Line::from(format!("    {line}")));
+    }
+    if pending_label.is_some()
+        && let Some(last) = lines.last_mut()
+    {
+        last.spans
+            .push(Span::styled("▍", Style::default().fg(ACCENT)));
+    }
+    lines.push(Line::from(""));
+}
+
+fn council_lines(output: &str) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut saved = false;
+    for line in output.split('\n') {
+        let raw = clean_text(line);
+        if saved && raw.starts_with("  ") {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(raw.trim().to_owned(), Style::default().fg(Color::Gray)),
+            ]));
+            continue;
+        }
+        saved = false;
+        let (line, is_command) = match raw.strip_prefix("/council ") {
+            Some(command) => (command.to_owned(), true),
+            None => (raw, false),
+        };
+        if line == "Saved discussions:" {
+            saved = true;
+            lines.push(Line::styled("Saved discussions", tui_theme::label()));
+        } else if line == "Council status" || line == "No Council discussion selected" {
+            lines.push(Line::styled(line, Style::default().fg(Color::Gray)));
+        } else if is_command {
+            lines.push(Line::styled(format!("  {line}"), tui_theme::accent_bold()));
+        } else if line.matches(" · ").count() >= 2 {
+            let status = line
+                .split(" · ")
+                .nth(1)
+                .and_then(|part| part.split_whitespace().next())
+                .unwrap_or("");
+            let color = council_status_color(status);
+            lines.push(Line::styled(
+                line,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        } else if let Some((left, right)) = line
+            .split_once(" · ")
+            .filter(|(left, _)| left.contains(':'))
+        {
+            let status = right.split_whitespace().next().unwrap_or("");
+            let color = council_status_color(status);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {left}"),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · ", tui_theme::muted()),
+                Span::styled(
+                    right.to_owned(),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        } else {
+            lines.push(Line::from(line));
+        }
+    }
+    lines
+}
+
+fn council_status_color(status: &str) -> Color {
+    match status {
+        "completed" | "ready" => ACTIVE,
+        "failed" => ERROR,
+        "stopped" | "paused" | "stopping" => WARNING,
+        "running" | "streaming" | "proposal" | "critique" | "synthesis" => ACCENT,
+        _ => MUTED,
+    }
 }
 
 fn edit_input(input: &mut String, key: KeyEvent) {
