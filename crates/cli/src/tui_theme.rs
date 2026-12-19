@@ -14,6 +14,7 @@ pub const MUTED: Color = Color::Rgb(128, 132, 140);
 pub const BORDER: Color = Color::Rgb(72, 75, 82);
 pub const TEXT: Color = Color::Rgb(220, 223, 228);
 pub const SELECTED_BG: Color = Color::Rgb(38, 40, 46);
+pub const USER_BG: Color = Color::Rgb(42, 45, 52);
 const CODE_BG: Color = Color::Rgb(30, 32, 38);
 const INLINE_CODE: Color = Color::Rgb(229, 192, 123);
 

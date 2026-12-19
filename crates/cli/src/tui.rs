@@ -1321,8 +1321,13 @@ fn push_message(
     pending_label: Option<&str>,
     width: usize,
 ) {
+    let is_user = *role == MessageRole::User;
+    let user_base = Style::default().bg(tui_theme::USER_BG);
     let (marker, style) = match role {
-        MessageRole::User => ("❯", tui_theme::accent_bold()),
+        MessageRole::User => (
+            "❯",
+            tui_theme::accent_bold().patch(Style::default().bg(tui_theme::USER_BG)),
+        ),
         MessageRole::Assistant => (
             "⏺",
             Style::default().fg(ACTIVE).add_modifier(Modifier::BOLD),
@@ -1360,18 +1365,32 @@ fn push_message(
             if first_row {
                 spans.push(Span::styled(format!(" {marker} "), style));
                 first_row = false;
+            } else if is_user {
+                spans.push(Span::styled("   ", user_base));
             } else {
                 spans.push(Span::raw("   "));
             }
             let used = row.iter().map(|(ch, _)| display_width(*ch)).sum::<usize>();
-            spans.extend(row_spans(row));
-            if in_code {
+            if is_user {
+                spans.extend(row_spans(row).into_iter().map(|span| {
+                    let style = span.style.bg(tui_theme::USER_BG);
+                    Span::styled(span.content, style)
+                }));
                 spans.push(Span::styled(
-                    " ".repeat(body_width.saturating_sub(used)),
-                    tui_theme::code_block(),
+                    " ".repeat(width.saturating_sub(prefix_width + used)),
+                    user_base,
                 ));
+                lines.push(Line::from(spans).style(user_base));
+            } else {
+                spans.extend(row_spans(row));
+                if in_code {
+                    spans.push(Span::styled(
+                        " ".repeat(body_width.saturating_sub(used)),
+                        tui_theme::code_block(),
+                    ));
+                }
+                lines.push(Line::from(spans));
             }
-            lines.push(Line::from(spans));
         }
     }
     if pending_label.is_some()
@@ -1675,6 +1694,30 @@ mod tests {
             .map(|row| row.iter().map(|(ch, _)| *ch).collect())
             .collect();
         assert_eq!(rendered, vec!["漢字", "漢字"]);
+    }
+
+    #[test]
+    fn user_messages_render_full_width_background() {
+        let mut lines = Vec::new();
+        push_message(&mut lines, &MessageRole::User, "hi", None, 20);
+        assert_eq!(lines[0].width(), 20);
+        assert_eq!(lines[0].style.bg, Some(tui_theme::USER_BG));
+        assert_eq!(
+            lines[0].spans.last().unwrap().style.bg,
+            Some(tui_theme::USER_BG)
+        );
+        let mut wrapped = Vec::new();
+        push_message(
+            &mut wrapped,
+            &MessageRole::User,
+            "a much longer user message that wraps",
+            None,
+            20,
+        );
+        for line in wrapped.iter().filter(|line| line.width() > 0) {
+            assert_eq!(line.width(), 20);
+            assert_eq!(line.style.bg, Some(tui_theme::USER_BG));
+        }
     }
 
     #[test]
