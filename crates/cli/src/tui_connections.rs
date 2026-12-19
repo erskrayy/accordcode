@@ -32,30 +32,65 @@ const PROFILES: [(ClientProfile, &str); 4] = [
     (ClientProfile::Codex, "Codex"),
     (ClientProfile::OpenCode, "OpenCode"),
 ];
-const FIELDS: [&str; 6] = [
-    "Name",
-    "Base URL",
-    "Protocol",
-    "Models",
-    "Client profile",
-    "API key",
-];
-const LABEL_WIDTH: usize = 18;
-const FIELD_HELP: [&str; 6] = [
-    "Name · shown in the connection list and status bar",
-    "Base URL · absolute HTTPS endpoint (HTTP is allowed for localhost only)",
-    "Protocol · API format for this endpoint (use ←/→ to change)",
-    "Models · comma-separated; the first model becomes the default",
-    "Client profile · compatibility rules (use ←/→ to change)",
-    "API key · stored in the system keyring, never in connections.json",
+#[derive(Clone, Copy)]
+struct Preset {
+    name: &'static str,
+    url: &'static str,
+    protocol: ApiProtocol,
+    profile: ClientProfile,
+}
+
+const PRESETS: [Preset; 6] = [
+    Preset {
+        name: "Custom",
+        url: "",
+        protocol: ApiProtocol::OpenAiChatCompletions,
+        profile: ClientProfile::Default,
+    },
+    Preset {
+        name: "AnyModel",
+        url: "https://anymodel.org/v1",
+        protocol: ApiProtocol::OpenAiChatCompletions,
+        profile: ClientProfile::Default,
+    },
+    Preset {
+        name: "OpenRouter",
+        url: "https://openrouter.ai/api/v1",
+        protocol: ApiProtocol::OpenAiChatCompletions,
+        profile: ClientProfile::Default,
+    },
+    Preset {
+        name: "Anthropic",
+        url: "https://api.anthropic.com/v1",
+        protocol: ApiProtocol::AnthropicMessages,
+        profile: ClientProfile::Default,
+    },
+    Preset {
+        name: "OpenAI",
+        url: "https://api.openai.com/v1",
+        protocol: ApiProtocol::OpenAiChatCompletions,
+        profile: ClientProfile::Default,
+    },
+    Preset {
+        name: "Ollama (local)",
+        url: "http://localhost:11434/v1",
+        protocol: ApiProtocol::OpenAiChatCompletions,
+        profile: ClientProfile::Default,
+    },
 ];
 
-fn field_help(index: usize, editing: bool) -> &'static str {
-    match index {
-        5 if editing => "API key · leave empty to keep the current key, or type to replace it",
-        _ => FIELD_HELP[index],
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormField {
+    Preset,
+    Name,
+    Url,
+    Protocol,
+    Models,
+    Profile,
+    Key,
 }
+
+const LABEL_WIDTH: usize = 18;
 
 pub(crate) fn protocol_name(protocol: ApiProtocol) -> &'static str {
     match protocol {
@@ -89,6 +124,7 @@ enum Screen {
 
 struct Form {
     previous: Option<ConnectionProfile>,
+    preset: usize,
     name: String,
     url: String,
     protocol: usize,
@@ -102,6 +138,7 @@ impl Form {
     fn new(previous: Option<ConnectionProfile>) -> Self {
         let mut form = Self {
             previous,
+            preset: 0,
             name: String::new(),
             url: String::new(),
             protocol: 0,
@@ -126,39 +163,144 @@ impl Form {
         form
     }
 
+    fn field_count(&self) -> usize {
+        if self.previous.is_some() { 6 } else { 7 }
+    }
+
+    fn field_at(&self, index: usize) -> Option<FormField> {
+        if self.previous.is_some() {
+            match index {
+                0 => Some(FormField::Name),
+                1 => Some(FormField::Url),
+                2 => Some(FormField::Protocol),
+                3 => Some(FormField::Models),
+                4 => Some(FormField::Profile),
+                5 => Some(FormField::Key),
+                _ => None,
+            }
+        } else {
+            match index {
+                0 => Some(FormField::Preset),
+                1 => Some(FormField::Name),
+                2 => Some(FormField::Url),
+                3 => Some(FormField::Protocol),
+                4 => Some(FormField::Models),
+                5 => Some(FormField::Profile),
+                6 => Some(FormField::Key),
+                _ => None,
+            }
+        }
+    }
+
+    fn current(&self) -> FormField {
+        self.field_at(self.field).unwrap_or(FormField::Name)
+    }
+
+    fn is_key_field(&self) -> bool {
+        self.current() == FormField::Key
+    }
+
+    fn label(&self, index: usize) -> &'static str {
+        match self.field_at(index) {
+            Some(FormField::Preset) => "Preset",
+            Some(FormField::Name) => "Name",
+            Some(FormField::Url) => "Base URL",
+            Some(FormField::Protocol) => "Protocol",
+            Some(FormField::Models) => "Models",
+            Some(FormField::Profile) => "Client profile",
+            Some(FormField::Key) => "API key",
+            None => "",
+        }
+    }
+
+    fn field_help(&self) -> &'static str {
+        match self.current() {
+            FormField::Preset => "Preset · quick-fill a provider URL and protocol (←/→ to choose)",
+            FormField::Name => "Name · shown in the connection list and status bar",
+            FormField::Url => {
+                "Base URL · absolute HTTPS endpoint (HTTP is allowed for localhost only)"
+            }
+            FormField::Protocol => "Protocol · API format for this endpoint (use ←/→ to change)",
+            FormField::Models => "Models · comma-separated; the first model becomes the default",
+            FormField::Profile => "Client profile · compatibility rules (use ←/→ to change)",
+            FormField::Key if self.previous.is_some() => {
+                "API key · leave empty to keep the current key, or type to replace it"
+            }
+            FormField::Key => "API key · stored in the system keyring, never in connections.json",
+        }
+    }
+
+    fn apply_preset(&mut self) {
+        let preset = PRESETS[self.preset];
+        if self.preset > 0 {
+            self.url = preset.url.to_owned();
+            self.protocol = PROTOCOLS
+                .iter()
+                .position(|(id, _)| *id == preset.protocol)
+                .unwrap_or_default();
+            self.profile = PROFILES
+                .iter()
+                .position(|(id, _)| *id == preset.profile)
+                .unwrap_or_default();
+            if self.name.is_empty() {
+                self.name = preset.name.to_owned();
+            }
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) {
+        let count = self.field_count();
         match key.code {
             KeyCode::Tab | KeyCode::Down | KeyCode::Enter => {
-                self.field = (self.field + 1) % 6;
+                self.field = (self.field + 1) % count;
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.field = (self.field + 5) % 6;
+                self.field = (self.field + count - 1) % count;
             }
-            KeyCode::Left | KeyCode::Right if matches!(self.field, 2 | 4) => {
-                let (index, len) = if self.field == 2 {
-                    (&mut self.protocol, PROTOCOLS.len())
-                } else {
-                    (&mut self.profile, PROFILES.len())
-                };
-                *index = (*index
-                    + if key.code == KeyCode::Left {
-                        len - 1
+            KeyCode::Left | KeyCode::Right => match self.current() {
+                FormField::Preset => {
+                    let delta = if key.code == KeyCode::Left {
+                        PRESETS.len() - 1
                     } else {
                         1
-                    })
-                    % len;
-            }
+                    };
+                    self.preset = (self.preset + delta) % PRESETS.len();
+                    self.apply_preset();
+                }
+                FormField::Protocol => {
+                    let len = PROTOCOLS.len();
+                    self.protocol = (self.protocol
+                        + if key.code == KeyCode::Left {
+                            len - 1
+                        } else {
+                            1
+                        })
+                        % len;
+                }
+                FormField::Profile => {
+                    let len = PROFILES.len();
+                    self.profile = (self.profile
+                        + if key.code == KeyCode::Left {
+                            len - 1
+                        } else {
+                            1
+                        })
+                        % len;
+                }
+                _ => {}
+            },
             _ => {
-                let text = match self.field {
-                    0 => &mut self.name,
-                    1 => &mut self.url,
-                    3 => &mut self.models,
-                    5 => &mut self.key,
+                let is_key = self.current() == FormField::Key;
+                let text = match self.current() {
+                    FormField::Name => &mut self.name,
+                    FormField::Url => &mut self.url,
+                    FormField::Models => &mut self.models,
+                    FormField::Key => &mut self.key,
                     _ => return,
                 };
                 match key.code {
                     KeyCode::Backspace => {
-                        if self.field == 5 {
+                        if is_key {
                             // Remove a byte without leaving the prior secret in spare capacity.
                             if let Some(last) = text.pop() {
                                 text.push_str(&"\0".repeat(last.len_utf8()));
@@ -178,11 +320,11 @@ impl Form {
     }
 
     fn paste(&mut self, text: &str) {
-        let field = match self.field {
-            0 => &mut self.name,
-            1 => &mut self.url,
-            3 => &mut self.models,
-            5 => &mut self.key,
+        let field = match self.current() {
+            FormField::Name => &mut self.name,
+            FormField::Url => &mut self.url,
+            FormField::Models => &mut self.models,
+            FormField::Key => &mut self.key,
             _ => return,
         };
         for ch in text.chars().filter(|ch| !ch.is_control()) {
@@ -243,6 +385,7 @@ impl Form {
 
     fn field_line(&self, index: usize, width: usize) -> (Line<'static>, Option<u16>) {
         let focused = index == self.field;
+        let kind = self.field_at(index).unwrap_or(FormField::Name);
         let base = if focused {
             tui_theme::selected_row()
         } else {
@@ -260,15 +403,15 @@ impl Form {
         };
         let mut spans = vec![
             Span::styled(if focused { "❯ " } else { "  " }, marker_style),
-            Span::styled(format!("{:<LABEL_WIDTH$}", FIELDS[index]), label_style),
+            Span::styled(format!("{:<LABEL_WIDTH$}", self.label(index)), label_style),
         ];
         let mut cursor = None;
-        match index {
-            2 | 4 => {
-                let current = if index == 2 {
-                    PROTOCOLS[self.protocol].1
-                } else {
-                    PROFILES[self.profile].1
+        match kind {
+            FormField::Preset | FormField::Protocol | FormField::Profile => {
+                let current = match kind {
+                    FormField::Preset => PRESETS[self.preset].name,
+                    FormField::Protocol => PROTOCOLS[self.protocol].1,
+                    _ => PROFILES[self.profile].1,
                 };
                 let arrow_style = if focused {
                     tui_theme::accent_bold()
@@ -287,18 +430,19 @@ impl Form {
                 spans.push(Span::styled(" ›", arrow_style));
             }
             _ => {
-                let placeholder = match index {
-                    0 => "e.g. Production",
-                    1 => "https://api.example.com/v1",
-                    3 => "model-one, model-two",
-                    5 if self.previous.is_some() => "(unchanged)",
-                    _ => "(required)",
+                let placeholder = match kind {
+                    FormField::Name => "e.g. Production",
+                    FormField::Url => "https://api.example.com/v1",
+                    FormField::Models => "model-one, model-two",
+                    FormField::Key if self.previous.is_some() => "(unchanged)",
+                    FormField::Key => "(required)",
+                    _ => "",
                 };
-                let value = match index {
-                    0 => &self.name,
-                    1 => &self.url,
-                    3 => &self.models,
-                    5 => self.key.as_str(),
+                let value = match kind {
+                    FormField::Name => self.name.as_str(),
+                    FormField::Url => self.url.as_str(),
+                    FormField::Models => self.models.as_str(),
+                    FormField::Key => self.key.as_str(),
                     _ => "",
                 };
                 let value_width = width.saturating_sub(2 + LABEL_WIDTH + 1);
@@ -306,7 +450,7 @@ impl Form {
                     spans.push(Span::styled(placeholder.to_owned(), tui_theme::muted()));
                     cursor = Some(0);
                 } else {
-                    let (display, column) = text_view(value, index == 5, value_width);
+                    let (display, column) = text_view(value, kind == FormField::Key, value_width);
                     let style = if focused {
                         Style::default()
                             .fg(tui_theme::TEXT)
@@ -547,11 +691,11 @@ impl Settings {
                 height: 1,
             },
         );
-        let compact = inner.height < 15;
+        let compact = inner.height < u16::try_from(2 + 2 * form.field_count()).unwrap_or(u16::MAX);
         let help_style = tui_theme::muted();
         let help_line = Line::from(vec![
             Span::raw("  "),
-            Span::styled(field_help(form.field, form.previous.is_some()), help_style),
+            Span::styled(form.field_help(), help_style),
         ]);
         if !compact {
             frame.render_widget(
@@ -569,7 +713,7 @@ impl Settings {
         } else {
             (inner.y + 3, 1)
         };
-        for index in 0..FIELDS.len() {
+        for index in 0..form.field_count() {
             let Some(row_offset) = u16::try_from(index * (1 + spacing)).ok() else {
                 break;
             };
@@ -599,7 +743,7 @@ impl Settings {
             }
         }
         if compact {
-            let tip_y = fields_y.saturating_add(u16::try_from(FIELDS.len()).unwrap_or(0) + 1);
+            let tip_y = fields_y.saturating_add(u16::try_from(form.field_count()).unwrap_or(0) + 1);
             if tip_y < inner.bottom() {
                 frame.render_widget(
                     Paragraph::new(help_line),
@@ -834,7 +978,7 @@ impl Settings {
             Screen::Form(form) => {
                 if (matches!(key.code, KeyCode::Char('s' | 'S'))
                     && key.modifiers.contains(KeyModifiers::CONTROL))
-                    || (key.code == KeyCode::Enter && form.field == 5)
+                    || (key.code == KeyCode::Enter && form.is_key_field())
                 {
                     let (message, id) = form.save(store)?;
                     self.message = message;

@@ -38,8 +38,9 @@ use crate::{
     tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, Tone, WARNING},
 };
 
-const CHAT_COMMANDS: [(&str, &str); 5] = [
+const CHAT_COMMANDS: [(&str, &str); 6] = [
     ("/help", "Show keyboard shortcuts and commands"),
+    ("/chat", "Return to chat"),
     ("/connections", "Manage saved API connections"),
     ("/council", "Open Council"),
     ("/clear", "Clear chat history"),
@@ -47,6 +48,69 @@ const CHAT_COMMANDS: [(&str, &str); 5] = [
 ];
 
 const MAX_INPUT_HISTORY: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessMode {
+    Trust,
+    Auto,
+    Write,
+    Plan,
+    Council,
+}
+
+impl AccessMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Trust => Self::Auto,
+            Self::Auto => Self::Write,
+            Self::Write => Self::Plan,
+            Self::Plan => Self::Council,
+            Self::Council => Self::Trust,
+        }
+    }
+
+    fn line(self) -> Line<'static> {
+        let text = match self {
+            Self::Trust => "trust this directory",
+            Self::Auto => "auto mode on",
+            Self::Write => "write mode on",
+            Self::Plan => "plan mode on",
+            Self::Council => "council mode",
+        };
+        let indicator = if self == Self::Council {
+            "◆ "
+        } else {
+            "⏵⏵ "
+        };
+        Line::from(vec![
+            Span::styled(indicator, tui_theme::accent_bold()),
+            Span::styled(
+                text.to_owned(),
+                Style::default()
+                    .fg(tui_theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" (shift+tab to cycle)", tui_theme::muted()),
+        ])
+    }
+
+    fn system_prompt(self, cwd: &str) -> Option<String> {
+        match self {
+            Self::Trust => Some(format!(
+                "The working directory {cwd} is trusted for this session."
+            )),
+            Self::Auto | Self::Council => None,
+            Self::Write => Some(
+                "Write mode: provide concrete code, complete file contents, or patches in fenced code blocks instead of only high-level advice."
+                    .to_owned(),
+            ),
+            Self::Plan => Some(
+                "Plan mode: respond with a concise, ordered implementation plan and key trade-offs. Do not write full implementation code unless explicitly asked."
+                    .to_owned(),
+            ),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -102,6 +166,8 @@ struct App {
     scroll: u16,
     notice: Option<Notice>,
     anim_poll: Instant,
+    cwd: String,
+    mode: AccessMode,
 }
 
 pub async fn run(storage: &Path) -> Result<()> {
@@ -138,6 +204,10 @@ pub async fn run(storage: &Path) -> Result<()> {
         scroll: 0,
         notice: None,
         anim_poll: Instant::now(),
+        cwd: std::env::current_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| ".".to_owned()),
+        mode: AccessMode::Auto,
     };
     let mut terminal = ratatui::try_init().map_err(terminal_error)?;
     let result = match execute!(io::stdout(), EnableBracketedPaste) {
@@ -271,14 +341,36 @@ impl App {
         self.help_open = false;
         self.command_index = 0;
         self.page = page;
-        if page == Page::Chat && self.pending.is_none() {
-            self.sync_profile()?;
+        if page == Page::Chat {
+            if self.mode == AccessMode::Council {
+                self.mode = AccessMode::Auto;
+            }
+            if self.pending.is_none() {
+                self.sync_profile()?;
+            }
         }
         if page == Page::Council {
+            self.mode = AccessMode::Council;
             self.council_output =
                 terminal_council::output(&mut self.council, &self.store, "status")?;
             self.council_poll = Instant::now();
             self.council_live = true;
+        }
+        Ok(())
+    }
+
+    fn cycle_mode(&mut self) -> Result<()> {
+        let next = self.mode.next();
+        self.mode = next;
+        if next == AccessMode::Council {
+            self.open(Page::Council)?;
+        } else if self.page == Page::Council {
+            self.page = Page::Chat;
+            self.scroll = 0;
+            self.command_index = 0;
+            if self.pending.is_none() {
+                self.sync_profile()?;
+            }
         }
         Ok(())
     }
@@ -334,6 +426,11 @@ impl App {
                 self.reset_history_nav();
                 self.clear_notice();
                 self.help_open = true;
+            }
+            "/chat" => {
+                self.input.clear();
+                self.reset_history_nav();
+                self.open(Page::Chat)?;
             }
             "/connections" => {
                 self.input.clear();
@@ -410,6 +507,8 @@ impl App {
             return Ok(());
         }
         match key.code {
+            KeyCode::BackTab => self.cycle_mode()?,
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.cycle_mode()?,
             KeyCode::Enter
                 if key.modifiers.intersects(
                     KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
@@ -479,8 +578,31 @@ impl App {
 
     fn council_key(&mut self, key: KeyEvent) -> Result<()> {
         match key.code {
+            KeyCode::BackTab => self.cycle_mode()?,
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.cycle_mode()?,
             KeyCode::Enter => {
                 let command = self.council_input.text().trim().to_owned();
+                match command.as_str() {
+                    "/chat" => {
+                        self.council_input.clear();
+                        return self.open(Page::Chat);
+                    }
+                    "/connections" => {
+                        self.council_input.clear();
+                        return self.open(Page::Connections);
+                    }
+                    "/council" => {
+                        self.council_input.clear();
+                        self.council_output =
+                            terminal_council::output(&mut self.council, &self.store, "status")?;
+                        self.council_live = true;
+                        self.scroll = 0;
+                        self.clear_notice();
+                        self.council_poll = Instant::now();
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 let operation = command.split_whitespace().next().unwrap_or("");
                 self.council_output = terminal_council::output(
                     &mut self.council,
@@ -534,6 +656,7 @@ impl App {
         }
         let history = self.history.clone();
         let transport = Arc::clone(&self.transport);
+        let system = self.mode.system_prompt(&self.cwd);
         let (sender, replies) = mpsc::unbounded_channel();
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
@@ -544,6 +667,7 @@ impl App {
                 history,
                 &outgoing,
                 worker_cancel,
+                system,
                 &mut |text| {
                     sender
                         .send(Reply::Delta(clean_text(text)))
@@ -638,10 +762,9 @@ impl App {
     }
 
     fn render(&self, frame: &mut Frame) {
-        let [header, body, status, hints] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(6),
-            Constraint::Length(1),
+        let [header, body, footer] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(4),
             Constraint::Length(1),
         ])
         .areas(frame.area());
@@ -651,30 +774,14 @@ impl App {
             Page::Connections => self.settings.render(frame, body, &self.store),
             Page::Council => self.render_council(frame, body),
         }
-        self.render_status(frame, status);
-        let footer = match self.page {
-            Page::Chat => tui_theme::hint_bar(&[
-                ("enter", "send"),
-                ("ctrl+j", "new line"),
-                ("esc", "stop"),
-                ("/", "commands"),
-            ]),
-            Page::Connections => self.settings.hints(),
-            Page::Council => tui_theme::hint_bar(&[
-                ("enter", "run"),
-                ("esc", "chat"),
-                ("pgup/pgdn", "scroll"),
-                ("help", "commands"),
-            ]),
-        };
-        render_hints(frame, hints, footer);
+        self.render_footer(frame, footer);
         if self.help_open {
             self.render_help(frame, frame.area());
         }
     }
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
-        let mut spans = vec![
+        let mut brand = vec![
             Span::styled(
                 " ◆ ",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -685,112 +792,213 @@ impl App {
                     .fg(tui_theme::TEXT)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("   "),
+            Span::styled(
+                format!(" v{}", env!("CARGO_PKG_VERSION")),
+                tui_theme::muted(),
+            ),
         ];
-        let tabs = [
-            ("F1", "Chat", Page::Chat),
-            ("F2", "Connections", Page::Connections),
-            ("F3", "Council", Page::Council),
+        let mut tabs = Vec::new();
+        let pages = [
+            ("/chat", Page::Chat),
+            ("/connections", Page::Connections),
+            ("/council", Page::Council),
         ];
-        for (index, (key, label, page)) in tabs.iter().enumerate() {
+        for (index, (label, page)) in pages.iter().enumerate() {
             if index > 0 {
-                spans.push(Span::raw("   "));
+                tabs.push(Span::raw("   "));
             }
             if self.page == *page {
-                spans.push(Span::styled(
-                    format!("{key} {label}"),
+                tabs.push(Span::styled(
+                    *label,
                     Style::default()
                         .fg(ACCENT)
                         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                 ));
             } else {
-                spans.push(Span::styled(format!("{key} {label}"), tui_theme::muted()));
+                tabs.push(Span::styled(*label, tui_theme::muted()));
             }
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    fn render_status(&self, frame: &mut Frame, area: Rect) {
-        let line = if let Some(notice) = &self.notice {
-            tui_theme::status_line(&notice.text, notice.tone)
-        } else if self.page == Page::Connections && !self.settings.message().is_empty() {
-            tui_theme::status_line(self.settings.message(), self.settings.message_tone())
+        let width = usize::from(area.width);
+        let brand_width = brand.iter().map(|span| span.width()).sum::<usize>();
+        let tabs_width = tabs.iter().map(|span| span.width()).sum::<usize>();
+        let first_line = if brand_width + tabs_width + 2 <= width {
+            brand.push(Span::raw(" ".repeat(width - brand_width - tabs_width)));
+            brand.extend(tabs);
+            brand
         } else {
-            self.active_summary()
+            brand
         };
-        let mut spans = line.spans;
-        if self.scroll > 0 {
-            let left = spans.iter().map(|span| span.width()).sum::<usize>();
-            let right = " ↑ scrolled · PgDn to return";
-            let right_width = Span::raw(right).width();
-            if left + right_width < usize::from(area.width) {
-                spans.push(Span::raw(
-                    " ".repeat(usize::from(area.width) - left - right_width),
-                ));
-                spans.push(Span::styled(right.to_owned(), tui_theme::muted()));
-            }
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    fn active_summary(&self) -> Line<'static> {
         let active = self
             .store
             .selected_connection()
             .ok()
             .flatten()
             .and_then(|id| self.store.get(&id).ok().flatten());
-        match active {
+        let info = match active {
             Some(profile) => {
                 let model = profile
                     .model_ids
                     .first()
                     .map_or_else(|| "no models".to_owned(), |model| clean_text(model));
-                let mut spans = vec![
-                    Span::styled(" ● ", Style::default().fg(ACTIVE)),
+                Line::from(vec![
+                    Span::raw("   "),
+                    Span::styled("● ", Style::default().fg(ACTIVE)),
+                    Span::styled(clean_text(&profile.name), tui_theme::label()),
                     Span::styled(
-                        clean_text(&profile.name),
-                        Style::default()
-                            .fg(tui_theme::TEXT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(
-                            "  {} · {} · {model}",
-                            profile_name(profile.client_profile),
-                            protocol_name(profile.protocol)
-                        ),
+                        format!(" · {model} · {}", protocol_name(profile.protocol)),
                         tui_theme::muted(),
                     ),
-                ];
-                if let Some(pending) = &self.pending {
-                    let elapsed = pending.started.elapsed();
-                    spans.push(Span::styled(
-                        format!(
-                            "  {} {:.1}s",
-                            tui_theme::spinner(elapsed.as_millis() as u64 / 80),
-                            elapsed.as_secs_f32()
-                        ),
-                        Style::default().fg(ACCENT),
-                    ));
-                }
-                Line::from(spans)
+                ])
             }
-            None => Line::from(Span::styled(" ○ No active connection", tui_theme::muted())),
+            None => Line::from(vec![
+                Span::raw("   "),
+                Span::styled("○ no active connection", tui_theme::muted()),
+            ]),
+        };
+        let cwd = Line::from(vec![
+            Span::raw("   "),
+            Span::styled(self.cwd.clone(), tui_theme::muted()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(Line::from(first_line)),
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 1,
+            },
+        );
+        if area.height >= 2 {
+            frame.render_widget(
+                Paragraph::new(info),
+                Rect {
+                    x: area.x,
+                    y: area.y + 1,
+                    width: area.width,
+                    height: 1,
+                },
+            );
+        }
+        if area.height >= 3 {
+            frame.render_widget(
+                Paragraph::new(cwd),
+                Rect {
+                    x: area.x,
+                    y: area.y + 2,
+                    width: area.width,
+                    height: 1,
+                },
+            );
         }
     }
 
+    fn render_footer(&self, frame: &mut Frame, area: Rect) {
+        let left = if let Some(notice) = &self.notice {
+            tui_theme::status_line(&notice.text, notice.tone)
+        } else if self.page == Page::Connections {
+            if !self.settings.message().is_empty() {
+                tui_theme::status_line(self.settings.message(), self.settings.message_tone())
+            } else {
+                self.settings.hints()
+            }
+        } else {
+            self.mode.line()
+        };
+        let left_width = left.width();
+        let available = usize::from(area.width);
+        let variants = self.footer_summaries();
+        let mut spans = left.spans;
+        for right in variants {
+            let right_width = right.width();
+            if left_width + right_width < available {
+                let gap = available.saturating_sub(left_width + right_width);
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.extend(right.spans);
+                break;
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn footer_summaries(&self) -> Vec<Line<'static>> {
+        let active = self
+            .store
+            .selected_connection()
+            .ok()
+            .flatten()
+            .and_then(|id| self.store.get(&id).ok().flatten());
+        let mut suffixes = Vec::new();
+        if self.scroll > 0 {
+            suffixes.push(Span::styled(" · ↑ scrolled", tui_theme::muted()));
+        }
+        if let Some(pending) = &self.pending {
+            let elapsed = pending.started.elapsed();
+            suffixes.push(Span::styled(
+                format!(
+                    "  {} {:.1}s",
+                    tui_theme::spinner(elapsed.as_millis() as u64 / 80),
+                    elapsed.as_secs_f32()
+                ),
+                Style::default().fg(ACCENT),
+            ));
+        }
+        let mut lines = Vec::new();
+        if let Some(profile) = active {
+            let model = profile
+                .model_ids
+                .first()
+                .map_or_else(|| "no models".to_owned(), |model| clean_text(model));
+            let head = vec![
+                Span::styled(" ● ", Style::default().fg(ACTIVE)),
+                Span::styled(
+                    clean_text(&profile.name),
+                    Style::default()
+                        .fg(tui_theme::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            let details = [
+                format!(
+                    "  {} · {} · {model}",
+                    profile_name(profile.client_profile),
+                    protocol_name(profile.protocol)
+                ),
+                format!(
+                    "  {} · {}",
+                    profile_name(profile.client_profile),
+                    protocol_name(profile.protocol)
+                ),
+            ];
+            for detail in details {
+                let mut spans = head.clone();
+                spans.push(Span::styled(detail, tui_theme::muted()));
+                spans.extend(suffixes.iter().cloned());
+                spans.push(Span::raw(" "));
+                lines.push(Line::from(spans));
+            }
+            let mut compact = head;
+            compact.extend(suffixes.iter().cloned());
+            compact.push(Span::raw(" "));
+            lines.push(Line::from(compact));
+        } else {
+            let mut spans = vec![Span::styled(" ○ no connection", tui_theme::muted())];
+            spans.extend(suffixes.iter().cloned());
+            spans.push(Span::raw(" "));
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
+
     fn render_chat(&self, frame: &mut Frame, area: Rect) {
-        let column = tui_theme::column(area, 104);
-        let composer_height = composer_height(&self.input, column.width, column.height);
+        let composer_width = area.width.saturating_sub(2).max(1);
+        let composer_height = composer_height(&self.input, composer_width, area.height);
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)])
                 .spacing(1)
-                .areas(column);
-        let content = tui_theme::inset(conversation, 1, 1, 0);
-        if self.history.is_empty() && self.pending.is_none() {
-            self.render_chat_empty(frame, content);
-        } else {
+                .areas(area);
+        let column = tui_theme::column(conversation, 104);
+        let content = tui_theme::inset(column, 1, 0, 0);
+        if !self.history.is_empty() || self.pending.is_some() {
             let width = usize::from(content.width).max(1);
             let paragraph = Paragraph::new(self.chat_text(width)).wrap(Wrap { trim: false });
             let total = paragraph.line_count(content.width);
@@ -802,6 +1010,7 @@ impl App {
             );
         }
         self.render_chat_palette(frame, conversation);
+        let composer = tui_theme::inset(composer, 1, 0, 0);
         render_composer(
             frame,
             composer,
@@ -809,84 +1018,6 @@ impl App {
             &self.input,
             "Ask anything… type / for commands",
         );
-    }
-
-    fn render_chat_empty(&self, frame: &mut Frame, inner: Rect) {
-        if inner.height < 12 {
-            let lines = if self.profile.is_some() {
-                vec![
-                    Line::styled("AccordCode", tui_theme::label()),
-                    Line::styled(
-                        "Type a message to begin — / opens commands.",
-                        tui_theme::muted(),
-                    ),
-                ]
-            } else {
-                vec![
-                    Line::styled("No active connection", tui_theme::label()),
-                    Line::styled(
-                        "Press F2 to choose or add a connection.",
-                        tui_theme::muted(),
-                    ),
-                ]
-            };
-            tui_theme::centered(frame, inner, lines);
-            return;
-        }
-        let lines = if let Some(profile) = &self.profile {
-            let model = profile
-                .model_ids
-                .first()
-                .map_or_else(|| "no models".to_owned(), |model| clean_text(model));
-            vec![
-                Line::styled("◆", tui_theme::accent_bold()),
-                Line::from(""),
-                Line::styled(
-                    "AccordCode",
-                    Style::default()
-                        .fg(tui_theme::TEXT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::styled("API chat and Council for your terminal", tui_theme::muted()),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled("● ", Style::default().fg(ACTIVE)),
-                    Span::styled(
-                        clean_text(&profile.name),
-                        Style::default()
-                            .fg(tui_theme::TEXT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::styled(
-                    format!(
-                        "{} · {} · {model}",
-                        profile_name(profile.client_profile),
-                        protocol_name(profile.protocol)
-                    ),
-                    tui_theme::muted(),
-                ),
-                Line::from(""),
-                tui_theme::hint_bar(&[("/", "commands"), ("F2", "connections"), ("F3", "council")]),
-            ]
-        } else {
-            vec![
-                Line::styled("◆", tui_theme::accent_bold()),
-                Line::from(""),
-                Line::styled("No active connection", tui_theme::label()),
-                Line::styled(
-                    "Choose a saved connection or add a new one in Connections.",
-                    tui_theme::muted(),
-                ),
-                Line::styled(
-                    "API keys stay in the system keyring — never in connections.json.",
-                    tui_theme::muted(),
-                ),
-                Line::from(""),
-                tui_theme::hint_bar(&[("F2", "open connections")]),
-            ]
-        };
-        tui_theme::centered(frame, inner, lines);
     }
 
     fn chat_text(&self, width: usize) -> Text<'static> {
@@ -1003,50 +1134,32 @@ impl App {
     }
 
     fn render_council(&self, frame: &mut Frame, area: Rect) {
-        let column = tui_theme::column(area, 104);
-        let composer_height = composer_height(&self.council_input, column.width, column.height);
+        let composer_width = area.width.saturating_sub(2).max(1);
+        let composer_height = composer_height(&self.council_input, composer_width, area.height);
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)])
                 .spacing(1)
-                .areas(column);
-        let content = tui_theme::inset(conversation, 1, 1, 0);
+                .areas(area);
+        let column = tui_theme::column(conversation, 104);
+        let content = tui_theme::inset(column, 2, 0, 0);
         let trimmed = self.council_output.trim();
         let empty = trimmed.is_empty() || trimmed == "No Council discussion selected";
         if empty {
-            let lines = if content.height >= 10 {
-                vec![
-                    Line::from(vec![
-                        Span::styled("◆ ", tui_theme::accent_bold()),
-                        Span::styled("Council", tui_theme::label()),
-                    ]),
-                    Line::from(""),
-                    Line::styled("Start a structured discussion", tui_theme::label()),
-                    Line::styled(
-                        "Pick 2–4 connections in Connections; the first participant leads.",
-                        tui_theme::muted(),
-                    ),
-                    Line::from(""),
-                    Line::styled(
-                        "start 1 <id>:<model> <id>:<model> -- <task>",
-                        Style::default()
-                            .fg(tui_theme::TEXT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Line::styled(
-                        "Type help in the command box for all Council commands.",
-                        tui_theme::muted(),
-                    ),
-                ]
-            } else {
-                vec![
-                    Line::styled("Start a structured discussion", tui_theme::label()),
-                    Line::styled(
-                        "Type help for commands, or start 1 <id> <id> -- <task>.",
-                        tui_theme::muted(),
-                    ),
-                ]
-            };
-            tui_theme::centered(frame, content, lines);
+            let lines = vec![
+                Line::styled("Council", tui_theme::label()),
+                Line::from(""),
+                Line::styled(
+                    "start 1 <id>:<model> <id>:<model> -- <task>",
+                    Style::default()
+                        .fg(tui_theme::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    "Type help in the command box for all Council commands.",
+                    tui_theme::muted(),
+                ),
+            ];
+            frame.render_widget(Paragraph::new(lines), content);
         } else {
             let paragraph = Paragraph::new(Text::from(council_lines(&self.council_output)))
                 .wrap(Wrap { trim: false });
@@ -1058,6 +1171,7 @@ impl App {
                 content,
             );
         }
+        let composer = tui_theme::inset(composer, 1, 0, 0);
         render_composer(
             frame,
             composer,
@@ -1203,20 +1317,27 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
         &[
             (
                 "Navigate",
-                &["F1 Chat · F2 Connections · F3 Council · Ctrl+Q Quit"],
+                &["/chat · /connections · /council · Ctrl+Q Quit"],
+            ),
+            (
+                "Modes",
+                &[
+                    "Shift+Tab Cycle trust · auto · write · plan · council",
+                    "Council mode switches to the Council screen",
+                ],
             ),
             (
                 "Chat",
                 &[
-                    "Enter Send · Ctrl+J New line · Esc Stop",
-                    "↑/↓ History · PgUp/PgDn Scroll · Ctrl+L Clear",
+                    "Enter Send · Ctrl+J New line · Esc Stop · Ctrl+L Clear",
+                    "↑/↓ History · PgUp/PgDn Scroll · ←/→ Edit",
                 ],
             ),
             (
                 "Editing",
                 &[
-                    "←/→ Move cursor · Home/End Line",
-                    "Ctrl+W Delete word · Ctrl+U/K Line start/end",
+                    "Home/End Line · Ctrl+W Delete word",
+                    "Ctrl+U/K Delete to line start/end",
                 ],
             ),
             (
@@ -1235,22 +1356,20 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             ),
             (
                 "Commands",
-                &["/help  /connections  /council  /clear  /quit"],
+                &["/help  /chat  /connections  /council  /clear  /quit"],
             ),
         ]
     } else {
         &[
             (
                 "Navigate",
-                &["F1 Chat · F2 Connections · F3 Council · Ctrl+Q Quit"],
+                &["/chat · /connections · /council · Ctrl+Q Quit"],
             ),
             (
-                "Chat",
-                &[
-                    "Enter Send · Ctrl+J New line · Esc Stop · Ctrl+L Clear",
-                    "↑/↓ History · PgUp/PgDn Scroll · ←/→ Edit",
-                ],
+                "Modes",
+                &["Shift+Tab Cycle trust · auto · write · plan · council"],
             ),
+            ("Chat", &["Enter Send · Ctrl+J Newline · Esc Stop"]),
             (
                 "Connections",
                 &["Enter Use · A Add · E Edit · M Model · D Delete"],
@@ -1258,7 +1377,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             ("Council", &["Enter Run · help Commands · Esc Back to chat"]),
             (
                 "Commands",
-                &["/help  /connections  /council  /clear  /quit"],
+                &["/help  /chat  /connections  /council  /clear  /quit"],
             ),
         ]
     };
@@ -1278,33 +1397,11 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                         Style::default()
                     },
                 ),
-                Span::styled((*row).to_owned(), Style::default().fg(Color::Gray)),
+                Span::styled((*row).to_owned(), tui_theme::muted()),
             ]));
         }
     }
     lines
-}
-
-fn render_hints(frame: &mut Frame, area: Rect, left: Line<'static>) {
-    let right = Line::from(vec![
-        Span::styled(
-            "ctrl+q",
-            Style::default()
-                .fg(tui_theme::TEXT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" quit ", tui_theme::muted()),
-    ]);
-    let left_width = left.width();
-    let right_width = right.width();
-    let mut spans = left.spans;
-    if left_width + right_width + 2 <= usize::from(area.width) {
-        spans.push(Span::raw(
-            " ".repeat(usize::from(area.width) - left_width - right_width),
-        ));
-        spans.extend(right.spans);
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn push_message(
@@ -1606,13 +1703,44 @@ mod tests {
             .into_iter()
             .map(|(command, _)| command)
             .collect();
-        assert_eq!(commands, vec!["/connections", "/council", "/clear"]);
+        assert_eq!(
+            commands,
+            vec!["/chat", "/connections", "/council", "/clear"]
+        );
         assert!(chat_palette_matches("/h ").is_empty());
         assert!(chat_palette_matches("hello").is_empty());
         assert!(chat_palette_matches("/zzz").is_empty());
         assert_eq!(App::exact_chat_command(" /help "), Some("/help"));
         assert_eq!(App::exact_chat_command("/help me"), None);
         assert!(help_lines(true).len() > help_lines(false).len());
+    }
+
+    #[test]
+    fn access_modes_cycle_and_build_prompts() {
+        let order = [
+            AccessMode::Trust,
+            AccessMode::Auto,
+            AccessMode::Write,
+            AccessMode::Plan,
+            AccessMode::Council,
+            AccessMode::Trust,
+        ];
+        for pair in order.windows(2) {
+            assert_eq!(pair[0].next(), pair[1]);
+        }
+        assert!(AccessMode::Auto.system_prompt("/tmp").is_none());
+        assert!(
+            AccessMode::Plan
+                .system_prompt("/tmp")
+                .unwrap()
+                .contains("plan")
+        );
+        assert!(
+            AccessMode::Trust
+                .system_prompt("/tmp")
+                .unwrap()
+                .contains("/tmp")
+        );
     }
 
     #[test]

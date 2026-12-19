@@ -132,6 +132,7 @@ async fn chat(
         history.clone(),
         input,
         Cancellation::default(),
+        None,
         &mut |text| {
             let mut output = io::stdout().lock();
             write!(output, "{}", clean_text(text)).map_err(io_failure)?;
@@ -150,6 +151,7 @@ pub(crate) async fn exchange(
     history: Vec<Message>,
     input: &str,
     cancellation: Cancellation,
+    system: Option<String>,
     emit: &mut (dyn FnMut(&str) -> Result<()> + Send),
 ) -> Result<Vec<Message>> {
     if input.len() > MAX_MESSAGE_BYTES {
@@ -165,7 +167,7 @@ pub(crate) async fn exchange(
             connection_id: profile.id.clone(),
             model_id,
         },
-        system: None,
+        system,
         messages: history,
         tools: Vec::new(),
         limits: RequestLimits {
