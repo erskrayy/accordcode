@@ -1,6 +1,6 @@
 # Совместимость клиентских профилей
 
-Версия реализации профилей AccordCode — 1. Нативная проверка предыдущего этапа относится к Claude Code 2.1.346. Для Codex и OpenCode подтверждённой версии клиента пока нет.
+Версия реализации профилей AccordCode — 1. Нативная проверка относится к Claude Code 2.1.346. Для Codex и OpenCode подтверждённой версии клиента пока нет.
 
 | Профиль | Anthropic Messages | OpenAI Chat Completions | OpenAI Responses |
 | --- | --- | --- | --- |
@@ -9,7 +9,7 @@
 | Codex | unsupported — формат Codex provider не предусматривает Messages | unsupported — документированная настройка Codex использует Responses | unverified — API-key provider документирован, нужна проверка установленным клиентом |
 | OpenCode | unverified — документирован Anthropic provider | unverified — документирован OpenAI-compatible Chat provider | unverified — документирован OpenAI-compatible Responses provider |
 
-`ClientAdapters::supports` относится только к нормализованным запросам. Сейчас он разрешает Default. Claude Code использует отдельный нативный маршрут с проверкой пары при запуске процесса и при каждом запросе. Пары `unverified` возвращают `Unsupported` при исполнении. Выбор профиля хранится в конкретном подключении. В будущих интерфейсах статус следует показывать с учётом маршрута.
+`ClientAdapters::supports` относится только к нормализованным запросам. Сейчас он разрешает Default. Claude Code использует отдельный нативный маршрут с проверкой пары при запуске процесса и при каждом запросе. Пары `unverified` возвращают `Unsupported` при исполнении. Выбор профиля хранится в конкретном подключении: standalone TUI/CLI и `/accord-connections` сохраняют и показывают его. Обычный API-чат и Council принимают только Default, поэтому сценарий Council с двумя разными ClientProfile не поддерживается; проверены смешанные API-протоколы под Default. Native Claude принимает Default/ClaudeCode на Anthropic Messages.
 
 - Default использует существующие кодировщики и декодеры. Запрос на Messages содержит `anthropic-version: 2023-06-01`, transport добавляет `x-api-key`. OpenAI использует bearer API key. Сценарии отправляют запросы в loopback с фиктивными ключами и возвращают обезличенные SSE из `tests/fixtures/protocols/`.
 - Claude Code отправляет Messages и count_tokens. Gateway передаёт нативное JSON, semantic/beta headers и SSE, включая завершение `message_stop`. Сценарий с двумя подключениями использует `tests/fixtures/native-message.json` и проверяет сохранность тела, заголовков, событий и независимость ключей для Default и Claude Code. Границы предыдущего probe описаны в [интеграции Claude](claude-integration.md). [Руководство Claude Code по шлюзам](https://code.claude.com/docs/en/llm-gateway)

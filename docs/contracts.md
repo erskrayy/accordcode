@@ -1,9 +1,9 @@
 # Контракты AccordCode v1
 
-Workspace: domain, connections, gateway, claude-bridge, council и CLI accordcode. Общие типы экспортирует `crates/domain/src/lib.rs`; локальные дубликаты не вводить. Gateway содержит нормализованный ModelTransport и отдельный native Messages server; ClientAdapter реализован для Default; CouncilDriver реализован в council. Mod предстоит.
+Workspace: domain, connections, gateway, claude-bridge, council и CLI accordcode. Общие типы экспортирует `crates/domain/src/lib.rs`; локальные дубликаты не вводить. Gateway содержит нормализованный ModelTransport и отдельный native Messages server; ClientAdapter реализован для Default; CouncilDriver реализован в council; CLI содержит standalone TUI (ratatui 0.30.2), REPL и команды `claude`/`connections`. Собственный mod для установленного Claude Code находится в `plugin/`.
 
 Rust: edition 2024, объявленный MSRV 1.89 из-за стандартного File::try_lock; локальный toolchain 1.99.1. Проверка на самом MSRV не выполнена. Собственный код: `LICENSE` (All rights reserved, личное использование), все пакеты `publish = false`. Прямые зависимости: `serde =1.0.230` с derive, `serde_json =1.0.154`, `url =2.5.9`, `zeroize =1.9.2`; транзитивные версии закреплены Cargo.lock. Context7 предоставил официальные API Serde/JSON, rust-url, Zeroizing и libsecret/secret-tool; установленная man-страница secret-tool проверена локально. Используемые Rust API дополнительно проверяются компиляцией и локальными тестами.
-В 03 добавлены `reqwest =0.13.5` без default features, с json/rustls, и `tokio =1.54.2` с rt/macros/time/net/io-util/sync. Официальные схемы и HTTP API проверены через Context7: anthropics/anthropic-sdk-typescript, openai/openai-openapi, seanmonstar/reqwest и Tokio; конкретные зависимости дополнительно проверены локально и компиляцией. Для версии Tokio Context7 выдал ближайшую 1.54.1; spawn_blocking также сверялся с официальным docs.rs.
+В 03 добавлены `reqwest =0.13.5` без default features, с json/rustls, и `tokio =1.54.2` с rt/macros/time/net/io-util/sync. Официальные схемы и HTTP API проверены через Context7: anthropics/anthropic-sdk-typescript, openai/openai-openapi, seanmonstar/reqwest и Tokio; конкретные зависимости дополнительно проверены локально и компиляцией. Для версии Tokio Context7 выдал ближайшую 1.54.1; spawn_blocking также сверялся с официальным docs.rs. Для standalone TUI добавлен `ratatui =0.30.2` с crossterm_0_29 и unstable-rendered-line-info.
 
 ## Данные
 
@@ -30,24 +30,28 @@ Rust: edition 2024, объявленный MSRV 1.89 из-за стандарт�
 
 Объявления: `crates/domain/src/ports.rs`. ConnectionStore/SecretStore реализованы в connections, ModelTransport — в gateway, CouncilDriver — в council. Асинхронные операции возвращают `Task` = boxed Send Future<Result<T>>, поток выдаётся через EventSink без привязки domain к runtime/HTTP-библиотеке. Sink error прекращает работу; emit вызывается последовательно. Chat буферизует tool metadata/arguments до finish_reason, сохраняя порядок дельт внутри каждого вызова.
 
-| Интерфейс | Обязательство будущей реализации |
+| Интерфейс | Реализация и обязательство |
 | --- | --- |
 | ConnectionStore | FileConnectionStore<S>: list/get/put/delete. put валидирует metadata, сохраняет существующий SecretRef; для вставки с готовым уникальным SecretRef ключ уже должен быть в SecretStore. Для нового/замены ключа использовать create/save. delete активного ID возвращает явную ошибку. |
 | SecretStore | read/write/delete по SecretRef, отсутствующий ключ → None; delete идемпотентен. SecretToolStore: только OS Secret Service через фиксированный /usr/bin/secret-tool, без plaintext fallback. Ошибки не содержат stderr/значения ключей. |
 | ModelTransport | HttpModelTransport<S>::new(Arc<FileConnectionStore<S>>), S: SecretStore + 'static; stream(request, cancellation, emit). До отправки validate/проверка отмены; инструменты не исполняет. Concrete transport требует активный Tokio runtime с I/O/time; domain runtime не выбирает. |
 | ClientAdapter | supports(protocol, profile), adapt(connection, request) → path/headers/JSON body. Неподдержанное → Unsupported, не незаметный Default. headers не содержат credentials: transport добавляет их после получения SecretValue. |
 | CouncilDriver | run(spec, prompt, cancellation, emit); проверяет spec, запрещает инструменты участникам, соблюдает бюджет/таймаут. PlanReady — только текст, не запуск исполнения. |
-| ClaudeBridge | ClaudeProcessBridge<S>::run запускает отдельно установленный настоящий клиент с LocalGateway; непустой plugin_dir передаётся --plugin-dir. append_plan пока явно Unsupported: mod ещё не реализован. |
+| ClaudeBridge | ClaudeProcessBridge<S>::run запускает отдельно установленный настоящий клиент с LocalGateway; непустой plugin_dir передаётся --plugin-dir. Rust append_plan по-прежнему возвращает Unsupported; передача черновика Council выполняется собственным mod через native prompt.fill. |
 
 `Cancellation` — разделяемый кооперативный флаг. Transport связывает его с прекращением HTTP I/O, ClaudeProcessBridge — с завершением child/process group и shutdown gateway. Один завершающий event на нормализованную операцию: Finished, Error или Cancelled; после него событий нет. Уже выданный Error/Cancelled сопровождается соответствующим Err результата, Finished — Ok. Usage обозначает финальные значения, не прибавляемую дельту. HttpModelTransport выдаёт terminal также при preflight ошибках; при ошибке самого sink возвращает её без повторного emit.
 
-Будущий mod→sidecar использует проверенные native process.open/send/read/close и JSON Lines; этот wire-протокол и secret-bearing IPC пока не реализованы. ClaudeProcessBridge 04 запускает родной процесс с inherited stdin/stdout/stderr и HTTP gateway; это отдельный путь, без подмены TUI. Не включать auth значения в обычные metadata/event DTO.
+Mod→sidecar использует native process.open/send/read/close и JSON Lines только для metadata/control операций; запросы идут дочернему процессу `accordcode connections <storage> --rpc-socket <path>`, а владелец открытого хранилища слушает приватный Unix-сокет. API-ключи и другие секреты через этот IPC не передаются; их ввод остаётся в `/dev/tty` CLI со скрытым эхом. ClaudeProcessBridge запускает родной процесс с inherited stdin/stdout/stderr и HTTP gateway; это отдельный путь, без подмены TUI. Не включать auth значения в metadata/event DTO.
 
 ## Storage 02: операции и восстановление
 
-`FileConnectionStore::open(directory, secrets)` принимает выделенный приватный каталог (не leaf-symlink); рекомендуемый будущий путь проекта — `.local/connections/`, исключённый из Git. Сейчас CLI storage не открывает. JSON `connections.json`: `version: 1`, `connections`, `pending_cleanup` (только SecretRef). Неподдержанная версия, испорченный JSON, повтор ID/SecretRef и cleanup живого ключа отклоняются без перезаписи. Каталог mode 0700, файлы mode 0600; текущий target — Linux/Unix.
+`FileConnectionStore::open(directory, secrets)` принимает выделенный приватный каталог (не leaf-symlink); рекомендуемый путь проекта — `.local/connections/`, исключённый из Git. JSON `connections.json`: `version: 1`, `connections`, `pending_cleanup` (только SecretRef), необязательное `selected_connection` (ID существующего подключения). Текущий код читает прежние файлы без поля выбора. Старые бинарники с `deny_unknown_fields` отклонят файл с сохранённым выбором. Неподдержанная версия, испорченный JSON, повтор ID/SecretRef и cleanup живого ключа отклоняются без перезаписи. Каталог mode 0700, файлы mode 0600; текущий target — Linux/Unix.
 
 `create(name, base_url, protocol, model_ids, &key)` генерирует независимые OS-random ID/SecretRef и назначает ClientProfile::Default. Одинаковые name/URL допустимы. `save(&profile, None)` сохраняет ключ; подмена ссылки без нового ключа запрещена. `save(&profile, Some(&key))` создаёт новую ссылку, сохраняя ConnectionId; возвращает SaveOutcome { profile, cleanup_pending }. Ручные модели не требуют discovery. Ключ: 1–8191 printable ASCII bytes, без whitespace/control chars; это ограничение API-key backend, не всех будущих Auth.
+
+`selected_connection()` возвращает настройку запуска, `select_connection(id)` атомарно записывает её. Удаление выбранного подключения очищает настройку в той же записи. Явный ID в `accordcode claude` имеет приоритет. Первая ручная модель задаёт алиасы при следующем запуске. Выбор сохраняется между запусками; обрабатываемые запросы сохраняют свой snapshot.
+
+Задачи 08 и 09 используют публичные domain DTO без изменений. Выбор подключения для будущего запуска не заменяет ConnectionId и ModelRef выполняющейся или восстанавливаемой сессии.
 
 Один владелец каталога держит `.connections.lock` через File::try_lock до Drop последнего store/lease; mutex сериализует операции внутри процесса. Каждая запись — новый private temp, write + sync_all, rename поверх JSON, sync_all каталога. Ошибка до rename оставляет прежний файл; ошибка fsync каталога после rename явно сообщает, что metadata уже заменена и durability не подтверждена. Повторное открытие/`get` показывает фактически сохранённое состояние.
 
@@ -59,9 +63,9 @@ OS vault и JSON не имеют общей транзакции. Перед з�
 
 SecretToolStore передаёт секрет только через stdin pipe, lookup читает через stdout pipe; ключа нет в argv/env/metadata/ошибках. Чужие stderr не выводятся, буферы stdout/stderr zeroize при Drop; служебные SECRET_BACKEND/SECRET_FILE_TEST_PASSWORD удалены из окружения дочернего процесса. Helper ограничен 10 секундами ожидания. Exit1 lookup без stdout/stderr сам по себе не доказывает отсутствие: дополнительно `/usr/bin/gdbus` вызывает SearchItems по namespace/reference; только пустые unlocked и locked подтверждают None. При наличии locked/unreadable item возвращается Storage. После clear тот же metadata-запрос подтверждает отсутствие в обеих группах; неоднозначный ответ/ошибка оставляют cleanup pending.
 
-Read-only подтверждены установленные secret-tool/gdbus, владелец D-Bus org.freedesktop.secrets, сигнатура SearchItems(a{ss}) → unlocked/locked ao и пустой ответ на фиктивную probe-ссылку. Получение/запись/удаление реальных секретов и конфигурация OS vault не проверялись. Тесты используют fake SecretStore и временный mock helper, включая locked/missing и неподтверждённое удаление.
+Подтверждены установленные secret-tool/gdbus и владелец D-Bus org.freedesktop.secrets; локальный smoke с фиктивным ключом прошёл запись, чтение и удаление через настоящий SecretToolStore (включая восстановление отсутствия после clear). Реальные ключи, шифрование/блокировка конкретного keyring и его конфигурация не принимались. Тесты используют fake SecretStore и временный mock helper, включая locked/missing и неподтверждённое удаление.
 
-Публичные domain DTO/порты и CONTRACT_VERSION=1 сохранены; SecretValue получил Zeroizing без изменения wire-формата. Новые concrete API обязательны для последующей интеграции connections в gateway/profiles, Council, Claude bridge/mod и CLI; secret-bearing IPC ещё не реализован.
+Публичные domain DTO/порты и CONTRACT_VERSION=1 сохранены; SecretValue получил Zeroizing без изменения wire-формата. Concrete API подключены к gateway/profiles, Council, Claude bridge/mod и CLI. Отдельный secret-bearing IPC не реализован и не требуется текущему потоку: plugin работает только с metadata, ключи вводятся через CLI.
 
 ## Transport 03
 
@@ -77,7 +81,7 @@ Tool ID/name/arguments объединяются отдельно по upstream i
 
 Не представимые domain возможности явно Unsupported: thinking/reasoning/refusal blocks, audio, встроенные server tools, annotations, несколько Chat choices, устаревший function_call. OpenAI не имеет эквивалента ToolResult.is_error: true отклоняется до HTTP; Anthropic сохраняет флаг. Частично сформированный tool при Length не выдаёт ToolEnd/Finished, возвращается ошибка. HttpModelTransport вызывает ClientAdapters для профиля текущего подключения. Default использует прежние кодировщики и декодеры. Другие профили возвращают Unsupported для нормализованного пути.
 
-Публичные domain DTO/порты и CONTRACT_VERSION=1 сохранены. Следующим потребителям (локальный server, profiles, Council) использовать `accordcode_gateway::HttpModelTransport` через ModelTransport и сохранить cancellation/lease/sink semantics. Transport не является lossless native Claude passthrough. CLI и глобальный Claude не подключались к нему.
+Публичные domain DTO/порты и CONTRACT_VERSION=1 сохранены. Потребители (локальный server, profiles, Council, CLI-чат) используют `accordcode_gateway::HttpModelTransport` через ModelTransport с сохранением cancellation/lease/sink semantics. Transport не является lossless native Claude passthrough; native Claude идёт через LocalGateway.
 
 Проверки: `crates/gateway/src/protocol_tests.rs`, unit SSE в src/sse.rs и `crates/gateway/tests/transports.rs`; фиктивные fixtures в `tests/fixtures/protocols/{anthropic,openai_chat,openai_responses}.sse`. Только fake SecretStore + loopback mock, без реальных ключей/платных API. Все возможные двухчастные разрезы fixtures, byte-by-byte, две tool calls, HTTP 401/429/503, bounded retry/no replay, ошибки provider, неполный EOF/JSON/UTF-8, redirect origin, закрытие соединения при timeout/cancel, sink error, rotation/lease и медленный vault проверяются локально.
 
@@ -95,31 +99,32 @@ Native Claude→OpenAI Chat/Responses сейчас **Unsupported**: HTTP 501 uns
 
 HTTP upstream ошибки сохраняют status, body/headers заменяются безопасным native error envelope; 3xx → 502 без Location/следования. В native ветке retry нет. SSE provider error передаётся как часть native stream без логирования текста; upstream может сам вернуть конфиденциальные данные, gateway не является DLP-фильтром успешного payload. Drop downstream connection/body отменяет pending send/read и worker; shutdown abort+join соединений, releases leases. Начатый sync vault helper может завершаться отдельно до собственного timeout, как в 03.
 
-`ClaudeProcessBridge::new(store, id, ProcessOptions { config_dir: Option<PathBuf>, arguments: Vec<OsString> })` реализует domain ClaudeBridge. CLI `accordcode claude <storage-directory> <connection-id> [-- <Claude arguments>]` использует SecretToolStore и executable `claude` из PATH, cwd проекта, без plugin до его создания. `ClaudeLaunch`/CONTRACT_VERSION не менялись. Default config_dir=None сохраняет штатные settings sources/memory/hooks/skills/permissions/auth механизмы; upstream выбран процессными gateway variables. Первый model_ids — default model/aliases, другие разрешённые модели выбираются штатным --model.
+`ClaudeProcessBridge::new(store, id, ProcessOptions { config_dir: Option<PathBuf>, arguments: Vec<OsString> })` реализует domain ClaudeBridge. CLI `accordcode claude <storage-directory> [connection-id] [-- <Claude arguments>]` использует SecretToolStore и executable `claude` из PATH, cwd проекта; без явного ID берёт сохранённое активное подключение. `ConnectionsUi` создаёт приватный временный plugin с `/accord-connections` и `/accord-council`, передаёт его через `plugin_dir`/`--plugin-dir` и удаляет после выхода. `ClaudeLaunch`/CONTRACT_VERSION не менялись. Default config_dir=None сохраняет штатные settings sources/memory/hooks/skills/permissions/auth механизмы; upstream выбран процессными gateway variables. Первый model_ids — default model/aliases, другие разрешённые модели выбираются штатным --model.
 
 Gateway передаётся child env и session-only `--settings <temp path>` с env overrides: пользовательский/project env иначе перекрывает shell. Temp dir0700/file0600 удаляются при завершении/ошибке/drop. Там только локальный process token, **никогда upstream key**. Process token доступен этому же Unix user/дочерним hooks/tools через environment; это не изоляция от своего пользователя. SIGKILL/crash может оставить неработающий token/temp settings: gateway умирает вместе с процессом. Existing config files и установка Claude не меняются; updater/nonessential traffic выключены только у child. Managed policy имеет более высокий приоритет; её не обходить, конфликт маршрутизации требует отдельного решения. --settings/--setting-sources в дополнительных arguments запрещены для сохранения routing overrides.
 
-Native stdin/stdout/stderr наследуются без PTY-копии. Child отдельная process group; tty передаётся foreground group и восстанавливается вместе с termios. SIGINT перенаправляется в child (native отмена), SIGTERM/SIGHUP/domain cancel → TERM, ожидание 1 s, KILL и wait; после обычного exit убираются члены группы. Drop run future убивает группу/child и gateway. Процессы, покинувшие группу через setsid, не покрыты; SIGKILL родителя не даёт выполнить cleanup. Интерактивный Ctrl-Z/job control не реализован. append_plan/mod IPC остаются Unsupported.
+Native stdin/stdout/stderr наследуются без PTY-копии. Child отдельная process group; tty передаётся foreground group и восстанавливается вместе с termios. SIGINT перенаправляется в child (native отмена), SIGTERM/SIGHUP/domain cancel → TERM, ожидание 1 s, KILL и wait; после обычного exit убираются члены группы. Drop run future убивает группу/child и gateway. Процессы, покинувшие группу через setsid, не покрыты; SIGKILL родителя не даёт выполнить cleanup. Интерактивный Ctrl-Z/job control не реализован. Rust `append_plan` возвращает Unsupported; передача Council в черновик сделана в mod через `prompt.fill` и подтверждается только после успешной вставки.
 
 Проверки: gateway/tests/server.rs (две связи/ключи, byte-identical native fields/tools/SSE/count_tokens, auth/routes/unknown ID, 401/429/503/redirect, EOF/timeout/disconnect до/после headers, lease/shutdown); claude-bridge/tests/lifecycle.rs (private settings/env, cleanup/drop/cancel/process group, launch failure). Opt-in installed Claude probe подтвердил native Read/Write schema, успешный Read, CLAUDE.md/skills и SessionStart/UserPromptSubmit/PreToolUse/PostToolUse через gateway с fake vault/mock upstream. Controlling-terminal probe подтвердил foreground/termios restore; весь интерактивный TUI не принимался. Live API/реальные ключи не использовались.
 
 Новые direct dependencies: hyper=1.13.1 server/http1, hyper-util=0.1.22 tokio, http-body-util=0.1.5 (уже были транзитивными), nix=0.31.4 signal/term/process; Tokio добавлены process/signal. Context7 официальные Hyper/Tokio/Claude gateway/settings docs проверены; точного nix result не было, API сверены с локальным официальным source и компиляцией.
 
-## Точные пути следующих работ
+## Реализованные модули и пути
 
-Пути ниже закреплены для будущих исходников, кроме готовых connections, gateway и process bridge. При создании crate добавить его в корневой Cargo.toml и использовать accordcode-domain. Следующие задания при этой работе не читались.
+Все перечисленные crate подключены в корневой `Cargo.toml` и используют `accordcode-domain`; публичные DTO и `CONTRACT_VERSION` остались версии 1.
 
-| Работа | Исходники |
+| Работа | Исходники и проверки |
 | --- | --- |
-| Готовая задача 02: подключения/секреты | `crates/connections/Cargo.toml`, `crates/connections/src/lib.rs`, `crates/connections/src/store.rs`, `crates/connections/src/secrets.rs`; проверки `crates/connections/tests/storage.rs`. |
-| Gateway и transport | Готовы: `crates/gateway/Cargo.toml`, `crates/gateway/src/lib.rs`, `crates/gateway/src/transport.rs`, `crates/gateway/src/sse.rs`, `crates/gateway/src/anthropic.rs`, `crates/gateway/src/openai_chat.rs`, `crates/gateway/src/openai_responses.rs`, `crates/gateway/src/server.rs`, `crates/gateway/src/routing.rs`, `crates/gateway/src/session.rs`; проверки `crates/gateway/tests/server.rs`. |
+| Подключения/секреты | `crates/connections/src/{lib,store,secrets}.rs`; `crates/connections/tests/storage.rs`. |
+| Gateway и transport | `crates/gateway/src/{lib,transport,sse,anthropic,openai_chat,openai_responses,server,routing,session,probe,profiles}.rs`; `crates/gateway/tests/{server,transports,profiles}.rs`. |
 | Профили клиента | `crates/gateway/src/profiles.rs`, `crates/gateway/tests/profiles.rs`. |
-| Council | `crates/council/Cargo.toml`, `crates/council/src/lib.rs`, `crates/council/src/{rounds,state}.rs`; `crates/council/tests/rounds.rs`. |
-| Настоящий Claude bridge | `crates/claude-bridge/Cargo.toml`, `crates/claude-bridge/src/lib.rs`, `crates/claude-bridge/src/process.rs`; `crates/claude-bridge/tests/lifecycle.rs`. |
+| Council | `crates/council/src/{lib,rounds,state,persistence}.rs`; `crates/council/tests/{rounds,persistence}.rs`. |
+| Claude bridge | `crates/claude-bridge/src/{lib,process,connections_ui,council_ui,handoff}.rs`; `crates/claude-bridge/tests/{lifecycle,council_session}.rs`. |
 | Собственный mod | `plugin/.claude-plugin/plugin.json`, `plugin/hooks/hooks.json`, `plugin/hooks/register.js`; generated `plugin/.claude-plugin/types/` исключён из Git. |
-| Сборка приложения | `crates/cli/src/main.rs`; интеграционные обезличенные сценарии `tests/fixtures/`, `docs/claude-integration.md`. |
+| CLI и TUI | `crates/cli/src/{main,terminal,terminal_council,connections,tui,tui_connections}.rs`; `docs/quickstart.md`, `docs/claude-integration.md`. |
+| CI | `.github/workflows/ci.yml`: fmt, clippy, node --check, workspace tests без live API. |
 
-Изменения domain затрагивают все перечисленные потребители; текущие компилируемые потребители — CLI, connections, gateway, claude-bridge и их проверки. Не менять исходный OpenCode или установку Claude.
+Изменения domain затрагивают всех перечисленных потребителей. Не менять исходный OpenCode или установку Claude.
 
 ## Профили клиента (05)
 
@@ -134,3 +139,23 @@ Native stdin/stdout/stderr наследуются без PTY-копии. Child �
 В стадии до четырёх параллельных вызовов. Каждый видит задачу и только завершённые стадии. Инструменты отключены. Сбой участника публикуется как Member/Error. Стадия с пропуском останавливает запуск. Пользователь может возобновить с пропусков или завершить обсуждение. Даже при полном раунде итог ведущего остаётся черновиком.
 
 Лимиты: 32 КиБ на задачу и ответ, один общий таймаут на попытку запуска, предел выходных токенов на вызов и бюджет по usage. Выходной лимит распределяется по оставшемуся бюджету. Входные токены провайдер сообщает после отправки, поэтому уже начатая стадия может превысить бюджет. При превышении дальнейшие вызовы прекращаются. Расход прерванных запросов может отсутствовать в usage. Текст публикуется одним событием после получения полного допустимого ответа.
+
+
+`Council::resume_with_progress` сохраняет поток подтверждённых событий
+`resume` и принимает отдельный callback предварительного вывода. Пустая
+`Member/TextDelta` обозначает начало попытки, последующие дельты идут
+из транспорта до сохранения checkpoint. Предварительный текст может
+пропасть после сбоя или отмены. Для возобновления и восстановления (09)
+использовать checkpoint, а для интерфейса текущей попытки поток progress.
+Domain DTO и CONTRACT_VERSION остались прежними.
+
+
+Задача 09 сохраняет checkpoint через `SessionStore` в отдельном приватном
+подкаталоге хранилища. Rust RPC проверяет ConnectionId и model ID при
+возобновлении и записывает устойчивый handoff ID до изменения черновика.
+Подтверждение относится к вставке черновика; модельный вызов из неё не
+запускается. Для задачи 10 формат и сценарии восстановления описаны в
+`docs/session-format.md`. Автотест
+`crates/claude-bridge/tests/council_session.rs` покрывает смешанные
+протоколы, перезапуск, неопределённый и подтверждённый handoff, а также
+отказ Resume при отсутствующем ключе или подключении.

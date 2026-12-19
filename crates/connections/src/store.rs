@@ -96,6 +96,8 @@ struct Document {
     version: u16,
     connections: Vec<ConnectionProfile>,
     pending_cleanup: Vec<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected_connection: Option<ConnectionId>,
 }
 
 impl Default for Document {
@@ -104,6 +106,7 @@ impl Default for Document {
             version: FORMAT_VERSION,
             connections: Vec::new(),
             pending_cleanup: Vec::new(),
+            selected_connection: None,
         }
     }
 }
@@ -121,6 +124,13 @@ impl Document {
             if !identifiers.insert(&profile.id) || !references.insert(secret_ref(profile)?) {
                 return Err(storage_error("Duplicate connection ID or secret reference"));
             }
+        }
+        if self
+            .selected_connection
+            .as_ref()
+            .is_some_and(|id| !identifiers.contains(id))
+        {
+            return Err(storage_error("Selected connection does not exist"));
         }
         for reference in &self.pending_cleanup {
             if !references.insert(reference) {
@@ -315,6 +325,25 @@ impl<S: SecretStore> FileConnectionStore<S> {
         Ok(!self.state()?.document.pending_cleanup.is_empty())
     }
 
+    pub fn selected_connection(&self) -> Result<Option<ConnectionId>> {
+        Ok(self.state()?.document.selected_connection.clone())
+    }
+
+    pub fn select_connection(&self, id: &ConnectionId) -> Result<()> {
+        let mut state = self.state()?;
+        if !state
+            .document
+            .connections
+            .iter()
+            .any(|entry| &entry.id == id)
+        {
+            return Err(AccordError::invalid("Unknown connection ID"));
+        }
+        let mut next = state.document.clone();
+        next.selected_connection = Some(id.clone());
+        self.persist(&mut state, next)
+    }
+
     pub fn create(
         &self,
         name: String,
@@ -476,6 +505,9 @@ impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
         {
             let removed = next.connections.remove(index);
             next.pending_cleanup.push(secret_ref(&removed)?.clone());
+            if next.selected_connection.as_ref() == Some(connection_id) {
+                next.selected_connection = None;
+            }
             self.persist(&mut state, next)?;
         }
         self.clean_pending(&mut state)

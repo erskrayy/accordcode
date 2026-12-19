@@ -1,4 +1,4 @@
-use accordcode_domain::{AccordError, CouncilSpec, ErrorKind, Result, Usage};
+use accordcode_domain::{AccordError, CouncilPhase, CouncilSpec, ErrorKind, Result, Usage};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_ANSWER_BYTES: usize = 32 * 1024;
@@ -68,8 +68,31 @@ impl Checkpoint {
         self.check_budget()
     }
 
+    pub fn spec(&self) -> &CouncilSpec {
+        &self.spec
+    }
+
+    pub fn task(&self) -> &str {
+        &self.prompt
+    }
+
     pub fn usage(&self) -> &Usage {
         &self.spent
+    }
+
+    /// Phase and round of the first unfinished stage, or synthesis when complete.
+    pub fn progress_phase(&self) -> (CouncilPhase, u8) {
+        let synthesis = self.stages.len() - 1;
+        let stage = self
+            .stages
+            .iter()
+            .position(|answers| answers.iter().any(Option::is_none))
+            .unwrap_or(synthesis);
+        match stage {
+            0 => (CouncilPhase::Proposal, 0),
+            stage if stage == synthesis => (CouncilPhase::Synthesis, 0),
+            stage => (CouncilPhase::Critique, stage as u8),
+        }
     }
 
     pub(crate) fn remaining(&self) -> u64 {

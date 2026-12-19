@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 accordcode-domain = { path = "crates/domain" }
 accordcode-connections = { path = "crates/connections" }
+accordcode-council = { path = "crates/council" }
 accordcode-gateway = { path = "crates/gateway" }
 accordcode-claude-bridge = { path = "crates/claude-bridge" }
 serde = { version = "=1.0.230", features = ["derive"] }

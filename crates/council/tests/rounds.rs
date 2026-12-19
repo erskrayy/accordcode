@@ -198,3 +198,66 @@ async fn cancel_drops_every_active_request() {
     assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
     assert_eq!(transport.0.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn live_deltas_precede_committed_answers() {
+    let council = Council::new(Arc::new(Discussion {
+        barrier: Barrier::new(2),
+        calls: AtomicUsize::new(0),
+        fail_leader: AtomicBool::new(false),
+    }));
+    let mut checkpoint = Checkpoint::new(&spec(), "Review a draft").unwrap();
+    let events = std::sync::Mutex::new(Vec::new());
+    council
+        .resume_with_progress(
+            &mut checkpoint,
+            Cancellation::default(),
+            &mut |event| {
+                events.lock().unwrap().push((false, event));
+                Ok(())
+            },
+            &mut |_| Ok(()),
+            &mut |event| {
+                events.lock().unwrap().push((true, event));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+    let events = events.into_inner().unwrap();
+    for (index, (live, event)) in events.iter().enumerate() {
+        let CouncilEvent::Member {
+            phase,
+            model,
+            event: StreamEvent::TextDelta { text, .. },
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if !live {
+            assert!(events[..index].iter().any(|(live, event)| {
+                *live
+                    && matches!(event, CouncilEvent::Member {
+                    phase: earlier_phase,
+                    model: earlier_model,
+                    event: StreamEvent::TextDelta { text: earlier_text, .. },
+                    ..
+                } if earlier_phase == phase && earlier_model == model && earlier_text == text)
+            }));
+        }
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(live, event)| {
+                *live
+                    && matches!(event, CouncilEvent::Member {
+                event: StreamEvent::TextDelta { text, .. }, ..
+            } if !text.is_empty())
+            })
+            .count(),
+        5
+    );
+}

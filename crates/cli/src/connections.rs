@@ -1,0 +1,388 @@
+use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use accordcode_claude_bridge::CouncilUi;
+use accordcode_connections::{FileConnectionStore, SaveOutcome, SecretToolStore};
+use accordcode_domain::{
+    AccordError, ApiProtocol, ClientProfile, ConnectionId, ConnectionProfile, ConnectionStore,
+    Result, SecretValue,
+};
+use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+};
+use zeroize::Zeroizing;
+
+pub type Store = FileConnectionStore<SecretToolStore>;
+
+const FRAME_LIMIT: u64 = 65_536;
+const HELP: &str = "Usage: accordcode connections <storage-directory> [list | add | edit <id> | rekey <id> | delete <id> | activate <id> | model <id> <model-id> | check <id> | retry-cleanup]";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    op: String,
+    id: Option<ConnectionId>,
+    name: Option<String>,
+    base_url: Option<String>,
+    protocol: Option<ApiProtocol>,
+    client_profile: Option<ClientProfile>,
+    model_ids: Option<Vec<String>>,
+    model_id: Option<String>,
+}
+
+fn io_failure(_: io::Error) -> AccordError {
+    AccordError::invalid("Connection manager I/O failed")
+}
+
+fn load(store: &Store, id: &ConnectionId) -> Result<ConnectionProfile> {
+    store
+        .get(id)?
+        .ok_or_else(|| AccordError::invalid("Unknown connection ID"))
+}
+
+fn saved(outcome: SaveOutcome) -> &'static str {
+    if outcome.cleanup_pending {
+        "Connection saved; secret cleanup pending. Run retry-cleanup after closing Claude."
+    } else {
+        "Connection saved"
+    }
+}
+
+async fn apply(store: &Store, request: Request) -> Result<&'static str> {
+    if request.op == "list" {
+        return Ok("Connections loaded");
+    }
+    let id = request
+        .id
+        .ok_or_else(|| AccordError::invalid("Connection ID required"))?;
+    let mut profile = load(store, &id)?;
+    match request.op.as_str() {
+        "edit" => {
+            profile.name = request.name.unwrap_or(profile.name);
+            profile.base_url = request.base_url.unwrap_or(profile.base_url);
+            profile.protocol = request.protocol.unwrap_or(profile.protocol);
+            profile.client_profile = request.client_profile.unwrap_or(profile.client_profile);
+            profile.model_ids = request.model_ids.unwrap_or(profile.model_ids);
+            Ok(saved(store.save(&profile, None)?))
+        }
+        "delete" => {
+            store.delete(&id)?;
+            Ok("Connection deleted")
+        }
+        "activate" => {
+            store.select_connection(&id)?;
+            Ok("Selected for the next launch without an explicit connection ID")
+        }
+        "model" => {
+            let model = request
+                .model_id
+                .ok_or_else(|| AccordError::invalid("Model ID required"))?;
+            let position = profile
+                .model_ids
+                .iter()
+                .position(|id| *id == model)
+                .ok_or_else(|| {
+                    AccordError::invalid("Model is not configured for this connection")
+                })?;
+            let model = profile.model_ids.remove(position);
+            profile.model_ids.insert(0, model);
+            Ok(saved(store.save(&profile, None)?))
+        }
+        "check" => {
+            let lease = store.acquire(&id)?;
+            accordcode_gateway::check_connection(&lease).await?;
+            Ok("Model-list endpoint accepted the credentials")
+        }
+        _ => Err(AccordError::invalid("Unknown connection operation")),
+    }
+}
+
+fn snapshot(store: &Store, message: &str) -> Result<Value> {
+    let connections: Vec<_> = store
+        .list()?
+        .into_iter()
+        .map(|profile| {
+            json!({
+                "id": profile.id,
+                "name": profile.name,
+                "base_url": profile.base_url,
+                "protocol": profile.protocol,
+                "client_profile": profile.client_profile,
+                "model_ids": profile.model_ids,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "message": message,
+        "active_id": store.selected_connection()?,
+        "connections": connections,
+        "cleanup_pending": store.cleanup_pending()?,
+    }))
+}
+
+async fn respond(
+    store: &Store,
+    running: &ConnectionId,
+    council: &mut CouncilUi<SecretToolStore>,
+    frame: &[u8],
+) -> Value {
+    let result = async {
+        let request: Value = serde_json::from_slice(frame)
+            .map_err(|_| AccordError::invalid("Invalid session request"))?;
+        if request["op"]
+            .as_str()
+            .is_some_and(|op| op.starts_with("council_"))
+        {
+            return council.dispatch(frame);
+        }
+        let request: Request = serde_json::from_value(request)
+            .map_err(|_| AccordError::invalid("Invalid connection request"))?;
+        if request.op == "delete" && request.id.as_ref() == Some(running) {
+            return Err(AccordError::invalid(
+                "Close Claude before deleting its connection",
+            ));
+        }
+        let message = apply(store, request).await?;
+        snapshot(store, message)
+    }
+    .await;
+    result.unwrap_or_else(|error| json!({"ok": false, "message": error.message}))
+}
+
+pub async fn serve(
+    listener: UnixListener,
+    store: Arc<Store>,
+    running: ConnectionId,
+    mut council: CouncilUi<SecretToolStore>,
+) {
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let mut frame = Vec::new();
+        let mut reader = tokio::io::BufReader::new((&mut stream).take(FRAME_LIMIT));
+        let read = reader.read_until(b'\n', &mut frame);
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(2), read).await,
+            Ok(Ok(_))
+        ) || !frame.ends_with(b"\n")
+        {
+            continue;
+        }
+        let line = format!(
+            "{}\n",
+            respond(&store, &running, &mut council, &frame).await
+        );
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), stream.write_all(line.as_bytes())).await;
+    }
+}
+
+async fn relay(socket: &Path) -> Result<()> {
+    let mut frame = Vec::new();
+    BufReader::new(io::stdin().take(FRAME_LIMIT))
+        .read_until(b'\n', &mut frame)
+        .map_err(io_failure)?;
+    if !frame.ends_with(b"\n") {
+        return Err(AccordError::invalid(
+            "Expected one newline-terminated connection request",
+        ));
+    }
+    let mut stream = UnixStream::connect(socket).await.map_err(io_failure)?;
+    stream.write_all(&frame).await.map_err(io_failure)?;
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut reply))
+        .await
+        .map_err(|_| AccordError::invalid("Connection manager timed out"))?
+        .map_err(io_failure)?;
+    if !reply.ends_with(b"\n") {
+        return Err(AccordError::invalid(
+            "Connection manager closed without a response",
+        ));
+    }
+    io::stdout().write_all(&reply).map_err(io_failure)
+}
+
+struct HiddenInput<'a> {
+    terminal: &'a File,
+    original: Termios,
+}
+
+impl Drop for HiddenInput<'_> {
+    fn drop(&mut self) {
+        let _ = tcsetattr(self.terminal, SetArg::TCSAFLUSH, &self.original);
+    }
+}
+
+fn read_key() -> Result<SecretValue> {
+    let mut terminal = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| AccordError::invalid("API key entry requires a controlling terminal"))?;
+    let original =
+        tcgetattr(&terminal).map_err(|_| AccordError::invalid("Cannot read terminal settings"))?;
+    let mut hidden = original.clone();
+    hidden.local_flags.insert(LocalFlags::ICANON);
+    hidden
+        .local_flags
+        .remove(LocalFlags::ECHO | LocalFlags::ECHONL | LocalFlags::ISIG | LocalFlags::IEXTEN);
+    tcsetattr(&terminal, SetArg::TCSAFLUSH, &hidden)
+        .map_err(|_| AccordError::invalid("Cannot disable terminal echo"))?;
+    let guard = HiddenInput {
+        terminal: &terminal,
+        original,
+    };
+    (&terminal)
+        .write_all(b"API key (hidden): ")
+        .map_err(io_failure)?;
+    let mut key = Zeroizing::new(vec![0; 4096]);
+    let read = (&terminal).read(&mut key).map_err(io_failure);
+    drop(guard);
+    terminal.write_all(b"\n").map_err(io_failure)?;
+    let len = read?;
+    // Reject a full canonical input buffer, which may have discarded bytes.
+    if len == 0 || len == key.len() || key[len - 1] != b'\n' {
+        return Err(AccordError::invalid("Key entry cancelled or too long"));
+    }
+    key.truncate(len - 1);
+    SecretValue::from_bytes(std::mem::take(&mut *key))
+}
+
+fn prompt(label: &str, current: &str) -> Result<String> {
+    if current.is_empty() {
+        eprint!("{label}: ");
+    } else {
+        eprint!("{label} [{current}]: ");
+    }
+    io::stderr().flush().map_err(io_failure)?;
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input).map_err(io_failure)? == 0 {
+        return Err(AccordError::invalid("Connection edit cancelled"));
+    }
+    let input = input.trim();
+    Ok(if input.is_empty() { current } else { input }.to_owned())
+}
+
+fn ask_choice<T: serde::de::DeserializeOwned>(label: &str, default: &str) -> Result<T> {
+    serde_json::from_value(json!(prompt(label, default)?))
+        .map_err(|_| AccordError::invalid("Invalid protocol or client profile"))
+}
+
+fn configure(store: &Store, existing: Option<ConnectionProfile>) -> Result<&'static str> {
+    let name = prompt("Name", existing.as_ref().map_or("", |p| &p.name))?;
+    let url = prompt("Base URL", existing.as_ref().map_or("", |p| &p.base_url))?;
+    let protocol = ask_choice(
+        "Protocol (anthropic_messages / open_ai_chat_completions / open_ai_responses)",
+        match existing.as_ref().map(|p| p.protocol) {
+            Some(ApiProtocol::OpenAiChatCompletions) => "open_ai_chat_completions",
+            Some(ApiProtocol::OpenAiResponses) => "open_ai_responses",
+            _ => "anthropic_messages",
+        },
+    )?;
+    let models = existing
+        .as_ref()
+        .map_or_else(String::new, |p| p.model_ids.join(", "));
+    let models: Vec<_> = prompt("Model IDs, comma-separated (first is default)", &models)?
+        .split(',')
+        .map(|model| model.trim().to_owned())
+        .collect();
+    if let Some(mut profile) = existing {
+        let client_profile = ask_choice(
+            "Profile (default / claude_code / codex / open_code)",
+            match profile.client_profile {
+                ClientProfile::Default => "default",
+                ClientProfile::ClaudeCode => "claude_code",
+                ClientProfile::Codex => "codex",
+                ClientProfile::OpenCode => "open_code",
+            },
+        )?;
+        profile.name = name;
+        profile.base_url = url;
+        profile.protocol = protocol;
+        profile.model_ids = models;
+        profile.client_profile = client_profile;
+        return Ok(saved(store.save(&profile, None)?));
+    }
+    Ok(saved(store.create(
+        name,
+        url,
+        protocol,
+        models,
+        &read_key()?,
+    )?))
+}
+
+pub async fn command(storage: &Path, args: &[OsString]) -> Result<()> {
+    if let [op, socket] = args
+        && op == "--rpc-socket"
+    {
+        return relay(Path::new(socket)).await;
+    }
+    let store = Store::open(storage, SecretToolStore::default())?;
+    let arguments: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
+    operate(&store, &arguments).await
+}
+
+pub async fn operate(store: &Store, arguments: &[&str]) -> Result<()> {
+    let message = match arguments {
+        [] | ["list"] => {
+            let active = store.selected_connection()?;
+            for profile in store.list()? {
+                let marker = if active.as_ref() == Some(&profile.id) {
+                    "*"
+                } else {
+                    " "
+                };
+                println!(
+                    "{marker} {}  {}  {}  {:?}  {:?}  {}",
+                    profile.id.as_str(),
+                    profile.name,
+                    profile.base_url,
+                    profile.protocol,
+                    profile.client_profile,
+                    profile.model_ids.join(", ")
+                );
+            }
+            if store.cleanup_pending()? {
+                println!("Secret cleanup pending. Run retry-cleanup.");
+            }
+            return Ok(());
+        }
+        ["add"] => configure(store, None)?,
+        ["edit", id] => configure(
+            store,
+            Some(load(store, &ConnectionId::try_from((*id).to_owned())?)?),
+        )?,
+        ["rekey", id] => {
+            let profile = load(store, &ConnectionId::try_from((*id).to_owned())?)?;
+            saved(store.save(&profile, Some(&read_key()?))?)
+        }
+        ["retry-cleanup"] => {
+            store.retry_cleanup()?;
+            "Secret cleanup complete"
+        }
+        [op @ ("delete" | "activate" | "check"), id] => {
+            let request = serde_json::from_value(json!({"op": op, "id": id}))
+                .map_err(|_| AccordError::invalid("Invalid connection ID"))?;
+            apply(store, request).await?
+        }
+        ["model", id, model] => {
+            let request =
+                serde_json::from_value(json!({"op": "model", "id": id, "model_id": model}))
+                    .map_err(|_| AccordError::invalid("Invalid connection ID"))?;
+            apply(store, request).await?
+        }
+        _ => return Err(AccordError::invalid(HELP)),
+    };
+    println!("{message}");
+    Ok(())
+}

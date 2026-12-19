@@ -1,0 +1,215 @@
+# Быстрый старт AccordCode
+
+AccordCode — самостоятельное терминальное приложение на Rust для
+API-чата и обсуждений Council. Настоящий Claude Code не входит в проект
+и не требуется для обычного запуска. Он нужен только для отдельной
+команды `accordcode claude`.
+
+## Требования
+
+- Linux/Unix. Используются Unix-сокеты, `nix`, права `0700/0600` и
+  системный Secret Service. Другие ОС не проверялись.
+- Rust toolchain `1.99.1` (закреплён в `rust-toolchain.toml`).
+  Объявленный MSRV — `1.89`, но на нём проект не проверялся.
+- `/usr/bin/secret-tool` и `/usr/bin/gdbus`, доступный разблокированный
+  OS Secret Service (например, GNOME Keyring). Открытого текстового
+  fallback для ключей нет.
+- Для необязательной интеграции — отдельно установленный настоящий
+  `claude` в `PATH`.
+
+## Установка
+
+```sh
+git clone https://github.com/erskrayy/accordcode.git
+cd accordcode
+cargo install --path crates/cli --locked
+accordcode --version
+```
+
+Если зависимости уже есть в локальном cargo-кэше, добавьте `--offline`.
+Пакеты не публикуются в crates.io; собирается локальный бинарник
+`accordcode`.
+
+## Первый запуск и подключения
+
+```sh
+accordcode
+```
+
+По умолчанию хранилище находится в
+`${XDG_DATA_HOME:-$HOME/.local/share}/accordcode/connections`. Другой
+каталог задаётся через `accordcode --storage <dir>` или переменную
+`ACCORDCODE_STORAGE`. Каталог должен быть приватным (`0700`).
+
+Если активного подключения нет, сразу открывается экран `Connections`
+(`F2` в любой момент):
+
+1. Нажмите `A` (или `a`) — откроется форма.
+2. Заполните имя, базовый URL API, протокол (`OpenAI Chat`,
+   `Anthropic Messages`, `OpenAI Responses`), модели через запятую
+   (первая — модель по умолчанию), профиль клиента и API-ключ.
+3. `Tab`/`Shift+Tab` переключают поля, `←`/`→` меняют протокол и
+   профиль. Для обычного запуска выбирайте профиль `Default`.
+4. `Ctrl+S` сохраняет. Ключ вводится и вставляется с маской, в
+   `connections.json` попадает только ссылка на него.
+
+В списке подключений видны имя, первая модель и ID. Первое сохранённое
+подключение автоматически становится активным. Доступны:
+
+- `Enter` — сделать подключение активным для следующих запусков;
+- `E` — редактировать свойства и при необходимости заменить ключ;
+- `M` — выбрать модель по умолчанию (она перемещается в начало списка);
+- `D`, затем `Y` — удалить подключение и его ключ;
+- `Esc` — вернуться к чату.
+
+Адрес API должен быть абсолютным `HTTPS`; `HTTP` разрешён только для
+loopback (`127.0.0.1`, `localhost`, `[::1]`).
+
+## Чат
+
+`F1` открывает чат с активным подключением. Введите текст и нажмите
+`Enter`. `Esc` останавливает текущий ответ, `Ctrl+L` очищает историю,
+`PgUp`/`PgDn` прокручивают переписку, `F2`/`F3` переключают экраны,
+`Ctrl+Q` закрывает приложение. Модели не предоставляются инструменты
+доступа к файлам или оболочке. История живёт в памяти до выхода или
+смены подключения.
+
+## Council
+
+`F3` открывает Council. Введите `help`, чтобы увидеть команды:
+
+```text
+start <rounds> <id[:model]> <id[:model]> [id[:model] ...] -- <task>
+status
+stop
+resume
+restore <discussion-id>
+transcript [discussion-id]
+```
+
+Нужны 2–4 подключения (ID видны в `F2`) и 1–2 раунда критики. Первый
+участник — ведущий. Если модель не указана после `:`, берётся первая
+модель подключения. Сейчас Council принимает только профиль `Default`.
+Участники не получают инструменты; итог ведущего — черновик, а не
+выполнение действий.
+
+Экран обновляется автоматически. Обсуждения и checkpoint сохраняются в
+`<storage>/council-sessions/<id>.json` (каталог `0700`, файлы `0600`).
+После перезапуска используйте `restore <id>` и при необходимости
+`resume`: возобновляются только незавершённые вызовы. Формат и
+состояния handoff описаны в [session-format.md](session-format.md).
+
+## Режим без TUI и CLI подключений
+
+`accordcode --plain` (или запуск с перенаправленным stdin/stdout)
+открывает построчный режим: `/connections`, `/council`, `/reset`,
+`/exit` и обычные сообщения.
+
+Операции с подключениями доступны отдельно:
+
+```sh
+accordcode connections <storage> list
+accordcode connections <storage> add
+accordcode connections <storage> edit <id>
+accordcode connections <storage> rekey <id>
+accordcode connections <storage> delete <id>
+accordcode connections <storage> activate <id>
+accordcode connections <storage> model <id> <model-id>
+accordcode connections <storage> check <id>
+accordcode connections <storage> retry-cleanup
+```
+
+`add`, `edit` и `rekey` читают API-ключ из `/dev/tty` со скрытым эхом.
+`check` делает только явный `GET` к model-list endpoint (без inference);
+успех подтверждает доступ к этому endpoint, но не проверяет конкретную
+модель. Команды `connections` требуют, чтобы хранилище не было занято
+запущенным TUI или Claude-сеансом.
+
+## Интеграция с настоящим Claude Code (необязательно)
+
+Установите Claude Code отдельно по официальной инструкции
+<https://code.claude.com/docs/en/setup>. AccordCode не копирует, не
+изменяет и не распространяет его файлы. Для подключения нужно
+сохранённое подключение `Anthropic Messages` с профилем `Default` или
+`Claude Code`:
+
+```sh
+accordcode claude <storage-directory> [connection-id] [-- <Claude args>]
+```
+
+Без `connection-id` используется активное подключение. Gateway слушает
+только loopback, а AccordCode создаёт во временном приватном каталоге
+собственный plugin с командами `/accord-connections` и `/accord-council`;
+после выхода каталог удаляется. Глобальные настройки Claude не
+меняются. `--settings`/`--setting-sources` в дополнительных аргументах
+запрещены, чтобы не перекрыть маршрутизацию.
+
+- `/accord-connections` — список, редактирование свойств, выбор
+  активного подключения/модели, удаление, проверка соединения. Для
+  добавления подключения и смены ключа закройте Claude и используйте
+  `accordcode connections ... add` / `rekey`.
+- `/accord-council` — настройка участников, живой прогресс, stop/resume,
+  полный transcript по запросу и `Pass to execution` с подтверждением
+  вставки черновика в поле ввода Claude (без отправки сообщения).
+
+Подробности и ручные сценарии: [claude-integration.md](claude-integration.md).
+
+## Секреты и приватность
+
+- Ключи хранятся только в OS Secret Service через `secret-tool`; в
+  metadata, сессиях, argv, логах и сообщениях об ошибках их нет.
+- `connections.json` и файлы Council-сессий создаются с правами `0600`
+  в каталоге `0700`; запись атомарная.
+- Не коммитьте `.local/`, `.claude/`, `connections.json`, сессии и ключи:
+  они перечислены в `.gitignore`.
+- При ошибке очистки старого ключа показывается предупреждение; запустите
+  `retry-cleanup` после освобождения хранилища.
+- В тестах и CI используются только фиктивные ключи и loopback mock.
+  Платные/live API-вызовы не выполняются.
+
+## Проверки
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline --quiet
+node --check plugin/hooks/register.js
+```
+
+В CI (`.github/workflows/ci.yml`) те же шаги выполняются без `--offline`
+на Ubuntu с Rust `1.99.1`; live API не используются. Opt-in тесты с
+установленным Claude помечены `ignored` и в CI не запускаются.
+
+Локально с фиктивным ключом и loopback mock проверены: TUI-добавление и
+удаление подключений, выбор профиля, чат, Council с двумя подключениями
+и разными API-протоколами под профилем Default, автообновление
+прогресса, kill/restart с возобновлением только незавершённых вызовов,
+восстановление сессии и `check` через model-list. Автотест
+`crates/claude-bridge/tests/council_session.rs` покрывает смешанные
+подключения, Council, handoff, перезапуск, неопределённый handoff и
+отсутствие ключа или подключения. Полный сценарий в нативной панели
+Claude Code, реальные ключи и live-провайдеры остаются ручной приёмкой.
+
+## Ограничения
+
+- Только API-key (`ApiKey`); OAuth и подписанный клиент не реализованы.
+- Native Claude → OpenAI Chat/Responses явно `Unsupported` (HTTP 501 до
+  upstream); поддержано только native Anthropic Messages.
+- Нормализованный путь поддерживает профиль `Default`; `ClaudeCode`
+  предназначен для нативного Claude, `Codex`/`OpenCode` не проверены на
+  установленных клиентах и возвращают `Unsupported` при исполнении.
+  Два разных ClientProfile в Council невозможны по этой же причине.
+- Council и обычный чат не исполняют инструменты и не изменяют файлы
+  проекта. `Pass to execution` только вставляет черновик в Claude.
+- Проверка на Rust 1.89, другие ОС, реальные ключи и полный интерактивный
+  TUI Claude не выполнялись. Матрица профилей: [compatibility.md](compatibility.md).
+
+## Документация
+
+- [README](../README.md) — обзор.
+- [contracts.md](contracts.md) — контракты, storage, transport, gateway.
+- [claude-integration.md](claude-integration.md) — интеграция с Claude.
+- [session-format.md](session-format.md) — формат сессий Council и восстановление.
+- [compatibility.md](compatibility.md) — профили и протоколы.
+- [source-inventory.md](source-inventory.md) — происхождение и лицензии.
+- [backlog.md](backlog.md) — OAuth и отложенные проверки.

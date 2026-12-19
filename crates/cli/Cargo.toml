@@ -10,7 +10,13 @@ license-file = "../../LICENSE"
 accordcode-domain.workspace = true
 accordcode-connections.workspace = true
 accordcode-claude-bridge.workspace = true
+accordcode-gateway.workspace = true
+nix.workspace = true
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

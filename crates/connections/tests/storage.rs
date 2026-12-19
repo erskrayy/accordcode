@@ -476,3 +476,24 @@ fn leases_hold_the_process_lock_and_private_files_are_required() {
     std::os::unix::fs::symlink(directory.data(), &linked).unwrap();
     assert!(FileConnectionStore::open(linked, secrets).is_err());
 }
+
+#[test]
+fn selected_connection_survives_restart_and_clears_on_delete() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let first = create(&store, FIRST);
+    let second = create(&store, SECOND);
+    assert_eq!(store.selected_connection().unwrap(), None);
+
+    store.select_connection(&second.id).unwrap();
+    drop(store);
+    let store = FileConnectionStore::open(directory.data(), secrets).unwrap();
+    assert_eq!(
+        store.selected_connection().unwrap(),
+        Some(second.id.clone())
+    );
+    store.delete(&second.id).unwrap();
+    assert_eq!(store.selected_connection().unwrap(), None);
+    assert!(store.get(&first.id).unwrap().is_some());
+}

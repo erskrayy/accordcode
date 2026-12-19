@@ -55,6 +55,7 @@ pub(crate) async fn collect(
     transport: &dyn ModelTransport,
     request: &NormalizedRequest,
     cancellation: Cancellation,
+    progress: &mut (dyn FnMut(u32, String) -> Result<()> + Send),
 ) -> (Result<Answer>, Usage) {
     let mut text = String::new();
     let mut usage = None;
@@ -67,10 +68,12 @@ pub(crate) async fn collect(
                 return Err(failed("Unexpected event after Council reply completed"));
             }
             match event {
-                StreamEvent::TextDelta { text: delta, .. }
-                    if delta.len() <= MAX_ANSWER_BYTES - text.len() =>
-                {
+                StreamEvent::TextDelta {
+                    block_index,
+                    text: delta,
+                } if delta.len() <= MAX_ANSWER_BYTES - text.len() => {
                     text.push_str(&delta);
+                    progress(block_index, delta)?;
                 }
                 StreamEvent::Usage(counts) => usage = Some(counts),
                 StreamEvent::Finished(FinishReason::Stop) => finished = true,

@@ -1,9 +1,10 @@
+pub mod persistence;
 mod rounds;
 mod state;
 
 use std::{
     future::{Future, poll_fn},
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::Poll,
     time::Duration,
 };
@@ -34,6 +35,20 @@ impl Council {
         emit: EventSink<'_, CouncilEvent>,
         save: &mut (dyn FnMut(&Checkpoint) -> Result<()> + Send),
     ) -> Result<()> {
+        self.resume_with_progress(state, cancellation, emit, save, &mut |_| Ok(()))
+            .await
+    }
+
+    /// Like `resume`, with a separate feed for tentative text before checkpointing.
+    /// An empty text delta marks the start of each new member attempt.
+    pub async fn resume_with_progress(
+        &self,
+        state: &mut Checkpoint,
+        cancellation: Cancellation,
+        emit: EventSink<'_, CouncilEvent>,
+        save: &mut (dyn FnMut(&Checkpoint) -> Result<()> + Send),
+        progress: EventSink<'_, CouncilEvent>,
+    ) -> Result<()> {
         let mut sink_failed = false;
         let mut forward = |event| {
             let result = emit(event);
@@ -55,7 +70,7 @@ impl Council {
                         cancellation.check()?;
                     }
                 } => result,
-                result = tokio::time::timeout(timeout, self.discuss(state, &cancellation, &mut forward, save)) => {
+                result = tokio::time::timeout(timeout, self.discuss(state, &cancellation, &mut forward, save, progress)) => {
                     result.unwrap_or_else(|_| Err(failed("Council timed out")))
                 }
             }
@@ -78,7 +93,9 @@ impl Council {
         cancellation: &Cancellation,
         emit: EventSink<'_, CouncilEvent>,
         save: &mut (dyn FnMut(&Checkpoint) -> Result<()> + Send),
+        progress: EventSink<'_, CouncilEvent>,
     ) -> Result<()> {
+        let progress = Mutex::new(progress);
         let synthesis = state.stages.len() - 1;
         for stage in 0..=synthesis {
             cancellation.check()?;
@@ -116,8 +133,26 @@ impl Council {
                     let request = rounds::request(state, stage, model.clone(), tokens);
                     let cancel = cancellation.clone();
                     let transport = self.transport.as_ref();
+                    let progress = &progress;
+                    let phase = phase.clone();
                     Some(Box::pin(async move {
-                        let (result, usage) = rounds::collect(transport, &request, cancel).await;
+                        let mut delta = |block_index, text| {
+                            let mut progress = progress
+                                .lock()
+                                .map_err(|_| failed("Council progress sink failed"))?;
+                            progress(CouncilEvent::Member {
+                                phase: phase.clone(),
+                                round,
+                                model: model.clone(),
+                                event: StreamEvent::TextDelta { block_index, text },
+                            })
+                        };
+                        let (result, usage) = match delta(0, String::new()) {
+                            Ok(()) => {
+                                rounds::collect(transport, &request, cancel, &mut delta).await
+                            }
+                            Err(error) => (Err(error), Default::default()),
+                        };
                         (member, model, result, usage)
                     }))
                 })

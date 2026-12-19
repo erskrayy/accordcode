@@ -1,25 +1,113 @@
 # AccordCode
 
-Личный локальный Rust-проект с отдельно установленным настоящим Claude Code. Реализованы подключения с Secret Service, три нормализованных ModelTransport, локальный native Anthropic gateway и запуск Claude из CLI. Native Messages → OpenAI явно Unsupported; Council реализован как Rust-библиотека. Интерфейс Council и mod ещё предстоят.
+AccordCode — самостоятельное терминальное приложение на Rust для
+API-чата и обсуждений Council. Настоящий Claude Code не входит в проект
+и не требуется для обычного запуска; интеграция с отдельно
+установленным Claude доступна отдельной командой. Пошаговая инструкция:
+[docs/quickstart.md](docs/quickstart.md).
 
-AccordCode — самостоятельный проект. Исходный OpenCode и отдельно устанавливаемый Claude Code не входят в workspace. Собственный код публикуется с сохранением всех прав. Cargo-пакеты не публикуются в crates.io.
+## Установка и первый запуск
 
 ```sh
-cargo check --workspace --all-targets --locked --offline
-cargo test -p accordcode-connections -p accordcode-domain --locked --offline
-cargo test -p accordcode-gateway --locked --offline
-cargo test -p accordcode-claude-bridge --locked --offline
-cargo run -p accordcode --locked --offline -- --version
+cargo install --path crates/cli --locked
+accordcode
 ```
 
-Объявленный MSRV — Rust 1.89 (стандартная файловая блокировка), edition 2024; локальная проверка использует установленную 1.99.1. На 1.89 пока не проверялось. Зависимости закреплены точно в Cargo.toml и Cargo.lock.
+Для локальной сборки с уже заполненным cargo-кэшем можно добавить
+`--offline`. При первом запуске без активного подключения открывается
+экран `Connections`. Нажмите `A`, заполните имя, базовый URL, протокол,
+модели, профиль клиента и API-ключ; `Tab` переключает поля, стрелки
+меняют протокол/профиль, `Ctrl+S` сохраняет. Ключ показывается маской и
+хранится в OS Secret Service, а не в `connections.json`. В списке видны
+имя, модель и ID подключения. `E` редактирует его, `M` выбирает модель
+по умолчанию, `D`/`Y` удаляет, `Enter` делает активным.
 
-Linux storage: `FileConnectionStore::open(directory, SecretToolStore::default())`; выделенный каталог mode 0700, metadata mode 0600, секреты — только OS Secret Service через `/usr/bin/secret-tool`. Открытого fallback нет. Проверки используют fake SecretStore и mock helper, настоящий vault CRUD ещё не принимался. До отдельной приёмки реальные ключи не вводить. Подробные операции, блокировки активных задач и восстановление журнала — в contracts.
+`F1` открывает чат, `F2` — подключения, `F3` — Council, `Ctrl+Q`
+закрывает приложение. В чате `Enter` отправляет сообщение, `Esc`
+останавливает ответ, `Ctrl+L` очищает историю. Модели не даются
+инструменты доступа к файлам или оболочке. Прежний построчный режим:
+`accordcode --plain` (`/connections`, `/council`, `/reset`, `/exit`).
 
-Контракты и пути дальнейшей работы: [docs/contracts.md](docs/contracts.md). Граница Claude: [docs/claude-integration.md](docs/claude-integration.md). Происхождение файлов: [docs/source-inventory.md](docs/source-inventory.md). Секреты и клиентские сессии в Git не добавлять.
+В Council введите `help`, чтобы увидеть команды. Например:
+`start 1 <id>:<model> <id>:<model> -- <task>`. Итог ведущего остаётся
+черновиком; обсуждение можно остановить, возобновить после перезапуска
+и загрузить отдельно. Сессии сохраняются в
+`<storage>/council-sessions/`.
 
-Transport: `HttpModelTransport::new(Arc<FileConnectionStore<S>>)` реализует domain `ModelTransport`, требует Tokio runtime с I/O/time и `S: SecretStore + 'static`. Проверки используют только fake vault, фиктивные ключи и loopback HTTP. Реальные API не вызывались; правила SSE, отмены, retry и ограничений — в contracts.
+По умолчанию хранилище находится в
+`${XDG_DATA_HOME:-$HOME/.local/share}/accordcode/connections`. Другой
+каталог задаётся через `accordcode --storage <dir>` или переменную
+`ACCORDCODE_STORAGE`.
 
-Запуск с существующим подключением: `accordcode claude <storage-directory> <connection-id> [-- <Claude arguments>]`. Gateway слушает только 127.0.0.1 со случайным портом, upstream берёт из ConnectionId и vault; ключа в аргументах нет. Claude получает временные настройки процесса и родной терминал; его установка и глобальные файлы не меняются. Upstream должен поддерживать native Claude fields/betas/tools/thinking; полной совместимости любых моделей нет. Детали, opt-in probe без платных API и live smoke — в docs/claude-integration.md.
+## Проверки и CI
 
-Клиентские профили, поддерживаемые протоколы и ограничения описаны в [матрице совместимости](docs/compatibility.md).
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline --quiet
+node --check plugin/hooks/register.js
+```
+
+GitHub Actions workflow `.github/workflows/ci.yml` запускает fmt, clippy,
+проверку синтаксиса plugin JS и workspace-тесты на Ubuntu с Rust 1.99.1.
+Live API в тестах и CI не используются; opt-in тесты с установленным
+Claude помечены `ignored`. Тесты и локальные smoke-сценарии используют
+фиктивные ключи, fake SecretStore или loopback HTTP mock.
+
+Объявленный MSRV — Rust 1.89 (стандартная файловая блокировка), edition
+2024; фактическая проверка выполнена на 1.99.1. На 1.89 не проверялось.
+Зависимости закреплены точно в `Cargo.toml` и `Cargo.lock`.
+
+## Хранилище и секреты
+
+Поддерживается Linux/Unix. `FileConnectionStore` создаёт приватный
+каталог `0700`, metadata `0600` и атомарно записывает `connections.json`
+(`version: 1`, профили, `pending_cleanup`, выбранное подключение).
+Секреты хранятся только в OS Secret Service через
+`/usr/bin/secret-tool` и `/usr/bin/gdbus`; открытого fallback нет.
+Реальные ключи не использовались: CRUD с фиктивным ключом через
+`SecretToolStore` прошёл, но блокировка/шифрование конкретного keyring и
+live-провайдеры не принимались. До отдельной приёмки реальные ключи
+вводить не следует. Перед использованием проверьте `cleanup_pending` и
+`retry-cleanup` после ошибок очистки. Контракты, блокировки и
+восстановление журнала — в [docs/contracts.md](docs/contracts.md) и
+[docs/session-format.md](docs/session-format.md).
+
+## Claude Code (необязательно)
+
+Установите настоящий Claude Code отдельно по официальной инструкции
+<https://code.claude.com/docs/en/setup>. AccordCode не копирует и не
+изменяет его файлы. Команда
+
+```sh
+accordcode claude <storage-directory> [connection-id] [-- <Claude args>]
+```
+
+запускает native Claude через loopback gateway с временным приватным
+settings-файлом (только process token, не upstream key) и собственным
+plugin-каталогом с `/accord-connections` и `/accord-council`. Без
+`connection-id` используется активное подключение. Для native Claude
+нужно подключение `Anthropic Messages` с профилем `Default` или
+`Claude Code`; native → OpenAI явно `Unsupported`. Детали, границы и
+ручные сценарии — в [docs/claude-integration.md](docs/claude-integration.md).
+
+## Совместимость и статус
+
+Матрица профилей и протоколов: [docs/compatibility.md](docs/compatibility.md).
+Кратко: нормализованный путь поддерживает `Default` и три API-протокола;
+`ClaudeCode` — отдельный native Anthropic-маршрут; `Codex` и `OpenCode`
+не проверены установленными клиентами и возвращают `Unsupported` при
+исполнении. Council принимает только `Default`; поэтому два разных
+ClientProfile в одном Council не поддерживаются. OAuth не реализован и
+вынесен в [docs/backlog.md](docs/backlog.md). Полный сценарий в нативной панели Claude Code,
+реальные ключи, live API и Rust 1.89 остаются ручной приёмкой.
+
+AccordCode — самостоятельный проект: исходный OpenCode и отдельно
+устанавливаемый Claude Code не входят в workspace. Собственный код
+публикуется с сохранением всех прав (`LICENSE`, `publish = false`);
+cargo-пакеты не публикуются в crates.io. Поведение Council написано на
+Rust заново по MIT-лицензированному образцу из форка OpenCode, уведомление
+об авторстве сохранено в
+[docs/notices/opencode-MIT.txt](docs/notices/opencode-MIT.txt). Полный
+перечень происхождения и лицензий:
+[docs/source-inventory.md](docs/source-inventory.md).
