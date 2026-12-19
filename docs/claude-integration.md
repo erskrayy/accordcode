@@ -25,7 +25,7 @@ ANTHROPIC_BASE_URL выбирает gateway при старте. В 04 прин�
 
 Процесс получает ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN и временный --settings файл dir0700/file0600 только с routing env. Нужен потому, что settings env перекрывает shell. Файл содержит только недолговечный loopback token, не upstream key; удаляется при выходе/ошибке/drop. Старые конфиги не переписываются. Managed settings могут иметь более высокий приоритет, их не обходить. Процессные aliases указывают на первый model_ids; --model разрешает выбрать другой настроенный. Дополнительные --settings/--setting-sources отклоняются.
 
-Native→Anthropic body/SSE сохраняются, включая system blocks, cache_control, schemas, tool_result.is_error/content arrays, thinking/signatures/неизвестные поля и anthropic beta headers. HTTP hop/auth/cookie/forwarding headers исключаются. Только `/v1/messages` и `/v1/messages/count_tokens`, query beta=true; всё остальное отклоняется. Native→OpenAI Chat/Responses — явный Unsupported, полной совместимости нет. Клиентские профили 05 реализованы в gateway: native Claude принимает Default/ClaudeCode на Anthropic Messages, нормализованный путь — только Default.
+Native→Anthropic body/SSE сохраняются, включая system blocks, cache_control, schemas, tool_result.is_error/content arrays, thinking/signatures/неизвестные поля и anthropic beta headers. HTTP hop/auth/cookie/forwarding headers исключаются. Только `/v1/messages` и `/v1/messages/count_tokens`, query beta=true; всё остальное отклоняется. Native→OpenAI Chat/Responses — явный Unsupported, полной совместимости нет. Клиентские профили 05 реализованы в gateway: native Claude принимает Default/ClaudeCode на Anthropic Messages, нормализованный путь — Default на всех трёх протоколах и ClaudeCode на Anthropic Messages (тот же кодировщик, без эмуляции).
 
 Mock принял два ConnectionId/ключа без смешения, request/response bytes, 401/429/503/redirect, неизвестные ID/маршруты, SSE EOF/timeout, disconnect до/после headers, leases/shutdown. Процессная группа получает TERM/KILL с wait при cancel/SIGTERM/SIGHUP; SIGINT остаётся native отменой. Controlling tty/termios восстанавливаются. Detached setsid descendants, SIGKILL родителя и Ctrl-Z job control не покрыты.
 
@@ -107,9 +107,10 @@ loopback mock пройден отдельно.
 
 `/accord-council` в запуске через AccordCode открывает настройку
 двух–четырёх участников (подключение и ручная модель), ведущего и
-одного–двух раундов критики. Модели используют нормализованный API
-с профилем Default. Лимиты на запуск составляют 1024 токена ответа
-на вызов, 80 000 суммарных токенов и 180 секунд. Refresh показывает
+одного–двух раундов критики. Модели используют нормализованный API с
+профилем Default или Claude Code на Anthropic Messages. Лимиты на запуск
+составляют 1024 токена ответа на вызов, 80 000 суммарных токенов и 180
+секунд. Refresh показывает
 текущую фазу, раунд, предварительный вывод и ошибки участников.
 
 Выход из панели оставляет обсуждение работать. Stop останавливает
@@ -126,8 +127,9 @@ Council не получают инструменты записи файлов.
 ### Ручная приёмка Council
 
 Используйте временный конфиг Claude, тестовый vault, фиктивные ключи и
-loopback mock. Настройте два разных подключения с поддерживаемыми
-протоколами (например, Anthropic Messages и OpenAI Chat Completions).
+loopback mock. Настройте два разных подключения: например, Default и
+Claude Code на Anthropic Messages или два подключения Default с разными
+поддерживаемыми протоколами (Anthropic Messages и OpenAI Chat Completions).
 Эмулятор должен выдавать SSE порциями с задержкой, завершать сообщения
 и передавать usage. В этом сценарии каждый вызов inference направляется
 в mock.
@@ -150,6 +152,7 @@ loopback mock. Настройте два разных подключения с 
    лишь фиктивный файл и штатный диалог Claude.
 
 Сценарий подготовлен; полная ручная приёмка в нативной панели не
-проводилась. Автономный Council (смешанные протоколы, handoff и
-перезапуск) покрыт тестом `crates/claude-bridge/tests/council_session.rs`
-и smoke-сценарием TUI с loopback mock.
+проводилась. Автономный Council (разные профили Default/Claude Code,
+смешанные протоколы, handoff и перезапуск) покрыт тестом
+`crates/claude-bridge/tests/council_session.rs` и smoke-сценарием TUI с
+loopback mock.

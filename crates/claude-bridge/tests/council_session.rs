@@ -14,8 +14,8 @@ use accordcode_council::{
     persistence::{HandoffStatus, SessionRecord, SessionStatus, SessionStore},
 };
 use accordcode_domain::{
-    ApiProtocol, ConnectionStore, CouncilLimits, CouncilSpec, ModelRef, Result, SecretRef,
-    SecretStore, SecretValue,
+    ApiProtocol, ClientProfile, ConnectionStore, CouncilLimits, CouncilSpec, ModelRef, Result,
+    SecretRef, SecretStore, SecretValue,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -275,6 +275,144 @@ async fn mixed_connections_restart_with_one_confirmed_handoff() {
         .await
         .is_err()
     );
+
+    drop(ui);
+    drop(store);
+    let reopened =
+        Arc::new(FileConnectionStore::open(directory.path(), FakeSecrets::default()).unwrap());
+    let mut ui = CouncilUi::new(Arc::clone(&reopened), directory.path()).unwrap();
+    let restored = dispatch(
+        &mut ui,
+        json!({"op": "council_restore", "discussion_id": id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored["council"]["status"], "completed");
+    assert_eq!(restored["council"]["handoff"], "confirmed");
+    assert_eq!(restored["council"]["summary"], "mock-council");
+    assert!(
+        restored["council"]["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|member| member["status"] == "completed")
+    );
+    let rejected = dispatch(
+        &mut ui,
+        json!({"op": "council_handoff_begin", "discussion_id": id}),
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected.message.contains("already confirmed"));
+    drop(ui);
+    drop(reopened);
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn different_client_profiles_complete_council_with_one_confirmed_handoff() {
+    let directory = TestDirectory::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_mock(listener));
+
+    let secrets = FakeSecrets::default();
+    let store = Arc::new(FileConnectionStore::open(directory.path(), secrets).unwrap());
+    let key = SecretValue::from_bytes(b"fixture-key".to_vec()).unwrap();
+    let default_connection = store
+        .create(
+            "Default mock".into(),
+            base_url.clone(),
+            ApiProtocol::AnthropicMessages,
+            vec!["model-default".into()],
+            &key,
+        )
+        .unwrap()
+        .profile;
+    let mut claude_connection = store
+        .create(
+            "Claude Code mock".into(),
+            base_url,
+            ApiProtocol::AnthropicMessages,
+            vec!["model-claude".into()],
+            &key,
+        )
+        .unwrap()
+        .profile;
+    claude_connection.client_profile = ClientProfile::ClaudeCode;
+    let claude_connection = store.save(&claude_connection, None).unwrap().profile;
+    assert_eq!(default_connection.client_profile, ClientProfile::Default);
+    assert_eq!(claude_connection.client_profile, ClientProfile::ClaudeCode);
+
+    let mut ui = CouncilUi::new(Arc::clone(&store), directory.path()).unwrap();
+    let started = dispatch(
+        &mut ui,
+        json!({
+            "op": "council_start",
+            "task": "Compare two client profiles",
+            "participants": [
+                {"connection_id": default_connection.id, "model_id": "model-default"},
+                {"connection_id": claude_connection.id, "model_id": "model-claude"},
+            ],
+            "leader": 0,
+            "rounds": 1,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["council"]["status"], "running");
+    let id = started["council"]["id"].as_str().unwrap().to_owned();
+
+    let completed = loop {
+        let status = dispatch(&mut ui, json!({"op": "council_status"}))
+            .await
+            .unwrap();
+        if status["council"]["status"] == "completed" {
+            break status;
+        }
+        assert_eq!(
+            status["council"]["status"], "running",
+            "unexpected failure: {}",
+            status["council"]["error"]
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(completed["council"]["summary"], "mock-council");
+    assert_eq!(completed["council"]["handoff"], "none");
+    assert_eq!(completed["handoff_id"], format!("{id}-handoff"));
+    assert!(
+        completed["council"]["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|member| member["status"] == "completed")
+    );
+
+    dispatch(
+        &mut ui,
+        json!({"op": "council_attach", "claude_session_id": "claude-session-b"}),
+    )
+    .await
+    .unwrap();
+    let begun = dispatch(
+        &mut ui,
+        json!({"op": "council_handoff_begin", "discussion_id": id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(begun["council"]["handoff"], "started");
+    let handoff_id = begun["handoff_id"].as_str().unwrap().to_owned();
+    let confirmed = dispatch(
+        &mut ui,
+        json!({
+            "op": "council_handoff_confirm",
+            "discussion_id": id,
+            "handoff_id": handoff_id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirmed["council"]["handoff"], "confirmed");
 
     drop(ui);
     drop(store);

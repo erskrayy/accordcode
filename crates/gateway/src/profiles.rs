@@ -23,9 +23,16 @@ const ADAPTERS: &[(ClientProfile, ApiProtocol, Encoder)] = &[
         ApiProtocol::OpenAiResponses,
         responses,
     ),
+    (
+        ClientProfile::ClaudeCode,
+        ApiProtocol::AnthropicMessages,
+        messages,
+    ),
 ];
 
 /// Registry for normalized API requests. Native Claude traffic uses LocalGateway.
+/// ClaudeCode shares the Default Anthropic Messages encoder; this does not
+/// emulate Claude Code and only applies to the protocol already verified for it.
 pub struct ClientAdapters;
 
 impl ClientAdapter for ClientAdapters {

@@ -25,9 +25,14 @@ fn normalized_and_native_support_are_independent() {
                 auth: Auth::ApiKey("fixture-reference".to_owned().try_into().unwrap()),
                 model_ids: vec!["fixture-model".to_owned()],
             };
+            let normalized = match client_profile {
+                ClientProfile::Default => true,
+                ClientProfile::ClaudeCode => protocol == ApiProtocol::AnthropicMessages,
+                ClientProfile::Codex | ClientProfile::OpenCode => false,
+            };
             assert_eq!(
                 ClientAdapters.supports(protocol, client_profile),
-                client_profile == ClientProfile::Default,
+                normalized
             );
             let native = validate_native_claude(&connection);
             if protocol == ApiProtocol::AnthropicMessages

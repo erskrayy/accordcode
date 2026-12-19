@@ -416,7 +416,12 @@ async fn three_wire_protocols_encode_history_headers_and_default_without_emulati
         ),
         (ApiProtocol::OpenAiResponses, RESPONSES, "/v1/responses"),
     ] {
-        let server = MockServer::new(vec![Reply::sse(fixture), Reply::sse(fixture)]).await;
+        let server = MockServer::new(vec![
+            Reply::sse(fixture),
+            Reply::sse(fixture),
+            Reply::sse(fixture),
+        ])
+        .await;
         let mut setup = Setup::new(server.url.clone(), protocol, ClientProfile::Default);
         let request = setup.request();
         let (events, result) = setup.run(&request, Cancellation::default()).await;
@@ -487,17 +492,28 @@ async fn three_wire_protocols_encode_history_headers_and_default_without_emulati
         }
         setup.profile.client_profile = ClientProfile::ClaudeCode;
         setup.store.save(&setup.profile, None).unwrap();
-        let (_, result) = setup.run(&request, Cancellation::default()).await;
-        assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
-        assert_eq!(server.requests().len(), 1);
+        let (events, result) = setup.run(&request, Cancellation::default()).await;
+        if protocol == ApiProtocol::AnthropicMessages {
+            assert_terminal(&events, &result);
+            result.unwrap();
+            let claude_code = server.requests().remove(1);
+            assert_eq!(first.path, claude_code.path);
+            assert_eq!(first.body, claude_code.body);
+            assert_eq!(first.headers, claude_code.headers);
+        } else {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
+            assert_eq!(server.requests().len(), 1);
+        }
 
         let other = Setup::new(server.url.clone(), protocol, ClientProfile::Default);
-        let (_, result) = other.run(&other.request(), Cancellation::default()).await;
+        let (events, result) = other.run(&other.request(), Cancellation::default()).await;
+        assert_terminal(&events, &result);
         result.unwrap();
-        let second = server.requests().remove(1);
-        assert_eq!(first.path, second.path);
-        assert_eq!(first.body, second.body);
-        assert_eq!(first.headers, second.headers);
+        let requests = server.requests();
+        let second = requests.last().unwrap();
+        assert_eq!(&first.path, &second.path);
+        assert_eq!(&first.body, &second.body);
+        assert_eq!(&first.headers, &second.headers);
         setup.store.delete(&setup.profile.id).unwrap();
     }
 }

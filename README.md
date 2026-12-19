@@ -94,13 +94,15 @@ plugin-каталогом с `/accord-connections` и `/accord-council`. Без
 ## Совместимость и статус
 
 Матрица профилей и протоколов: [docs/compatibility.md](docs/compatibility.md).
-Кратко: нормализованный путь поддерживает `Default` и три API-протокола;
-`ClaudeCode` — отдельный native Anthropic-маршрут; `Codex` и `OpenCode`
-не проверены установленными клиентами и возвращают `Unsupported` при
-исполнении. Council принимает только `Default`; поэтому два разных
-ClientProfile в одном Council не поддерживаются. OAuth не реализован и
-вынесен в [docs/backlog.md](docs/backlog.md). Полный сценарий в нативной панели Claude Code,
-реальные ключи, live API и Rust 1.89 остаются ручной приёмкой.
+Кратко: нормализованный путь поддерживает `Default` на всех трёх
+API-протоколах и `ClaudeCode` на `Anthropic Messages` (общий кодировщик,
+без эмуляции Claude Code); `ClaudeCode` также работает как отдельный
+native Anthropic-маршрут, а `Codex` и `OpenCode` не проверены
+установленными клиентами и возвращают `Unsupported` при исполнении.
+Обычный чат и Council принимают `Default` и `ClaudeCode` на Anthropic
+Messages. OAuth не реализован и вынесен в [docs/backlog.md](docs/backlog.md).
+Полный сценарий в нативной панели Claude Code, реальные ключи, live API и
+Rust 1.89 остаются ручной приёмкой.
 
 AccordCode — самостоятельный проект: исходный OpenCode и отдельно
 устанавливаемый Claude Code не входят в workspace. Собственный код
