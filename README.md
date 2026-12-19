@@ -55,7 +55,7 @@ Claude помечены `ignored`. Тесты и локальные smoke-сце
 фиктивные ключи, fake SecretStore или loopback HTTP mock.
 
 Объявленный MSRV — Rust 1.89 (стандартная файловая блокировка), edition
-2024; фактическая проверка выполнена на 1.99.1. На 1.89 не проверялось.
+2024; проверки fmt/clippy/тесты выполнены на 1.99.1 и на 1.89.0.
 Зависимости закреплены точно в `Cargo.toml` и `Cargo.lock`.
 
 ## Хранилище и секреты
@@ -66,11 +66,15 @@ Claude помечены `ignored`. Тесты и локальные smoke-сце
 Секреты хранятся только в OS Secret Service через
 `/usr/bin/secret-tool` и `/usr/bin/gdbus`; открытого fallback нет.
 Приёмка с фиктивными ключами в изолированном GNOME Keyring через
-отдельный D-Bus прошла: добавление, хранение, чтение, выбор и удаление,
-отсутствие ключей и auth-записей в `connections.json`, права 0700/0600.
-Заблокированный или пользовательский keyring, шифрование at rest, сбои
-vault/backups и live-провайдеры не проверялись; реальные ключи до
-отдельной приёмки вводить не следует. Перед использованием проверьте
+отдельный D-Bus прошла: добавление, хранение, чтение, rekey, удаление
+через CLI и панель, отсутствие ключей и auth-записей в `connections.json`,
+права 0700/0600. Дополнительно проверены блокировка/разблокировка
+временного keyring, ошибки при заблокированном сервисе и недоступном
+D-Bus, metadata-only `list`, журнал `pending_cleanup` с `retry-cleanup`
+после разблокировки; открытых фиктивных значений в файлах временного
+keyring не было. Пользовательский или зашифрованный keyring, backups,
+реальные ключи и live-провайдеры не проверялись; реальные ключи до
+отдельной приёмки вводить не следует. Перед использованием проверяйте
 `cleanup_pending` и `retry-cleanup` после ошибок очистки. Контракты,
 блокировки и восстановление журнала — в [docs/contracts.md](docs/contracts.md)
 и [docs/session-format.md](docs/session-format.md).
@@ -97,18 +101,20 @@ plugin-каталогом с `/accord-connections` и `/accord-council`. Без
 
 Матрица профилей и протоколов: [docs/compatibility.md](docs/compatibility.md).
 Кратко: нормализованный путь поддерживает `Default` на всех трёх
-API-протоколах и `ClaudeCode` на `Anthropic Messages` (общий кодировщик,
-без эмуляции Claude Code); `ClaudeCode` также работает как отдельный
-native Anthropic-маршрут, а `Codex` и `OpenCode` не проверены
-установленными клиентами и возвращают `Unsupported` при исполнении.
-Обычный чат и Council принимают `Default` и `ClaudeCode` на Anthropic
-Messages. OAuth не реализован и вынесен в [docs/backlog.md](docs/backlog.md).
-Ручная приёмка нативных панелей Claude Code 2.1.346
-(`/accord-connections`, `/accord-council`, permissions, handoff и
-восстановление после перезапуска) выполнена на Linux с Rust 1.99.1,
-изолированным GNOME Keyring, фиктивными ключами и loopback mock.
-Реальные ключи и live API, заблокированный/пользовательский keyring и
-шифрование at rest, Rust 1.89 и другие ОС остаются непроверенными.
+API-протоколах, `ClaudeCode` на `Anthropic Messages`, `Codex` на
+`OpenAI Responses` и `OpenCode` на всех трёх; профили переиспользуют
+общие кодировщики без эмуляции клиентов. `ClaudeCode` также работает как
+отдельный native Anthropic-маршрут. Обычный чат и Council принимают пары
+по той же матрице. OAuth не реализован и вынесен в
+[docs/backlog.md](docs/backlog.md). Ручная приёмка нативных панелей
+Claude Code 2.1.346 (`/accord-connections`, `/accord-council`, permissions,
+handoff и восстановление после перезапуска) выполнена на Linux с Rust
+1.99.1, изолированным GNOME Keyring, фиктивными ключами и loopback mock;
+отдельно проверены Codex CLI 0.179.0 и OpenCode v2.6.4 на loopback mock,
+а также `rekey`, удаление через панель и сбои временного keyring.
+Реальные ключи и live API, пользовательский/зашифрованный keyring и
+backups, другие ОС и полные возможности клиентов вне нормализованного
+контракта остаются непроверенными.
 
 AccordCode — самостоятельный проект: исходный OpenCode и отдельно
 устанавливаемый Claude Code не входят в workspace. Собственный код

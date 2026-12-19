@@ -11,7 +11,7 @@
 
 ANTHROPIC_BASE_URL выбирает gateway при старте. В 04 приняты native Anthropic body/SSE/tools и mock error/disconnect/cancel. Горячая смена backend и native→OpenAI не реализованы. Gateway сохраняет body побайтово и semantic headers; NormalizedRequest не заменяет исходный протокол клиента.
 
-До реальных ключей обязателен барьер задачи 02: в предыдущем Linux probe native credentials были plaintext 0600, raw PTY содержал суффикс фиктивного значения. Безопасность ввода/хранения/смены/удаления/backups не доказана. Никакого объявления vault на основании sensitive UI.
+До реальных ключей обязателен барьер задачи 02: в предыдущем Linux probe native credentials были plaintext 0600, raw PTY содержал суффикс фиктивного значения. Поэтому ключи вводятся через CLI со скрытым вводом и сохраняются через SecretToolStore, а не через нативное поле userConfig; безопасность и backups для реальных ключей и пользовательского keyring не доказаны. Никакого объявления vault на основании sensitive UI.
 
 Только личное локальное использование, без отдельного соглашения Anthropic. В 00 разделены факты/интерпретации: локальный LICENSE отсылает к [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance); пункт о неизменённом binary/auth описывает предоставление клиента в products/services. Сохранённый Commercial D.4 и региональный Consumer EEA/Switzerland §3/§9/§10 не доказывают разрешение любого backend; свежесть и персональная применимость договоров не установлены. Это ограничение доказательств, не автоматический запрет личных mods.
 
@@ -25,7 +25,7 @@ ANTHROPIC_BASE_URL выбирает gateway при старте. В 04 прин�
 
 Процесс получает ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN и временный --settings файл dir0700/file0600 только с routing env. Нужен потому, что settings env перекрывает shell. Файл содержит только недолговечный loopback token, не upstream key; удаляется при выходе/ошибке/drop. Старые конфиги не переписываются. Managed settings могут иметь более высокий приоритет, их не обходить. Процессные aliases указывают на первый model_ids; --model разрешает выбрать другой настроенный. Дополнительные --settings/--setting-sources отклоняются.
 
-Native→Anthropic body/SSE сохраняются, включая system blocks, cache_control, schemas, tool_result.is_error/content arrays, thinking/signatures/неизвестные поля и anthropic beta headers. HTTP hop/auth/cookie/forwarding headers исключаются. Только `/v1/messages` и `/v1/messages/count_tokens`, query beta=true; всё остальное отклоняется. Native→OpenAI Chat/Responses — явный Unsupported, полной совместимости нет. Клиентские профили 05 реализованы в gateway: native Claude принимает Default/ClaudeCode на Anthropic Messages, нормализованный путь — Default на всех трёх протоколах и ClaudeCode на Anthropic Messages (тот же кодировщик, без эмуляции).
+Native→Anthropic body/SSE сохраняются, включая system blocks, cache_control, schemas, tool_result.is_error/content arrays, thinking/signatures/неизвестные поля и anthropic beta headers. HTTP hop/auth/cookie/forwarding headers исключаются. Только `/v1/messages` и `/v1/messages/count_tokens`, query beta=true; всё остальное отклоняется. Native→OpenAI Chat/Responses — явный Unsupported, полной совместимости нет. Клиентские профили 05 реализованы в gateway: native Claude принимает Default/ClaudeCode на Anthropic Messages, нормализованный путь — Default на всех трёх протоколах, ClaudeCode на Anthropic Messages, Codex на OpenAI Responses и OpenCode на всех трёх (общие кодировщики, без эмуляции клиентов). Матрица и проверенные версии клиентов — в [compatibility.md](compatibility.md).
 
 Mock принял два ConnectionId/ключа без смешения, request/response bytes, 401/429/503/redirect, неизвестные ID/маршруты, SSE EOF/timeout, disconnect до/после headers, leases/shutdown. Процессная группа получает TERM/KILL с wait при cancel/SIGTERM/SIGHUP; SIGINT остаётся native отменой. Controlling tty/termios восстанавливаются. Detached setsid descendants, SIGKILL родителя и Ctrl-Z job control не покрыты.
 
@@ -115,9 +115,7 @@ Claude использует его профиль Claude Code и модель `m
 начинается с первого элемента панели, мышь работает, Esc закрывает
 панель, состояние сохраняется при повторном открытии. Добавление,
 изменение профиля и удаление тестовых подключений выполнялись через CLI
-со скрытым вводом ключа из `/dev/tty` после выхода из Claude; `rekey` и
-удаление с подтверждением в панели реализованы, но в этой ручной
-приёмке отдельно не проверялись.
+со скрытым вводом ключа из `/dev/tty` после выхода из Claude.
 
 Аудит OS vault: после добавления двух подключений
 `secret-tool search --all application accordcode` показывал две записи
@@ -125,11 +123,32 @@ Claude использует его профиль Claude Code и модель `m
 хранились только 32-символьные ссылки без ключей. После удаления
 подключений поиск в keyring пуст, `connections.json` содержит только
 `version`, пустые `connections`/`pending_cleanup`; права каталога 0700,
-файлов metadata и сессий Council — 0600. Проверялся временный
-разблокированный GNOME Keyring в отдельном D-Bus. Шифрование at rest,
-заблокированный или пользовательский keyring, сбои vault и backups
-не проверялись. Автономный TUI-сценарий с фиктивными ключами и loopback
-mock пройден отдельно.
+файлов metadata и сессий Council — 0600. Проверялся временный GNOME
+Keyring в отдельном D-Bus; его файлы имели бинарный формат и не
+содержали открытых фиктивных значений. Пользовательский/зашифрованный
+keyring и backups не проверялись; сбои временного keyring проверены
+ниже. Автономный TUI-сценарий с фиктивными ключами и loopback mock
+пройден отдельно.
+
+Дополнительная приёмка в том же изолированном окружении: `accordcode
+connections <storage> rekey <id>` через скрытый ввод `/dev/tty` заменил
+ключ и ссылку; новый ключ прошёл Check, старая ссылка отсутствует,
+metadata не содержит открытого ключа. В `/accord-connections` удаление
+неактивного подключения с подтверждением показало `Connection deleted`
+и оставило только активное подключение; удаление активного отклонено с
+`Close Claude before deleting its connection`, metadata и ключ остались
+на месте. При заблокированной login collection (`Locked=(<true>,)`)
+`check` завершился с `Secure secret store is unavailable`, `add` — с
+`Secure store unavailable or key write failed; connection unchanged;
+inspect cleanup_pending`, `rekey` также завершился ошибкой без изменения
+metadata. Удаление при заблокированном keyring удалило metadata,
+записало старую ссылку в `pending_cleanup` и вернуло `Connection
+deleted; secure-store cleanup remains pending; retry_cleanup is
+required`; `list` показал `Secret cleanup pending. Run retry-cleanup.`,
+`retry-cleanup` при блокировке не прошёл, а после разблокировки вернул
+`Secret cleanup complete`, очистил журнал и удалил старый ключ. При
+недоступном D-Bus (`unix:path=...`) `check` завершился ошибкой, а
+`list` продолжил работать.
 
 
 ## Панель Council
@@ -204,11 +223,16 @@ Original task, Council summary, Council discussion ID и Handoff ID без
 transcript; обычный чат и отправленный черновик прошли через mock.
 
 Пределы приёмки: использованы только фиктивные ключи, loopback mock и
-временный разблокированный GNOME Keyring; реальные ключи и live API,
-шифрование и блокировка пользовательского keyring, сбои и backup vault,
-Rust 1.89, другие ОС и установленные клиенты Codex/OpenCode не
-проверялись. Совместимость с реальными beta/tool/thinking требованиями
-провайдеров не доказана. Автономный Council (разные профили
-Default/Claude Code, смешанные протоколы, handoff и перезапуск) покрыт
-тестом `crates/claude-bridge/tests/council_session.rs` и smoke-сценарием
-TUI с loopback mock.
+временный GNOME Keyring (включая блокировку/разблокировку и сбои
+vault/D-Bus); реальные ключи и live API, пользовательский/зашифрованный
+keyring и backups, другие ОС и полные возможности установленных Codex
+CLI 0.179.0 и OpenCode v2.6.4 вне нормализованного контракта не
+проверялись. Проверки workspace на Rust 1.89.0 прошли. Codex CLI
+0.179.0 и OpenCode v2.6.4 отдельно проверены на loopback mock с
+фиктивными ключами и базовым текстовым SSE с usage (Codex — Responses;
+OpenCode — все три протокола); совместимость с реальными
+beta/tool/thinking требованиями провайдеров не доказана. Автономный
+Council (разные профили Default/Claude Code, смешанные протоколы,
+handoff и перезапуск) покрыт тестом
+`crates/claude-bridge/tests/council_session.rs` и smoke-сценарием TUI с
+loopback mock.

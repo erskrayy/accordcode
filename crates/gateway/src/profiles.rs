@@ -28,11 +28,31 @@ const ADAPTERS: &[(ClientProfile, ApiProtocol, Encoder)] = &[
         ApiProtocol::AnthropicMessages,
         messages,
     ),
+    (
+        ClientProfile::Codex,
+        ApiProtocol::OpenAiResponses,
+        responses,
+    ),
+    (
+        ClientProfile::OpenCode,
+        ApiProtocol::AnthropicMessages,
+        messages,
+    ),
+    (
+        ClientProfile::OpenCode,
+        ApiProtocol::OpenAiChatCompletions,
+        chat,
+    ),
+    (
+        ClientProfile::OpenCode,
+        ApiProtocol::OpenAiResponses,
+        responses,
+    ),
 ];
 
 /// Registry for normalized API requests. Native Claude traffic uses LocalGateway.
-/// ClaudeCode shares the Default Anthropic Messages encoder; this does not
-/// emulate Claude Code and only applies to the protocol already verified for it.
+/// Verified client profiles reuse the encoder for their wire protocol; this
+/// records compatibility and does not emulate those clients.
 pub struct ClientAdapters;
 
 impl ClientAdapter for ClientAdapters {

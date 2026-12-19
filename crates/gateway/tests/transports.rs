@@ -406,7 +406,7 @@ fn assert_terminal(events: &[StreamEvent], result: &Result<()>) {
 }
 
 #[tokio::test]
-async fn three_wire_protocols_encode_history_headers_and_default_without_emulation() {
+async fn three_wire_protocols_encode_history_headers_and_verified_profiles_without_emulation() {
     for (protocol, fixture, endpoint) in [
         (ApiProtocol::AnthropicMessages, ANTHROPIC, "/v1/messages"),
         (
@@ -416,12 +416,24 @@ async fn three_wire_protocols_encode_history_headers_and_default_without_emulati
         ),
         (ApiProtocol::OpenAiResponses, RESPONSES, "/v1/responses"),
     ] {
-        let server = MockServer::new(vec![
-            Reply::sse(fixture),
-            Reply::sse(fixture),
-            Reply::sse(fixture),
-        ])
-        .await;
+        let (verified, unsupported): (&[ClientProfile], &[ClientProfile]) = match protocol {
+            ApiProtocol::AnthropicMessages => (
+                &[ClientProfile::ClaudeCode, ClientProfile::OpenCode],
+                &[ClientProfile::Codex],
+            ),
+            ApiProtocol::OpenAiChatCompletions => (
+                &[ClientProfile::OpenCode],
+                &[ClientProfile::ClaudeCode, ClientProfile::Codex],
+            ),
+            ApiProtocol::OpenAiResponses => (
+                &[ClientProfile::Codex, ClientProfile::OpenCode],
+                &[ClientProfile::ClaudeCode],
+            ),
+        };
+        let replies = (0..verified.len() + 2)
+            .map(|_| Reply::sse(fixture))
+            .collect();
+        let server = MockServer::new(replies).await;
         let mut setup = Setup::new(server.url.clone(), protocol, ClientProfile::Default);
         let request = setup.request();
         let (events, result) = setup.run(&request, Cancellation::default()).await;
@@ -490,19 +502,24 @@ async fn three_wire_protocols_encode_history_headers_and_default_without_emulati
                 );
             }
         }
-        setup.profile.client_profile = ClientProfile::ClaudeCode;
-        setup.store.save(&setup.profile, None).unwrap();
-        let (events, result) = setup.run(&request, Cancellation::default()).await;
-        if protocol == ApiProtocol::AnthropicMessages {
+        for profile in verified {
+            setup.profile.client_profile = *profile;
+            setup.store.save(&setup.profile, None).unwrap();
+            let (events, result) = setup.run(&request, Cancellation::default()).await;
             assert_terminal(&events, &result);
             result.unwrap();
-            let claude_code = server.requests().remove(1);
-            assert_eq!(first.path, claude_code.path);
-            assert_eq!(first.body, claude_code.body);
-            assert_eq!(first.headers, claude_code.headers);
-        } else {
+            let captured = server.requests().last().cloned().unwrap();
+            assert_eq!(captured.path, first.path);
+            assert_eq!(captured.body, first.body);
+            assert_eq!(captured.headers, first.headers);
+        }
+        for profile in unsupported {
+            setup.profile.client_profile = *profile;
+            setup.store.save(&setup.profile, None).unwrap();
+            let before = server.requests().len();
+            let (_, result) = setup.run(&request, Cancellation::default()).await;
             assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
-            assert_eq!(server.requests().len(), 1);
+            assert_eq!(server.requests().len(), before);
         }
 
         let other = Setup::new(server.url.clone(), protocol, ClientProfile::Default);

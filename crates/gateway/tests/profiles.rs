@@ -25,11 +25,12 @@ fn normalized_and_native_support_are_independent() {
                 auth: Auth::ApiKey("fixture-reference".to_owned().try_into().unwrap()),
                 model_ids: vec!["fixture-model".to_owned()],
             };
-            let normalized = match client_profile {
-                ClientProfile::Default => true,
-                ClientProfile::ClaudeCode => protocol == ApiProtocol::AnthropicMessages,
-                ClientProfile::Codex | ClientProfile::OpenCode => false,
-            };
+            let normalized = matches!(
+                (client_profile, protocol),
+                (ClientProfile::Default | ClientProfile::OpenCode, _)
+                    | (ClientProfile::ClaudeCode, ApiProtocol::AnthropicMessages)
+                    | (ClientProfile::Codex, ApiProtocol::OpenAiResponses)
+            );
             assert_eq!(
                 ClientAdapters.supports(protocol, client_profile),
                 normalized
