@@ -8,8 +8,8 @@ use std::{
 use accordcode_claude_bridge::CouncilUi;
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
-    AccordError, Cancellation, ConnectionProfile, ConnectionStore, ContentBlock, ErrorKind,
-    Message, MessageRole, Result,
+    AccordError, Cancellation, ClientProfile, ConnectionProfile, ConnectionStore, ContentBlock,
+    ErrorKind, Message, MessageRole, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 use ratatui::{
@@ -33,7 +33,7 @@ use crate::{
     connections::Store,
     terminal::{clean_text, exchange},
     terminal_council,
-    tui_connections::{Settings, profile_name, protocol_name},
+    tui_connections::{Settings, profile_name},
     tui_input::{Editor, INPUT_LIMIT},
     tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, Tone, WARNING},
 };
@@ -763,7 +763,7 @@ impl App {
 
     fn render(&self, frame: &mut Frame) {
         let [header, body, footer] = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(4),
             Constraint::Length(1),
         ])
@@ -797,33 +797,6 @@ impl App {
                 tui_theme::muted(),
             ),
         ];
-        let active = self
-            .store
-            .selected_connection()
-            .ok()
-            .flatten()
-            .and_then(|id| self.store.get(&id).ok().flatten());
-        let info = match active {
-            Some(profile) => {
-                let model = profile
-                    .model_ids
-                    .first()
-                    .map_or_else(|| "no models".to_owned(), |model| clean_text(model));
-                Line::from(vec![
-                    Span::raw("   "),
-                    Span::styled("● ", Style::default().fg(ACTIVE)),
-                    Span::styled(clean_text(&profile.name), tui_theme::label()),
-                    Span::styled(
-                        format!(" · {model} · {}", protocol_name(profile.protocol)),
-                        tui_theme::muted(),
-                    ),
-                ])
-            }
-            None => Line::from(vec![
-                Span::raw("   "),
-                Span::styled("○ no active connection", tui_theme::muted()),
-            ]),
-        };
         let cwd = Line::from(vec![
             Span::raw("   "),
             Span::styled(self.cwd.clone(), tui_theme::muted()),
@@ -839,21 +812,10 @@ impl App {
         );
         if area.height >= 2 {
             frame.render_widget(
-                Paragraph::new(info),
-                Rect {
-                    x: area.x,
-                    y: area.y + 1,
-                    width: area.width,
-                    height: 1,
-                },
-            );
-        }
-        if area.height >= 3 {
-            frame.render_widget(
                 Paragraph::new(cwd),
                 Rect {
                     x: area.x,
-                    y: area.y + 2,
+                    y: area.y + 1,
                     width: area.width,
                     height: 1,
                 },
@@ -926,25 +888,16 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            let details = [
-                format!(
-                    "  {} · {} · {model}",
-                    profile_name(profile.client_profile),
-                    protocol_name(profile.protocol)
-                ),
-                format!(
-                    "  {} · {}",
-                    profile_name(profile.client_profile),
-                    protocol_name(profile.protocol)
-                ),
-            ];
-            for detail in details {
-                let mut spans = head.clone();
-                spans.push(Span::styled(detail, tui_theme::muted()));
-                spans.extend(suffixes.iter().cloned());
-                spans.push(Span::raw(" "));
-                lines.push(Line::from(spans));
-            }
+            let detail = if profile.client_profile == ClientProfile::Default {
+                format!("  {model}")
+            } else {
+                format!("  {} · {model}", profile_name(profile.client_profile))
+            };
+            let mut full = head.clone();
+            full.push(Span::styled(detail, tui_theme::muted()));
+            full.extend(suffixes.iter().cloned());
+            full.push(Span::raw(" "));
+            lines.push(Line::from(full));
             let mut compact = head;
             compact.extend(suffixes.iter().cloned());
             compact.push(Span::raw(" "));
@@ -963,7 +916,7 @@ impl App {
         let composer_height = composer_height(&self.input, composer_width, area.height);
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
-        let content = tui_theme::inset(conversation, 1, 2, 1);
+        let content = tui_theme::inset(conversation, 1, 3, 1);
         if !self.history.is_empty() || self.pending.is_some() {
             let width = usize::from(content.width).max(1);
             let paragraph = Paragraph::new(self.chat_text(width)).wrap(Wrap { trim: false });
@@ -1094,7 +1047,7 @@ impl App {
         let composer_height = composer_height(&self.council_input, composer_width, area.height);
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
-        let content = tui_theme::inset(conversation, 2, 2, 1);
+        let content = tui_theme::inset(conversation, 2, 3, 1);
         let trimmed = self.council_output.trim();
         let empty = trimmed.is_empty() || trimmed == "No Council discussion selected";
         if empty {
