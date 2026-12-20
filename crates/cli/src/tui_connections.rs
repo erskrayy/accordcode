@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use accordcode_domain::{
     AccordError, ApiProtocol, ClientProfile, ConnectionId, ConnectionProfile, ConnectionStore,
     Result, SecretValue,
@@ -117,6 +119,17 @@ pub struct Settings {
     selected: usize,
     message: String,
     screen: Screen,
+    hits: RefCell<Vec<(Rect, SettingsHit)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SettingsHit {
+    AddConnection,
+    Connection(usize),
+    Model(usize, usize),
+    FormField(usize),
+    DeleteConfirm,
+    DeleteCancel,
 }
 
 enum Screen {
@@ -625,7 +638,91 @@ impl Settings {
             selected: 0,
             message: String::new(),
             screen: Screen::List,
+            hits: RefCell::new(Vec::new()),
         }
+    }
+
+    fn add_hit(&self, rect: Rect, hit: SettingsHit) {
+        if rect.width > 0 && rect.height > 0 {
+            self.hits.borrow_mut().push((rect, hit));
+        }
+    }
+
+    pub fn click(&mut self, column: u16, row: u16, store: &Store) -> Result<bool> {
+        let hit = self
+            .hits
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(rect, _)| {
+                column >= rect.x
+                    && column < rect.x.saturating_add(rect.width)
+                    && row >= rect.y
+                    && row < rect.y.saturating_add(rect.height)
+            })
+            .map(|(_, hit)| *hit);
+        let Some(hit) = hit else {
+            return Ok(false);
+        };
+        self.message.clear();
+        match hit {
+            SettingsHit::AddConnection => {
+                self.screen = Screen::Form(Box::new(Form::new(None)));
+            }
+            SettingsHit::Connection(index) => {
+                let profiles = store.list()?;
+                if let Some(profile) = profiles.get(index) {
+                    if self.selected == index {
+                        store.select_connection(&profile.id)?;
+                        self.message = "Active connection changed".to_owned();
+                    }
+                    self.selected = index;
+                }
+            }
+            SettingsHit::Model(profile_index, model_index) => {
+                let profiles = store.list()?;
+                if let Some(profile) = profiles.get(profile_index) {
+                    let entries = model_entries(profile);
+                    if let Some(model) = entries.get(model_index) {
+                        let id = profile.id.clone();
+                        let chosen = model.id.clone();
+                        let mut updated = profile.clone();
+                        updated.model_ids.retain(|entry| entry != &chosen);
+                        updated.model_ids.insert(0, chosen);
+                        let outcome = store.save(&updated, None)?;
+                        self.message = if outcome.cleanup_pending {
+                            "Model saved. Secret cleanup is pending."
+                        } else {
+                            "Model saved"
+                        }
+                        .to_owned();
+                        self.screen = Screen::List;
+                        self.selected = store
+                            .list()?
+                            .iter()
+                            .position(|profile| profile.id == id)
+                            .unwrap_or(0);
+                    }
+                }
+            }
+            SettingsHit::FormField(index) => {
+                if let Screen::Form(form) = &mut self.screen {
+                    form.field = index.min(form.field_count().saturating_sub(1));
+                }
+            }
+            SettingsHit::DeleteConfirm => {
+                if let Some(profile) = store.list()?.get(self.selected).cloned() {
+                    store.delete(&profile.id)?;
+                    self.screen = Screen::List;
+                    self.selected = self.selected.min(store.list()?.len().saturating_sub(1));
+                    self.message = "Connection deleted".to_owned();
+                }
+            }
+            SettingsHit::DeleteCancel => {
+                self.screen = Screen::List;
+            }
+        }
+        Ok(true)
     }
 
     pub fn message(&self) -> &str {
@@ -673,6 +770,7 @@ impl Settings {
     }
 
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, store: &Store) {
+        self.hits.borrow_mut().clear();
         let profiles = store.list().unwrap_or_default();
         let active = store.selected_connection().ok().flatten();
         match &self.screen {
@@ -738,6 +836,8 @@ impl Settings {
             height: inner.height - 2,
         };
         if profiles.is_empty() {
+            let button = " Add connection (A) ";
+            let button_width = u16::try_from(Span::raw(button).width()).unwrap_or(u16::MAX);
             let lines = vec![
                 Line::styled("◆", tui_theme::accent_bold()),
                 Line::from(""),
@@ -751,8 +851,29 @@ impl Settings {
                     tui_theme::muted(),
                 ),
                 Line::from(""),
-                tui_theme::hint_bar(&[("A", "add connection")]),
+                Line::from(Span::styled(
+                    button,
+                    Style::default()
+                        .bg(tui_theme::SELECTED_BG)
+                        .fg(tui_theme::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                )),
             ];
+            let height = u16::try_from(lines.len()).unwrap_or(7);
+            if list_area.height >= height && list_area.width >= button_width {
+                let top = list_area.y + list_area.height.saturating_sub(height) / 2;
+                let y = top.saturating_add(height.saturating_sub(1));
+                let x = list_area.x + list_area.width.saturating_sub(button_width) / 2;
+                self.add_hit(
+                    Rect {
+                        x,
+                        y,
+                        width: button_width,
+                        height: 1,
+                    },
+                    SettingsHit::AddConnection,
+                );
+            }
             tui_theme::centered(frame, list_area, lines);
             return;
         }
@@ -761,6 +882,7 @@ impl Settings {
         let visible = (usize::from(list_area.height).saturating_add(1) / slot_height).max(1);
         let start = selected.saturating_sub(visible - 1);
         let mut lines = Vec::new();
+        let mut card_y = list_area.y;
         for (offset, (index, profile)) in profiles
             .iter()
             .enumerate()
@@ -770,7 +892,19 @@ impl Settings {
         {
             if offset > 0 {
                 lines.push(Line::from(""));
+                card_y = card_y.saturating_add(1);
             }
+            let height = 3u16.min(list_area.bottom().saturating_sub(card_y));
+            self.add_hit(
+                Rect {
+                    x: list_area.x,
+                    y: card_y,
+                    width: list_area.width,
+                    height,
+                },
+                SettingsHit::Connection(index),
+            );
+            card_y = card_y.saturating_add(3);
             lines.extend(connection_card(
                 profile,
                 active == Some(&profile.id),
@@ -835,6 +969,15 @@ impl Settings {
                 break;
             }
             let (line, cursor) = form.field_line(index, usize::from(inner.width));
+            self.add_hit(
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+                SettingsHit::FormField(index),
+            );
             frame.render_widget(
                 Paragraph::new(line),
                 Rect {
@@ -936,6 +1079,7 @@ impl Settings {
         let visible = usize::from(list_area.height).div_ceil(slot_height).max(1);
         let start = selected.saturating_sub(visible - 1);
         let mut lines = Vec::new();
+        let mut model_y = list_area.y;
         for (offset, (index, model)) in entries
             .iter()
             .enumerate()
@@ -945,7 +1089,19 @@ impl Settings {
         {
             if offset > 0 {
                 lines.push(Line::from(""));
+                model_y = model_y.saturating_add(1);
             }
+            let height = 1u16.min(list_area.bottom().saturating_sub(model_y));
+            self.add_hit(
+                Rect {
+                    x: list_area.x,
+                    y: model_y,
+                    width: list_area.width,
+                    height,
+                },
+                SettingsHit::Model(self.selected, index),
+            );
+            model_y = model_y.saturating_add(1);
             let chosen = index == selected;
             let is_default = Some(model.id.as_str()) == default_id;
             let base = if chosen {
@@ -1010,6 +1166,8 @@ impl Settings {
     }
 
     fn render_delete(&self, frame: &mut Frame<'_>, area: Rect, profile: &ConnectionProfile) {
+        let delete_label = " Delete (y) ";
+        let cancel_label = " Cancel (Esc) ";
         let lines = vec![
             Line::from(vec![
                 Span::raw("Delete "),
@@ -1026,7 +1184,23 @@ impl Settings {
             ),
             Line::styled("This action cannot be undone.", tui_theme::muted()),
             Line::from(""),
-            tui_theme::hint_bar(&[("y", "delete"), ("esc", "cancel")]),
+            Line::from(vec![
+                Span::styled(
+                    delete_label,
+                    Style::default()
+                        .bg(tui_theme::SELECTED_BG)
+                        .fg(tui_theme::ERROR)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    cancel_label,
+                    Style::default()
+                        .bg(tui_theme::SELECTED_BG)
+                        .fg(tui_theme::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
         ];
         let needed = lines.iter().map(Line::width).max().unwrap_or(0) + 4;
         let width = u16::try_from(needed)
@@ -1052,6 +1226,37 @@ impl Settings {
                 .fg(tui_theme::ERROR)
                 .add_modifier(Modifier::BOLD),
         );
+        let inner = block.inner(popup);
+        let buttons_y = inner
+            .y
+            .saturating_add(4)
+            .min(inner.bottom().saturating_sub(1));
+        let delete_width = u16::try_from(Span::raw(delete_label).width()).unwrap_or(u16::MAX);
+        let cancel_width = u16::try_from(Span::raw(cancel_label).width()).unwrap_or(u16::MAX);
+        let cancel_x = inner.x.saturating_add(delete_width).saturating_add(2);
+        if inner.height >= 5 && inner.width > 0 {
+            self.add_hit(
+                Rect {
+                    x: inner.x,
+                    y: buttons_y,
+                    width: delete_width.min(inner.width),
+                    height: 1,
+                },
+                SettingsHit::DeleteConfirm,
+            );
+            let remaining = inner.right().saturating_sub(cancel_x);
+            if remaining > 0 {
+                self.add_hit(
+                    Rect {
+                        x: cancel_x,
+                        y: buttons_y,
+                        width: cancel_width.min(remaining),
+                        height: 1,
+                    },
+                    SettingsHit::DeleteCancel,
+                );
+            }
+        }
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })

@@ -19,7 +19,14 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
             input.push(match block {
                 ContentBlock::Text { text } => json!({"role": message.role, "content": text}),
                 ContentBlock::ToolUse { id, name, input } => json!({"type": "function_call", "call_id": id, "name": name, "arguments": input.to_string()}),
-                ContentBlock::ToolResult { tool_use_id, content, .. } => json!({"type": "function_call_output", "call_id": tool_use_id, "output": content}),
+                ContentBlock::ToolResult { tool_use_id, content, is_error } => {
+                    let output = if *is_error {
+                        format!("Error: {content}")
+                    } else {
+                        content.clone()
+                    };
+                    json!({"type": "function_call_output", "call_id": tool_use_id, "output": output})
+                },
             });
         }
     }

@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{self, Write},
     path::Path,
     sync::{Arc, Mutex},
@@ -221,6 +221,36 @@ struct SelectView {
     lines: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CollapseKey {
+    AssistantReasoning(usize),
+    AssistantTool(usize, usize),
+    ToolResult(usize),
+    PendingReasoning,
+}
+
+#[derive(Clone, Debug)]
+enum ClickAction {
+    Toggle(CollapseKey),
+    PaletteCommand(&'static str),
+    Permission(PermissionReply),
+    PermissionCancel,
+    CycleMode,
+    OpenConnections,
+    CloseHelp,
+}
+
+#[derive(Clone, Debug)]
+struct HitRegion {
+    rect: Rect,
+    action: ClickAction,
+}
+
+struct RenderLine {
+    line: Line<'static>,
+    action: Option<ClickAction>,
+}
+
 struct App {
     page: Page,
     settings: Settings,
@@ -265,6 +295,9 @@ struct App {
     last_click: Option<(Instant, u16, u16, u8)>,
     select_view: RefCell<SelectView>,
     clipboard_local: String,
+    expanded: RefCell<HashMap<CollapseKey, bool>>,
+    hit_regions: RefCell<Vec<HitRegion>>,
+    permission_focus: usize,
 }
 
 pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
@@ -365,6 +398,9 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         last_click: None,
         select_view: RefCell::new(SelectView::default()),
         clipboard_local: String::new(),
+        expanded: RefCell::new(HashMap::new()),
+        hit_regions: RefCell::new(Vec::new()),
+        permission_focus: 0,
     };
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
     app.refresh_rx = Some(refresh_rx);
@@ -489,6 +525,41 @@ impl App {
         };
     }
 
+    fn add_hit(&self, rect: Rect, action: ClickAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.hit_regions
+                .borrow_mut()
+                .push(HitRegion { rect, action });
+        }
+    }
+
+    fn click_action_at(&self, column: u16, row: u16) -> Option<ClickAction> {
+        let regions = self.hit_regions.borrow();
+        regions
+            .iter()
+            .rev()
+            .find(|region| {
+                column >= region.rect.x
+                    && column < region.rect.x.saturating_add(region.rect.width)
+                    && row >= region.rect.y
+                    && row < region.rect.y.saturating_add(region.rect.height)
+            })
+            .map(|region| region.action.clone())
+    }
+
+    fn block_expanded(&self, key: &CollapseKey) -> bool {
+        let expanded = self.expanded.borrow();
+        expanded
+            .get(key)
+            .copied()
+            .unwrap_or(matches!(key, CollapseKey::PendingReasoning))
+    }
+
+    fn toggle_block(&mut self, key: CollapseKey) {
+        let current = self.block_expanded(&key);
+        self.expanded.borrow_mut().insert(key, !current);
+    }
+
     fn mouse_inside(&self, column: u16, row: u16) -> Option<(usize, usize)> {
         let view = self.select_view.borrow();
         if view.page != Some(self.page) || view.lines.is_empty() {
@@ -577,9 +648,96 @@ impl App {
         presented
     }
 
+    fn permission_reply_for_focus(&self) -> PermissionReply {
+        match self.permission_focus {
+            0 => PermissionReply::Allow,
+            1 => PermissionReply::Deny,
+            2 => PermissionReply::AllowAlways,
+            _ => PermissionReply::DenyAlways,
+        }
+    }
+
+    fn resolve_permission(&mut self, reply: PermissionReply) {
+        self.permission_focus = 0;
+        let remember = matches!(
+            reply,
+            PermissionReply::AllowAlways | PermissionReply::DenyAlways
+        );
+        if let Some(prompt) = self.permission_prompt.take() {
+            if remember {
+                match reply {
+                    PermissionReply::AllowAlways => {
+                        if !self.config.permissions.allow.contains(&prompt.pattern) {
+                            self.config.permissions.allow.push(prompt.pattern.clone());
+                        }
+                    }
+                    PermissionReply::DenyAlways => {
+                        if !self.config.permissions.deny.contains(&prompt.pattern) {
+                            self.config.permissions.deny.push(prompt.pattern.clone());
+                        }
+                    }
+                    PermissionReply::Allow | PermissionReply::Deny => {}
+                }
+            }
+            if let Some(sender) = prompt.reply {
+                let _ = sender.send(reply);
+            }
+        }
+    }
+
+    fn cancel_permission(&mut self) {
+        self.resolve_permission(PermissionReply::Deny);
+        if let Some(pending) = &self.pending {
+            pending.cancel.cancel();
+            self.set_notice("Stopping response…", Tone::Info);
+        }
+    }
+
+    fn handle_click(&mut self, action: ClickAction) {
+        match action {
+            ClickAction::Toggle(key) => self.toggle_block(key),
+            ClickAction::PaletteCommand(command) => {
+                if let Err(error) = self.execute_chat_command(command) {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+            ClickAction::Permission(reply) => self.resolve_permission(reply),
+            ClickAction::PermissionCancel => self.cancel_permission(),
+            ClickAction::CycleMode => {
+                if let Err(error) = self.cycle_mode() {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+            ClickAction::OpenConnections => {
+                if let Err(error) = self.open(Page::Connections) {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+            ClickAction::CloseHelp => {
+                self.help_open = false;
+            }
+        }
+    }
+
     fn mouse(&mut self, mouse: MouseInput) {
         let now = Instant::now();
         let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        if self.page == Page::Connections
+            && !shift
+            && matches!(mouse.kind, MouseKind::Down(MouseButton::Left))
+        {
+            match self.settings.click(mouse.column, mouse.row, &self.store) {
+                Ok(true) => {
+                    self.dragging = false;
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                    return;
+                }
+            }
+        }
         match mouse.kind {
             MouseKind::ScrollUp => {
                 self.scroll = self.scroll.saturating_add(3);
@@ -588,6 +746,11 @@ impl App {
                 self.scroll = self.scroll.saturating_sub(3);
             }
             MouseKind::Down(MouseButton::Left) if !shift => {
+                if let Some(action) = self.click_action_at(mouse.column, mouse.row) {
+                    self.dragging = false;
+                    self.handle_click(action);
+                    return;
+                }
                 let Some((line, col)) = self.mouse_inside(mouse.column, mouse.row) else {
                     return;
                 };
@@ -722,44 +885,33 @@ impl App {
             return false;
         }
         if self.permission_prompt.is_some() {
-            let reply = match (key.code, key.modifiers.contains(KeyModifiers::SHIFT)) {
-                (KeyCode::Char('y' | 'Y'), _) => Some(PermissionReply::Allow),
-                (KeyCode::Char('n' | 'N'), _) => Some(PermissionReply::Deny),
-                (KeyCode::Char('a' | 'A'), _) => Some(PermissionReply::AllowAlways),
-                (KeyCode::Char('d' | 'D'), _) => Some(PermissionReply::DenyAlways),
-                (KeyCode::Esc, _) => Some(PermissionReply::Deny),
-                _ => None,
-            };
-            if let Some(reply) = reply {
-                let remember = matches!(
-                    reply,
-                    PermissionReply::AllowAlways | PermissionReply::DenyAlways
-                );
-                if let Some(prompt) = self.permission_prompt.take() {
-                    if remember {
-                        match reply {
-                            PermissionReply::AllowAlways => {
-                                if !self.config.permissions.allow.contains(&prompt.pattern) {
-                                    self.config.permissions.allow.push(prompt.pattern.clone());
-                                }
-                            }
-                            PermissionReply::DenyAlways => {
-                                if !self.config.permissions.deny.contains(&prompt.pattern) {
-                                    self.config.permissions.deny.push(prompt.pattern.clone());
-                                }
-                            }
-                            PermissionReply::Allow | PermissionReply::Deny => {}
-                        }
-                    }
-                    if let Some(sender) = prompt.reply {
-                        let _ = sender.send(reply);
-                    }
+            match (key.code, key.modifiers.contains(KeyModifiers::SHIFT)) {
+                (KeyCode::Char('y' | 'Y'), _) => {
+                    self.resolve_permission(PermissionReply::Allow);
                 }
-                if key.code == KeyCode::Esc
-                    && let Some(pending) = &self.pending
-                {
-                    pending.cancel.cancel();
+                (KeyCode::Char('n' | 'N'), _) => {
+                    self.resolve_permission(PermissionReply::Deny);
                 }
+                (KeyCode::Char('a' | 'A'), _) => {
+                    self.resolve_permission(PermissionReply::AllowAlways);
+                }
+                (KeyCode::Char('d' | 'D'), _) => {
+                    self.resolve_permission(PermissionReply::DenyAlways);
+                }
+                (KeyCode::Esc, _) => {
+                    self.cancel_permission();
+                }
+                (KeyCode::Left | KeyCode::BackTab, _) => {
+                    self.permission_focus = (self.permission_focus + 3) % 4;
+                }
+                (KeyCode::Right | KeyCode::Tab, _) => {
+                    self.permission_focus = (self.permission_focus + 1) % 4;
+                }
+                (KeyCode::Enter, _) => {
+                    let reply = self.permission_reply_for_focus();
+                    self.resolve_permission(reply);
+                }
+                _ => {}
             }
             return false;
         }
@@ -903,6 +1055,7 @@ impl App {
         self.session_state = SessionState::new(id);
         self.history.clear();
         self.turn = 0;
+        self.expanded.borrow_mut().clear();
         if let Ok(mut todos) = self.todos.lock() {
             todos.clear();
         }
@@ -917,8 +1070,15 @@ impl App {
             Some(id) => self.store.get(&id)?,
             None => None,
         };
-        if selected != self.profile {
-            self.profile = selected;
+        let changed = match (&self.profile, &selected) {
+            (Some(previous), Some(next)) => {
+                previous.id != next.id || previous.model_ids.first() != next.model_ids.first()
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        self.profile = selected;
+        if changed {
             self.reset_session()?;
         }
         Ok(())
@@ -1335,6 +1495,7 @@ impl App {
                 self.turn = state.turn;
                 self.session_state = state;
                 self.scroll = 0;
+                self.expanded.borrow_mut().clear();
                 self.output(format!("Resumed session {id}"));
                 self.set_notice(format!("Resumed {}", id), Tone::Success);
             }
@@ -1391,6 +1552,7 @@ impl App {
                     self.turn = 0;
                     self.budget = Arc::new(Mutex::new(Budget::empty()));
                     self.scroll = 0;
+                    self.expanded.borrow_mut().clear();
                     self.output(format!("Started new session {}", self.session.id));
                     self.set_notice("Context cleared; new session started.", Tone::Success);
                 }
@@ -1615,6 +1777,7 @@ impl App {
             self.history = self.session_state.history.clone();
             *self.todos.lock().unwrap() = self.session_state.todos.clone();
             self.turn = self.session_state.turn;
+            self.expanded.borrow_mut().clear();
         }
         self.output(format!(
             "Rewound to point {selected} (turn {}): code={} ({} files), dialog={}",
@@ -2287,6 +2450,7 @@ impl App {
                         pattern,
                         reply,
                     } => {
+                        self.permission_focus = 0;
                         self.permission_prompt = Some(PermissionPrompt {
                             tool,
                             description,
@@ -2432,6 +2596,7 @@ impl App {
                     pattern,
                     reply,
                 }) => {
+                    self.permission_focus = 0;
                     self.permission_prompt = Some(PermissionPrompt {
                         tool,
                         description,
@@ -2520,6 +2685,7 @@ impl App {
     }
 
     fn render(&self, frame: &mut Frame) {
+        self.hit_regions.borrow_mut().clear();
         let [header, body, footer] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Min(4),
@@ -2629,6 +2795,19 @@ impl App {
             self.mode.line()
         };
         let left_width = left.width();
+        if self.page == Page::Chat && self.notice.is_none() {
+            let width =
+                u16::try_from(left_width.min(usize::from(area.width))).unwrap_or(area.width);
+            self.add_hit(
+                Rect {
+                    x: area.x,
+                    y: area.y,
+                    width,
+                    height: 1,
+                },
+                ClickAction::CycleMode,
+            );
+        }
         let available = usize::from(area.width);
         let variants = self.footer_summaries();
         let mut spans = left.spans;
@@ -2636,6 +2815,21 @@ impl App {
             let right_width = right.width();
             if left_width + right_width < available {
                 let gap = available.saturating_sub(left_width + right_width);
+                if self.page != Page::Connections {
+                    let offset = left_width.saturating_add(gap);
+                    if let (Ok(x), Ok(width)) = (u16::try_from(offset), u16::try_from(right_width))
+                    {
+                        self.add_hit(
+                            Rect {
+                                x: area.x.saturating_add(x),
+                                y: area.y,
+                                width: width.min(area.width.saturating_sub(x)),
+                                height: 1,
+                            },
+                            ClickAction::OpenConnections,
+                        );
+                    }
+                }
                 spans.push(Span::raw(" ".repeat(gap)));
                 spans.extend(right.spans);
                 break;
@@ -2712,11 +2906,12 @@ impl App {
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
         let content = tui_theme::inset(conversation, 1, 3, 1);
         let width = usize::from(content.width).max(1);
-        let mut lines = if !self.session_state.transcript.is_empty() || self.pending.is_some() {
+        let rendered = if !self.session_state.transcript.is_empty() || self.pending.is_some() {
             self.chat_lines(width)
         } else {
             Vec::new()
         };
+        let mut lines: Vec<Line<'static>> = rendered.iter().map(|item| item.line.clone()).collect();
         if let Some(selection) = &self.selection
             && selection.page == Page::Chat
         {
@@ -2725,6 +2920,26 @@ impl App {
         let bottom = lines.len().saturating_sub(usize::from(content.height));
         let follow = bottom.saturating_sub(usize::from(self.scroll));
         self.record_view(Page::Chat, content, follow, &lines);
+        for (index, item) in rendered.iter().enumerate() {
+            let Some(action) = &item.action else {
+                continue;
+            };
+            if index >= follow && index < follow.saturating_add(usize::from(content.height)) {
+                let row = content.y + u16::try_from(index - follow).unwrap_or(u16::MAX);
+                let hit_width = u16::try_from(item.line.width())
+                    .unwrap_or(content.width)
+                    .clamp(1, content.width);
+                self.add_hit(
+                    Rect {
+                        x: content.x,
+                        y: row,
+                        width: hit_width,
+                        height: 1,
+                    },
+                    action.clone(),
+                );
+            }
+        }
         if !lines.is_empty() {
             let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
             frame.render_widget(
@@ -2764,29 +2979,7 @@ impl App {
                 popup,
             );
         }
-        if let Some(prompt) = &self.permission_prompt {
-            let height = 4.min(conversation.height);
-            let popup = Rect {
-                x: conversation.x,
-                y: conversation.y + conversation.height.saturating_sub(height),
-                width: conversation.width,
-                height,
-            };
-            frame.render_widget(Clear, popup);
-            let block = tui_theme::panel(
-                "Permission required",
-                Some("y allow · n deny · a always allow · d always deny · Esc stop"),
-                true,
-            );
-            let text = format!(
-                "{} — {}\nRemember as: {}",
-                prompt.tool, prompt.description, prompt.pattern
-            );
-            frame.render_widget(
-                Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
-                popup,
-            );
-        }
+        self.render_permission_prompt(frame, conversation);
         let composer = tui_theme::inset(composer, 1, 0, 0);
         render_composer(
             frame,
@@ -2797,10 +2990,155 @@ impl App {
         );
     }
 
-    fn chat_lines(&self, width: usize) -> Vec<Line<'static>> {
+    fn render_permission_prompt(&self, frame: &mut Frame, conversation: Rect) {
+        let Some(prompt) = &self.permission_prompt else {
+            return;
+        };
+        let height = 7.min(conversation.height);
+        if height < 3 || conversation.width < 8 {
+            return;
+        }
+        let popup = Rect {
+            x: conversation.x,
+            y: conversation.y + conversation.height.saturating_sub(height),
+            width: conversation.width,
+            height,
+        };
+        frame.render_widget(Clear, popup);
+        let block = tui_theme::panel(
+            "Permission required",
+            Some("←/→ choose · Enter confirm · Esc stop"),
+            true,
+        );
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let labels: [(ClickAction, &str, bool); 5] = [
+            (
+                ClickAction::Permission(PermissionReply::Allow),
+                " Allow (y) ",
+                self.permission_focus == 0,
+            ),
+            (
+                ClickAction::Permission(PermissionReply::Deny),
+                " Deny (n) ",
+                self.permission_focus == 1,
+            ),
+            (
+                ClickAction::Permission(PermissionReply::AllowAlways),
+                " Always allow (a) ",
+                self.permission_focus == 2,
+            ),
+            (
+                ClickAction::Permission(PermissionReply::DenyAlways),
+                " Always deny (d) ",
+                self.permission_focus == 3,
+            ),
+            (ClickAction::PermissionCancel, " Stop (Esc) ", false),
+        ];
+        let mut rows: Vec<Vec<(usize, u16, u16)>> = vec![Vec::new()];
+        let mut cursor = 0u16;
+        for (index, (_, label, _)) in labels.iter().enumerate() {
+            let width = u16::try_from(Span::raw(*label).width()).unwrap_or(u16::MAX);
+            let separator = if rows.last().is_some_and(|row| !row.is_empty()) {
+                1
+            } else {
+                0
+            };
+            if cursor.saturating_add(separator).saturating_add(width) > inner.width
+                && rows.last().is_some_and(|row| !row.is_empty())
+            {
+                rows.push(Vec::new());
+                cursor = 0;
+            }
+            let separator = if rows.last().is_some_and(|row| !row.is_empty()) {
+                1
+            } else {
+                0
+            };
+            let x = cursor.saturating_add(separator);
+            rows.last_mut().unwrap().push((index, x, width));
+            cursor = x.saturating_add(width);
+        }
+        let button_rows = rows.len().min(usize::from(inner.height));
+        let prompt_height = inner
+            .height
+            .saturating_sub(u16::try_from(button_rows).unwrap_or(0));
+        if prompt_height > 0 {
+            let text = format!(
+                "{} — {}\nRemember as: {}",
+                prompt.tool, prompt.description, prompt.pattern
+            );
+            frame.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: false }),
+                Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width,
+                    height: prompt_height,
+                },
+            );
+        }
+        let first_row = inner.y
+            + inner
+                .height
+                .saturating_sub(u16::try_from(button_rows).unwrap_or(0));
+        for (row_index, row) in rows.iter().take(button_rows).enumerate() {
+            let y = first_row + u16::try_from(row_index).unwrap_or(0);
+            let mut spans = Vec::new();
+            let mut previous_end = 0u16;
+            for &(index, x, width) in row {
+                if x > previous_end {
+                    spans.push(Span::raw(" ".repeat(usize::from(x - previous_end))));
+                }
+                let (action, label, focused) = &labels[index];
+                let style = if *focused {
+                    Style::default()
+                        .bg(ACCENT)
+                        .fg(Color::Rgb(24, 24, 28))
+                        .add_modifier(Modifier::BOLD)
+                } else if matches!(action, ClickAction::PermissionCancel) {
+                    Style::default()
+                        .bg(tui_theme::SELECTED_BG)
+                        .fg(ERROR)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .bg(tui_theme::SELECTED_BG)
+                        .fg(tui_theme::TEXT)
+                        .add_modifier(Modifier::BOLD)
+                };
+                spans.push(Span::styled((*label).to_owned(), style));
+                self.add_hit(
+                    Rect {
+                        x: inner.x.saturating_add(x),
+                        y,
+                        width,
+                        height: 1,
+                    },
+                    action.clone(),
+                );
+                previous_end = x.saturating_add(width);
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+        }
+    }
+
+    fn chat_lines(&self, width: usize) -> Vec<RenderLine> {
         let mut lines = Vec::new();
-        for entry in &self.session_state.transcript {
-            render_transcript_entry(&mut lines, entry, width);
+        let expanded = self.expanded.borrow();
+        for (entry_index, entry) in self.session_state.transcript.iter().enumerate() {
+            render_transcript_entry(&mut lines, entry_index, entry, width, &expanded);
         }
         if let Some(pending) = &self.pending {
             let elapsed = pending.started.elapsed();
@@ -2813,48 +3151,36 @@ impl App {
                 tps
             );
             if pending.text.is_empty() && pending.reasoning.is_empty() {
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(label, Style::default().fg(ACCENT)),
-                ]));
+                lines.push(RenderLine {
+                    line: Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(label, Style::default().fg(ACCENT)),
+                    ]),
+                    action: None,
+                });
             } else {
                 if !pending.reasoning.is_empty() {
-                    lines.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(
-                            format!(
-                                "{} thinking…",
-                                tui_theme::spinner(elapsed.as_millis() as u64 / 80)
-                            ),
-                            tui_theme::muted().add_modifier(Modifier::ITALIC),
-                        ),
-                    ]));
-                    let mut dim = Vec::new();
-                    push_message(
-                        &mut dim,
-                        &MessageRole::Assistant,
-                        &pending.reasoning,
-                        None,
-                        width,
+                    let key = CollapseKey::PendingReasoning;
+                    let is_expanded = block_expanded_in(&expanded, &key);
+                    let reasoning_tokens = pending.reasoning.chars().count().div_ceil(4);
+                    let header = format!(
+                        "{} thinking… · {} tok",
+                        if is_expanded { "▾" } else { "▸" },
+                        reasoning_tokens
                     );
-                    for line in dim {
-                        lines.push(Line::from(
-                            line.spans
-                                .into_iter()
-                                .map(|span| {
-                                    Span::styled(
-                                        span.content,
-                                        span.style
-                                            .fg(tui_theme::MUTED)
-                                            .add_modifier(Modifier::ITALIC),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        ));
+                    lines.push(RenderLine {
+                        line: Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(header, tui_theme::muted().add_modifier(Modifier::ITALIC)),
+                        ]),
+                        action: Some(ClickAction::Toggle(key)),
+                    });
+                    if is_expanded {
+                        push_reasoning(&mut lines, &pending.reasoning, width);
                     }
                 }
                 if !pending.text.is_empty() {
-                    push_message(
+                    push_message_render(
                         &mut lines,
                         &MessageRole::Assistant,
                         &pending.text,
@@ -2862,10 +3188,13 @@ impl App {
                         width,
                     );
                 } else {
-                    lines.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(label, Style::default().fg(ACCENT)),
-                    ]));
+                    lines.push(RenderLine {
+                        line: Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(label, Style::default().fg(ACCENT)),
+                        ]),
+                        action: None,
+                    });
                 }
             }
         }
@@ -2874,7 +3203,12 @@ impl App {
 
     #[allow(dead_code)]
     fn chat_text(&self, width: usize) -> Text<'static> {
-        Text::from(self.chat_lines(width))
+        Text::from(
+            self.chat_lines(width)
+                .into_iter()
+                .map(|item| item.line)
+                .collect::<Vec<_>>(),
+        )
     }
 
     fn render_chat_palette(&self, frame: &mut Frame, content_area: Rect) {
@@ -2914,6 +3248,18 @@ impl App {
             .take(usize::from(inner.height))
         {
             let is_selected = offset == selected;
+            let row = inner.y + u16::try_from(offset.saturating_sub(start)).unwrap_or(u16::MAX);
+            if row < inner.bottom() {
+                self.add_hit(
+                    Rect {
+                        x: inner.x,
+                        y: row,
+                        width: inner.width,
+                        height: 1,
+                    },
+                    ClickAction::PaletteCommand(command),
+                );
+            }
             let base = if is_selected {
                 tui_theme::selected_row()
             } else {
@@ -3104,29 +3450,7 @@ impl App {
                 popup,
             );
         }
-        if let Some(prompt) = &self.permission_prompt {
-            let height = 4.min(conversation.height);
-            let popup = Rect {
-                x: conversation.x,
-                y: conversation.y + conversation.height.saturating_sub(height),
-                width: conversation.width,
-                height,
-            };
-            frame.render_widget(Clear, popup);
-            let block = tui_theme::panel(
-                "Permission required",
-                Some("y allow · n deny · a always allow · d always deny · Esc stop"),
-                true,
-            );
-            let text = format!(
-                "{} — {}\nRemember as: {}",
-                prompt.tool, prompt.description, prompt.pattern
-            );
-            frame.render_widget(
-                Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
-                popup,
-            );
-        }
+        self.render_permission_prompt(frame, conversation);
         let composer = tui_theme::inset(composer, 1, 0, 0);
         render_composer(
             frame,
@@ -3285,7 +3609,8 @@ impl App {
             height,
         };
         frame.render_widget(Clear, popup);
-        let block = tui_theme::panel("Help", Some("Esc or Enter to close"), true);
+        let block = tui_theme::panel("Help", Some("Esc, Enter or click to close"), true);
+        self.add_hit(popup, ClickAction::CloseHelp);
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
@@ -3339,10 +3664,145 @@ fn pending_stats(pending: &Pending) -> (u64, f64) {
     (tokens, tokens as f64 / span)
 }
 
-fn render_transcript_entry(lines: &mut Vec<Line<'static>>, entry: &TranscriptEntry, width: usize) {
+fn block_expanded_in(expanded: &HashMap<CollapseKey, bool>, key: &CollapseKey) -> bool {
+    expanded
+        .get(key)
+        .copied()
+        .unwrap_or(matches!(key, CollapseKey::PendingReasoning))
+}
+
+fn push_message_render(
+    out: &mut Vec<RenderLine>,
+    role: &MessageRole,
+    text: &str,
+    label: Option<&str>,
+    width: usize,
+) {
+    let mut tmp = Vec::new();
+    push_message(&mut tmp, role, text, label, width);
+    for line in tmp {
+        out.push(RenderLine { line, action: None });
+    }
+}
+
+fn push_reasoning(out: &mut Vec<RenderLine>, reasoning: &str, width: usize) {
+    let style = tui_theme::muted().add_modifier(Modifier::ITALIC);
+    let cleaned = clean_text(reasoning);
+    let max = width.saturating_sub(4).max(1);
+    for raw in cleaned.split('\n') {
+        let tokens: Vec<(char, Style)> = expand_tabs(raw).chars().map(|ch| (ch, style)).collect();
+        for row in wrap_styled_chars(&tokens, max) {
+            let mut spans = vec![Span::raw("    ")];
+            spans.extend(row_spans(row));
+            out.push(RenderLine {
+                line: Line::from(spans),
+                action: None,
+            });
+        }
+    }
+    out.push(RenderLine {
+        line: Line::from(""),
+        action: None,
+    });
+}
+
+fn push_indented_wrapped(
+    out: &mut Vec<RenderLine>,
+    prefix: &str,
+    text: &str,
+    style: Style,
+    width: usize,
+) {
+    let max = width.saturating_sub(Span::raw(prefix).width()).max(1);
+    let cleaned = clean_text(text);
+    for raw in cleaned.split('\n') {
+        let tokens: Vec<(char, Style)> = expand_tabs(raw).chars().map(|ch| (ch, style)).collect();
+        for row in wrap_styled_chars(&tokens, max) {
+            let mut spans = vec![Span::raw(prefix.to_owned())];
+            spans.extend(row_spans(row));
+            out.push(RenderLine {
+                line: Line::from(spans),
+                action: None,
+            });
+        }
+    }
+}
+
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if Span::raw(text).width() <= max_width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let width = display_width(ch);
+        if used.saturating_add(width).saturating_add(1) > max_width {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push('…');
+    out
+}
+
+fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    if line.width() <= width {
+        return vec![line];
+    }
+    let line_style = line.style;
+    let tokens: Vec<(char, Style)> = line
+        .spans
+        .into_iter()
+        .flat_map(|span| {
+            let style = span.style.patch(line_style);
+            span.content
+                .chars()
+                .map(move |ch| (ch, style))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if tokens.is_empty() {
+        return vec![Line::from(Vec::new()).style(line_style)];
+    }
+    wrap_styled_chars(&tokens, width)
+        .into_iter()
+        .map(|row| Line::from(row_spans(row)).style(line_style))
+        .collect()
+}
+
+fn push_render_line(
+    out: &mut Vec<RenderLine>,
+    line: Line<'static>,
+    action: Option<ClickAction>,
+    width: usize,
+) {
+    let mut wrapped = wrap_line_to_width(line, width);
+    if wrapped.is_empty() {
+        wrapped.push(Line::from(""));
+    }
+    for (index, line) in wrapped.into_iter().enumerate() {
+        out.push(RenderLine {
+            line,
+            action: if index == 0 { action.clone() } else { None },
+        });
+    }
+}
+
+fn render_transcript_entry(
+    lines: &mut Vec<RenderLine>,
+    entry_index: usize,
+    entry: &TranscriptEntry,
+    width: usize,
+    expanded: &HashMap<CollapseKey, bool>,
+) {
     match &entry.kind {
         TranscriptKind::User(text) => {
-            push_message(lines, &MessageRole::User, text, None, width);
+            push_message_render(lines, &MessageRole::User, text, None, width);
         }
         TranscriptKind::Assistant {
             text,
@@ -3352,44 +3812,80 @@ fn render_transcript_entry(lines: &mut Vec<Line<'static>>, entry: &TranscriptEnt
             metrics,
         } => {
             if let Some(reasoning) = reasoning.as_ref().filter(|value| !value.trim().is_empty()) {
+                let key = CollapseKey::AssistantReasoning(entry_index);
+                let is_expanded = block_expanded_in(expanded, &key);
                 let tokens = reasoning.chars().count().div_ceil(4);
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("▸ thinking · {tokens} tok (collapsed)"),
-                        tui_theme::muted().add_modifier(Modifier::ITALIC),
-                    ),
-                ]));
+                let header = format!(
+                    "{} thinking · {tokens} tok{}",
+                    if is_expanded { "▾" } else { "▸" },
+                    if is_expanded { "" } else { " (collapsed)" }
+                );
+                lines.push(RenderLine {
+                    line: Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(header, tui_theme::muted().add_modifier(Modifier::ITALIC)),
+                    ]),
+                    action: Some(ClickAction::Toggle(key)),
+                });
+                if is_expanded {
+                    push_reasoning(lines, reasoning, width);
+                }
             }
             if !text.is_empty() {
-                push_message(lines, &MessageRole::Assistant, text, None, width);
+                push_message_render(lines, &MessageRole::Assistant, text, None, width);
             } else if !tool_calls.is_empty() {
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("⏺ working…", Style::default().fg(ACTIVE)),
-                ]));
+                lines.push(RenderLine {
+                    line: Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled("⏺ working…", Style::default().fg(ACTIVE)),
+                    ]),
+                    action: None,
+                });
             }
             if *interrupted {
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("■ interrupted", Style::default().fg(WARNING)),
-                ]));
+                lines.push(RenderLine {
+                    line: Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled("■ interrupted", Style::default().fg(WARNING)),
+                    ]),
+                    action: None,
+                });
             }
-            for (id, name, input) in tool_calls {
+            for (call_index, (_id, name, input)) in tool_calls.iter().enumerate() {
+                let key = CollapseKey::AssistantTool(entry_index, call_index);
+                let is_expanded = block_expanded_in(expanded, &key);
+                let arrow = if is_expanded { "▾" } else { "▸" };
                 let description = crate::tools::description_for(name, input);
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("⚙ ", Style::default().fg(ACCENT)),
-                    Span::styled(name.clone(), tui_theme::label()),
-                    Span::styled(format!(" {description}"), tui_theme::muted()),
-                ]));
-                let _ = id;
+                let prefix = format!("  {arrow} ⚙ {name} ");
+                let budget = width.saturating_sub(Span::raw(prefix).width());
+                let summary = truncate_to_width(&description, budget);
+                lines.push(RenderLine {
+                    line: Line::from(vec![
+                        Span::raw(format!("  {arrow} ")),
+                        Span::styled("⚙ ", Style::default().fg(ACCENT)),
+                        Span::styled(name.clone(), tui_theme::label()),
+                        Span::styled(format!(" {summary}"), tui_theme::muted()),
+                    ]),
+                    action: Some(ClickAction::Toggle(key.clone())),
+                });
+                if is_expanded {
+                    let pretty =
+                        serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
+                    for line in pretty.lines() {
+                        push_indented_wrapped(lines, "      ", line, tui_theme::muted(), width);
+                    }
+                }
             }
             if let Some(metrics) = metrics {
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(metrics.tps_text(), tui_theme::muted()),
-                ]));
+                push_render_line(
+                    lines,
+                    Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(metrics.tps_text(), tui_theme::muted()),
+                    ]),
+                    None,
+                    width,
+                );
             }
         }
         TranscriptKind::ToolResult {
@@ -3398,48 +3894,62 @@ fn render_transcript_entry(lines: &mut Vec<Line<'static>>, entry: &TranscriptEnt
             is_error,
             diff,
         } => {
+            let key = CollapseKey::ToolResult(entry_index);
+            let is_expanded = block_expanded_in(expanded, &key);
+            let arrow = if is_expanded { "▾" } else { "▸" };
             let color = if *is_error { ERROR } else { MUTED };
-            let trimmed = output.trim();
-            let preview: Vec<&str> = trimmed.lines().take(8).collect();
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    format!("↳ {name}{}", if *is_error { " (error)" } else { "" }),
-                    Style::default().fg(color),
-                ),
-            ]));
-            for line in &preview {
-                lines.push(Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(clean_text(line), tui_theme::muted()),
-                ]));
-            }
-            let total_lines = trimmed.lines().count();
-            if total_lines > preview.len() {
-                lines.push(Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(
-                        format!("… {} more lines", total_lines - preview.len()),
+            let status = if *is_error { "error" } else { "ok" };
+            push_render_line(
+                lines,
+                Line::from(vec![
+                    Span::raw(format!("  {arrow} ")),
+                    Span::styled(format!("↳ {name} · {status}"), Style::default().fg(color)),
+                ]),
+                Some(ClickAction::Toggle(key)),
+                width,
+            );
+            if is_expanded {
+                let trimmed = output.trim();
+                let all_lines: Vec<&str> = trimmed.lines().collect();
+                let preview_len = all_lines.len().min(40);
+                if all_lines.is_empty() {
+                    push_indented_wrapped(lines, "    ", "(empty)", tui_theme::muted(), width);
+                }
+                for line in &all_lines[..preview_len] {
+                    push_indented_wrapped(lines, "    ", line, tui_theme::muted(), width);
+                }
+                if all_lines.len() > preview_len {
+                    push_indented_wrapped(
+                        lines,
+                        "    ",
+                        &format!("… {} more lines", all_lines.len() - preview_len),
                         tui_theme::muted(),
-                    ),
-                ]));
-            }
-            if let Some(diff) = diff {
-                for line in diff.lines().take(60) {
-                    let color = if line.starts_with('+') {
-                        ACTIVE
-                    } else if line.starts_with('-') {
-                        ERROR
-                    } else {
-                        MUTED
-                    };
-                    lines.push(Line::styled(
-                        format!("    {}", clean_text(line)),
-                        Style::default().fg(color),
-                    ));
+                        width,
+                    );
+                }
+                if let Some(diff) = diff {
+                    for line in diff.lines().take(100) {
+                        let color = if line.starts_with('+') {
+                            ACTIVE
+                        } else if line.starts_with('-') {
+                            ERROR
+                        } else {
+                            MUTED
+                        };
+                        push_indented_wrapped(
+                            lines,
+                            "    ",
+                            line,
+                            Style::default().fg(color),
+                            width,
+                        );
+                    }
                 }
             }
-            lines.push(Line::from(""));
+            lines.push(RenderLine {
+                line: Line::from(""),
+                action: None,
+            });
         }
         TranscriptKind::Council {
             role,
@@ -3447,31 +3957,31 @@ fn render_transcript_entry(lines: &mut Vec<Line<'static>>, entry: &TranscriptEnt
             status,
             text,
         } => {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(format!("◆ {role}"), tui_theme::accent_bold()),
-                Span::styled(format!(" · {phase} · {status}"), tui_theme::muted()),
-            ]));
+            push_render_line(
+                lines,
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(format!("◆ {role}"), tui_theme::accent_bold()),
+                    Span::styled(format!(" · {phase} · {status}"), tui_theme::muted()),
+                ]),
+                None,
+                width,
+            );
             if !text.trim().is_empty() {
-                push_message(lines, &MessageRole::Assistant, text, None, width);
+                push_message_render(lines, &MessageRole::Assistant, text, None, width);
             }
         }
         TranscriptKind::Notice(text) => {
-            for (index, line) in text.lines().enumerate() {
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        if index == 0 {
-                            format!("· {line}")
-                        } else {
-                            format!("  {line}")
-                        },
-                        tui_theme::muted(),
-                    ),
-                ]));
-            }
             if text.is_empty() {
-                lines.push(Line::from(""));
+                lines.push(RenderLine {
+                    line: Line::from(""),
+                    action: None,
+                });
+            } else {
+                for (index, line) in text.lines().enumerate() {
+                    let prefix = if index == 0 { "  · " } else { "    " };
+                    push_indented_wrapped(lines, prefix, line, tui_theme::muted(), width);
+                }
             }
         }
     }
@@ -4319,6 +4829,9 @@ mod tests {
             last_click: None,
             select_view: RefCell::new(SelectView::default()),
             clipboard_local: String::new(),
+            expanded: RefCell::new(HashMap::new()),
+            hit_regions: RefCell::new(Vec::new()),
+            permission_focus: 0,
         }
     }
 
@@ -4530,5 +5043,162 @@ mod tests {
             assert!(app.session_state.checkpoints.len() < 5);
             let _ = point;
         }
+    }
+    fn render_test_app(app: &App, width: u16, height: u16) {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+    }
+
+    fn click_action<F>(app: &mut App, predicate: F)
+    where
+        F: Fn(&ClickAction) -> bool,
+    {
+        let found = app
+            .hit_regions
+            .borrow()
+            .iter()
+            .find(|region| predicate(&region.action))
+            .map(|region| {
+                (
+                    region.rect.x + region.rect.width / 2,
+                    region.rect.y,
+                    region.action.clone(),
+                )
+            })
+            .expect("click target should be rendered");
+        app.mouse(MouseInput {
+            kind: MouseKind::Down(MouseButton::Left),
+            column: found.0,
+            row: found.1,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.mouse(MouseInput {
+            kind: MouseKind::Up(MouseButton::Left),
+            column: found.0,
+            row: found.1,
+            modifiers: KeyModifiers::NONE,
+        });
+        let _ = found.2;
+    }
+
+    #[tokio::test]
+    async fn clicking_arrows_expands_and_collapses_reasoning_and_tool_blocks() {
+        let mut app = test_app().await;
+        app.session_state.transcript = vec![
+            TranscriptEntry {
+                turn: 1,
+                kind: TranscriptKind::Assistant {
+                    text: "answer".to_owned(),
+                    reasoning: Some("secret thought".to_owned()),
+                    tool_calls: vec![(
+                        "call_1".to_owned(),
+                        "bash".to_owned(),
+                        serde_json::json!({"command": "echo hi"}),
+                    )],
+                    interrupted: false,
+                    metrics: None,
+                },
+            },
+            TranscriptEntry {
+                turn: 1,
+                kind: TranscriptKind::ToolResult {
+                    name: "bash".to_owned(),
+                    output: "tool output line".to_owned(),
+                    is_error: false,
+                    diff: None,
+                },
+            },
+        ];
+        let text = |app: &App| {
+            app.chat_lines(80)
+                .into_iter()
+                .map(|line| line_plain(&line.line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!text(&app).contains("secret thought"));
+        assert!(!text(&app).contains("tool output line"));
+        assert!(text(&app).contains("▸ thinking"));
+
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(
+                action,
+                ClickAction::Toggle(CollapseKey::AssistantReasoning(0))
+            )
+        });
+        assert!(text(&app).contains("secret thought"));
+        assert!(text(&app).contains("▾ thinking"));
+
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(
+                action,
+                ClickAction::Toggle(CollapseKey::AssistantTool(0, 0))
+            )
+        });
+        assert!(text(&app).contains("\"command\": \"echo hi\""));
+
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::Toggle(CollapseKey::ToolResult(1)))
+        });
+        assert!(text(&app).contains("tool output line"));
+        assert!(text(&app).contains("↳ bash · ok"));
+
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(
+                action,
+                ClickAction::Toggle(CollapseKey::AssistantReasoning(0))
+            )
+        });
+        assert!(!text(&app).contains("secret thought"));
+        assert!(text(&app).contains("▸ thinking"));
+    }
+
+    #[tokio::test]
+    async fn clicking_permission_palette_and_mode_buttons_works() {
+        let mut app = test_app().await;
+        let (sender, mut receiver) = oneshot::channel();
+        app.permission_prompt = Some(PermissionPrompt {
+            tool: "bash".to_owned(),
+            description: "echo hi".to_owned(),
+            pattern: "bash:echo hi*".to_owned(),
+            reply: Some(sender),
+        });
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::Permission(PermissionReply::Allow))
+        });
+        assert!(app.permission_prompt.is_none());
+        assert_eq!(receiver.try_recv().unwrap(), PermissionReply::Allow);
+
+        app.input.set("/".to_owned());
+        render_test_app(&app, 100, 30);
+        assert!(
+            app.hit_regions
+                .borrow()
+                .iter()
+                .any(|region| matches!(region.action, ClickAction::PaletteCommand("/context")))
+        );
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::PaletteCommand("/context"))
+        });
+        assert!(app.input.is_empty());
+        assert!(app.session_state.transcript.iter().any(|entry| {
+            matches!(&entry.kind, TranscriptKind::Notice(text) if text.contains("Context:"))
+        }));
+
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| matches!(action, ClickAction::CycleMode));
+        assert_eq!(app.mode, AccessMode::Write);
+
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::OpenConnections)
+        });
+        assert_eq!(app.page, Page::Connections);
     }
 }

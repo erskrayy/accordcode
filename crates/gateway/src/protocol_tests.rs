@@ -355,3 +355,58 @@ fn responses_validate_final_aggregate_and_normalize_token_limit() {
         }
     }
 }
+
+#[test]
+fn tool_error_results_are_encoded_for_every_protocol() {
+    use accordcode_domain::{
+        ContentBlock, Message, MessageRole, ModelRef, NormalizedRequest, RequestLimits,
+    };
+    use serde_json::json;
+    let request = NormalizedRequest {
+        model: ModelRef {
+            connection_id: accordcode_domain::ConnectionId::try_from("conn-test".to_owned())
+                .unwrap(),
+            model_id: "dummy-model".to_owned(),
+        },
+        system: None,
+        messages: vec![
+            Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "run it".to_owned(),
+                }],
+            },
+            Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "call_1".to_owned(),
+                    name: "bash".to_owned(),
+                    input: json!({"command": "echo hi"}),
+                }],
+            },
+            Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_owned(),
+                    content: "Permission denied".to_owned(),
+                    is_error: true,
+                }],
+            },
+        ],
+        tools: vec![],
+        limits: RequestLimits {
+            max_output_tokens: 100,
+            timeout_ms: 1000,
+        },
+        temperature: None,
+    };
+    assert!(crate::transport::validate(&request, ApiProtocol::OpenAiChatCompletions).is_ok());
+    let chat = crate::openai_chat::body(&request).unwrap();
+    assert_eq!(chat["messages"][2]["role"], "tool");
+    assert_eq!(chat["messages"][2]["content"], "Error: Permission denied");
+    let responses = crate::openai_responses::body(&request).unwrap();
+    assert_eq!(responses["input"][2]["type"], "function_call_output");
+    assert_eq!(responses["input"][2]["output"], "Error: Permission denied");
+    let anthropic = crate::anthropic::body(&request).unwrap();
+    assert_eq!(anthropic["messages"][2]["content"][0]["is_error"], true);
+}

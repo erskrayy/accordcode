@@ -130,7 +130,7 @@ impl ToolCall {
     }
 }
 
-pub(crate) fn validate(request: &NormalizedRequest, protocol: ApiProtocol) -> Result<()> {
+pub(crate) fn validate(request: &NormalizedRequest, _protocol: ApiProtocol) -> Result<()> {
     request.validate()?;
     let mut tool_names = std::collections::HashSet::new();
     for tool in &request.tools {
@@ -152,15 +152,8 @@ pub(crate) fn validate(request: &NormalizedRequest, protocol: ApiProtocol) -> Re
                         && !id.trim().is_empty()
                         && !name.trim().is_empty()
                         && input.is_object() => {}
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    is_error,
-                    ..
-                } if message.role == MessageRole::User && !tool_use_id.trim().is_empty() => {
-                    if *is_error && protocol != ApiProtocol::AnthropicMessages {
-                        return Err(unsupported());
-                    }
-                }
+                ContentBlock::ToolResult { tool_use_id, .. }
+                    if message.role == MessageRole::User && !tool_use_id.trim().is_empty() => {}
                 _ => {
                     return Err(AccordError::invalid(
                         "Invalid tool message role, identifier or arguments",

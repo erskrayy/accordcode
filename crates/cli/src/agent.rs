@@ -21,7 +21,7 @@ use crate::{
     tools::{self, TodoItem, ToolRuntime, permission_pattern, rule_matches},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionReply {
     Allow,
     Deny,

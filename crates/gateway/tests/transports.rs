@@ -775,7 +775,7 @@ async fn preflight_cancel_sink_failure_and_cancel_after_text_do_not_replay() {
 }
 
 #[tokio::test]
-async fn invalid_requests_unsupported_tool_results_and_content_type_fail_explicitly() {
+async fn invalid_requests_and_content_type_fail_explicitly() {
     let mut reply = Reply::sse(CHAT);
     reply.headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
     let server = MockServer::new(vec![reply]).await;
@@ -789,13 +789,6 @@ async fn invalid_requests_unsupported_tool_results_and_content_type_fail_explici
     let (events, result) = setup.run(&invalid, Cancellation::default()).await;
     assert_terminal(&events, &result);
     assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidInput);
-    let mut unsupported = setup.request();
-    if let ContentBlock::ToolResult { is_error, .. } = &mut unsupported.messages[2].content[0] {
-        *is_error = true;
-    }
-    let (events, result) = setup.run(&unsupported, Cancellation::default()).await;
-    assert_terminal(&events, &result);
-    assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
     assert!(server.requests().is_empty());
     let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
     assert_terminal(&events, &result);

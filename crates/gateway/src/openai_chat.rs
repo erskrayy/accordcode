@@ -22,8 +22,13 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
             match block {
                 ContentBlock::Text { text } => content.push(json!({"type": "text", "text": text})),
                 ContentBlock::ToolUse { id, name, input } => calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": input.to_string()}})),
-                ContentBlock::ToolResult { tool_use_id, content: output, .. } => {
+                ContentBlock::ToolResult { tool_use_id, content: output, is_error } => {
                     if !content.is_empty() { messages.push(json!({"role": message.role, "content": std::mem::take(&mut content)})); }
+                    let output = if *is_error {
+                        format!("Error: {output}")
+                    } else {
+                        output.clone()
+                    };
                     messages.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": output}));
                 },
             }
