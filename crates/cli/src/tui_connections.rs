@@ -677,6 +677,23 @@ impl Settings {
         let Some(hit) = hit else {
             return Ok(false);
         };
+        // A screen transition can happen before the next render. Never apply
+        // hit regions left over from a different screen (especially deletion).
+        let valid = matches!(
+            (&self.screen, hit),
+            (
+                Screen::List,
+                SettingsHit::AddConnection | SettingsHit::Connection(_)
+            ) | (Screen::Models(_), SettingsHit::Model(_, _))
+                | (Screen::Form(_), SettingsHit::FormField(_))
+                | (
+                    Screen::Delete,
+                    SettingsHit::DeleteConfirm | SettingsHit::DeleteCancel
+                )
+        );
+        if !valid {
+            return Ok(false);
+        }
         self.message.clear();
         match hit {
             SettingsHit::AddConnection => {
@@ -1414,6 +1431,10 @@ impl Settings {
                 }
             }
             Screen::Delete => {
+                if matches!(key.code, KeyCode::Char('n' | 'N')) {
+                    self.screen = Screen::List;
+                    return Ok(false);
+                }
                 if matches!(key.code, KeyCode::Char('y' | 'Y'))
                     && let Some(profile) = current
                 {
@@ -1531,6 +1552,15 @@ mod advanced_tests {
             .unwrap();
         let store = Store::open(&path, accordcode_connections::SecretToolStore::default()).unwrap();
         let mut settings = Settings::new();
+        settings.add_hit(Rect::new(0, 0, 20, 1), SettingsHit::DeleteConfirm);
+        assert!(!settings.click(0, 0, &store).unwrap());
+        settings.screen = Screen::Delete;
+        settings.add_hit(Rect::new(0, 0, 20, 1), SettingsHit::AddConnection);
+        assert!(!settings.click(0, 0, &store).unwrap());
+        settings.hits.borrow_mut().clear();
+        settings.add_hit(Rect::new(0, 0, 20, 1), SettingsHit::DeleteCancel);
+        assert!(settings.click(0, 0, &store).unwrap());
+        assert!(matches!(settings.screen, Screen::List));
         settings.screen = Screen::Form(Box::new(Form::new(None)));
         settings.add_hit(Rect::new(0, 0, 20, 1), SettingsHit::FormField(6));
         settings.click(0, 0, &store).unwrap();

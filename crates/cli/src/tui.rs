@@ -265,6 +265,7 @@ enum ClickAction {
     TrustDecline,
     ModelChoice(usize),
     SessionSelect(usize),
+    ToggleSessions,
 }
 
 #[derive(Clone, Debug)]
@@ -547,6 +548,8 @@ struct App {
     startup_action: Option<StartupAction>,
     model_picker: Option<ModelPicker>,
     session_browser: SessionBrowser,
+    sessions_sidebar: bool,
+    sidebar_area: Cell<Rect>,
     pending_click: Option<ClickAction>,
     pending_connections_click: Option<(u16, u16)>,
 }
@@ -659,6 +662,8 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         startup_action: None,
         model_picker: None,
         session_browser: SessionBrowser::default(),
+        sessions_sidebar: false,
+        sidebar_area: Cell::new(Rect::default()),
         pending_click: None,
         pending_connections_click: None,
     };
@@ -1048,6 +1053,46 @@ impl App {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
+            ClickAction::ToggleSessions => {
+                if self.sessions_sidebar {
+                    self.sessions_sidebar = false;
+                } else {
+                    let draft = std::mem::take(&mut self.input);
+                    match self.open_sessions() {
+                        Ok(()) => {
+                            self.page = Page::Chat;
+                            self.input = draft;
+                            self.sessions_sidebar = true;
+                        }
+                        Err(error) => {
+                            self.input = draft;
+                            self.set_notice(clean_text(&error.message), Tone::Error);
+                        }
+                    }
+                }
+            }
+            ClickAction::SessionSelect(position)
+                if self.sessions_sidebar && self.page == Page::Chat =>
+            {
+                let id = self
+                    .session_browser
+                    .filtered
+                    .get(position)
+                    .map(|index| self.session_browser.all[*index].id.clone());
+                if let Some(id) = id {
+                    let draft = std::mem::take(&mut self.input);
+                    match self.resume_session(&id) {
+                        Ok(()) => {
+                            self.input = draft;
+                            self.session_browser.selected = position;
+                        }
+                        Err(error) => {
+                            self.input = draft;
+                            self.set_notice(clean_text(&error.message), Tone::Error);
+                        }
+                    }
+                }
+            }
             ClickAction::SessionSelect(position) => {
                 if self.page == Page::Sessions {
                     if self.session_browser.selected == position {
@@ -1081,7 +1126,11 @@ impl App {
                     self.model_picker_move(if up { -3 } else { 3 });
                     return;
                 }
-                if self.page == Page::Sessions {
+                let sidebar = self.sidebar_area.get();
+                let over_sidebar = self.sessions_sidebar
+                    && self.page == Page::Chat
+                    && sidebar.contains((mouse.column, mouse.row).into());
+                if self.page == Page::Sessions || over_sidebar {
                     self.session_move_selection(if up { -3 } else { 3 });
                     return;
                 }
@@ -3589,6 +3638,7 @@ impl App {
 
     fn render(&self, frame: &mut Frame) {
         self.hit_regions.borrow_mut().clear();
+        self.sidebar_area.set(Rect::default());
         let [header, body, footer] = Layout::vertical([
             Constraint::Length(if frame.area().height >= 16 { 4 } else { 2 }),
             Constraint::Min(4),
@@ -3597,7 +3647,47 @@ impl App {
         .areas(frame.area());
         self.render_header(frame, header);
         match self.page {
-            Page::Chat => self.render_chat(frame, body),
+            Page::Chat => {
+                let sidebar_width = if self.sessions_sidebar && body.width >= 48 {
+                    (body.width / 3).clamp(18, 32)
+                } else {
+                    0
+                };
+                let [sidebar, chat] =
+                    Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(1)])
+                        .areas(body);
+                if sidebar_width > 0 {
+                    self.sidebar_area.set(sidebar);
+                    self.render_session_list(frame, sidebar);
+                }
+                let chat = if self.sessions_sidebar && body.width < 48 {
+                    let [hint, rest] =
+                        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(chat);
+                    frame.render_widget(
+                        Paragraph::new("Sessions: widen terminal or /sessions"),
+                        hint,
+                    );
+                    rest
+                } else {
+                    chat
+                };
+                self.render_chat(frame, chat);
+                let toggle = Rect {
+                    x: body.right().saturating_sub(3),
+                    y: header.y,
+                    width: 3.min(body.width),
+                    height: 1,
+                };
+                frame.render_widget(
+                    Paragraph::new(if self.sessions_sidebar {
+                        " ◀ "
+                    } else {
+                        " ▶ "
+                    }),
+                    toggle,
+                );
+                self.add_hit(toggle, ClickAction::ToggleSessions);
+            }
             Page::Connections => self.settings.render(frame, body, &self.store),
             Page::Council => self.render_council(frame, body),
             Page::ArenaView => self.render_arena_view(frame, body),
@@ -3925,7 +4015,12 @@ impl App {
         let mut search_spans = vec![Span::styled(" ⌕ ", tui_theme::accent_bold())];
         if browser.query.is_empty() {
             search_spans.push(Span::styled(
-                "Type to search sessions…".to_owned(),
+                if self.page == Page::Sessions {
+                    "Type to search sessions…"
+                } else {
+                    "Click a session to resume"
+                }
+                .to_owned(),
                 tui_theme::muted(),
             ));
         } else {
@@ -4393,7 +4488,10 @@ impl App {
         let cwd = Line::from(vec![
             Span::styled(self.cwd.clone(), tui_theme::muted()),
             Span::styled(
-                format!("  ·  session {}", self.session.id),
+                format!(
+                    "  ·  session {}",
+                    self.session.id.chars().take(8).collect::<String>()
+                ),
                 tui_theme::muted(),
             ),
         ]);
@@ -7804,6 +7902,8 @@ mod tests {
             startup_action: None,
             model_picker: None,
             session_browser: SessionBrowser::default(),
+            sessions_sidebar: false,
+            sidebar_area: Cell::new(Rect::default()),
             pending_click: None,
             pending_connections_click: None,
         }
@@ -8543,6 +8643,106 @@ mod tests {
         assert!(rendered.contains("  │   allow: none"));
         assert!(rendered.contains("  │   deny: file*"));
         assert_eq!(rendered.matches("  · ").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sidebar_wheel_does_not_scroll_chat_and_active_reply_blocks_switch() {
+        let mut app = test_app().await;
+        app.sessions_sidebar = true;
+        app.sidebar_area.set(Rect {
+            x: 0,
+            y: 4,
+            width: 20,
+            height: 20,
+        });
+        app.add_hit(
+            Rect {
+                x: 0,
+                y: 8,
+                width: 20,
+                height: 2,
+            },
+            ClickAction::SessionSelect(0),
+        );
+        app.mouse(MouseInput {
+            kind: MouseKind::ScrollUp,
+            column: 2,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.scroll, 0);
+        for row in [4, 23] {
+            app.mouse(MouseInput {
+                kind: MouseKind::ScrollUp,
+                column: 2,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert_eq!(app.scroll, 0);
+        }
+        app.mouse(MouseInput {
+            kind: MouseKind::ScrollUp,
+            column: 30,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.scroll, 3);
+        let (_, replies) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: String::new(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        let id = app.session.id.clone();
+        assert!(app.resume_session("missing").is_err());
+        assert_eq!(app.session.id, id);
+        assert!(app.pending.is_some());
+    }
+
+    #[tokio::test]
+    async fn sidebar_selects_saved_session_and_preserves_chat_draft() {
+        let mut app = test_app().await;
+        let id = new_session_id();
+        let saved = app.session_store.create(&id, &app.cwd, "", "").unwrap();
+        saved
+            .append(&SessionEvent::UserMessage {
+                turn: 1,
+                text: "earlier task".into(),
+                timestamp: unix_seconds(),
+            })
+            .unwrap();
+        app.input.set("unfinished draft".into());
+        app.handle_click(ClickAction::ToggleSessions);
+        let position = app
+            .session_browser
+            .filtered
+            .iter()
+            .position(|index| app.session_browser.all[*index].id == id)
+            .unwrap();
+        app.handle_click(ClickAction::SessionSelect(position));
+        assert_eq!(app.session.id, id);
+        assert_eq!(app.input.text(), "unfinished draft");
+    }
+
+    #[tokio::test]
+    async fn sidebar_toggle_preserves_draft_and_handles_small_screens() {
+        let mut app = test_app().await;
+        app.input.set("unfinished draft".to_owned());
+        app.handle_click(ClickAction::ToggleSessions);
+        assert!(app.sessions_sidebar);
+        assert_eq!(app.page, Page::Chat);
+        for width in [1, 24, 47, 48, 80] {
+            render_test_app(&app, width, 24);
+        }
+        app.handle_click(ClickAction::ToggleSessions);
+        assert!(!app.sessions_sidebar);
+        assert_eq!(app.input.text(), "unfinished draft");
     }
 
     #[tokio::test]

@@ -663,6 +663,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_split_mouse_click_and_shift_drag() {
+        let mut parser = InputParser::default();
+        assert!(parser.push(b"\x1b[<0;12;").is_empty());
+        let events = parser.push(b"7M\x1b[<36;15;9M\x1b[<4;15;9m");
+        assert!(
+            matches!(&events[0], InputEvent::Mouse(mouse) if mouse.kind == MouseKind::Down(MouseButton::Left) && (mouse.column, mouse.row) == (11, 6))
+        );
+        assert!(
+            matches!(&events[1], InputEvent::Mouse(mouse) if mouse.kind == MouseKind::Drag(MouseButton::Left) && mouse.modifiers.contains(KeyModifiers::SHIFT))
+        );
+        assert!(
+            matches!(&events[2], InputEvent::Mouse(mouse) if mouse.kind == MouseKind::Up(MouseButton::Left) && mouse.modifiers.contains(KeyModifiers::SHIFT))
+        );
+    }
+
+    #[test]
     fn parses_bracketed_paste_and_sgr_mouse() {
         let mut parser = InputParser::default();
         let events =
