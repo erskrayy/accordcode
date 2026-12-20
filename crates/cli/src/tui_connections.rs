@@ -97,6 +97,7 @@ enum FormField {
     Url,
     Protocol,
     Models,
+    Advanced,
     Profile,
     Headers,
     Key,
@@ -156,6 +157,7 @@ struct Form {
     headers: String,
     key: Zeroizing<String>,
     field: usize,
+    advanced_open: bool,
 }
 
 impl Form {
@@ -171,6 +173,7 @@ impl Form {
             headers: String::new(),
             key: Zeroizing::new(String::with_capacity(8191)),
             field: 0,
+            advanced_open: false,
         };
         if let Some(profile) = &form.previous {
             form.name = profile.name.clone();
@@ -190,34 +193,27 @@ impl Form {
     }
 
     fn field_count(&self) -> usize {
-        if self.previous.is_some() { 7 } else { 8 }
+        (if self.previous.is_some() { 6 } else { 7 }) + if self.advanced_open { 2 } else { 0 }
     }
 
     fn field_at(&self, index: usize) -> Option<FormField> {
-        if self.previous.is_some() {
-            match index {
-                0 => Some(FormField::Name),
-                1 => Some(FormField::Url),
-                2 => Some(FormField::Protocol),
-                3 => Some(FormField::Models),
-                4 => Some(FormField::Profile),
-                5 => Some(FormField::Headers),
-                6 => Some(FormField::Key),
-                _ => None,
-            }
-        } else {
-            match index {
-                0 => Some(FormField::Preset),
-                1 => Some(FormField::Name),
-                2 => Some(FormField::Url),
-                3 => Some(FormField::Protocol),
-                4 => Some(FormField::Models),
-                5 => Some(FormField::Profile),
-                6 => Some(FormField::Headers),
-                7 => Some(FormField::Key),
-                _ => None,
-            }
+        const FIELDS: [FormField; 9] = [
+            FormField::Preset,
+            FormField::Name,
+            FormField::Url,
+            FormField::Protocol,
+            FormField::Models,
+            FormField::Key,
+            FormField::Advanced,
+            FormField::Profile,
+            FormField::Headers,
+        ];
+        if index >= self.field_count() {
+            return None;
         }
+        FIELDS
+            .get(index + usize::from(self.previous.is_some()))
+            .copied()
     }
 
     fn current(&self) -> FormField {
@@ -235,6 +231,7 @@ impl Form {
             Some(FormField::Url) => "Base URL",
             Some(FormField::Protocol) => "Protocol",
             Some(FormField::Models) => "Models",
+            Some(FormField::Advanced) => "Advanced settings",
             Some(FormField::Profile) => "Client profile",
             Some(FormField::Headers) => "Headers",
             Some(FormField::Key) => "API key",
@@ -251,6 +248,7 @@ impl Form {
             }
             FormField::Protocol => "Protocol · API format for this endpoint (use ←/→ to change)",
             FormField::Models => "Models · optional fallback; fetched from /models automatically",
+            FormField::Advanced => "Advanced settings · click or press Enter to expand or collapse",
             FormField::Profile => "Client profile · client HTTP headers (use ←/→ to change)",
             FormField::Headers => "Headers · optional Name: Value; Name2: Value2 overrides",
             FormField::Key if self.previous.is_some() => {
@@ -281,6 +279,9 @@ impl Form {
     fn key(&mut self, key: KeyEvent) {
         let count = self.field_count();
         match key.code {
+            KeyCode::Enter | KeyCode::Char(' ') if self.current() == FormField::Advanced => {
+                self.advanced_open = !self.advanced_open;
+            }
             KeyCode::Tab | KeyCode::Down | KeyCode::Enter => {
                 self.field = (self.field + 1) % count;
             }
@@ -523,6 +524,12 @@ impl Form {
         ];
         let mut cursor = None;
         match kind {
+            FormField::Advanced => {
+                spans.push(Span::styled(
+                    if self.advanced_open { "▾" } else { "▸" },
+                    label_style,
+                ));
+            }
             FormField::Preset | FormField::Protocol | FormField::Profile => {
                 let current = match kind {
                     FormField::Preset => PRESETS[self.preset].name,
@@ -714,6 +721,9 @@ impl Settings {
             SettingsHit::FormField(index) => {
                 if let Screen::Form(form) = &mut self.screen {
                     form.field = index.min(form.field_count().saturating_sub(1));
+                    if form.current() == FormField::Advanced {
+                        form.advanced_open = !form.advanced_open;
+                    }
                 }
             }
             SettingsHit::DeleteConfirm => {
@@ -966,8 +976,10 @@ impl Settings {
         } else {
             (inner.y + 3, 1)
         };
-        for index in 0..form.field_count() {
-            let Some(row_offset) = u16::try_from(index * (1 + spacing)).ok() else {
+        let visible = usize::from(inner.bottom().saturating_sub(fields_y)) / (1 + spacing);
+        let first = form.field.saturating_add(1).saturating_sub(visible.max(1));
+        for index in first..form.field_count() {
+            let Some(row_offset) = u16::try_from((index - first) * (1 + spacing)).ok() else {
                 break;
             };
             let y = fields_y.saturating_add(row_offset);
@@ -1495,4 +1507,50 @@ fn connection_card(
         .into_iter()
         .map(|line| tui_theme::pad_line(line.style(base), width, base))
         .collect()
+}
+
+#[cfg(test)]
+mod advanced_tests {
+    use super::*;
+
+    #[test]
+    fn advanced_fields_toggle_by_mouse_and_keyboard_without_losing_values() {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = std::env::temp_dir().join(format!(
+            "accordcode-advanced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let store = Store::open(&path, accordcode_connections::SecretToolStore::default()).unwrap();
+        let mut settings = Settings::new();
+        settings.screen = Screen::Form(Box::new(Form::new(None)));
+        settings.add_hit(Rect::new(0, 0, 20, 1), SettingsHit::FormField(6));
+        settings.click(0, 0, &store).unwrap();
+        let Screen::Form(form) = &mut settings.screen else {
+            panic!("expected form")
+        };
+        assert!(form.advanced_open);
+        assert!(form.field_at(7) == Some(FormField::Profile));
+        assert!(form.field_at(8) == Some(FormField::Headers));
+        form.headers = "X-Test: value".to_owned();
+        form.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!form.advanced_open);
+        assert!(form.field_at(7).is_none());
+        form.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(form.headers, "X-Test: value");
+        settings.click(0, 0, &store).unwrap();
+        let Screen::Form(form) = &settings.screen else {
+            panic!("expected form")
+        };
+        assert!(!form.advanced_open);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }
