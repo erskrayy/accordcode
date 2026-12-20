@@ -239,6 +239,7 @@ pub async fn run(
 
     let mut messages = std::mem::take(&mut run.messages);
     let mut full_text = String::new();
+    let mut final_text = String::new();
     let mut full_reasoning = String::new();
     let mut total_metrics = Vec::new();
     let mut interrupted = false;
@@ -492,7 +493,15 @@ pub async fn run(
         }
         events(AgentEvent::Metrics(metrics))?;
         full_text.push_str(&text);
-        full_reasoning.push_str(&reasoning);
+        if !text.trim().is_empty() {
+            final_text = text.clone();
+        }
+        if !reasoning.is_empty() {
+            if !full_reasoning.is_empty() {
+                full_reasoning.push_str("\n\n");
+            }
+            full_reasoning.push_str(&reasoning);
+        }
 
         let calls: Vec<(u32, String, String, Value)> = tool_calls
             .into_iter()
@@ -716,7 +725,11 @@ pub async fn run(
     })?;
     Ok(AgentResult {
         messages,
-        text: full_text,
+        text: if final_text.is_empty() {
+            full_text
+        } else {
+            final_text
+        },
         reasoning: full_reasoning,
         interrupted,
         total_metrics,

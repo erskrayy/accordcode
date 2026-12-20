@@ -16,11 +16,11 @@ use crate::{
     commands,
     config::{AppConfig, ConfigStore},
     connections::{self, Store},
-    council_engine::{self, CouncilEvent, CouncilRequest},
+    council_engine::{self, CouncilEvent, CouncilMode, CouncilRequest},
     models,
     session::{
-        SessionEvent, SessionLog, SessionState, SessionStore, TranscriptKind, new_session_id,
-        unix_seconds,
+        SessionEvent, SessionLog, SessionState, SessionStore, TranscriptKind, human_tokens,
+        new_session_id, unix_seconds,
     },
     tools::TodoItem,
 };
@@ -344,6 +344,11 @@ impl Repl {
             whole_cancel: Cancellation::default(),
             phase_cancel: Arc::new(Mutex::new(None)),
             no_review,
+            mode: if self.plan {
+                CouncilMode::Plan
+            } else {
+                CouncilMode::Auto
+            },
             permission_policy: PermissionPolicy::AllowAll,
         };
         let result = council_engine::run_council(&self.transport, request, &mut |event| {
@@ -488,6 +493,7 @@ impl Repl {
                         phase,
                         status,
                         text,
+                        ..
                     } = &entry.kind
                     {
                         println!("  [{role} · {phase} · {status}] {text}");
@@ -547,10 +553,10 @@ impl Repl {
                 let percent = estimated as f64 / window as f64 * 100.0;
                 println!(
                     "Context: ~{} / {} tokens ({:.1}%) · {} remaining",
-                    estimated,
-                    window,
+                    human_tokens(estimated),
+                    human_tokens(window),
                     percent,
-                    window.saturating_sub(estimated)
+                    human_tokens(window.saturating_sub(estimated))
                 );
                 if percent >= 95.0 {
                     println!("WARNING: above 95% — run /compact or /clear now.");
@@ -619,17 +625,25 @@ impl Repl {
                     role.1 += metric.output_tokens;
                 }
                 println!(
-                    "Session cost: in {total_in} · out {total_out} tokens · ${total_cost:.4}{}",
+                    "Session cost: in {} · out {} tokens · ${total_cost:.4}{}",
+                    human_tokens(total_in),
+                    human_tokens(total_out),
                     if known { "" } else { " + unknown pricing" }
                 );
                 for (model, (input, output, cost)) in by_model {
                     println!(
-                        "  {model} · in {input} · out {output} · {}",
+                        "  {model} · in {} · out {} · {}",
+                        human_tokens(input),
+                        human_tokens(output),
                         cost.map_or_else(|| "$?".to_owned(), |cost| format!("${cost:.4}"))
                     );
                 }
                 for (role, (input, output)) in by_role {
-                    println!("  role {role} · in {input} · out {output}");
+                    println!(
+                        "  role {role} · in {} · out {}",
+                        human_tokens(input),
+                        human_tokens(output)
+                    );
                 }
             }
             "/sessions" => {
@@ -795,8 +809,8 @@ impl Repl {
                 let estimated = crate::config::estimate_tokens(&self.state.history, None);
                 println!(
                     "Context: ~{} / {} tokens ({:.1}%)",
-                    estimated,
-                    self.config.context_window,
+                    human_tokens(estimated),
+                    human_tokens(self.config.context_window),
                     estimated as f64 / self.config.context_window.max(1) as f64 * 100.0
                 );
                 let mut warnings = Vec::new();

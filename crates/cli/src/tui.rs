@@ -9,12 +9,13 @@ use std::{
 
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
-    AccordError, Cancellation, ClientProfile, ConnectionId, ConnectionProfile, ConnectionStore,
-    ContentBlock, ErrorKind, Message, MessageRole, ModelRef, Result,
+    AccordError, Cancellation, ConnectionId, ConnectionProfile, ConnectionStore, ContentBlock,
+    ErrorKind, Message, MessageRole, ModelRef, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 use ratatui::{
     DefaultTerminal, Frame,
+    buffer::Buffer,
     crossterm::{
         event::{KeyCode, KeyEvent, KeyModifiers},
         terminal::size as terminal_size,
@@ -33,11 +34,12 @@ use crate::{
     commands,
     config::{AppConfig, ConfigStore},
     connections::Store,
-    council_engine::{self, CouncilEvent, CouncilRequest, CouncilSummary},
+    council_engine::{self, CouncilEvent, CouncilMode, CouncilRequest, CouncilSummary},
     session::SessionMeta,
     session::{
-        ResponseMetrics, SessionEvent, SessionLog, SessionState, SessionStore, TranscriptEntry,
-        TranscriptKind, new_session_id, unix_seconds,
+        CouncilToolTrace, ResponseMetrics, SessionEvent, SessionLog, SessionState, SessionStore,
+        TranscriptEntry, TranscriptKind, human_tokens, new_session_id, truncate_trace_output,
+        unix_seconds,
     },
     terminal::clean_text,
     terminal_input::{
@@ -56,7 +58,6 @@ enum AccessMode {
     Auto,
     Write,
     Plan,
-    Council,
 }
 
 impl AccessMode {
@@ -64,8 +65,7 @@ impl AccessMode {
         match self {
             Self::Auto => Self::Write,
             Self::Write => Self::Plan,
-            Self::Plan => Self::Council,
-            Self::Council => Self::Auto,
+            Self::Plan => Self::Auto,
         }
     }
 
@@ -74,15 +74,9 @@ impl AccessMode {
             Self::Auto => "auto mode on",
             Self::Write => "write mode on",
             Self::Plan => "plan mode on",
-            Self::Council => "council mode",
-        };
-        let indicator = if self == Self::Council {
-            "◆ "
-        } else {
-            "⏵⏵ "
         };
         Line::from(vec![
-            Span::styled(indicator, tui_theme::accent_bold()),
+            Span::styled("⏵⏵ ", tui_theme::accent_bold()),
             Span::styled(
                 text.to_owned(),
                 Style::default()
@@ -98,13 +92,20 @@ impl AccessMode {
             Self::Auto => "auto mode on",
             Self::Write => "write mode on",
             Self::Plan => "plan mode on",
-            Self::Council => "council mode",
+        }
+    }
+
+    fn council_mode(self) -> CouncilMode {
+        match self {
+            Self::Auto => CouncilMode::Auto,
+            Self::Write => CouncilMode::Write,
+            Self::Plan => CouncilMode::Plan,
         }
     }
 
     fn system_prompt(self, _cwd: &str) -> Option<String> {
         match self {
-            Self::Auto | Self::Council => None,
+            Self::Auto => None,
             Self::Write => Some(
                 "Write mode: inspect files and modify them with edit_file. Shell commands (bash) are disabled in this mode."
                     .to_owned(),
@@ -165,7 +166,8 @@ struct PhaseView {
     status: String,
     text: String,
     reasoning: String,
-    tools: Vec<String>,
+    reasoning_break: bool,
+    tools: Vec<CouncilToolTrace>,
     metrics: Option<ResponseMetrics>,
 }
 
@@ -242,6 +244,10 @@ enum CollapseKey {
     AssistantTool(usize, usize),
     ToolResult(usize),
     PendingReasoning,
+    CouncilReasoning(usize),
+    CouncilTools(usize),
+    CouncilChatReasoning(usize),
+    CouncilChatTools(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -503,6 +509,8 @@ struct App {
     startup_action: Option<StartupAction>,
     model_picker: Option<ModelPicker>,
     session_browser: SessionBrowser,
+    pending_click: Option<ClickAction>,
+    pending_connections_click: Option<(u16, u16)>,
 }
 
 pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
@@ -576,8 +584,6 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         cwd,
         mode: if options.plan {
             AccessMode::Plan
-        } else if options.arena {
-            AccessMode::Council
         } else {
             AccessMode::Auto
         },
@@ -611,6 +617,8 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         startup_action: None,
         model_picker: None,
         session_browser: SessionBrowser::default(),
+        pending_click: None,
+        pending_connections_click: None,
     };
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
     app.refresh_rx = Some(refresh_rx);
@@ -770,10 +778,24 @@ impl App {
 
     fn block_expanded(&self, key: &CollapseKey) -> bool {
         let expanded = self.expanded.borrow();
-        expanded
-            .get(key)
-            .copied()
-            .unwrap_or(matches!(key, CollapseKey::PendingReasoning))
+        if let Some(value) = expanded.get(key) {
+            return *value;
+        }
+        match key {
+            CollapseKey::PendingReasoning
+            | CollapseKey::CouncilReasoning(_)
+            | CollapseKey::CouncilChatReasoning(_) => true,
+            CollapseKey::CouncilTools(index) => {
+                self.page == Page::Council
+                    && self.council_view.current == Some(*index)
+                    && self
+                        .council_view
+                        .phases
+                        .get(*index)
+                        .is_some_and(|phase| phase.status == "running")
+            }
+            _ => false,
+        }
     }
 
     fn toggle_block(&mut self, key: CollapseKey) {
@@ -796,7 +818,8 @@ impl App {
         if line >= view.lines.len() {
             return None;
         }
-        let col = usize::from(column - view.x);
+        let target = usize::from(column - view.x);
+        let col = visual_column_to_char(&view.lines[line], target);
         Some((line, col))
     }
 
@@ -810,8 +833,8 @@ impl App {
             .min(view.y.saturating_add(view.height).saturating_sub(1));
         let line = (view.scroll + usize::from(row.saturating_sub(view.y)))
             .min(view.lines.len().saturating_sub(1));
-        let line_len = view.lines[line].chars().count();
-        let col = usize::from(column.saturating_sub(view.x)).min(line_len);
+        let target = usize::from(column.saturating_sub(view.x));
+        let col = visual_column_to_char(&view.lines[line], target);
         Some((line, col))
     }
 
@@ -997,81 +1020,71 @@ impl App {
     fn mouse(&mut self, mouse: MouseInput) {
         let now = Instant::now();
         let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
-        if self.trust_prompt {
-            if matches!(mouse.kind, MouseKind::Down(MouseButton::Left))
-                && let Some(action @ (ClickAction::TrustAccept | ClickAction::TrustDecline)) =
-                    self.click_action_at(mouse.column, mouse.row)
-            {
-                self.handle_click(action);
-            }
-            return;
-        }
-        if self.model_picker.is_some() {
-            match mouse.kind {
-                MouseKind::ScrollUp => self.model_picker_move(-3),
-                MouseKind::ScrollDown => self.model_picker_move(3),
-                MouseKind::Down(MouseButton::Left) if !shift => {
-                    if let Some(action) = self.click_action_at(mouse.column, mouse.row)
-                        && let ClickAction::ModelChoice(index) = action
-                        && let Err(error) = self.model_picker_click(index)
-                    {
-                        self.set_notice(clean_text(&error.message), Tone::Error);
+        match mouse.kind {
+            MouseKind::ScrollUp | MouseKind::ScrollDown => {
+                let up = matches!(mouse.kind, MouseKind::ScrollUp);
+                if self.trust_prompt {
+                    return;
+                }
+                if self.model_picker.is_some() {
+                    self.model_picker_move(if up { -3 } else { 3 });
+                    return;
+                }
+                if self.page == Page::Sessions {
+                    self.session_move_selection(if up { -3 } else { 3 });
+                    return;
+                }
+                if matches!(self.page, Page::Chat | Page::Council | Page::ArenaView) {
+                    if up {
+                        self.scroll = self.scroll.saturating_add(3);
+                    } else {
+                        self.scroll = self.scroll.saturating_sub(3);
                     }
                 }
-                _ => {}
-            }
-            return;
-        }
-        if self.page == Page::Sessions {
-            match mouse.kind {
-                MouseKind::ScrollUp => self.session_move_selection(-3),
-                MouseKind::ScrollDown => self.session_move_selection(3),
-                _ => {}
-            }
-        }
-        if self.page == Page::Connections
-            && !shift
-            && matches!(mouse.kind, MouseKind::Down(MouseButton::Left))
-        {
-            match self.settings.click(mouse.column, mouse.row, &self.store) {
-                Ok(true) => {
-                    self.dragging = false;
-                    return;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    self.set_notice(clean_text(&error.message), Tone::Error);
-                    return;
-                }
-            }
-        }
-        match mouse.kind {
-            MouseKind::ScrollUp => {
-                self.scroll = self.scroll.saturating_add(3);
-            }
-            MouseKind::ScrollDown => {
-                self.scroll = self.scroll.saturating_sub(3);
             }
             MouseKind::Down(MouseButton::Left) if !shift => {
-                if let Some(action) = self.click_action_at(mouse.column, mouse.row) {
-                    self.dragging = false;
-                    self.handle_click(action);
-                    return;
+                self.pending_click = None;
+                self.pending_connections_click = None;
+                let action = self.click_action_at(mouse.column, mouse.row);
+                let allowed_action = if self.trust_prompt {
+                    action.filter(|action| {
+                        matches!(action, ClickAction::TrustAccept | ClickAction::TrustDecline)
+                    })
+                } else if self.model_picker.is_some() {
+                    action.filter(|action| matches!(action, ClickAction::ModelChoice(_)))
+                } else {
+                    action
+                };
+                if self.page == Page::Connections
+                    && !self.trust_prompt
+                    && self.model_picker.is_none()
+                    && allowed_action.is_none()
+                {
+                    self.pending_connections_click = Some((mouse.column, mouse.row));
                 }
+                let clickable =
+                    allowed_action.is_some() || self.pending_connections_click.is_some();
                 let Some((line, col)) = self.mouse_inside(mouse.column, mouse.row) else {
+                    self.pending_click = allowed_action;
                     return;
                 };
-                let count = match self.last_click {
-                    Some((time, last_col, last_row, previous))
-                        if now.duration_since(time) < Duration::from_millis(450)
-                            && last_col == mouse.column
-                            && last_row == mouse.row =>
-                    {
-                        previous % 3 + 1
-                    }
-                    _ => 1,
+                let count = if clickable {
+                    self.last_click = None;
+                    1
+                } else {
+                    let count = match self.last_click {
+                        Some((time, last_col, last_row, previous))
+                            if now.duration_since(time) < Duration::from_millis(450)
+                                && last_col == mouse.column
+                                && last_row == mouse.row =>
+                        {
+                            previous % 3 + 1
+                        }
+                        _ => 1,
+                    };
+                    self.last_click = Some((now, mouse.column, mouse.row, count));
+                    count
                 };
-                self.last_click = Some((now, mouse.column, mouse.row, count));
                 let line_text = {
                     let view = self.select_view.borrow();
                     view.lines.get(line).cloned().unwrap_or_default()
@@ -1093,6 +1106,12 @@ impl App {
                     3 => ((line, 0), (line, chars.len())),
                     _ => ((line, col), (line, col)),
                 };
+                if count == 1 {
+                    self.pending_click = allowed_action;
+                } else {
+                    self.pending_click = None;
+                    self.pending_connections_click = None;
+                }
                 self.selection = Some(Selection {
                     page: self.page,
                     anchor,
@@ -1108,16 +1127,28 @@ impl App {
                     selection.end = (line, col);
                 }
             }
-            MouseKind::Up(MouseButton::Left) if !shift && self.dragging => {
-                self.dragging = false;
-                if self
+            MouseKind::Up(MouseButton::Left) if !shift => {
+                let dragged = self
                     .selection
                     .as_ref()
-                    .is_some_and(|selection| selection.anchor != selection.end)
-                {
+                    .is_some_and(|selection| selection.anchor != selection.end);
+                self.dragging = false;
+                if dragged {
+                    self.pending_click = None;
+                    self.pending_connections_click = None;
                     self.copy_selection();
                 } else {
                     self.selection = None;
+                    if let Some((column, row)) = self.pending_connections_click.take() {
+                        match self.settings.click(column, row, &self.store) {
+                            Ok(_) => {}
+                            Err(error) => {
+                                self.set_notice(clean_text(&error.message), Tone::Error);
+                            }
+                        }
+                    } else if let Some(action) = self.pending_click.take() {
+                        self.handle_click(action);
+                    }
                 }
             }
             _ => {}
@@ -1337,33 +1368,15 @@ impl App {
             self.dragging = false;
         }
         self.page = page;
-        if page == Page::Chat {
-            if self.mode == AccessMode::Council {
-                self.mode = AccessMode::Auto;
-            }
-            if self.pending.is_none() {
-                self.sync_profile()?;
-            }
-        }
-        if page == Page::Council || page == Page::ArenaView {
-            self.mode = AccessMode::Council;
+        if page == Page::Chat && self.pending.is_none() {
+            self.sync_profile()?;
         }
         Ok(())
     }
 
     fn cycle_mode(&mut self) -> Result<()> {
-        let next = self.mode.next();
-        self.mode = next;
-        if next == AccessMode::Council {
-            self.open(Page::Council)?;
-        } else if self.page == Page::Council || self.page == Page::ArenaView {
-            self.page = Page::Chat;
-            self.scroll = 0;
-            self.command_index = 0;
-            if self.pending.is_none() {
-                self.sync_profile()?;
-            }
-        }
+        self.mode = self.mode.next();
+        self.clear_notice();
         Ok(())
     }
 
@@ -1534,6 +1547,7 @@ impl App {
                 if self.mode == AccessMode::Plan {
                     self.mode = AccessMode::Auto;
                     self.output("Plan mode off — auto mode on");
+                    self.set_notice("auto mode on", Tone::Info);
                 } else {
                     let previous = self.mode;
                     self.mode = AccessMode::Plan;
@@ -1541,6 +1555,7 @@ impl App {
                         "Plan mode on (read-only planning); previous mode: {}",
                         previous.label()
                     ));
+                    self.set_notice("plan mode on", Tone::Info);
                 }
             }
             "/arena" | "/council" => {
@@ -1667,10 +1682,10 @@ impl App {
                 let percent = estimated as f64 / window as f64 * 100.0;
                 let mut text = format!(
                     "Context: ~{} / {} tokens ({:.1}%) · {} remaining\nHistory messages: {}\nTodos: {}",
-                    estimated,
-                    window,
+                    human_tokens(estimated),
+                    human_tokens(window),
                     percent,
-                    window.saturating_sub(estimated),
+                    human_tokens(window.saturating_sub(estimated)),
                     self.session_state.history.len(),
                     self.todos.lock().unwrap().len()
                 );
@@ -1765,8 +1780,8 @@ impl App {
                 }
                 let mut text = format!(
                     "Session cost: in {} · out {} tokens · {}\nBy model:\n",
-                    total_in,
-                    total_out,
+                    human_tokens(total_in),
+                    human_tokens(total_out),
                     if cost_known {
                         format!("${total_cost:.4}")
                     } else {
@@ -1777,14 +1792,19 @@ impl App {
                     text.push_str(&format!(
                         "  {} · in {} · out {} · {}\n",
                         model,
-                        input,
-                        output,
+                        human_tokens(input),
+                        human_tokens(output),
                         cost.map_or_else(|| "$?".to_owned(), |cost| format!("${cost:.4}"))
                     ));
                 }
                 text.push_str("By role:\n");
                 for (role, (input, output)) in by_role {
-                    text.push_str(&format!("  {} · in {} · out {}\n", role, input, output));
+                    text.push_str(&format!(
+                        "  {} · in {} · out {}\n",
+                        role,
+                        human_tokens(input),
+                        human_tokens(output)
+                    ));
                 }
                 if metrics.is_empty() {
                     text.push_str("  (no model requests recorded yet)");
@@ -1897,8 +1917,8 @@ impl App {
                 let estimated = crate::config::estimate_tokens(&self.session_state.history, None);
                 lines.push(format!(
                     "Context: ~{} / {} tokens ({:.1}%)",
-                    estimated,
-                    self.config.context_window,
+                    human_tokens(estimated),
+                    human_tokens(self.config.context_window),
                     estimated as f64 / self.config.context_window.max(1) as f64 * 100.0
                 ));
                 let mut warnings = Vec::new();
@@ -2524,6 +2544,7 @@ impl App {
             whole_cancel: whole.clone(),
             phase_cancel: Arc::clone(&phase_cancel),
             no_review,
+            mode: self.mode.council_mode(),
             permission_policy: PermissionPolicy::Auto,
         };
         let transport = Arc::clone(&self.transport);
@@ -3019,36 +3040,58 @@ impl App {
                         if let Some(index) = self.council_view.current
                             && let Some(view) = self.council_view.phases.get_mut(index)
                         {
+                            if view.reasoning_break {
+                                if !view.reasoning.is_empty() {
+                                    view.reasoning.push_str("\n\n");
+                                }
+                                view.reasoning_break = false;
+                            }
                             view.reasoning.push_str(&text);
                         }
                     }
                     AgentEvent::ToolStart {
-                        name, description, ..
-                    } => {
-                        if let Some(index) = self.council_view.current
-                            && let Some(view) = self.council_view.phases.get_mut(index)
-                        {
-                            view.tools.push(format!("⚙ {name} {description}"));
-                        }
-                    }
-                    AgentEvent::ToolResult {
+                        id,
                         name,
-                        output,
-                        is_error,
-                        diff,
+                        description,
                         ..
                     } => {
                         if let Some(index) = self.council_view.current
                             && let Some(view) = self.council_view.phases.get_mut(index)
                         {
-                            let status = if is_error { "error" } else { "ok" };
-                            view.tools.push(format!(
-                                "↳ {name} {status}: {}",
-                                output.lines().next().unwrap_or("")
-                            ));
-                            if let Some(diff) = diff {
-                                self.council_view.diff.push_str(&diff);
+                            view.tools.push(CouncilToolTrace {
+                                id,
+                                name,
+                                description,
+                                output: String::new(),
+                                is_error: false,
+                            });
+                        }
+                    }
+                    AgentEvent::ToolResult {
+                        id,
+                        name,
+                        output,
+                        is_error,
+                        diff: _,
+                    } => {
+                        if let Some(index) = self.council_view.current
+                            && let Some(view) = self.council_view.phases.get_mut(index)
+                        {
+                            if let Some(entry) =
+                                view.tools.iter_mut().rev().find(|entry| entry.id == id)
+                            {
+                                entry.output = truncate_trace_output(&output);
+                                entry.is_error = is_error;
+                            } else {
+                                view.tools.push(CouncilToolTrace {
+                                    id,
+                                    name,
+                                    description: String::new(),
+                                    output: truncate_trace_output(&output),
+                                    is_error,
+                                });
                             }
+                            view.reasoning_break = true;
                         }
                     }
                     AgentEvent::PermissionRequest {
@@ -3319,6 +3362,29 @@ impl App {
             self.render_memory_editor(frame, frame.area());
         }
         self.render_trust_prompt(frame, frame.area());
+        self.capture_screen_view(frame);
+    }
+
+    fn capture_screen_view(&self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let lines = extract_screen_lines(frame.buffer_mut(), area);
+        *self.select_view.borrow_mut() = SelectView {
+            page: Some(self.page),
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+            scroll: 0,
+            lines: lines.clone(),
+        };
+        if let Some(selection) = &self.selection
+            && selection.page == self.page
+        {
+            apply_selection_to_buffer(frame.buffer_mut(), area, &lines, selection);
+        }
     }
 
     fn render_model_picker(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -3867,11 +3933,6 @@ impl App {
                 width,
             );
         }
-        if let Some(selection) = &self.selection
-            && selection.page == Page::Sessions
-        {
-            apply_selection_styles(&mut lines, selection);
-        }
         self.record_view(Page::Sessions, inner, 0, &lines);
         frame.render_widget(Paragraph::new(Text::from(lines)), inner);
     }
@@ -4070,7 +4131,10 @@ impl App {
             self.mode.line()
         };
         let left_width = left.width();
-        if self.page == Page::Chat && self.notice.is_none() && self.model_picker.is_none() {
+        if matches!(self.page, Page::Chat | Page::Council | Page::ArenaView)
+            && self.notice.is_none()
+            && self.model_picker.is_none()
+        {
             let width =
                 u16::try_from(left_width.min(usize::from(area.width))).unwrap_or(area.width);
             self.add_hit(
@@ -4129,9 +4193,10 @@ impl App {
             let (tokens, tps) = pending_stats(pending);
             suffixes.push(Span::styled(
                 format!(
-                    "  {} {:.1}s · {tokens} tok · {tps:.1} t/s",
+                    "  {} {:.1}s · {} tok · {tps:.1} t/s",
                     tui_theme::spinner(elapsed.as_millis() as u64 / 80),
-                    elapsed.as_secs_f32()
+                    elapsed.as_secs_f32(),
+                    human_tokens(tokens)
                 ),
                 Style::default().fg(ACCENT),
             ));
@@ -4151,11 +4216,7 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            let detail = if profile.client_profile == ClientProfile::Default {
-                format!("  {model}")
-            } else {
-                format!("  {} · {model}", profile_name(profile.client_profile))
-            };
+            let detail = format!("  {model}");
             let mut full = head.clone();
             full.push(Span::styled(detail, tui_theme::muted()));
             full.extend(suffixes.iter().cloned());
@@ -4186,12 +4247,7 @@ impl App {
         } else {
             Vec::new()
         };
-        let mut lines: Vec<Line<'static>> = rendered.iter().map(|item| item.line.clone()).collect();
-        if let Some(selection) = &self.selection
-            && selection.page == Page::Chat
-        {
-            apply_selection_styles(&mut lines, selection);
-        }
+        let lines: Vec<Line<'static>> = rendered.iter().map(|item| item.line.clone()).collect();
         let bottom = lines.len().saturating_sub(usize::from(content.height));
         let follow = bottom.saturating_sub(usize::from(self.scroll));
         self.record_view(Page::Chat, content, follow, &lines);
@@ -4422,7 +4478,7 @@ impl App {
                 "{} responding · {:.1}s · {} tok · {:.1} t/s",
                 tui_theme::spinner(elapsed.as_millis() as u64 / 80),
                 elapsed.as_secs_f32(),
-                tokens,
+                human_tokens(tokens),
                 tps
             );
             if pending.text.is_empty() && pending.reasoning.is_empty() {
@@ -4437,7 +4493,8 @@ impl App {
                 if !pending.reasoning.is_empty() {
                     let key = CollapseKey::PendingReasoning;
                     let is_expanded = block_expanded_in(&expanded, &key);
-                    let reasoning_tokens = pending.reasoning.chars().count().div_ceil(4);
+                    let reasoning_tokens =
+                        human_tokens(pending.reasoning.chars().count().div_ceil(4) as u64);
                     let header = format!(
                         "{} thinking… · {} tok",
                         if is_expanded { "▾" } else { "▸" },
@@ -4572,94 +4629,69 @@ impl App {
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
         let content = tui_theme::inset(conversation, 2, 1, 1);
-        let mut lines = Vec::new();
+        let width = usize::from(content.width).max(1);
+        let expanded = self.expanded.borrow();
+        let mut rendered: Vec<RenderLine> = Vec::new();
         if self.council_view.phases.is_empty() {
-            lines.push(Line::styled("Council", tui_theme::label()));
-            lines.push(Line::from(""));
-            lines.push(Line::styled(
-                "Type a task and press Enter. Roles run Planner → Critic → Implementer → Reviewer.",
+            let mut push_line = |line: Line<'static>| {
+                rendered.push(RenderLine { line, action: None });
+            };
+            push_line(Line::styled("Council", tui_theme::accent_bold()));
+            push_line(Line::from(""));
+            push_line(Line::styled(
+                "Type a task and press Enter. Shift+Tab switches auto / write / plan mode for Council.",
                 tui_theme::text(),
             ));
-            lines.push(Line::styled(
-                "Use /roles to inspect models and temperatures; /arena-task flags: --budget <tokens|$> --no-review",
+            push_line(Line::styled(
+                "Roles: Planner → Critic → Implementer → Reviewer. /roles configures models; /arena \"task\" starts directly.",
                 tui_theme::muted(),
             ));
-            lines.push(Line::from(""));
-            lines.push(Line::styled(
+            push_line(Line::from(""));
+            push_line(Line::styled(
+                "auto: full tools, destructive shell asks first  ·  write: edit_file only, no shell  ·  plan: read-only planning only",
+                tui_theme::muted(),
+            ));
+            push_line(Line::styled(
                 "Esc cancels the whole Council run · Ctrl+Esc cancels only the current phase.",
                 tui_theme::muted(),
             ));
             if !self.council_view.report.is_empty() {
-                lines.push(Line::from(""));
+                push_line(Line::from(""));
                 for line in self.council_view.report.lines() {
-                    lines.push(Line::styled(line.to_owned(), tui_theme::muted()));
+                    push_line(Line::styled(line.to_owned(), tui_theme::muted()));
                 }
             }
         } else {
             if !self.council_view.task.is_empty() {
-                push_message(
-                    &mut lines,
+                push_message_render(
+                    &mut rendered,
                     &MessageRole::User,
                     &self.council_view.task,
                     None,
-                    usize::from(content.width).max(1),
+                    width,
                 );
             }
             for (index, phase) in self.council_view.phases.iter().enumerate() {
                 let active = self.council_view.current == Some(index) && phase.status == "running";
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("◆ {} · {}", phase.role, phase.phase),
-                        tui_theme::accent_bold(),
-                    ),
-                    Span::styled(
-                        format!(
-                            " · {} · {}{}",
-                            phase.model,
-                            phase.status,
-                            if active { " …" } else { "" }
-                        ),
-                        tui_theme::muted(),
-                    ),
-                ]));
-                if !phase.reasoning.is_empty() {
-                    let tokens = phase.reasoning.chars().count().div_ceil(4);
-                    lines.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(
-                            format!("▸ thinking · {tokens} tok"),
-                            tui_theme::muted().add_modifier(Modifier::ITALIC),
-                        ),
-                    ]));
-                }
-                for tool_line in phase.tools.iter().rev().take(if active { 3 } else { 1 }) {
-                    lines.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(tool_line.clone(), tui_theme::muted()),
-                    ]));
-                }
-                if !phase.text.trim().is_empty() {
-                    push_message(
-                        &mut lines,
-                        &MessageRole::Assistant,
-                        &phase.text,
-                        None,
-                        usize::from(content.width).max(1),
-                    );
-                }
-                if let Some(metrics) = &phase.metrics {
-                    lines.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(metrics.tps_text(), tui_theme::muted()),
-                    ]));
-                }
+                push_council_phase(
+                    &mut rendered,
+                    Some(&phase.model),
+                    &phase.role,
+                    &phase.phase,
+                    &phase.status,
+                    &phase.text,
+                    &phase.reasoning,
+                    &phase.tools,
+                    phase.metrics.as_ref(),
+                    width,
+                    &expanded,
+                    CollapseKey::CouncilReasoning(index),
+                    CollapseKey::CouncilTools(index),
+                    active,
+                );
             }
             if !self.council_view.diff.trim().is_empty() {
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("diff", tui_theme::label()),
-                ]));
+                push_indented_wrapped(&mut rendered, "  ", "diff", tui_theme::label(), width);
                 for line in self.council_view.diff.lines().take(120) {
                     let color = if line.starts_with('+') {
                         ACTIVE
@@ -4668,27 +4700,59 @@ impl App {
                     } else {
                         MUTED
                     };
-                    lines.push(Line::styled(
-                        format!("    {}", clean_text(line)),
+                    push_indented_wrapped(
+                        &mut rendered,
+                        "    ",
+                        line,
                         Style::default().fg(color),
-                    ));
+                        width,
+                    );
                 }
+                rendered.push(RenderLine {
+                    line: Line::from(""),
+                    action: None,
+                });
             }
             if !self.council_view.report.is_empty() {
-                lines.push(Line::from(""));
-                for line in self.council_view.report.lines() {
-                    lines.push(Line::styled(format!("  {line}"), tui_theme::muted()));
+                if rendered.last().is_some_and(|line| line.line.width() > 0) {
+                    rendered.push(RenderLine {
+                        line: Line::from(""),
+                        action: None,
+                    });
+                }
+                for (index, line) in self.council_view.report.lines().enumerate() {
+                    let style = if index == 0 {
+                        tui_theme::accent_bold()
+                    } else {
+                        tui_theme::muted()
+                    };
+                    push_indented_wrapped(&mut rendered, "  ", line, style, width);
                 }
             }
         }
-        if let Some(selection) = &self.selection
-            && selection.page == Page::Council
-        {
-            apply_selection_styles(&mut lines, selection);
-        }
-        let bottom = lines.len().saturating_sub(usize::from(content.height));
+        let bottom = rendered.len().saturating_sub(usize::from(content.height));
         let follow = bottom.saturating_sub(usize::from(self.scroll));
-        self.record_view(Page::Council, content, follow, &lines);
+        for (index, item) in rendered.iter().enumerate() {
+            let Some(action) = &item.action else {
+                continue;
+            };
+            if index >= follow && index < follow.saturating_add(usize::from(content.height)) {
+                let row = content.y + u16::try_from(index - follow).unwrap_or(u16::MAX);
+                let hit_width = u16::try_from(item.line.width())
+                    .unwrap_or(content.width)
+                    .clamp(1, content.width);
+                self.add_hit(
+                    Rect {
+                        x: content.x,
+                        y: row,
+                        width: hit_width,
+                        height: 1,
+                    },
+                    action.clone(),
+                );
+            }
+        }
+        let lines: Vec<Line<'static>> = rendered.into_iter().map(|item| item.line).collect();
         let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
         frame.render_widget(
             paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
@@ -4759,9 +4823,9 @@ impl App {
                 ),
             ]));
             if !phase.reasoning.is_empty() {
-                let tokens = phase.reasoning.chars().count().div_ceil(4);
+                let tokens = human_tokens(phase.reasoning.chars().count().div_ceil(4) as u64);
                 left_lines.push(Line::styled(
-                    format!("▸ thinking · {tokens} tok"),
+                    format!("▾ thinking · {tokens} tok"),
                     tui_theme::muted().add_modifier(Modifier::ITALIC),
                 ));
             }
@@ -4777,7 +4841,21 @@ impl App {
                 );
             }
             for tool in phase.tools.iter().rev().take(4).rev() {
-                left_lines.push(Line::styled(format!("  {tool}"), tui_theme::muted()));
+                left_lines.push(Line::styled(
+                    format!("  ⚙ {} {}", tool.name, clean_text(&tool.description)),
+                    tui_theme::muted(),
+                ));
+                let status = if tool.is_error {
+                    "error"
+                } else if tool.output.trim().is_empty() {
+                    "running…"
+                } else {
+                    "ok"
+                };
+                left_lines.push(Line::styled(
+                    format!("    ↳ {} · {status}", tool.name),
+                    Style::default().fg(if tool.is_error { ERROR } else { MUTED }),
+                ));
             }
             left_lines.extend(body);
         } else {
@@ -4828,11 +4906,6 @@ impl App {
             for line in self.council_view.report.lines() {
                 right_lines.push(Line::styled(format!("  {line}"), tui_theme::muted()));
             }
-        }
-        if let Some(selection) = &self.selection
-            && selection.page == Page::ArenaView
-        {
-            apply_selection_styles(&mut left_lines, selection);
         }
         let inner_left = tui_theme::inset(left, 1, 1, 1);
         self.record_view(Page::ArenaView, inner_left, 0, &left_lines);
@@ -4940,10 +5013,12 @@ fn pending_stats(pending: &Pending) -> (u64, f64) {
 }
 
 fn block_expanded_in(expanded: &HashMap<CollapseKey, bool>, key: &CollapseKey) -> bool {
-    expanded
-        .get(key)
-        .copied()
-        .unwrap_or(matches!(key, CollapseKey::PendingReasoning))
+    expanded.get(key).copied().unwrap_or(matches!(
+        key,
+        CollapseKey::PendingReasoning
+            | CollapseKey::CouncilReasoning(_)
+            | CollapseKey::CouncilChatReasoning(_)
+    ))
 }
 
 fn push_message_render(
@@ -5292,6 +5367,247 @@ fn push_notice_block(out: &mut Vec<RenderLine>, text: &str, width: usize) {
     });
 }
 
+fn council_role_label(role: &str) -> String {
+    match role.to_ascii_lowercase().as_str() {
+        "planner" => "Planner".to_owned(),
+        "critic" => "Critic".to_owned(),
+        "implementer" => "Implementer".to_owned(),
+        "reviewer" => "Reviewer".to_owned(),
+        "fixer" => "Fixer".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn council_status_color(status: &str) -> Color {
+    match status {
+        "completed" => ACTIVE,
+        "running" => ACCENT,
+        "failed" => ERROR,
+        "cancelled" => WARNING,
+        _ => MUTED,
+    }
+}
+
+fn format_council_phase_markdown(phase: &str, text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && value.is_object()
+    {
+        let has_plan_shape = value.get("steps").is_some()
+            || value.get("files_to_touch").is_some()
+            || value.get("risks").is_some();
+        if has_plan_shape {
+            let mut out = String::new();
+            let item_text = |value: &serde_json::Value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            };
+            let steps = value
+                .get("steps")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !steps.is_empty() {
+                out.push_str("**Steps**\n");
+                for (index, step) in steps.iter().enumerate() {
+                    out.push_str(&format!("{}. {}\n", index + 1, item_text(step)));
+                }
+                out.push('\n');
+            }
+            let files = value
+                .get("files_to_touch")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !files.is_empty() {
+                out.push_str("**Files to touch**\n");
+                for file in &files {
+                    out.push_str(&format!("- `{}`\n", item_text(file)));
+                }
+                out.push('\n');
+            }
+            let risks = value
+                .get("risks")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !risks.is_empty() {
+                out.push_str("**Risks**\n");
+                for risk in &risks {
+                    out.push_str(&format!("- {}\n", item_text(risk)));
+                }
+            }
+            if !out.trim().is_empty() {
+                return out.trim_end().to_owned();
+            }
+        }
+        let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| trimmed.to_owned());
+        return format!("```json\n{pretty}\n```");
+    }
+    let _ = phase;
+    text.to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_council_phase(
+    out: &mut Vec<RenderLine>,
+    model: Option<&str>,
+    role: &str,
+    phase: &str,
+    status: &str,
+    text: &str,
+    reasoning: &str,
+    tools: &[CouncilToolTrace],
+    metrics: Option<&ResponseMetrics>,
+    width: usize,
+    expanded: &HashMap<CollapseKey, bool>,
+    reasoning_key: CollapseKey,
+    tools_key: CollapseKey,
+    tools_default_expanded: bool,
+) {
+    let mut header = vec![
+        Span::raw("  "),
+        Span::styled("◆ ", tui_theme::accent_bold()),
+        Span::styled(council_role_label(role), tui_theme::accent_bold()),
+        Span::styled(format!(" · {phase}"), tui_theme::label()),
+        Span::styled(
+            format!(" · {status}"),
+            Style::default().fg(council_status_color(status)),
+        ),
+    ];
+    if let Some(model) = model.filter(|value| !value.trim().is_empty()) {
+        header.push(Span::styled(format!(" · {model}"), tui_theme::muted()));
+    }
+    push_render_line(out, Line::from(header), None, width);
+
+    if !reasoning.trim().is_empty() {
+        let is_open = expanded.get(&reasoning_key).copied().unwrap_or(true);
+        let tokens = human_tokens(reasoning.chars().count().div_ceil(4) as u64);
+        let header = format!(
+            "{} thinking · {tokens} tok",
+            if is_open { "▾" } else { "▸" }
+        );
+        out.push(RenderLine {
+            line: Line::from(vec![
+                Span::raw("  "),
+                Span::styled(header, tui_theme::muted().add_modifier(Modifier::ITALIC)),
+            ]),
+            action: Some(ClickAction::Toggle(reasoning_key)),
+        });
+        if is_open {
+            push_reasoning(out, reasoning, width);
+        }
+    }
+
+    if !tools.is_empty() {
+        let failed = tools.iter().filter(|tool| tool.is_error).count();
+        let is_open = expanded
+            .get(&tools_key)
+            .copied()
+            .unwrap_or(tools_default_expanded);
+        let mut label = format!(
+            "{} steps · {} tool call{}",
+            if is_open { "▾" } else { "▸" },
+            tools.len(),
+            if tools.len() == 1 { "" } else { "s" }
+        );
+        if failed > 0 {
+            label.push_str(&format!(" · {failed} failed"));
+        }
+        out.push(RenderLine {
+            line: Line::from(vec![
+                Span::raw("  "),
+                Span::styled(label, tui_theme::muted()),
+            ]),
+            action: Some(ClickAction::Toggle(tools_key)),
+        });
+        if is_open {
+            for tool in tools {
+                let description = truncate_to_width(
+                    &clean_text(&tool.description),
+                    width.saturating_sub(24).max(12),
+                );
+                out.push(RenderLine {
+                    line: Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled("⚙ ", Style::default().fg(ACCENT)),
+                        Span::styled(tool.name.clone(), tui_theme::label()),
+                        Span::styled(format!(" {description}"), tui_theme::muted()),
+                    ]),
+                    action: None,
+                });
+                if tool.output.trim().is_empty() {
+                    out.push(RenderLine {
+                        line: Line::from(vec![
+                            Span::raw("      "),
+                            Span::styled("↳ running…", Style::default().fg(ACCENT)),
+                        ]),
+                        action: None,
+                    });
+                    continue;
+                }
+                let status = if tool.is_error { "error" } else { "ok" };
+                let output_lines: Vec<&str> = tool.output.trim().lines().collect();
+                let preview = output_lines.len().min(3);
+                out.push(RenderLine {
+                    line: Line::from(vec![
+                        Span::raw("      "),
+                        Span::styled("↳ ", tui_theme::muted()),
+                        Span::styled(
+                            format!("{} · {status}", tool.name),
+                            Style::default()
+                                .fg(if tool.is_error { ERROR } else { TEXT })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    action: None,
+                });
+                for line in &output_lines[..preview] {
+                    push_indented_wrapped(out, "        ", line, tui_theme::muted(), width);
+                }
+                if output_lines.len() > preview {
+                    push_indented_wrapped(
+                        out,
+                        "        ",
+                        &format!("… {} more lines", output_lines.len() - preview),
+                        tui_theme::muted(),
+                        width,
+                    );
+                }
+            }
+            out.push(RenderLine {
+                line: Line::from(""),
+                action: None,
+            });
+        }
+    }
+
+    if !text.trim().is_empty() {
+        let formatted = format_council_phase_markdown(phase, text);
+        push_message_render(out, &MessageRole::Assistant, &formatted, None, width);
+    }
+    if let Some(metrics) = metrics {
+        push_render_line(
+            out,
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(metrics.tps_text(), tui_theme::muted()),
+            ]),
+            None,
+            width,
+        );
+    }
+    if out.last().is_some_and(|line| line.line.width() > 0) {
+        out.push(RenderLine {
+            line: Line::from(""),
+            action: None,
+        });
+    }
+}
+
 fn render_transcript_entry(
     lines: &mut Vec<RenderLine>,
     entry_index: usize,
@@ -5313,7 +5629,7 @@ fn render_transcript_entry(
             if let Some(reasoning) = reasoning.as_ref().filter(|value| !value.trim().is_empty()) {
                 let key = CollapseKey::AssistantReasoning(entry_index);
                 let is_expanded = block_expanded_in(expanded, &key);
-                let tokens = reasoning.chars().count().div_ceil(4);
+                let tokens = human_tokens(reasoning.chars().count().div_ceil(4) as u64);
                 let header = format!(
                     "{} thinking · {tokens} tok",
                     if is_expanded { "▾" } else { "▸" }
@@ -5454,20 +5770,26 @@ fn render_transcript_entry(
             phase,
             status,
             text,
+            reasoning,
+            tools,
+            metrics,
         } => {
-            push_render_line(
+            push_council_phase(
                 lines,
-                Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(format!("◆ {role}"), tui_theme::accent_bold()),
-                    Span::styled(format!(" · {phase} · {status}"), tui_theme::muted()),
-                ]),
                 None,
+                role,
+                phase,
+                status,
+                text,
+                reasoning,
+                tools,
+                metrics.as_ref(),
                 width,
+                expanded,
+                CollapseKey::CouncilChatReasoning(entry_index),
+                CollapseKey::CouncilChatTools(entry_index),
+                false,
             );
-            if !text.trim().is_empty() {
-                push_message_render(lines, &MessageRole::Assistant, text, None, width);
-            }
         }
         TranscriptKind::Notice(text) => {
             if text.is_empty() {
@@ -5489,63 +5811,103 @@ fn line_plain(line: &Line<'static>) -> String {
         .collect::<String>()
 }
 
-fn apply_selection_styles(lines: &mut [Line<'static>], selection: &Selection) {
+fn visual_column_to_char(line: &str, target: usize) -> usize {
+    let mut visual = 0usize;
+    for (index, ch) in line.chars().enumerate() {
+        let width = display_width(ch).max(1);
+        if target < visual.saturating_add(width) {
+            return index;
+        }
+        visual = visual.saturating_add(width);
+    }
+    line.chars().count()
+}
+
+fn extract_screen_lines(buffer: &Buffer, area: Rect) -> Vec<String> {
+    let mut lines = Vec::with_capacity(usize::from(area.height));
+    for y in area.top()..area.bottom() {
+        let mut line = String::new();
+        let mut x = area.left();
+        while x < area.right() {
+            let Some(cell) = buffer.cell((x, y)) else {
+                break;
+            };
+            let symbol = cell.symbol();
+            let width = Span::raw(symbol).width().max(1);
+            line.push_str(symbol);
+            x = x.saturating_add(u16::try_from(width).unwrap_or(1).max(1));
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    lines
+}
+
+fn apply_selection_to_buffer(
+    buffer: &mut Buffer,
+    area: Rect,
+    lines: &[String],
+    selection: &Selection,
+) {
     let (mut start, mut end) = (selection.anchor, selection.end);
     if start > end {
         std::mem::swap(&mut start, &mut end);
     }
-    if start == end {
+    if start == end || lines.is_empty() {
         return;
     }
+    let last_line = lines.len().saturating_sub(1);
+    start.0 = start.0.min(last_line);
+    end.0 = end.0.min(last_line);
     let highlight = Style::default()
         .bg(Color::Rgb(64, 76, 104))
         .fg(tui_theme::TEXT);
-    for (line_index, line) in lines.iter_mut().enumerate() {
-        if line_index < start.0 || line_index > end.0 {
-            continue;
-        }
-        let from = if line_index == start.0 { start.1 } else { 0 };
-        let to = if line_index == end.0 {
-            end.1
-        } else {
-            usize::MAX
+    for (line_index, line) in lines
+        .iter()
+        .enumerate()
+        .take(end.0.saturating_add(1))
+        .skip(start.0)
+    {
+        let Ok(line_offset) = u16::try_from(line_index) else {
+            break;
         };
-        let mut new_spans = Vec::new();
-        let mut col = 0usize;
-        for span in std::mem::take(&mut line.spans) {
-            let mut chunk = String::new();
-            let mut chunk_selected: Option<bool> = None;
-            for ch in span.content.chars() {
-                let width = display_width(ch).max(1);
-                let selected = col >= from && col < to;
-                if chunk_selected != Some(selected) {
-                    if let Some(previous) = chunk_selected {
-                        new_spans.push(Span::styled(
-                            std::mem::take(&mut chunk),
-                            if previous {
-                                span.style.patch(highlight)
-                            } else {
-                                span.style
-                            },
-                        ));
+        let y = area.y.saturating_add(line_offset);
+        if y >= area.bottom() {
+            break;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let from = if line_index == start.0 {
+            start.1.min(chars.len())
+        } else {
+            0
+        };
+        let to = if line_index == end.0 {
+            end.1.min(chars.len())
+        } else {
+            chars.len()
+        };
+        let mut visual = 0usize;
+        for (index, ch) in chars.iter().enumerate() {
+            let width = display_width(*ch).max(1);
+            if index >= from && index < to {
+                let start_x = area
+                    .x
+                    .saturating_add(u16::try_from(visual).unwrap_or(u16::MAX));
+                let end_x = area
+                    .x
+                    .saturating_add(u16::try_from(visual.saturating_add(width)).unwrap_or(u16::MAX))
+                    .min(area.right());
+                for x in start_x..end_x {
+                    if let Some(cell) = buffer.cell_mut((x, y)) {
+                        let style = cell.style().patch(highlight);
+                        cell.set_style(style);
                     }
-                    chunk_selected = Some(selected);
                 }
-                chunk.push(ch);
-                col += width;
             }
-            if let Some(selected) = chunk_selected {
-                new_spans.push(Span::styled(
-                    chunk,
-                    if selected {
-                        span.style.patch(highlight)
-                    } else {
-                        span.style
-                    },
-                ));
+            visual = visual.saturating_add(width);
+            if visual >= usize::from(area.width) {
+                break;
             }
         }
-        line.spans = new_spans;
     }
 }
 
@@ -5578,6 +5940,9 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn write_osc52(text: &str) -> bool {
+    if cfg!(test) {
+        return false;
+    }
     let encoded = base64_encode(text.as_bytes());
     let sequence = format!("\x1b]52;c;{encoded}\x07");
     let mut stdout = io::stdout();
@@ -5606,6 +5971,9 @@ fn osc52_likely_supported() -> bool {
 }
 
 fn copy_external(text: &str) -> bool {
+    if cfg!(test) {
+        return false;
+    }
     use std::process::{Command, Stdio};
     let mut candidates: Vec<(&str, Vec<&str>)> = Vec::new();
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -5796,8 +6164,8 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             (
                 "Modes",
                 &[
-                    "Shift+Tab Cycle auto · write · plan · council",
-                    "Council mode switches to the Council screen",
+                    "Shift+Tab Cycle auto · write · plan (chat and Council)",
+                    "Council is a separate screen: open with /council or /arena",
                 ],
             ),
             (
@@ -5805,6 +6173,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 &[
                     "Enter Send · Ctrl+J New line · Esc Stop · Ctrl+L Clear",
                     "↑/↓ History · PgUp/PgDn Scroll · ←/→ Edit",
+                    "Mouse drag selects any visible text · Ctrl+C copies",
                 ],
             ),
             (
@@ -5858,8 +6227,14 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 "Navigate",
                 &["/chat · /connections · /council · Ctrl+Q Quit"],
             ),
-            ("Modes", &["Shift+Tab Cycle auto · write · plan · council"]),
-            ("Chat", &["Enter Send · Ctrl+J Newline · Esc Stop"]),
+            (
+                "Modes",
+                &["Shift+Tab Cycle auto · write · plan · Council via /council"],
+            ),
+            (
+                "Chat",
+                &["Enter Send · Ctrl+J Newline · Esc Stop · Drag selects any text"],
+            ),
             ("Sessions", &["/sessions or /resume opens the picker"]),
             ("Models", &["/model opens the searchable model picker"]),
             (
@@ -6207,7 +6582,6 @@ mod tests {
             AccessMode::Auto,
             AccessMode::Write,
             AccessMode::Plan,
-            AccessMode::Council,
             AccessMode::Auto,
         ];
         for pair in order.windows(2) {
@@ -6391,6 +6765,8 @@ mod tests {
             startup_action: None,
             model_picker: None,
             session_browser: SessionBrowser::default(),
+            pending_click: None,
+            pending_connections_click: None,
         }
     }
 
@@ -6962,6 +7338,156 @@ mod tests {
         app.sessions_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
         assert_eq!(app.page, Page::Chat);
+    }
+
+    #[tokio::test]
+    async fn mouse_selection_covers_header_footer_and_clickable_rows() {
+        let mut app = test_app().await;
+        render_test_app(&app, 100, 30);
+        app.mouse(MouseInput {
+            kind: MouseKind::Down(MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.mouse(MouseInput {
+            kind: MouseKind::Drag(MouseButton::Left),
+            column: 40,
+            row: 29,
+            modifiers: KeyModifiers::NONE,
+        });
+        let selected = app.selection_text().unwrap();
+        assert!(selected.contains("AccordCode"));
+        assert!(selected.contains("auto mode on"));
+
+        let mut app = test_app().await;
+        app.input.set("/".to_owned());
+        render_test_app(&app, 100, 30);
+        let (column, row) = app
+            .hit_regions
+            .borrow()
+            .iter()
+            .find(|region| matches!(region.action, ClickAction::PaletteCommand("/help")))
+            .map(|region| (region.rect.x + 2, region.rect.y))
+            .unwrap();
+        app.mouse(MouseInput {
+            kind: MouseKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.mouse(MouseInput {
+            kind: MouseKind::Drag(MouseButton::Left),
+            column: column + 8,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let selected = app.selection_text().unwrap();
+        assert!(selected.contains("/help"));
+        app.mouse(MouseInput {
+            kind: MouseKind::Up(MouseButton::Left),
+            column: column + 8,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.help_open);
+        assert!(app.selection.is_some());
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::PaletteCommand("/help"))
+        });
+        assert!(app.help_open);
+    }
+
+    #[tokio::test]
+    async fn council_is_separate_screen_with_its_own_mode_cycle() {
+        let mut app = test_app().await;
+        app.execute_chat_command_args("/council", "").unwrap();
+        assert_eq!(app.page, Page::Council);
+        assert_eq!(app.mode, AccessMode::Auto);
+        for expected in [AccessMode::Write, AccessMode::Plan, AccessMode::Auto] {
+            app.council_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
+                .unwrap();
+            assert_eq!(app.mode, expected);
+            assert_eq!(app.page, Page::Council);
+        }
+        app.council_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.page, Page::Chat);
+        for expected in [AccessMode::Write, AccessMode::Plan, AccessMode::Auto] {
+            app.chat_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
+                .unwrap();
+            assert_eq!(app.mode, expected);
+            assert_eq!(app.page, Page::Chat);
+        }
+    }
+
+    #[tokio::test]
+    async fn council_transcript_shows_reasoning_and_collapsible_tools() {
+        let mut app = test_app().await;
+        app.session_state.transcript.push(TranscriptEntry {
+            turn: 1,
+            kind: TranscriptKind::Council {
+                role: "planner".to_owned(),
+                phase: "planner".to_owned(),
+                status: "completed".to_owned(),
+                text: r#"{"steps":["Create file"],"files_to_touch":["main.rs"],"risks":["Tests"]}"#
+                    .to_owned(),
+                reasoning: "planning thought".to_owned(),
+                tools: vec![CouncilToolTrace {
+                    id: "c1".to_owned(),
+                    name: "read_file".to_owned(),
+                    description: "main.rs".to_owned(),
+                    output: "fn main() {}".to_owned(),
+                    is_error: false,
+                }],
+                metrics: None,
+            },
+        });
+        let rendered = rendered_text(&app, 100);
+        assert!(rendered.contains("Planner · planner · completed"));
+        assert!(rendered.contains("▾ thinking · "));
+        assert!(rendered.contains("planning thought"));
+        assert!(rendered.contains("▸ steps · 1 tool call"));
+        assert!(rendered.contains("Steps"));
+        assert!(!rendered.contains("fn main() {}"));
+        assert!(!rendered.contains("\"files_to_touch\""));
+        render_test_app(&app, 100, 36);
+        click_action(&mut app, |action| {
+            matches!(
+                action,
+                ClickAction::Toggle(CollapseKey::CouncilChatTools(0))
+            )
+        });
+        let rendered = rendered_text(&app, 100);
+        assert!(rendered.contains("fn main() {}"));
+        render_test_app(&app, 100, 36);
+        click_action(&mut app, |action| {
+            matches!(
+                action,
+                ClickAction::Toggle(CollapseKey::CouncilChatReasoning(0))
+            )
+        });
+        let rendered = rendered_text(&app, 100);
+        assert!(!rendered.contains("planning thought"));
+        assert!(rendered.contains("▸ thinking · "));
+    }
+
+    #[tokio::test]
+    async fn reasoning_headers_abbreviate_large_token_counts() {
+        let mut app = test_app().await;
+        app.session_state.transcript.push(TranscriptEntry {
+            turn: 1,
+            kind: TranscriptKind::Assistant {
+                text: "answer".to_owned(),
+                reasoning: Some("a".repeat(10_000)),
+                tool_calls: Vec::new(),
+                interrupted: false,
+                metrics: None,
+            },
+        });
+        let rendered = rendered_text(&app, 120);
+        assert!(rendered.contains("thinking · 2.5k tok"));
     }
 
     #[test]

@@ -16,9 +16,19 @@ use serde_json::{Value, json};
 use crate::{
     agent::{self, AgentEvent, AgentRun, Budget, PermissionPolicy},
     config::{AppConfig, ConfigStore, RoleConfig},
-    session::{ResponseMetrics, SessionEvent, SessionLog},
+    session::{
+        CouncilToolTrace, ResponseMetrics, SessionEvent, SessionLog, human_tokens,
+        truncate_trace_output,
+    },
     tools::TodoItem,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CouncilMode {
+    Auto,
+    Write,
+    Plan,
+}
 
 #[derive(Debug)]
 pub enum CouncilEvent {
@@ -72,6 +82,7 @@ pub struct CouncilRequest {
     pub whole_cancel: Cancellation,
     pub phase_cancel: Arc<Mutex<Option<Cancellation>>>,
     pub no_review: bool,
+    pub mode: CouncilMode,
     pub permission_policy: PermissionPolicy,
 }
 
@@ -100,7 +111,7 @@ pub async fn run_council(
         request.task,
         request.cwd.display()
     );
-    let planner_system = "You are the Planner in an AccordCode Council. Produce a concrete implementation plan as JSON only. Do not edit files.".to_owned();
+    let planner_system = "You are the Planner in an AccordCode Council. Produce a concrete implementation plan as JSON only. Keep JSON keys in English, but write plan values in the language of the Task. Do not edit files.".to_owned();
     let planner = match run_phase(
         transport,
         &request,
@@ -150,7 +161,7 @@ pub async fn run_council(
             "Task: {}\nPlan JSON:\n{}\nReview the plan. Respond with either APPROVE or REVISE followed by a list of issues. Tag each issue severity blocking or nit.",
             request.task, plan_text
         );
-        let critic_system = "You are the Critic in an AccordCode Council. Find gaps, risks and unnecessary work. Report only concrete issues with severity blocking or nit. Do not edit files.".to_owned();
+        let critic_system = "You are the Critic in an AccordCode Council. Find gaps, risks and unnecessary work. Report only concrete issues with severity blocking or nit, in the language of the Task. Do not edit files.".to_owned();
         let critic = run_phase(
             transport,
             &request,
@@ -181,7 +192,7 @@ pub async fn run_council(
                 "Task: {}\nCurrent plan JSON:\n{}\nCritic feedback:\n{}\nRevise the plan once. Return ONLY the updated JSON object with steps, files_to_touch and risks.",
                 request.task, plan_text, critic.text
             );
-            let revision_system = "You are the Planner revising a plan after critique. Return ONLY valid JSON with steps, files_to_touch and risks. Do not edit files.".to_owned();
+            let revision_system = "You are the Planner revising a plan after critique. Return ONLY valid JSON with steps, files_to_touch and risks. Write plan values in the language of the Task. Do not edit files.".to_owned();
             let revision = run_phase(
                 transport,
                 &request,
@@ -210,20 +221,32 @@ pub async fn run_council(
     }
 
     // Phase 3: Implementer (real tools, edits files in cwd)
-    let before = if !interrupted && !budget_exhausted(&request) {
+    if request.mode == CouncilMode::Plan {
+        final_text = plan_text.clone();
+    }
+    let before = if request.mode != CouncilMode::Plan && !interrupted && !budget_exhausted(&request)
+    {
         snapshot_files(&request.cwd)
     } else {
         BTreeMap::new()
     };
     let mut implementer_text = String::new();
-    if !interrupted && !budget_exhausted(&request) {
+    if request.mode != CouncilMode::Plan && !interrupted && !budget_exhausted(&request) {
         let implementer_prompt = format!(
-            "Task: {}\nApproved plan JSON:\n{}\nWorking directory: {}\nImplement this task now. Use read_file/edit_file/glob/grep/bash/todo_write to inspect the repository and actually create or modify the necessary files. Do not only describe changes. Verify the result, then give a short summary.",
+            "Task: {}\nApproved plan JSON:\n{}\nWorking directory: {}\nImplement this task now. Use the available tools to inspect the repository and actually create or modify the necessary files. Do not only describe changes. Verify the result, then give a short summary in the language of the Task.",
             request.task,
             plan_text,
             request.cwd.display()
         );
-        let implementer_system = "You are the Implementer in an AccordCode Council. You have tools and must really edit files to complete the task. Make targeted edits, run verification commands, and summarize what changed.".to_owned();
+        let implementer_system = match request.mode {
+            CouncilMode::Write => "You are the Implementer in an AccordCode Council. Write mode is active: modify files with edit_file (read_file, glob, grep and todo_write are also available). Shell commands (bash) are disabled; never call bash. Make targeted edits, verify what you can statically, and summarize what changed in the language of the Task.".to_owned(),
+            _ => "You are the Implementer in an AccordCode Council. You have tools and must really edit files to complete the task. Make targeted edits, run verification commands, and summarize what changed in the language of the Task.".to_owned(),
+        };
+        let implementer_tools = if request.mode == CouncilMode::Write {
+            Some(write_mode_tools())
+        } else {
+            None
+        };
         let implementer = run_phase(
             transport,
             &request,
@@ -232,7 +255,7 @@ pub async fn run_council(
             implementer_system,
             implementer_prompt,
             false,
-            None,
+            implementer_tools,
             emit,
             &mut reports,
         )
@@ -245,7 +268,11 @@ pub async fn run_council(
         }
     }
     let after = snapshot_files(&request.cwd);
-    let diff = diff_trees(&before, &after, &request.cwd);
+    let diff = if request.mode == CouncilMode::Plan {
+        String::new()
+    } else {
+        diff_trees(&before, &after, &request.cwd)
+    };
     if !diff.trim().is_empty() {
         if let Some(session) = &request.session {
             let _ = session.append(&SessionEvent::ToolResult {
@@ -261,9 +288,13 @@ pub async fn run_council(
     }
 
     // Phase 4: Reviewer (sees diff; only blocking) and one fix round.
-    if !request.no_review && !interrupted && !budget_exhausted(&request) {
+    if request.mode != CouncilMode::Plan
+        && !request.no_review
+        && !interrupted
+        && !budget_exhausted(&request)
+    {
         let reviewer_prompt = format!(
-            "Task: {}\nPlan JSON:\n{}\nImplementer summary:\n{}\nCurrent diff:\n{}\nReview the implementation. Report ONLY blocking issues. Respond APPROVE if there are no blocking issues; otherwise respond REVISE with blocking issues marked severity blocking.",
+            "Task: {}\nPlan JSON:\n{}\nImplementer summary:\n{}\nCurrent diff:\n{}\nReview the implementation. Report ONLY blocking issues. Respond APPROVE if there are no blocking issues; otherwise respond REVISE with blocking issues marked severity blocking. Write explanations in the language of the Task.",
             request.task, plan_text, implementer_text, diff
         );
         let reviewer_system = "You are the Reviewer in an AccordCode Council. Check correctness against the task and plan. Ignore nits. Report only blocking issues, or APPROVE. Do not edit files.".to_owned();
@@ -297,7 +328,15 @@ pub async fn run_council(
                 "Task: {}\nBlocking review findings:\n{}\nDiff so far:\n{}\nFix only these blocking issues using tools. Make targeted edits and verify, then summarize.",
                 request.task, reviewer.text, diff
             );
-            let fix_system = "You are the Fixer in an AccordCode Council. Address only the blocking review findings by editing files with tools. Do not change unrelated behavior.".to_owned();
+            let fix_system = match request.mode {
+                CouncilMode::Write => "You are the Fixer in an AccordCode Council. Write mode is active: address only the blocking review findings with edit_file (read_file, glob, grep and todo_write are also available); shell commands (bash) are disabled. Do not change unrelated behavior. Summarize in the language of the Task.".to_owned(),
+                _ => "You are the Fixer in an AccordCode Council. Address only the blocking review findings by editing files with tools. Do not change unrelated behavior. Summarize in the language of the Task.".to_owned(),
+            };
+            let fixer_tools = if request.mode == CouncilMode::Write {
+                Some(write_mode_tools())
+            } else {
+                None
+            };
             let fixer = run_phase(
                 transport,
                 &request,
@@ -306,7 +345,7 @@ pub async fn run_council(
                 fix_system,
                 fix_prompt,
                 false,
-                None,
+                fixer_tools,
                 emit,
                 &mut reports,
             )
@@ -346,6 +385,13 @@ pub async fn run_council(
         interrupted,
         report,
     })
+}
+
+fn write_mode_tools() -> Vec<String> {
+    ["read_file", "edit_file", "glob", "grep", "todo_write"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn budget_exhausted(request: &CouncilRequest) -> bool {
@@ -388,6 +434,9 @@ async fn run_phase(
             status: "running".to_owned(),
             text: String::new(),
             budget_spent: spent,
+            reasoning: String::new(),
+            tools: Vec::new(),
+            metrics: None,
         });
     }
     let phase_cancel = Cancellation::default();
@@ -419,7 +468,7 @@ async fn run_phase(
         read_only,
         allowed_tools,
         permission_policy: request.permission_policy,
-        session: request.session.clone(),
+        session: None,
         config: request.config.clone(),
         config_store: request.config_store.clone(),
         todos: Arc::new(Mutex::new(Vec::<TodoItem>::new())),
@@ -429,7 +478,43 @@ async fn run_phase(
         max_iterations: 30,
         temperature: Some(temperature),
     };
+    let mut trace: Vec<CouncilToolTrace> = Vec::new();
     let outcome = agent::run(transport, run, phase_cancel.clone(), &mut |event| {
+        match &event {
+            AgentEvent::ToolStart {
+                id,
+                name,
+                description,
+                ..
+            } => trace.push(CouncilToolTrace {
+                id: id.clone(),
+                name: name.clone(),
+                description: description.clone(),
+                output: String::new(),
+                is_error: false,
+            }),
+            AgentEvent::ToolResult {
+                id,
+                name,
+                output,
+                is_error,
+                ..
+            } => {
+                if let Some(entry) = trace.iter_mut().rev().find(|entry| entry.id == *id) {
+                    entry.output = truncate_trace_output(output);
+                    entry.is_error = *is_error;
+                } else {
+                    trace.push(CouncilToolTrace {
+                        id: id.clone(),
+                        name: name.clone(),
+                        description: String::new(),
+                        output: truncate_trace_output(output),
+                        is_error: *is_error,
+                    });
+                }
+            }
+            _ => {}
+        }
         emit(CouncilEvent::Agent { event })
     })
     .await;
@@ -454,6 +539,12 @@ async fn run_phase(
                 if let Some(cost) = metric.cost_usd {
                     *entry.cost_usd.get_or_insert(0.0) += cost;
                 }
+                if let Some(session) = &request.session {
+                    let _ = session.append(&SessionEvent::UsageRecord {
+                        turn: request.turn,
+                        metrics: metric.clone(),
+                    });
+                }
                 metrics = Some(metric.clone());
             }
             validate_planner_json(role, phase, &result.text);
@@ -468,6 +559,9 @@ async fn run_phase(
                     status: status.to_owned(),
                     text: result.text.clone(),
                     budget_spent: spent,
+                    reasoning: result.reasoning.clone(),
+                    tools: trace.clone(),
+                    metrics: metrics.clone(),
                 });
             }
             emit(CouncilEvent::PhaseDone {
@@ -498,6 +592,9 @@ async fn run_phase(
                     status: status.to_owned(),
                     text: error.message.clone(),
                     budget_spent: spent,
+                    reasoning: String::new(),
+                    tools: trace.clone(),
+                    metrics: None,
                 });
             }
             emit(CouncilEvent::PhaseDone {
@@ -577,15 +674,20 @@ pub fn extract_plan_json(text: &str) -> Value {
 
 fn format_report(reports: &BTreeMap<String, RoleReport>, request: &CouncilRequest) -> String {
     let budget = request.budget.lock().unwrap();
+    let mode = match request.mode {
+        CouncilMode::Auto => "auto",
+        CouncilMode::Write => "write",
+        CouncilMode::Plan => "plan",
+    };
     let mut lines = vec![format!(
-        "Council report · spent {} tokens{}",
-        budget.spent_tokens,
+        "Council report · {mode} mode · spent {} tokens{}",
+        human_tokens(budget.spent_tokens),
         if budget.max_tokens.is_some() || budget.max_usd.is_some() {
             format!(
                 " / budget {}{}{}",
                 budget
                     .max_tokens
-                    .map_or_else(String::new, |limit| format!("{limit} tok")),
+                    .map_or_else(String::new, |limit| format!("{} tok", human_tokens(limit))),
                 if budget.max_tokens.is_some() && budget.max_usd.is_some() {
                     " · "
                 } else {
@@ -599,6 +701,9 @@ fn format_report(reports: &BTreeMap<String, RoleReport>, request: &CouncilReques
             String::new()
         }
     )];
+    if request.mode == CouncilMode::Plan {
+        lines.push("Plan mode: stopped after planning; no files were changed.".to_owned());
+    }
     if let Some(usd) = budget
         .max_usd
         .or(Some(budget.spent_usd).filter(|value| *value > 0.0))
@@ -611,8 +716,8 @@ fn format_report(reports: &BTreeMap<String, RoleReport>, request: &CouncilReques
             role,
             report.model,
             report.phases,
-            report.input_tokens,
-            report.output_tokens,
+            human_tokens(report.input_tokens),
+            human_tokens(report.output_tokens),
             report
                 .cost_usd
                 .map_or_else(|| "$?".to_owned(), |cost| format!("${cost:.4}")),

@@ -30,6 +30,28 @@ const SNAPSHOT_SKIP: [&str; 8] = [
     "dist",
 ];
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CouncilToolTrace {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub output: String,
+    pub is_error: bool,
+}
+
+pub fn truncate_trace_output(text: &str) -> String {
+    const LIMIT: usize = 4000;
+    if text.len() <= LIMIT {
+        return text.to_owned();
+    }
+    let end = text
+        .char_indices()
+        .take_while(|(index, _)| *index <= LIMIT)
+        .last()
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    format!("{}… [truncated]", &text[..end])
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ResponseMetrics {
     pub ttft_ms: u64,
@@ -93,6 +115,12 @@ pub enum SessionEvent {
         status: String,
         text: String,
         budget_spent: u64,
+        #[serde(default)]
+        reasoning: String,
+        #[serde(default)]
+        tools: Vec<CouncilToolTrace>,
+        #[serde(default)]
+        metrics: Option<ResponseMetrics>,
     },
     Interrupted {
         turn: u64,
@@ -138,6 +166,9 @@ pub enum TranscriptKind {
         phase: String,
         status: String,
         text: String,
+        reasoning: String,
+        tools: Vec<CouncilToolTrace>,
+        metrics: Option<ResponseMetrics>,
     },
     Notice(String),
 }
@@ -168,6 +199,15 @@ pub struct SessionState {
     metric_snapshots: BTreeMap<u64, Vec<ResponseMetrics>>,
     todo_snapshots: BTreeMap<u64, Vec<TodoItem>>,
     turn_metrics: BTreeMap<u64, ResponseMetrics>,
+    council_turns: BTreeSet<u64>,
+    council_accum: BTreeMap<u64, CouncilPhaseAccumulator>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CouncilPhaseAccumulator {
+    text: String,
+    reasoning: String,
+    tools: Vec<CouncilToolTrace>,
 }
 
 impl SessionState {
@@ -225,6 +265,27 @@ impl SessionState {
                 interrupted,
             } => {
                 self.turn = self.turn.max(*turn);
+                if self.council_turns.contains(turn) {
+                    let mut message_text = String::new();
+                    for block in &message.content {
+                        if let ContentBlock::Text { text } = block {
+                            message_text.push_str(text);
+                        }
+                    }
+                    let accumulator = self.council_accum.entry(*turn).or_default();
+                    if let Some(reasoning) =
+                        reasoning.as_ref().filter(|value| !value.trim().is_empty())
+                    {
+                        if !accumulator.reasoning.is_empty() {
+                            accumulator.reasoning.push_str("\n\n");
+                        }
+                        accumulator.reasoning.push_str(reasoning);
+                    }
+                    if !message_text.trim().is_empty() {
+                        accumulator.text = message_text;
+                    }
+                    return;
+                }
                 let mut text = String::new();
                 let mut tools = Vec::new();
                 for block in &message.content {
@@ -256,6 +317,17 @@ impl SessionState {
                 input,
             } => {
                 self.turn = self.turn.max(*turn);
+                if self.council_turns.contains(turn) {
+                    let accumulator = self.council_accum.entry(*turn).or_default();
+                    accumulator.tools.push(CouncilToolTrace {
+                        id: id.clone(),
+                        name: name.clone(),
+                        description: crate::tools::description_for(name, input),
+                        output: String::new(),
+                        is_error: false,
+                    });
+                    return;
+                }
                 if let Some(entry) = self.transcript.iter_mut().rev().find(|entry| {
                     entry.turn == *turn && matches!(&entry.kind, TranscriptKind::Assistant { .. })
                 }) {
@@ -286,6 +358,19 @@ impl SessionState {
                 diff,
             } => {
                 self.turn = self.turn.max(*turn);
+                if self.council_turns.contains(turn) {
+                    let accumulator = self.council_accum.entry(*turn).or_default();
+                    if let Some(entry) = accumulator
+                        .tools
+                        .iter_mut()
+                        .rev()
+                        .find(|entry| entry.id == *id)
+                    {
+                        entry.output = truncate_trace_output(output);
+                        entry.is_error = *is_error;
+                    }
+                    return;
+                }
                 self.history.push(Message {
                     role: MessageRole::User,
                     content: vec![ContentBlock::ToolResult {
@@ -315,23 +400,52 @@ impl SessionState {
                 phase,
                 status,
                 text,
+                reasoning,
+                tools,
+                metrics,
                 ..
             } => {
                 self.turn = self.turn.max(*turn);
-                if status != "running" || !text.is_empty() {
-                    self.transcript.push(TranscriptEntry {
-                        turn: *turn,
-                        kind: TranscriptKind::Council {
-                            role: role.clone(),
-                            phase: phase.clone(),
-                            status: status.clone(),
-                            text: text.clone(),
-                        },
-                    });
+                self.council_turns.insert(*turn);
+                if status == "running" {
+                    self.council_accum
+                        .insert(*turn, CouncilPhaseAccumulator::default());
+                    return;
                 }
+                let accumulator = self.council_accum.remove(turn).unwrap_or_default();
+                let reasoning_text = if !reasoning.trim().is_empty() {
+                    reasoning.clone()
+                } else {
+                    accumulator.reasoning
+                };
+                let tool_trace = if !tools.is_empty() {
+                    tools.clone()
+                } else {
+                    accumulator.tools
+                };
+                let display_text = if !accumulator.text.trim().is_empty() {
+                    accumulator.text
+                } else {
+                    text.clone()
+                };
+                self.transcript.push(TranscriptEntry {
+                    turn: *turn,
+                    kind: TranscriptKind::Council {
+                        role: role.clone(),
+                        phase: phase.clone(),
+                        status: status.clone(),
+                        text: display_text,
+                        reasoning: reasoning_text,
+                        tools: tool_trace,
+                        metrics: metrics.clone(),
+                    },
+                });
             }
             SessionEvent::Interrupted { turn, partial } => {
                 self.turn = self.turn.max(*turn);
+                if self.council_turns.contains(turn) {
+                    return;
+                }
                 self.transcript.push(TranscriptEntry {
                     turn: *turn,
                     kind: TranscriptKind::Notice(format!(
@@ -371,7 +485,10 @@ impl SessionState {
                     if let Some(todos) = self.todo_snapshots.get(turn).cloned() {
                         self.todos = todos;
                     }
-                    self.checkpoints.retain(|point| point.turn < *turn);
+                    let target_turn = *turn;
+                    self.checkpoints.retain(|point| point.turn < target_turn);
+                    self.council_turns.retain(|turn| *turn < target_turn);
+                    self.council_accum.retain(|turn, _| *turn < target_turn);
                     self.turn = self.checkpoints.last().map_or(0, |point| point.turn);
                 }
             }
@@ -411,6 +528,26 @@ impl ResponseMetrics {
             self.tps,
             self.ttft_ms as f64 / 1000.0
         )
+    }
+}
+
+pub fn human_tokens(tokens: u64) -> String {
+    fn compact(value: f64, suffix: &str) -> String {
+        let rounded = (value * 10.0).round() / 10.0;
+        if (rounded - rounded.round()).abs() < 0.05 {
+            format!("{}{suffix}", rounded.round() as u64)
+        } else {
+            format!("{rounded:.1}{suffix}")
+        }
+    }
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 999_500 {
+        compact(tokens as f64 / 1_000.0, "k")
+    } else if tokens < 999_500_000 {
+        compact(tokens as f64 / 1_000_000.0, "M")
+    } else {
+        compact(tokens as f64 / 1_000_000_000.0, "B")
     }
 }
 
@@ -815,10 +952,31 @@ impl SessionStore {
                     phase,
                     status,
                     text,
+                    reasoning,
+                    tools,
+                    metrics,
                 } => {
-                    markdown.push_str(&format!(
-                        "### Council {role} · {phase} · {status}\n\n{text}\n\n"
-                    ));
+                    markdown.push_str(&format!("### Council {role} · {phase} · {status}\n\n"));
+                    if !reasoning.trim().is_empty() {
+                        markdown.push_str(&format!(
+                            "<details><summary>thinking</summary>\n\n{reasoning}\n\n</details>\n\n"
+                        ));
+                    }
+                    if !tools.is_empty() {
+                        for tool in tools {
+                            markdown.push_str(&format!(
+                                "- `{}` {} — {}\n",
+                                tool.name,
+                                tool.description,
+                                if tool.is_error { "error" } else { "ok" }
+                            ));
+                        }
+                        markdown.push('\n');
+                    }
+                    markdown.push_str(&format!("{text}\n\n"));
+                    if let Some(metrics) = metrics {
+                        markdown.push_str(&format!("_{}_\n\n", metrics.tps_text()));
+                    }
                 }
                 TranscriptKind::Notice(text) => {
                     markdown.push_str(&format!("> {text}\n\n"));
@@ -1016,6 +1174,104 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(&entry.kind, TranscriptKind::Assistant { .. }))
         );
+    }
+
+    #[test]
+    fn legacy_council_events_replay_into_single_clean_phase() {
+        let legacy = r#"{"type":"council_phase","data":{"turn":1,"role":"planner","model":"m","phase":"planner","status":"running","text":"","budget_spent":0}}"#;
+        let running: SessionEvent = serde_json::from_str(legacy).unwrap();
+        let mut state = SessionState::new("ses-council");
+        state.apply(&SessionEvent::UserMessage {
+            turn: 1,
+            text: "[arena] task".to_owned(),
+            timestamp: 1,
+        });
+        state.apply(&running);
+        state.apply(&SessionEvent::AssistantMessage {
+            turn: 1,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "draft".to_owned(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "c1".to_owned(),
+                        name: "read_file".to_owned(),
+                        input: serde_json::json!({"path": "a.txt"}),
+                    },
+                ],
+            },
+            reasoning: Some("thought one".to_owned()),
+            interrupted: false,
+        });
+        state.apply(&SessionEvent::ToolCall {
+            turn: 1,
+            id: "c1".to_owned(),
+            name: "read_file".to_owned(),
+            input: serde_json::json!({"path": "a.txt"}),
+        });
+        state.apply(&SessionEvent::ToolResult {
+            turn: 1,
+            id: "c1".to_owned(),
+            name: "read_file".to_owned(),
+            output: "file body".to_owned(),
+            is_error: false,
+            diff: None,
+        });
+        state.apply(&SessionEvent::AssistantMessage {
+            turn: 1,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "final plan".to_owned(),
+                }],
+            },
+            reasoning: Some("thought two".to_owned()),
+            interrupted: false,
+        });
+        state.apply(&SessionEvent::CouncilPhase {
+            turn: 1,
+            role: "planner".to_owned(),
+            model: "m".to_owned(),
+            phase: "planner".to_owned(),
+            status: "completed".to_owned(),
+            text: "draftfinal plan".to_owned(),
+            budget_spent: 10,
+            reasoning: String::new(),
+            tools: Vec::new(),
+            metrics: None,
+        });
+        assert_eq!(state.transcript.len(), 2);
+        match &state.transcript[1].kind {
+            TranscriptKind::Council {
+                text,
+                reasoning,
+                tools,
+                ..
+            } => {
+                assert_eq!(text, "final plan");
+                assert!(reasoning.contains("thought one"));
+                assert!(reasoning.contains("thought two"));
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0].description, "a.txt");
+                assert_eq!(tools[0].output, "file body");
+            }
+            other => panic!("expected council phase, got {other:?}"),
+        }
+        assert_eq!(state.history.len(), 1);
+    }
+
+    #[test]
+    fn human_tokens_abbreviates_large_counts() {
+        assert_eq!(human_tokens(0), "0");
+        assert_eq!(human_tokens(999), "999");
+        assert_eq!(human_tokens(1_000), "1k");
+        assert_eq!(human_tokens(1_200), "1.2k");
+        assert_eq!(human_tokens(12_345), "12.3k");
+        assert_eq!(human_tokens(128_000), "128k");
+        assert_eq!(human_tokens(1_000_000), "1M");
+        assert_eq!(human_tokens(1_250_000), "1.3M");
     }
 
     #[test]
