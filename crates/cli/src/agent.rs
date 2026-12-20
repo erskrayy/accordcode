@@ -36,18 +36,13 @@ pub enum PermissionPolicy {
 }
 
 impl PermissionPolicy {
-    fn needs_prompt(self, name: &str, input: &Value) -> bool {
+    fn needs_prompt(self, name: &str, _input: &Value) -> bool {
         if !matches!(name, "edit_file" | "bash") {
             return false;
         }
         match self {
             Self::AllowAll => false,
-            Self::Auto => {
-                name == "bash"
-                    && tools::is_destructive_command(
-                        input.get("command").and_then(Value::as_str).unwrap_or(""),
-                    )
-            }
+            Self::Auto => name == "bash",
         }
     }
 }
@@ -505,6 +500,11 @@ pub async fn run(
                         block_index,
                         partial_json,
                     } => {
+                        let now = Instant::now();
+                        if first_token.is_none() {
+                            first_token = Some(now);
+                        }
+                        last_token = Some(now);
                         let entry = tool_calls
                             .entry(block_index)
                             .or_insert_with(|| (String::new(), String::new(), String::new()));
@@ -548,21 +548,13 @@ pub async fn run(
             return Err(error.clone());
         }
 
-        let mut estimated = usage_from_gateway.is_none();
-        let mut usage = usage_from_gateway.unwrap_or_else(|| Usage {
+        let estimated = usage_from_gateway.is_none();
+        let usage = usage_from_gateway.unwrap_or_else(|| Usage {
             input_tokens: estimate_tokens(&messages, Some(&run.system)),
             output_tokens: output_chars.div_ceil(4),
             cached_input_tokens: 0,
             cache_write_tokens: 0,
         });
-        if usage.input_tokens == 0 {
-            usage.input_tokens = estimate_tokens(&messages, Some(&run.system));
-            estimated = true;
-        }
-        if usage.output_tokens == 0 && output_chars > 0 {
-            usage.output_tokens = output_chars.div_ceil(4);
-            estimated = true;
-        }
         let ttft_ms = first_token
             .map(|time| time.saturating_duration_since(started).as_millis() as u64)
             .unwrap_or_else(|| started.elapsed().as_millis() as u64);
@@ -682,7 +674,12 @@ pub async fn run(
                     break;
                 }
                 needs_followup = true;
-                let description = tools::description_for(&name, &input);
+                let mut description = tools::description_for(&name, &input);
+                if name == "bash"
+                    && tools::is_destructive_command(input["command"].as_str().unwrap_or(""))
+                {
+                    description.push_str(" · destructive command");
+                }
                 events(AgentEvent::ToolStart {
                     id: id.clone(),
                     name: name.clone(),
@@ -1270,10 +1267,10 @@ mod tests {
     }
 
     #[test]
-    fn permission_policy_prompts_only_for_destructive_auto_commands() {
+    fn permission_policy_prompts_for_shell_commands() {
         assert!(!PermissionPolicy::Auto.needs_prompt("read_file", &json!({"path": "a"})));
         assert!(!PermissionPolicy::Auto.needs_prompt("edit_file", &json!({"path": "a"})));
-        assert!(!PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "cargo test"})));
+        assert!(PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "cargo test"})));
         assert!(PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "rm -rf build"})));
         assert!(
             !PermissionPolicy::AllowAll.needs_prompt("bash", &json!({"command": "rm -rf build"}))

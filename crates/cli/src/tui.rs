@@ -206,6 +206,7 @@ struct Pending {
     replies: mpsc::UnboundedReceiver<Reply>,
     started: Instant,
     tokens_estimate: u64,
+    generated_chars: u64,
     chunks: VecDeque<(Instant, usize)>,
     metrics: Option<ResponseMetrics>,
 }
@@ -510,6 +511,7 @@ struct App {
     history: Vec<Message>,
     profile: Option<ConnectionProfile>,
     pending: Option<Pending>,
+    queued_messages: VecDeque<String>,
     permission_prompt: Option<PermissionPrompt>,
     scroll: u16,
     notice: Option<Notice>,
@@ -620,6 +622,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         profile: active,
         history: session_state.history.clone(),
         pending: None,
+        queued_messages: VecDeque::new(),
         permission_prompt: None,
         scroll: 0,
         notice: None,
@@ -1562,6 +1565,7 @@ impl App {
     }
 
     fn reset_session(&mut self) -> Result<()> {
+        self.queued_messages.clear();
         let id = new_session_id();
         let connection_id = self
             .profile
@@ -2524,6 +2528,11 @@ impl App {
     }
 
     fn resume_session(&mut self, id: &str) -> Result<()> {
+        if !self.queued_messages.is_empty() {
+            return Err(AccordError::invalid(
+                "Send or discard queued messages before switching sessions.",
+            ));
+        }
         if self.pending.is_some() || self.council_run.is_some() {
             return Err(AccordError::invalid(
                 "Stop the current response/Council before resuming a session.",
@@ -2878,6 +2887,9 @@ impl App {
                 if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
                     self.set_notice("Stopping response…", Tone::Info);
+                } else if !self.queued_messages.is_empty() {
+                    self.queued_messages.clear();
+                    self.set_notice("Queued messages discarded", Tone::Info);
                 } else if !self.chat_palette().is_empty() {
                     self.input.clear();
                     self.command_index = 0;
@@ -3071,7 +3083,21 @@ impl App {
     }
 
     fn send(&mut self) -> Result<()> {
-        if self.pending.is_some() || self.input.text().trim().is_empty() {
+        if self.pending.is_some() {
+            if self.input.text().trim().is_empty() {
+                return Ok(());
+            }
+            if self.queued_messages.len() >= 8 {
+                self.set_notice("Queue is full (8 messages)", Tone::Warning);
+                return Ok(());
+            }
+            self.queued_messages.push_back(self.input.take());
+            self.reset_history_nav();
+            self.command_index = 0;
+            self.set_notice("Message queued for the next turn", Tone::Info);
+            return Ok(());
+        }
+        if self.input.text().trim().is_empty() && self.queued_messages.is_empty() {
             return Ok(());
         }
         self.sync_profile()?;
@@ -3086,7 +3112,14 @@ impl App {
             .first()
             .cloned()
             .ok_or_else(|| AccordError::invalid("The selected connection has no models"))?;
-        let request = self.input.take();
+        let request = if self.queued_messages.is_empty() {
+            self.input.take()
+        } else {
+            if !self.input.text().trim().is_empty() {
+                self.queued_messages.push_back(self.input.take());
+            }
+            self.queued_messages.pop_front().unwrap_or_default()
+        };
         self.reset_history_nav();
         self.command_index = 0;
         let outgoing = request.trim().to_owned();
@@ -3171,6 +3204,7 @@ impl App {
             replies,
             started: Instant::now(),
             tokens_estimate: 0,
+            generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
         });
@@ -3495,6 +3529,8 @@ impl App {
         };
         let mut changed = false;
         let mut done = false;
+        let mut run_queued = false;
+        let mut finished_ok = true;
         while let Ok(reply) = pending.replies.try_recv() {
             changed = true;
             match reply {
@@ -3580,6 +3616,7 @@ impl App {
                     self.set_notice(text, tone);
                 }
                 Reply::Event(AgentEvent::Finished { interrupted, ok }) => {
+                    finished_ok = ok && !interrupted;
                     if interrupted || !ok {
                         self.set_notice("Response stopped.", Tone::Info);
                     }
@@ -3591,6 +3628,7 @@ impl App {
                     }
                     match result {
                         Ok(result) => {
+                            run_queued = finished_ok && !result.interrupted;
                             self.history = result.messages;
                             if let Ok((_, state)) = self.session_store.load(&self.session.id) {
                                 self.session_state = state;
@@ -3602,7 +3640,7 @@ impl App {
                             }
                         }
                         Err(error) => {
-                            if self.input.is_empty() {
+                            if self.input.is_empty() && self.queued_messages.is_empty() {
                                 let request = std::mem::take(&mut pending.request);
                                 self.input.set(request);
                             }
@@ -3632,6 +3670,12 @@ impl App {
         }
         if !done {
             self.pending = Some(pending);
+        } else if run_queued && !self.queued_messages.is_empty() {
+            let draft = std::mem::take(&mut self.input);
+            if let Err(error) = self.send() {
+                self.set_notice(clean_text(&error.message), Tone::Error);
+            }
+            self.input = draft;
         }
         changed
     }
@@ -4608,19 +4652,6 @@ impl App {
         if self.scroll > 0 || self.council_output_scroll > 0 {
             suffixes.push(Span::styled(" · ↑ scrolled", tui_theme::muted()));
         }
-        if let Some(pending) = &self.pending {
-            let elapsed = pending.started.elapsed();
-            let (tokens, tps) = pending_stats(pending);
-            suffixes.push(Span::styled(
-                format!(
-                    "  {} {:.1}s · {} tok · {tps:.1} t/s",
-                    tui_theme::spinner(elapsed.as_millis() as u64 / 80),
-                    elapsed.as_secs_f32(),
-                    human_tokens(tokens)
-                ),
-                Style::default().fg(ACCENT),
-            ));
-        }
         let mut lines = Vec::new();
         if let Some(profile) = active {
             let cost = footer_cost(&profile, &self.session_state.metrics, &self.config.prices);
@@ -4902,7 +4933,7 @@ impl App {
             let elapsed = pending.started.elapsed();
             let (tokens, tps) = pending_stats(pending);
             let label = format!(
-                "{} responding · {:.1}s · {} tok · {:.1} t/s",
+                "{} responding · {:.1}s · ~{} tok · ~{:.1} t/s",
                 tui_theme::spinner(elapsed.as_millis() as u64 / 80),
                 elapsed.as_secs_f32(),
                 human_tokens(tokens),
@@ -4956,6 +4987,23 @@ impl App {
                     });
                 }
             }
+        }
+        if !self.queued_messages.is_empty() {
+            lines.push(RenderLine {
+                line: Line::from(Span::styled(
+                    format!(
+                        "  {} queued message(s){}",
+                        self.queued_messages.len(),
+                        if self.pending.is_none() {
+                            " · Enter to continue · Esc to discard"
+                        } else {
+                            ""
+                        }
+                    ),
+                    tui_theme::muted(),
+                )),
+                action: None,
+            });
         }
         lines
     }
@@ -5177,7 +5225,7 @@ impl App {
         ));
         push_line(Line::from(""));
         push_line(Line::styled(
-            "auto: full tools, destructive shell asks first  ·  write: edit_file only, no shell  ·  plan: read-only planning only",
+            "auto: shell asks first  ·  write: edit_file only, no shell  ·  plan: read-only planning only",
             tui_theme::muted(),
         ));
         push_line(Line::styled(
@@ -5876,9 +5924,8 @@ impl App {
 fn push_chunk(pending: &mut Pending, chars: usize) {
     let now = Instant::now();
     pending.chunks.push_back((now, chars));
-    pending.tokens_estimate = pending
-        .tokens_estimate
-        .saturating_add((chars as u64).div_ceil(4));
+    pending.generated_chars = pending.generated_chars.saturating_add(chars as u64);
+    pending.tokens_estimate = pending.generated_chars.div_ceil(4);
     let cutoff = now - Duration::from_millis(2500);
     while pending.chunks.len() > 2
         && pending
@@ -5914,7 +5961,7 @@ fn pending_stats(pending: &Pending) -> (u64, f64) {
         .saturating_duration_since(first)
         .as_secs_f64()
         .max(0.25);
-    (tokens, tokens as f64 / span)
+    (pending.tokens_estimate, tokens as f64 / span)
 }
 
 fn block_expanded_in(expanded: &HashMap<CollapseKey, bool>, key: &CollapseKey) -> bool {
@@ -6664,7 +6711,7 @@ fn render_transcript_entry(
             }
         }
         TranscriptKind::ToolResult {
-            name,
+            name: _,
             output,
             is_error,
             diff,
@@ -6679,7 +6726,7 @@ fn render_transcript_entry(
                 Line::from(vec![
                     Span::styled(format!("  {arrow} "), tui_theme::muted()),
                     Span::styled(
-                        format!("↳ {name}"),
+                        "↳ result".to_owned(),
                         Style::default()
                             .fg(if *is_error { ERROR } else { TEXT })
                             .add_modifier(Modifier::BOLD),
@@ -7409,6 +7456,32 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
     lines
 }
 
+fn attachment_tokens(text: &str, count: &mut usize) -> Vec<(char, Style)> {
+    let mut tokens = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[image:") {
+        let Some(end) = rest[start..].find(']') else {
+            break;
+        };
+        tokens.extend(rest[..start].chars().map(|ch| (ch, tui_theme::text())));
+        *count += 1;
+        let path = &rest[start + 7..start + end];
+        let extension = std::path::Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("png");
+        let label = format!("@image{count}.{extension}");
+        tokens.extend(
+            label
+                .chars()
+                .map(|ch| (ch, Style::default().fg(Color::Rgb(255, 166, 77)))),
+        );
+        rest = &rest[start + end + 1..];
+    }
+    tokens.extend(rest.chars().map(|ch| (ch, tui_theme::text())));
+    tokens
+}
+
 fn push_message(
     lines: &mut Vec<Line<'static>>,
     role: &MessageRole,
@@ -7440,6 +7513,7 @@ fn push_message(
     let body_width = width.saturating_sub(prefix_width).max(1);
     let mut in_code = false;
     let mut first_row = true;
+    let mut attachment_count = 0;
     for raw in cleaned.split('\n') {
         let expanded = expand_tabs(raw);
         let trimmed = expanded.trim_start();
@@ -7449,7 +7523,7 @@ fn push_message(
         }
         let mut code_line = false;
         let tokens: Vec<(char, Style)> = if is_user {
-            expanded.chars().map(|ch| (ch, tui_theme::text())).collect()
+            attachment_tokens(&expanded, &mut attachment_count)
         } else if in_code {
             code_line = true;
             expanded
@@ -7864,6 +7938,7 @@ mod tests {
             history: Vec::new(),
             profile: None,
             pending: None,
+            queued_messages: VecDeque::new(),
             permission_prompt: None,
             scroll: 0,
             notice: None,
@@ -7943,6 +8018,7 @@ mod tests {
             replies: receiver,
             started: Instant::now(),
             tokens_estimate: 0,
+            generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
         });
@@ -8274,7 +8350,7 @@ mod tests {
             matches!(action, ClickAction::Toggle(CollapseKey::ToolResult(1)))
         });
         assert!(text(&app).contains("tool output line"));
-        assert!(text(&app).contains("↳ bash · ok"));
+        assert!(text(&app).contains("↳ result · ok"));
 
         render_test_app(&app, 100, 30);
         click_action(&mut app, |action| {
@@ -8346,6 +8422,7 @@ mod tests {
             replies: receiver,
             started: Instant::now(),
             tokens_estimate: 0,
+            generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
         });
@@ -8696,6 +8773,7 @@ mod tests {
             replies,
             started: Instant::now(),
             tokens_estimate: 0,
+            generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
         });
@@ -8703,6 +8781,70 @@ mod tests {
         assert!(app.resume_session("missing").is_err());
         assert_eq!(app.session.id, id);
         assert!(app.pending.is_some());
+    }
+
+    #[tokio::test]
+    async fn queued_messages_pause_on_error_and_can_be_discarded() {
+        let mut app = test_app().await;
+        let (sender, replies) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: "first".into(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            generated_chars: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        app.input.set("second".into());
+        app.send().unwrap();
+        app.input.set("third".into());
+        app.send().unwrap();
+        assert_eq!(
+            app.queued_messages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["second", "third"]
+        );
+        assert!(app.input.is_empty());
+        sender
+            .send(Reply::Done(Err(AccordError::invalid("failed"))))
+            .unwrap();
+        assert!(app.collect());
+        assert!(app.pending.is_none());
+        assert_eq!(app.queued_messages.len(), 2);
+        assert!(app.input.is_empty());
+        app.chat_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.queued_messages.is_empty());
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn streaming_token_estimate_is_cumulative_across_small_chunks() {
+        let (_, replies) = mpsc::unbounded_channel();
+        let mut pending = Pending {
+            request: String::new(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            generated_chars: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        };
+        for _ in 0..40 {
+            push_chunk(&mut pending, 1);
+        }
+        assert_eq!(pending_stats(&pending).0, 10);
+        pending.chunks.pop_front();
+        assert_eq!(pending_stats(&pending).0, 10);
     }
 
     #[tokio::test]
@@ -9200,5 +9342,34 @@ mod tests {
         ] {
             assert!(screen.contains(needle), "missing {needle} in:\n{screen}");
         }
+    }
+}
+
+#[cfg(test)]
+mod attachment_render_tests {
+    use super::*;
+
+    #[test]
+    fn sent_images_hide_paths_and_keep_numbering() {
+        let mut count = 0;
+        let tokens = attachment_tokens(
+            "Look [image:/private/photo.png] and [image:/tmp/test.jpg]",
+            &mut count,
+        );
+        assert_eq!(
+            tokens.iter().map(|(ch, _)| ch).collect::<String>(),
+            "Look @image1.png and @image2.jpg"
+        );
+        assert_eq!(count, 2);
+        assert_eq!(tokens[5].1.fg, Some(Color::Rgb(255, 166, 77)));
+    }
+
+    #[test]
+    fn unfinished_image_marker_stays_visible() {
+        let tokens = attachment_tokens("[image:unfinished", &mut 0);
+        assert_eq!(
+            tokens.iter().map(|(ch, _)| ch).collect::<String>(),
+            "[image:unfinished"
+        );
     }
 }

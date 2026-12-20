@@ -720,6 +720,19 @@ fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     ToolOutcome::ok(output)
 }
 
+fn safe_workspace(root: &Path) -> bool {
+    root.parent().is_some()
+        && !["/tmp", "/home", "/mnt", "/media"]
+            .iter()
+            .any(|path| root == Path::new(path))
+        && ![
+            "/etc", "/usr", "/var", "/bin", "/sbin", "/proc", "/sys", "/dev", "/boot", "/run",
+            "/lib", "/lib64", "/opt", "/root",
+        ]
+        .iter()
+        .any(|path| root.starts_with(path))
+}
+
 fn edit_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     let raw = input["path"].as_str().unwrap_or("");
     if raw.is_empty() {
@@ -736,7 +749,23 @@ fn edit_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     if old.is_empty() {
         return ToolOutcome::error("edit_file requires non-empty old_string");
     }
-    let path = resolve_path(&runtime.root, raw);
+    let root = match fs::canonicalize(&runtime.root) {
+        Ok(root) => root,
+        Err(error) => return ToolOutcome::error(format!("Invalid workspace: {error}")),
+    };
+    if !safe_workspace(&root) {
+        return ToolOutcome::error("Editing system workspaces is disabled");
+    }
+    let path = match fs::canonicalize(resolve_path(&root, raw)) {
+        Ok(path) if path.starts_with(&root) => path,
+        _ => return ToolOutcome::error("edit_file path must resolve inside the workspace"),
+    };
+    if fs::metadata(&path)
+        .map(|metadata| !metadata.is_file())
+        .unwrap_or(true)
+    {
+        return ToolOutcome::error("edit_file requires a regular file");
+    }
     let original = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(error) => return ToolOutcome::error(format!("edit_file failed: {error}")),
@@ -1152,8 +1181,40 @@ async fn bash(
         .as_u64()
         .unwrap_or(30_000)
         .clamp(100, 600_000);
-    let mut child = match tokio::process::Command::new("bash")
-        .arg("-lc")
+    // Fail closed when bubblewrap or user namespaces are unavailable. The host
+    // filesystem is read-only except the explicitly selected workspace.
+    let root = match fs::canonicalize(&runtime.root) {
+        Ok(root) if safe_workspace(&root) => root,
+        _ => return ToolOutcome::error("bash requires a non-system workspace"),
+    };
+    let mut child = match tokio::process::Command::new("/usr/bin/bwrap")
+        .args([
+            "--ro-bind",
+            "/",
+            "/",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/run",
+            "--bind",
+        ])
+        .arg(&root)
+        .arg(&root)
+        .args([
+            "--unshare-all",
+            "--share-net",
+            "--die-with-parent",
+            "--new-session",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--",
+            "/bin/bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+        ])
         .arg(command)
         .current_dir(&runtime.root)
         .stdin(std::process::Stdio::null())
@@ -1567,9 +1628,79 @@ mod tests {
         )
         .await;
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(outcome.is_error);
-        assert!(outcome.output.contains("timed out"));
+        // The PID namespace kills background children when the shell exits.
+        assert!(!outcome.is_error);
         assert!(outcome.output.contains("before timeout"));
+    }
+
+    #[tokio::test]
+    async fn bash_workspace_mount_is_writable_and_neighbors_are_not() {
+        let dir = temp_dir("sandbox-mount");
+        let outside = temp_dir("sandbox-neighbor");
+        fs::write(dir.join("input"), "source").unwrap();
+        fs::write(outside.join("sentinel"), "original").unwrap();
+        let command = format!(
+            "cat input > output; printf changed > '{}'",
+            outside.join("sentinel").display()
+        );
+        let outcome = execute(
+            &runtime(&dir),
+            "bash",
+            &json!({"command":command}),
+            &Cancellation::default(),
+            &AppConfig::default(),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert_eq!(fs::read_to_string(dir.join("output")).unwrap(), "source");
+        assert_eq!(
+            fs::read_to_string(outside.join("sentinel")).unwrap(),
+            "original"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_hides_host_runtime_sockets() {
+        let dir = temp_dir("sandbox-sockets");
+        let outcome = execute(&runtime(&dir), "bash", &json!({"command":"test -z \"$(find /run -mindepth 1 -print -quit)\" && test ! -S /var/run/docker.sock && printf isolated"}), &Cancellation::default(), &AppConfig::default()).await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert!(outcome.output.contains("isolated"));
+    }
+
+    #[test]
+    fn rejects_system_workspace_roots() {
+        for path in [
+            "/",
+            "/tmp",
+            "/etc",
+            "/lib",
+            "/lib64",
+            "/opt/project",
+            "/root/project",
+            "/usr/local",
+        ] {
+            assert!(!safe_workspace(Path::new(path)), "{path}");
+        }
+        assert!(safe_workspace(Path::new("/tmp/project")));
+    }
+
+    #[test]
+    fn edit_rejects_escape_and_symlink() {
+        let dir = temp_dir("edit-boundary");
+        let outside = temp_dir("edit-outside");
+        fs::write(outside.join("secret"), "original").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), dir.join("link")).unwrap();
+        for path in [outside.join("secret"), dir.join("link")] {
+            let result = edit_file(
+                &runtime(&dir),
+                &json!({"path":path,"old_string":"original","new_string":"changed"}),
+            );
+            assert!(result.is_error);
+        }
+        assert_eq!(
+            fs::read_to_string(outside.join("secret")).unwrap(),
+            "original"
+        );
     }
 
     #[test]
