@@ -31,12 +31,20 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
             });
         }
     }
+    let effort = if crate::profiles::supported_reasoning_model(&request.model.model_id) {
+        request.reasoning_effort
+    } else {
+        accordcode_domain::ReasoningEffort::Auto
+    };
     let mut body = json!({"model": request.model.model_id, "input": input, "max_output_tokens": request.limits.max_output_tokens, "stream": true, "store": false});
     if let Some(system) = &request.system {
         body["instructions"] = json!(system);
     }
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools.iter().map(|tool| json!({"type": "function", "name": tool.name, "description": tool.description, "parameters": tool.input_schema, "strict": false})).collect::<Vec<_>>());
+    }
+    if effort != accordcode_domain::ReasoningEffort::Auto {
+        body["reasoning"] = json!({"effort": effort});
     }
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);

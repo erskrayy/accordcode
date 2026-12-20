@@ -32,6 +32,7 @@ pub enum PermissionReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionPolicy {
     Auto,
+    ConfirmWrites,
     AllowAll,
 }
 
@@ -41,8 +42,8 @@ impl PermissionPolicy {
             return false;
         }
         match self {
-            Self::AllowAll => false,
-            Self::Auto => name == "bash",
+            Self::AllowAll | Self::Auto => false,
+            Self::ConfirmWrites => matches!(name, "bash" | "edit_file"),
         }
     }
 }
@@ -444,6 +445,7 @@ pub async fn run(
                 timeout_ms: run.timeout_ms,
             },
             temperature: run.temperature,
+            reasoning_effort: run.config.reasoning_effort,
         };
         let started = Instant::now();
         let mut first_token: Option<Instant> = None;
@@ -562,7 +564,6 @@ pub async fn run(
             (Some(first), Some(last)) if last > first => {
                 last.duration_since(first).as_millis() as u64
             }
-            (Some(_), Some(_)) if usage.output_tokens > 0 => 1,
             _ => 0,
         };
         let tps = if decode_ms > 0 {
@@ -1075,6 +1076,7 @@ pub async fn compact_messages(
             timeout_ms: 120_000,
         },
         temperature: None,
+        reasoning_effort: Default::default(),
     };
     let mut summary = String::new();
     let result = transport
@@ -1267,11 +1269,12 @@ mod tests {
     }
 
     #[test]
-    fn permission_policy_prompts_for_shell_commands() {
+    fn permission_policy_confirms_writes_only_in_confirmation_mode() {
         assert!(!PermissionPolicy::Auto.needs_prompt("read_file", &json!({"path": "a"})));
         assert!(!PermissionPolicy::Auto.needs_prompt("edit_file", &json!({"path": "a"})));
-        assert!(PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "cargo test"})));
-        assert!(PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "rm -rf build"})));
+        assert!(!PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "cargo test"})));
+        assert!(!PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "rm build"})));
+        assert!(PermissionPolicy::ConfirmWrites.needs_prompt("edit_file", &json!({"path": "a"})));
         assert!(
             !PermissionPolicy::AllowAll.needs_prompt("bash", &json!({"command": "rm -rf build"}))
         );

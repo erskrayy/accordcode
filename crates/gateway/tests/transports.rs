@@ -170,6 +170,7 @@ impl Setup {
                 timeout_ms: 2000,
             },
             temperature: None,
+            reasoning_effort: Default::default(),
         }
     }
 
@@ -888,4 +889,41 @@ async fn interrupted_tool_only_output_is_never_replayed() {
         assert_eq!(server.requests().len(), 1);
         setup.store.delete(&setup.profile.id).unwrap();
     }
+}
+
+#[test]
+fn changing_provider_with_high_reasoning_falls_back_to_auto() {
+    use accordcode_domain::{ClientAdapter, ReasoningEffort};
+    use accordcode_gateway::{ClientAdapters, effective_reasoning_effort};
+    let fixture = Setup::new(
+        "https://api.openai.com/v1".to_owned(),
+        ApiProtocol::OpenAiResponses,
+        ClientProfile::default(),
+    );
+    let mut profile = fixture.profile.clone();
+    profile.model_ids = vec!["o3".to_owned()];
+    let mut request = fixture.request();
+    request.model.model_id = "o3".to_owned();
+    request.reasoning_effort = ReasoningEffort::High;
+    assert_eq!(
+        effective_reasoning_effort(&profile, "o3", ReasoningEffort::High),
+        ReasoningEffort::High
+    );
+    assert_eq!(
+        ClientAdapters.adapt(&profile, &request).unwrap().body["reasoning"]["effort"],
+        "high"
+    );
+    profile.base_url = "https://third-party.example/v1".to_owned();
+    assert_eq!(
+        effective_reasoning_effort(&profile, "o3", ReasoningEffort::High),
+        ReasoningEffort::Auto
+    );
+    assert!(
+        ClientAdapters
+            .adapt(&profile, &request)
+            .unwrap()
+            .body
+            .get("reasoning")
+            .is_none()
+    );
 }

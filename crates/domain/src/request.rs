@@ -51,6 +51,17 @@ pub struct RequestLimits {
     pub timeout_ms: u64,
 }
 
+/// Auto omits provider controls and preserves the provider's default behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedRequest {
     pub model: ModelRef,
@@ -60,6 +71,8 @@ pub struct NormalizedRequest {
     pub limits: RequestLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
 }
 
 impl NormalizedRequest {

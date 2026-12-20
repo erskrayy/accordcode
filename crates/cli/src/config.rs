@@ -58,6 +58,8 @@ pub struct Price {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
+    pub reasoning_effort: accordcode_domain::ReasoningEffort,
+    #[serde(default)]
     pub permissions: Permissions,
     #[serde(default)]
     pub hooks: Vec<HookConfig>,
@@ -80,6 +82,7 @@ fn default_context_window() -> u64 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            reasoning_effort: Default::default(),
             permissions: Permissions::default(),
             hooks: Vec::new(),
             roles: default_roles(),

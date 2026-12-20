@@ -10,7 +10,7 @@ use std::{
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
     AccordError, Cancellation, ConnectionId, ConnectionProfile, ConnectionStore, ContentBlock,
-    ErrorKind, Message, MessageRole, ModelRef, Result,
+    ErrorKind, Message, MessageRole, ModelRef, ReasoningEffort, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 use ratatui::{
@@ -246,6 +246,7 @@ enum CollapseKey {
     AssistantReasoning(usize),
     AssistantTool(usize, usize),
     ToolResult(usize),
+    TurnActions(usize),
     PendingReasoning,
     CouncilReasoning(usize),
     CouncilTools(usize),
@@ -260,6 +261,7 @@ enum ClickAction {
     Permission(PermissionReply),
     PermissionCancel,
     CycleMode,
+    CycleReasoning,
     OpenConnections,
     CloseHelp,
     TrustAccept,
@@ -1041,6 +1043,11 @@ impl App {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
+            ClickAction::CycleReasoning => {
+                if let Err(error) = self.set_reasoning("") {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
             ClickAction::OpenConnections => {
                 if let Err(error) = self.open(Page::Connections) {
                     self.set_notice(clean_text(&error.message), Tone::Error);
@@ -1696,6 +1703,53 @@ impl App {
         })
     }
 
+    fn reasoning_label(&self) -> String {
+        let selected = self.config.reasoning_effort;
+        let effective = self
+            .profile
+            .as_ref()
+            .and_then(|profile| {
+                profile.model_ids.first().map(|model| {
+                    accordcode_gateway::effective_reasoning_effort(profile, model, selected)
+                })
+            })
+            .unwrap_or(ReasoningEffort::Auto);
+        if selected != ReasoningEffort::Auto && effective == ReasoningEffort::Auto {
+            return "auto (fallback)".to_owned();
+        }
+        match effective {
+            ReasoningEffort::Auto => "auto",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        }
+        .to_owned()
+    }
+
+    fn set_reasoning(&mut self, args: &str) -> Result<()> {
+        let level = match args.trim().to_ascii_lowercase().as_str() {
+            "" => match self.config.reasoning_effort {
+                ReasoningEffort::Auto => ReasoningEffort::Low,
+                ReasoningEffort::Low => ReasoningEffort::Medium,
+                ReasoningEffort::Medium => ReasoningEffort::High,
+                ReasoningEffort::High => ReasoningEffort::Auto,
+            },
+            "auto" => ReasoningEffort::Auto,
+            "low" => ReasoningEffort::Low,
+            "medium" => ReasoningEffort::Medium,
+            "high" => ReasoningEffort::High,
+            _ => return Err(AccordError::invalid("Use /reasoning auto|low|medium|high")),
+        };
+        let previous = self.config.reasoning_effort;
+        self.config.reasoning_effort = level;
+        if let Err(error) = self.config_store.save(&self.config) {
+            self.config.reasoning_effort = previous;
+            return Err(error);
+        }
+        self.set_notice(format!("Reasoning: {}", self.reasoning_label()), Tone::Info);
+        Ok(())
+    }
+
     fn execute_chat_command_args(&mut self, command: &str, args: &str) -> Result<()> {
         if command == "/models" && args.trim() == "refresh" {
             self.input.clear();
@@ -1832,6 +1886,7 @@ impl App {
             "/model" => {
                 self.command_model(args)?;
             }
+            "/reasoning" => self.set_reasoning(args)?,
             "/agents" => {
                 let mut lines = vec!["Subagents / roles:".to_owned()];
                 let main_model = self.current_main_model();
@@ -2773,7 +2828,11 @@ impl App {
             phase_cancel: Arc::clone(&phase_cancel),
             no_review,
             mode: self.mode.council_mode(),
-            permission_policy: PermissionPolicy::Auto,
+            permission_policy: if self.mode == AccessMode::Write {
+                PermissionPolicy::ConfirmWrites
+            } else {
+                PermissionPolicy::Auto
+            },
         };
         let transport = Arc::clone(&self.transport);
         let (sender, replies) = mpsc::unbounded_channel();
@@ -3172,7 +3231,11 @@ impl App {
             turn,
             read_only: self.mode == AccessMode::Plan,
             allowed_tools: self.mode.allowed_tools(),
-            permission_policy: PermissionPolicy::Auto,
+            permission_policy: if self.mode == AccessMode::Write {
+                PermissionPolicy::ConfirmWrites
+            } else {
+                PermissionPolicy::Auto
+            },
             session: Some(Arc::clone(&self.session)),
             config: self.config.clone(),
             config_store: Some(Arc::clone(&self.config_store)),
@@ -4514,9 +4577,14 @@ impl App {
     }
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
-        // Braille rendering of the orange path in assets/accordcode-mascot.svg.
-        const MASCOT: [&str; 4] = ["⠀⠀⣿⣿⡇⠀⣿⣿⡇⠀", "⢠⢲⢫⢹⡇⠀⣿⢩⢳⢢", "⠀⢙⣧⣾⣷⣶⣿⣦⣟⠁", "⠀⠈⠛⠿⣿⣿⡿⠟⠛⠂"];
-        let mascot_width = 11;
+        // The four pixel agents from assets/accordcode-mascot.svg.
+        const MASCOT: [(&str, &str); 4] = [
+            ("▄▀█▀▄", "█▀█▀█"),
+            ("▀▀▀▀▀", "▀▀▀▀▀"),
+            ("▄█▀█▄", "█▀▄▀█"),
+            ("▀▀▀▀▀", "▀▀▀▀▀"),
+        ];
+        let mascot_width = 12;
         let brand = vec![
             Span::styled(
                 "AccordCode",
@@ -4540,9 +4608,18 @@ impl App {
             ),
         ]);
         if area.height >= 4 {
-            for (row, glyphs) in MASCOT.iter().enumerate() {
+            for (row, (left, right)) in MASCOT.iter().enumerate() {
+                let (left_color, right_color) = if row < 2 {
+                    (Color::Rgb(52, 211, 153), Color::Rgb(56, 189, 248))
+                } else {
+                    (Color::Rgb(167, 139, 250), Color::Rgb(251, 191, 36))
+                };
                 frame.render_widget(
-                    Paragraph::new(*glyphs).style(Style::default().fg(ACCENT)),
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(*left, Style::default().fg(left_color)),
+                        Span::raw(" "),
+                        Span::styled(*right, Style::default().fg(right_color)),
+                    ])),
                     Rect {
                         x: area.x,
                         y: area.y + row as u16,
@@ -4576,7 +4653,7 @@ impl App {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let left = if let Some(notice) = &self.notice {
+        let mut left = if let Some(notice) = &self.notice {
             tui_theme::status_line(&notice.text, notice.tone)
         } else if self.page == Page::Connections {
             if !self.settings.message().is_empty() {
@@ -4610,7 +4687,23 @@ impl App {
                 },
                 ClickAction::CycleMode,
             );
+            let reasoning = format!(" · reasoning {}", self.reasoning_label());
+            let reasoning_width = Span::raw(reasoning.as_str()).width();
+            let remaining = usize::from(area.width).saturating_sub(left_width);
+            if reasoning_width <= remaining {
+                self.add_hit(
+                    Rect {
+                        x: area.x.saturating_add(width),
+                        y: area.y,
+                        width: u16::try_from(reasoning_width).unwrap_or(0),
+                        height: 1,
+                    },
+                    ClickAction::CycleReasoning,
+                );
+                left.spans.push(Span::styled(reasoning, tui_theme::muted()));
+            }
         }
+        let left_width = left.width();
         let available = usize::from(area.width);
         let variants = self.footer_summaries();
         let mut spans = left.spans;
@@ -4926,9 +5019,7 @@ impl App {
     fn chat_lines(&self, width: usize) -> Vec<RenderLine> {
         let mut lines = Vec::new();
         let expanded = self.expanded.borrow();
-        for (entry_index, entry) in self.session_state.transcript.iter().enumerate() {
-            render_transcript_entry(&mut lines, entry_index, entry, width, &expanded);
-        }
+        render_chat_transcript(&mut lines, &self.session_state.transcript, width, &expanded);
         if let Some(pending) = &self.pending {
             let elapsed = pending.started.elapsed();
             let (tokens, tps) = pending_stats(pending);
@@ -5225,7 +5316,7 @@ impl App {
         ));
         push_line(Line::from(""));
         push_line(Line::styled(
-            "auto: shell asks first  ·  write: edit_file only, no shell  ·  plan: read-only planning only",
+            "auto: sandboxed tools  ·  write: confirm edits, no shell  ·  plan: read-only",
             tui_theme::muted(),
         ));
         push_line(Line::styled(
@@ -6619,6 +6710,115 @@ fn push_council_phase(
             line: Line::from(""),
             action: None,
         });
+    }
+}
+
+fn render_chat_transcript(
+    lines: &mut Vec<RenderLine>,
+    entries: &[TranscriptEntry],
+    width: usize,
+    expanded: &HashMap<CollapseKey, bool>,
+) {
+    let mut start = 0;
+    while start < entries.len() {
+        if matches!(entries[start].kind, TranscriptKind::User(_)) {
+            render_transcript_entry(lines, start, &entries[start], width, expanded);
+            start += 1;
+            continue;
+        }
+        let end = (start + 1..entries.len())
+            .find(|&index| matches!(entries[index].kind, TranscriptKind::User(_)))
+            .unwrap_or(entries.len());
+        let (mut commands, mut edits, mut thoughts) = (0, 0, 0);
+        for entry in &entries[start..end] {
+            if let TranscriptKind::Assistant {
+                reasoning,
+                tool_calls,
+                ..
+            } = &entry.kind
+            {
+                thoughts += usize::from(
+                    reasoning
+                        .as_ref()
+                        .is_some_and(|text| !text.trim().is_empty()),
+                );
+                for (_, name, _) in tool_calls {
+                    if matches!(name.as_str(), "edit_file" | "write_file" | "apply_patch") {
+                        edits += 1;
+                    } else {
+                        commands += 1;
+                    }
+                }
+            }
+        }
+        let key = CollapseKey::TurnActions(start);
+        let open = block_expanded_in(expanded, &key);
+        let has_actions = commands + edits + thoughts > 0;
+        if has_actions {
+            let mut summary = Vec::new();
+            for (count, singular, plural) in [
+                (commands, "command", "commands"),
+                (edits, "edit", "edits"),
+                (thoughts, "thought", "thoughts"),
+            ] {
+                if count > 0 {
+                    summary.push(format!(
+                        "{count} {}",
+                        if count == 1 { singular } else { plural }
+                    ));
+                }
+            }
+            push_render_line(
+                lines,
+                Line::from(Span::styled(
+                    format!("  {} {}", if open { "−" } else { "+" }, summary.join(", ")),
+                    tui_theme::muted(),
+                )),
+                Some(ClickAction::Toggle(key)),
+                width,
+            );
+        }
+        for (index, entry) in entries.iter().enumerate().take(end).skip(start) {
+            if open
+                || !has_actions
+                || matches!(
+                    entry.kind,
+                    TranscriptKind::Notice(_) | TranscriptKind::Council { .. }
+                )
+            {
+                render_transcript_entry(lines, index, entry, width, expanded);
+            } else if let TranscriptKind::Assistant {
+                text,
+                interrupted,
+                metrics,
+                ..
+            } = &entry.kind
+            {
+                if !text.is_empty() {
+                    push_message_render(lines, &MessageRole::Assistant, text, None, width);
+                    if let Some(metrics) = metrics {
+                        push_render_line(
+                            lines,
+                            Line::from(Span::styled(metrics.tps_text(), tui_theme::muted())),
+                            None,
+                            width,
+                        );
+                    }
+                }
+                if *interrupted {
+                    push_render_line(
+                        lines,
+                        Line::from(Span::styled(
+                            "  ■ interrupted",
+                            Style::default().fg(WARNING),
+                        )),
+                        None,
+                        width,
+                    );
+                }
+            }
+        }
+        start = end;
     }
 }
 
@@ -8128,8 +8328,8 @@ mod tests {
             .flat_map(|line| &line.spans)
             .map(|span| span.content.as_ref())
             .collect();
-        assert!(rendered.contains("read_file a.txt"));
-        assert!(!rendered.contains("200.0 t/s"));
+        assert!(rendered.contains("1 command, 1 thought"));
+        assert!(rendered.contains("200.0 t/s"));
     }
     #[test]
     fn base64_and_selection_text_work_on_logical_lines() {
@@ -8324,6 +8524,11 @@ mod tests {
         };
         assert!(!text(&app).contains("secret thought"));
         assert!(!text(&app).contains("tool output line"));
+        assert!(text(&app).contains("1 command, 1 thought"));
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::Toggle(CollapseKey::TurnActions(0)))
+        });
         assert!(text(&app).contains("▸ thinking"));
 
         render_test_app(&app, 100, 30);
@@ -8494,10 +8699,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reasoning_command_and_footer_show_actual_fallback() {
+        let mut app = test_app().await;
+        app.profile = Some(
+            serde_json::from_value(serde_json::json!({
+                "id":"test", "name":"Test", "base_url":"https://api.openai.com/v1",
+                "protocol":"open_ai_chat_completions", "auth":{"type":"api_key", "data":"dummy"},
+                "model_ids":["gpt-5"]
+            }))
+            .unwrap(),
+        );
+        app.execute_chat_command_args("/reasoning", "high").unwrap();
+        assert_eq!(app.reasoning_label(), "high");
+        app.profile.as_mut().unwrap().base_url = "https://example.com/v1".into();
+        assert_eq!(app.reasoning_label(), "auto (fallback)");
+        assert!(
+            app.execute_chat_command_args("/reasoning", "nonsense")
+                .is_err()
+        );
+        assert_eq!(app.config.reasoning_effort, ReasoningEffort::High);
+        app.execute_chat_command_args("/reasoning", "auto").unwrap();
+        assert_eq!(app.reasoning_label(), "auto");
+        app.clear_notice();
+        render_test_app(&app, 120, 24);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::CycleReasoning)
+        });
+        assert_eq!(app.config.reasoning_effort, ReasoningEffort::Low);
+        assert_eq!(app.reasoning_label(), "auto (fallback)");
+    }
+
+    #[tokio::test]
     async fn empty_chat_shows_mascot_without_welcome_block() {
         let app = test_app().await;
         let screen = rendered_screen(&app, 100, 24);
-        assert!(screen.contains("⣿⣿⡇⠀⣿⣿⡇"));
+        assert!(screen.contains("▄▀█▀▄ █▀█▀█"));
         assert!(screen.contains("AccordCode"));
         assert!(!screen.contains("Welcome to AccordCode"));
         assert!(!screen.contains("Ask a question or describe a task"));
@@ -8713,8 +8949,8 @@ mod tests {
             1
         );
         let rendered = rendered_text(&app, 80);
-        assert!(rendered.contains("88.8 t/s · thought 1.5s"));
-        assert!(!rendered.contains("TTFT"));
+        assert!(rendered.contains("88.8 t/s · TTFT 1.5s"));
+        assert!(rendered.contains("TTFT"));
         assert!(!rendered.contains(" out "));
         assert!(rendered.contains("  │ Permission rules:"));
         assert!(rendered.contains("  │   allow: none"));
@@ -9149,7 +9385,7 @@ mod tests {
             },
         });
         let rendered = rendered_text(&app, 120);
-        assert!(rendered.contains("thinking · 2.5k tok"));
+        assert!(rendered.contains("1 thought"));
     }
 
     #[test]

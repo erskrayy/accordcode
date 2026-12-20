@@ -12,6 +12,39 @@ type Encoder = fn(&NormalizedRequest) -> Result<AdaptedRequest>;
 /// records compatibility and does not emulate those clients.
 pub struct ClientAdapters;
 
+/// The actual applied effort; unsupported connections/models preserve provider defaults.
+/// UI callers can compare this with the preference to display an Auto fallback.
+pub fn effective_reasoning_effort(
+    connection: &ConnectionProfile,
+    model_id: &str,
+    preferred: accordcode_domain::ReasoningEffort,
+) -> accordcode_domain::ReasoningEffort {
+    let official = url::Url::parse(&connection.base_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api.openai.com")
+            && url.port_or_known_default() == Some(443)
+            && matches!(url.path().trim_end_matches('/'), "" | "/v1")
+    });
+    if official
+        && matches!(
+            connection.protocol,
+            ApiProtocol::OpenAiResponses | ApiProtocol::OpenAiChatCompletions
+        )
+        && supported_reasoning_model(model_id)
+    {
+        preferred
+    } else {
+        accordcode_domain::ReasoningEffort::Auto
+    }
+}
+
+pub(crate) fn supported_reasoning_model(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        "o3" | "o3-mini" | "o4-mini" | "gpt-5" | "gpt-5-mini" | "gpt-5-nano"
+    )
+}
+
 impl ClientAdapter for ClientAdapters {
     fn supports(&self, protocol: ApiProtocol, profile: ClientProfile) -> bool {
         encoder(profile, protocol).is_some()
@@ -33,7 +66,13 @@ impl ClientAdapter for ClientAdapters {
                 "Model is not configured for this connection",
             ));
         }
-        let mut adapted = encode(request)?;
+        let mut effective = request.clone();
+        effective.reasoning_effort = effective_reasoning_effort(
+            connection,
+            &request.model.model_id,
+            request.reasoning_effort,
+        );
+        let mut adapted = encode(&effective)?;
         crate::headers::merge_headers(
             &mut adapted.headers,
             &crate::headers::effective_headers(connection),

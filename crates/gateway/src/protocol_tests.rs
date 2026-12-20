@@ -316,14 +316,11 @@ fn duplicate_tool_ids_bad_arguments_and_missing_usage_fail() {
     let chat = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let (events, result) = decode(ApiProtocol::OpenAiChatCompletions, [chat.as_bytes()]);
     result.unwrap();
-    let estimated = events
-        .iter()
-        .find_map(|event| match event {
-            StreamEvent::Usage(usage) => Some(usage.output_tokens),
-            _ => None,
-        })
-        .unwrap();
-    assert!(estimated >= 1);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::Usage(_)))
+    );
     let responses = FIXTURES[2]
         .1
         .replace("\"sequence_number\":3", "\"sequence_number\":2");
@@ -410,6 +407,7 @@ fn tool_error_results_are_encoded_for_every_protocol() {
             timeout_ms: 1000,
         },
         temperature: None,
+        reasoning_effort: Default::default(),
     };
     assert!(crate::transport::validate(&request, ApiProtocol::OpenAiChatCompletions).is_ok());
     let chat = crate::openai_chat::body(&request).unwrap();
@@ -420,6 +418,39 @@ fn tool_error_results_are_encoded_for_every_protocol() {
     assert_eq!(responses["input"][2]["output"], "Error: Permission denied");
     let anthropic = crate::anthropic::body(&request).unwrap();
     assert_eq!(anthropic["messages"][2]["content"][0]["is_error"], true);
+    assert!(chat.get("reasoning_effort").is_none());
+    assert!(responses.get("reasoning").is_none());
+    assert!(anthropic.get("thinking").is_none());
+    let mut reasoning_request = request.clone();
+    reasoning_request.reasoning_effort = accordcode_domain::ReasoningEffort::High;
+    reasoning_request.model.model_id = "unknown-model".to_owned();
+    assert!(
+        crate::openai_chat::body(&reasoning_request)
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none()
+    );
+    assert!(
+        crate::openai_responses::body(&reasoning_request)
+            .unwrap()
+            .get("reasoning")
+            .is_none()
+    );
+    assert!(
+        crate::anthropic::body(&reasoning_request)
+            .unwrap()
+            .get("thinking")
+            .is_none()
+    );
+    reasoning_request.model.model_id = "o3".to_owned();
+    assert_eq!(
+        crate::openai_chat::body(&reasoning_request).unwrap()["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(
+        crate::openai_responses::body(&reasoning_request).unwrap()["reasoning"]["effort"],
+        "high"
+    );
     let mut image_request = request.clone();
     image_request.messages = vec![Message {
         role: MessageRole::User,

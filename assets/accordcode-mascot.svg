@@ -1,10 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="AccordCode mascot">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1A1817"/>
-      <stop offset="1" stop-color="#0E0D0C"/>
-    </linearGradient>
-  </defs>
-  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#bg)" stroke="#2E2A27" stroke-width="2"/>
-  <path d="M63 58h50v40h-50Z M143 58h50v40h-50Z M43 98h30v10h-30Z M93 98h20v10h-20Z M143 98h20v10h-20Z M183 98h30v10h-30Z M33 108h10v10h-10Z M53 108h10v10h-10Z M73 108h10v10h-10Z M93 108h20v10h-20Z M143 108h20v10h-20Z M173 108h10v10h-10Z M193 108h10v10h-10Z M213 108h10v10h-10Z M33 118h10v10h-10Z M53 118h10v10h-10Z M73 118h10v10h-10Z M93 118h20v10h-20Z M143 118h20v10h-20Z M173 118h10v10h-10Z M193 118h10v10h-10Z M213 118h10v10h-10Z M43 128h30v10h-30Z M93 128h20v10h-20Z M143 128h20v10h-20Z M183 128h30v10h-30Z M53 138h20v10h-20Z M83 138h90v10h-90Z M183 138h20v10h-20Z M63 148h130v10h-130Z M53 158h150v10h-150Z M63 168h150v10h-150Z M83 178h90v10h-90Z M103 188h50v10h-50Z" fill="#FF6B4A"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 90" width="130" height="90" shape-rendering="crispEdges" role="img" aria-label="AccordCode 4-agent quartet mascot">
+  <!-- Agent 1: Mint -->
+  <g id="agent-1" fill="#34D399">
+    <rect x="20" y="10" width="30" height="10"/><rect x="10" y="20" width="10" height="10"/><rect x="30" y="20" width="10" height="10"/><rect x="50" y="20" width="10" height="10"/><rect x="10" y="30" width="50" height="10"/>
+  </g>
+  <!-- Agent 2: Sky -->
+  <g id="agent-2" fill="#38BDF8">
+    <rect x="70" y="10" width="50" height="10"/><rect x="70" y="20" width="10" height="10"/><rect x="90" y="20" width="10" height="10"/><rect x="110" y="20" width="10" height="10"/><rect x="70" y="30" width="50" height="10"/>
+  </g>
+  <!-- Agent 3: Violet -->
+  <g id="agent-3" fill="#A78BFA">
+    <rect x="20" y="50" width="30" height="10"/><rect x="10" y="60" width="20" height="10"/><rect x="40" y="60" width="20" height="10"/><rect x="10" y="70" width="50" height="10"/>
+  </g>
+  <!-- Agent 4: Amber -->
+  <g id="agent-4" fill="#FBBF24">
+    <rect x="70" y="50" width="20" height="10"/><rect x="100" y="50" width="20" height="10"/><rect x="70" y="60" width="10" height="10"/><rect x="90" y="60" width="10" height="10"/><rect x="110" y="60" width="10" height="10"/><rect x="70" y="70" width="50" height="10"/>
+  </g>
 </svg>

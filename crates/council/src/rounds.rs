@@ -49,6 +49,7 @@ pub(crate) fn request(
             timeout_ms: state.spec.limits.timeout_ms,
         },
         temperature: None,
+        reasoning_effort: Default::default(),
     }
 }
 

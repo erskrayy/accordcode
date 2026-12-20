@@ -529,11 +529,12 @@ impl ResponseMetrics {
     }
 
     pub fn tps_text(&self) -> String {
-        format!(
-            "{:.1} t/s · thought {:.1}s",
-            self.tps,
-            self.ttft_ms as f64 / 1000.0
-        )
+        let speed = if self.decode_ms == 0 {
+            "—".to_owned()
+        } else {
+            format!("{}{:.1}", if self.estimated { "~" } else { "" }, self.tps)
+        };
+        format!("{speed} t/s · TTFT {:.1}s", self.ttft_ms as f64 / 1000.0)
     }
 }
 
@@ -1188,6 +1189,28 @@ pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn speed_label_distinguishes_ttft_and_estimated_tokens() {
+        let mut metric = super::ResponseMetrics::new(
+            1250,
+            1000,
+            10,
+            20,
+            20.0,
+            "test".into(),
+            "test".into(),
+            None,
+            false,
+        );
+        assert_eq!(metric.tps_text(), "20.0 t/s · TTFT 1.2s");
+        metric.estimated = true;
+        assert_eq!(metric.tps_text(), "~20.0 t/s · TTFT 1.2s");
+        metric.decode_ms = 0;
+        assert_eq!(metric.tps_text(), "— t/s · TTFT 1.2s");
+        metric.estimated = false;
+        assert_eq!(metric.tps_text(), "— t/s · TTFT 1.2s");
+    }
+
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
 
@@ -1483,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_text_uses_thought_and_omits_output_tokens() {
+    fn metrics_text_uses_ttft_and_omits_output_tokens() {
         let metrics = ResponseMetrics::new(
             1500,
             400,
@@ -1495,7 +1518,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(metrics.tps_text(), "42.0 t/s · thought 1.5s");
+        assert_eq!(metrics.tps_text(), "42.0 t/s · TTFT 1.5s");
     }
 
     #[test]

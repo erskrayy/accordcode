@@ -60,6 +60,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Searchable model picker (/model <name>, refresh)",
     },
     CommandSpec {
+        name: "/reasoning",
+        description: "Set reasoning level: auto, low, medium, high",
+    },
+    CommandSpec {
         name: "/agents",
         description: "List subagents and background sessions",
     },

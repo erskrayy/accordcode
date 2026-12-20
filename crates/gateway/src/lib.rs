@@ -10,7 +10,7 @@ mod session;
 mod sse;
 mod transport;
 
-pub use profiles::{ClientAdapters, validate_native_claude};
+pub use profiles::{ClientAdapters, effective_reasoning_effort, validate_native_claude};
 pub use session::LocalGateway;
 pub use transport::HttpModelTransport;
 

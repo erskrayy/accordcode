@@ -45,9 +45,17 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
             messages.push(encoded);
         }
     }
+    let effort = if crate::profiles::supported_reasoning_model(&request.model.model_id) {
+        request.reasoning_effort
+    } else {
+        accordcode_domain::ReasoningEffort::Auto
+    };
     let mut body = json!({"model": request.model.model_id, "messages": messages, "max_completion_tokens": request.limits.max_output_tokens, "stream": true, "stream_options": {"include_usage": true}, "n": 1});
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools.iter().map(|tool| json!({"type": "function", "function": {"name": tool.name, "description": tool.description, "parameters": tool.input_schema, "strict": false}})).collect::<Vec<_>>());
+    }
+    if effort != accordcode_domain::ReasoningEffort::Auto {
+        body["reasoning_effort"] = json!(effort);
     }
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
@@ -61,23 +69,18 @@ pub(crate) struct Decoder {
     fragments: std::collections::BTreeMap<u32, Vec<String>>,
     reason: Option<FinishReason>,
     usage: Option<Usage>,
-    output_chars: u64,
 }
 
 impl Decoder {
     pub fn push(&mut self, frame: &Frame) -> Result<Vec<StreamEvent>> {
         if frame.data == "[DONE]" {
             let reason = self.reason.take().ok_or_else(invalid_stream)?;
-            let usage = self.usage.take().unwrap_or_else(|| Usage {
-                input_tokens: 0,
-                output_tokens: self.output_chars.div_ceil(4),
-                cached_input_tokens: 0,
-                cache_write_tokens: 0,
-            });
-            return Ok(vec![
-                StreamEvent::Usage(usage),
-                StreamEvent::Finished(reason),
-            ]);
+            let mut events = Vec::new();
+            if let Some(usage) = self.usage.take() {
+                events.push(StreamEvent::Usage(usage));
+            }
+            events.push(StreamEvent::Finished(reason));
+            return Ok(events);
         }
         let value = parse(frame)?;
         if value.get("error").is_some() {
@@ -159,9 +162,6 @@ impl Decoder {
                     return Err(unsupported());
                 };
                 if !text.is_empty() {
-                    self.output_chars = self
-                        .output_chars
-                        .saturating_add(text.chars().count() as u64);
                     events.push(StreamEvent::ReasoningDelta {
                         block_index: 0,
                         text,
@@ -171,9 +171,6 @@ impl Decoder {
         }
         if let Some(content) = delta.get("content").filter(|value| !value.is_null()) {
             let text = content.as_str().ok_or_else(unsupported)?.to_owned();
-            self.output_chars = self
-                .output_chars
-                .saturating_add(text.chars().count() as u64);
             if !text.is_empty() {
                 events.push(StreamEvent::TextDelta {
                     block_index: 0,
@@ -199,9 +196,6 @@ impl Decoder {
                     }
                     if let Some(arguments) = function.get("arguments") {
                         let fragment = arguments.as_str().ok_or_else(invalid_stream)?;
-                        self.output_chars = self
-                            .output_chars
-                            .saturating_add(fragment.chars().count() as u64);
                         tool.delta(tool_index + 1, fragment)?;
                         if !fragment.is_empty() {
                             self.fragments

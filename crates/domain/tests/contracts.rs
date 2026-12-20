@@ -114,6 +114,7 @@ fn cancellation_is_shared_and_a_bad_request_is_rejected() {
             timeout_ms: 1000,
         },
         temperature: None,
+        reasoning_effort: Default::default(),
     };
     assert!(request.validate().is_err());
 }
