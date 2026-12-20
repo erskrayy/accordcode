@@ -2725,7 +2725,16 @@ impl App {
             self.reset_history_nav();
             return self.open(Page::ArenaView);
         }
-        if command == "/chat" {
+        if command == "/chat" || command == "/council" || command == "/arena" {
+            if let Some(run) = &self.council_run {
+                run.cancel.cancel();
+                if let Ok(slot) = run.phase_cancel.lock()
+                    && let Some(phase) = slot.as_ref()
+                {
+                    phase.cancel();
+                }
+                self.set_notice("Council stopped.", Tone::Info);
+            }
             self.council_input.clear();
             self.command_index = 0;
             self.reset_history_nav();
@@ -4793,7 +4802,7 @@ impl App {
             tui_theme::muted(),
         ));
         push_line(Line::styled(
-            "Esc cancels the whole Council run · Ctrl+Esc cancels only the current phase.",
+            "Esc returns to chat (or cancels a running Council) · /council again also returns to chat · Ctrl+Esc stops only the current phase.",
             tui_theme::muted(),
         ));
         if !self.council_view.report.is_empty() {
@@ -7888,6 +7897,14 @@ mod tests {
         app.council_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
         assert_eq!(app.page, Page::Chat);
+        // Typing /council in chat opens Council; typing it again exits back to chat.
+        app.execute_chat_command_args("/council", "").unwrap();
+        assert_eq!(app.page, Page::Council);
+        app.council_input.set("/council".to_owned());
+        app.council_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.page, Page::Chat);
+        assert!(app.council_input.is_empty());
         for expected in [AccessMode::Write, AccessMode::Plan, AccessMode::Auto] {
             app.chat_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
                 .unwrap();

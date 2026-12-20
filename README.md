@@ -38,9 +38,11 @@ accordcode
 В чате `Enter` отправляет сообщение, `Shift+Enter` добавляет строку
 (`Ctrl+J` — fallback), `Shift+Tab` циклически переключает режим:
 `auto mode on`, `write mode on`, `plan mode on`. Council — отдельный
-экран, он открывается только командой `/council` (или алиасом `/arena`)
-и не входит в цикл `Shift+Tab`; на экране Council `Shift+Tab` так же
-переключает `auto` / `write` / `plan` для запуска Council. `auto mode`
+экран, он открывается командой `/council` (или алиасом `/arena`) из
+чата и не входит в цикл `Shift+Tab`; повторный `/council` без задачи (а
+также `/chat` или `Esc`) возвращает в обычный чат. На экране Council
+`Shift+Tab` так же переключает `auto` / `write` / `plan` для запуска
+Council. `auto mode`
 не спрашивает подтверждений для чтения, правок и обычных команд —
 только для разрушительных shell-команд (`rm`, `rmdir`, `unlink`,
 `git reset --hard`, `find -delete` и т.п.); `write mode` разрешает
