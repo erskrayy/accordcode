@@ -61,7 +61,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/model",
-        description: "Change model for the main session or a role",
+        description: "Searchable model picker (/model <name>, refresh)",
     },
     CommandSpec {
         name: "/agents",
@@ -85,11 +85,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/sessions",
-        description: "List past sessions",
+        description: "Browse and resume past sessions",
     },
     CommandSpec {
         name: "/resume",
-        description: "Resume a past session: /resume <id>",
+        description: "Open session picker or /resume <id>",
     },
     CommandSpec {
         name: "/rewind",

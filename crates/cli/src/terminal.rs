@@ -65,6 +65,11 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     let config = config_store.load()?;
     let session_store = SessionStore::open(storage)?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if options.resume_picker && !options.print {
+        return Err(AccordError::invalid(
+            "Interactive session picker requires the full-screen TUI; pass --resume <id> or --continue",
+        ));
+    }
     let resume_id = match options.resume.as_deref() {
         Some("continue") | Some("--continue") => session_store.latest_id()?,
         Some(id) if !id.is_empty() => Some(id.to_owned()),

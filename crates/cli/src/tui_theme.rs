@@ -6,16 +6,16 @@ use ratatui::{
     widgets::{Block, BorderType, Padding, Paragraph, Wrap},
 };
 
-pub const ACCENT: Color = Color::Rgb(217, 119, 87);
-pub const ACTIVE: Color = Color::Rgb(137, 180, 146);
+pub const ACCENT: Color = Color::Rgb(222, 138, 104);
+pub const ACTIVE: Color = Color::Rgb(139, 195, 158);
 pub const WARNING: Color = Color::Rgb(229, 192, 123);
 pub const ERROR: Color = Color::Rgb(224, 108, 117);
-pub const MUTED: Color = Color::Rgb(128, 132, 140);
-pub const BORDER: Color = Color::Rgb(72, 75, 82);
-pub const TEXT: Color = Color::Rgb(220, 223, 228);
-pub const SELECTED_BG: Color = Color::Rgb(38, 40, 46);
-pub const USER_BG: Color = Color::Rgb(42, 45, 52);
-const CODE_BG: Color = Color::Rgb(30, 32, 38);
+pub const MUTED: Color = Color::Rgb(125, 132, 148);
+pub const BORDER: Color = Color::Rgb(58, 63, 75);
+pub const TEXT: Color = Color::Rgb(226, 230, 238);
+pub const SELECTED_BG: Color = Color::Rgb(42, 47, 58);
+pub const USER_BG: Color = Color::Rgb(35, 39, 48);
+const CODE_BG: Color = Color::Rgb(28, 31, 39);
 const INLINE_CODE: Color = Color::Rgb(229, 192, 123);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -53,7 +53,9 @@ accordcode
 `Always deny`/`Stop`; также `←`/`→` и `Enter`), режим в футере и
 подключение справа (открывает `/connections`). Ответы стримятся, блок
 `thinking` сворачивается после завершения, а под ответом показываются
-`t/s`, output-токены и TTFT.
+`t/s` и `thought <сек>`. Вывод команд оформляется отдельным блоком,
+ответы поддерживают markdown (заголовки, списки, цитаты, inline-код и
+code blocks).
 
 Агентный цикл поддерживает инструменты `read_file`, `edit_file`, `glob`,
 `grep`, `bash`, `todo_write` с правилами allow/deny и запоминанием
@@ -66,9 +68,18 @@ search-replace с фаззи по пробелам и отчётом при пр
 `/compact`, `/cost`, `/sessions`, `/resume`, `/rewind`, `/fork`,
 `/export`, `/clear`, `/hooks`, `/config`, `/status`, `/doctor`, `/exit`.
 `/council` — алиас `/arena`; `/quit` и `/reset` оставлены скрытыми
-алиасами. Флаги запуска: `agent [prompt]`, `--print "<prompt>"`, `--arena`,
-`--plan`, `--resume <id>`, `--continue`, `--cwd`, `--model`, `--budget`.
-Прежний построчный режим: `accordcode --plain`.
+алиасами. `/sessions` и `/resume` без аргументов открывают интерактивный
+выбор сессии в стиле Codex CLI: список с поиском, временем обновления,
+каталогом и моделью, панель предпросмотра переписки, `↑`/`↓`, `Enter`
+для продолжения и `Esc` для возврата; `/resume <id>` продолжает сессию
+сразу. `/model` без аргументов открывает поисковый выбор модели по всем
+подключениям (фильтр по названию модели или провайдера, `↑`/`↓`,
+`Enter`, `Esc`); выбор другого подключения переключает его и модель,
+не сбрасывая текущую переписку. Флаги запуска: `agent [prompt]`,
+`--print "<prompt>"`, `--arena`, `--plan`, `resume [<id>]`,
+`--resume [<id>]`, `--continue`, `--cwd`, `--model`, `--budget`.
+`accordcode resume` или `accordcode --resume` без ID открывает выбор
+сессии при запуске. Прежний построчный режим: `accordcode --plain`.
 
 Модели подхватываются автоматически из `{base_url}/models` (fallback
 `/v1/models`), кэшируются в `connections.json` и обновляются в фоне;

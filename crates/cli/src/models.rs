@@ -69,8 +69,11 @@ pub async fn refresh_connection(
     )
     .await?;
     drop(lease);
-    let mut updated = profile.clone();
-    let preferred = profile.model_ids.first().map(String::as_str);
+    // Reload right before saving so a concurrent user model change is not
+    // overwritten by a stale profile captured before the network fetch.
+    let latest = store.get(id)?.unwrap_or(profile);
+    let mut updated = latest;
+    let preferred = updated.model_ids.first().map(String::as_str);
     updated.model_cache = Some(ModelCache {
         models: fetch.models.clone(),
         fetched_at: unix_seconds(),

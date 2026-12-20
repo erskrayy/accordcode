@@ -407,19 +407,10 @@ impl ResponseMetrics {
 
     pub fn tps_text(&self) -> String {
         format!(
-            "{:.1} t/s · {} out · TTFT {:.1}s",
+            "{:.1} t/s · thought {:.1}s",
             self.tps,
-            human_tokens(self.output_tokens),
             self.ttft_ms as f64 / 1000.0
         )
-    }
-}
-
-pub fn human_tokens(tokens: u64) -> String {
-    if tokens >= 1000 {
-        format!("{:.1}k", tokens as f64 / 1000.0)
-    } else {
-        tokens.to_string()
     }
 }
 
@@ -1025,6 +1016,22 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(&entry.kind, TranscriptKind::Assistant { .. }))
         );
+    }
+
+    #[test]
+    fn metrics_text_uses_thought_and_omits_output_tokens() {
+        let metrics = ResponseMetrics::new(
+            1500,
+            400,
+            10,
+            999,
+            42.0,
+            "model".to_owned(),
+            "assistant".to_owned(),
+            None,
+            false,
+        );
+        assert_eq!(metrics.tps_text(), "42.0 t/s · thought 1.5s");
     }
 
     #[test]

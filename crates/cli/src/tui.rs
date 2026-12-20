@@ -9,8 +9,8 @@ use std::{
 
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
-    AccordError, Cancellation, ClientProfile, ConnectionProfile, ConnectionStore, ContentBlock,
-    ErrorKind, Message, MessageRole, ModelRef, Result,
+    AccordError, Cancellation, ClientProfile, ConnectionId, ConnectionProfile, ConnectionStore,
+    ContentBlock, ErrorKind, Message, MessageRole, ModelRef, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 use ratatui::{
@@ -46,7 +46,7 @@ use crate::{
     tools::TodoItem,
     tui_connections::{Settings, profile_name},
     tui_input::{Editor, INPUT_LIMIT},
-    tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, Tone, WARNING},
+    tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, TEXT, Tone, WARNING},
 };
 
 const MAX_INPUT_HISTORY: usize = 50;
@@ -135,6 +135,7 @@ enum Page {
     Connections,
     Council,
     ArenaView,
+    Sessions,
 }
 
 enum CouncilReply {
@@ -214,6 +215,7 @@ impl Drop for Pending {
 struct Notice {
     text: String,
     tone: Tone,
+    created: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +255,189 @@ enum ClickAction {
     CloseHelp,
     TrustAccept,
     TrustDecline,
+    ModelChoice(usize),
+    SessionSelect(usize),
+}
+
+#[derive(Clone, Debug)]
+struct ModelChoice {
+    connection_id: ConnectionId,
+    connection_name: String,
+    model_id: String,
+    free: bool,
+}
+
+struct ModelPicker {
+    choices: Vec<ModelChoice>,
+    filtered: Vec<usize>,
+    query: String,
+    selected: usize,
+    current_connection: Option<String>,
+    current_model: Option<String>,
+}
+
+impl ModelPicker {
+    fn new(
+        choices: Vec<ModelChoice>,
+        current_connection: Option<String>,
+        current_model: Option<String>,
+    ) -> Self {
+        let mut picker = Self {
+            choices,
+            filtered: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            current_connection,
+            current_model,
+        };
+        picker.refilter(None);
+        picker
+    }
+
+    fn refilter(&mut self, preferred_choice: Option<usize>) {
+        let tokens: Vec<String> = self
+            .query
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        self.filtered = self
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let haystack =
+                    format!("{} {}", choice.connection_name, choice.model_id).to_lowercase();
+                tokens
+                    .iter()
+                    .all(|token| fuzzy_subsequence(token, &haystack))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.selected = preferred_choice
+            .and_then(|choice| self.filtered.iter().position(|index| *index == choice))
+            .unwrap_or(0)
+            .min(self.filtered.len().saturating_sub(1));
+    }
+
+    fn selected_choice(&self) -> Option<ModelChoice> {
+        self.filtered
+            .get(self.selected)
+            .and_then(|index| self.choices.get(*index))
+            .cloned()
+    }
+
+    fn is_current(&self, choice: &ModelChoice) -> bool {
+        self.current_connection.as_deref() == Some(choice.connection_id.as_str())
+            && self.current_model.as_deref() == Some(choice.model_id.as_str())
+    }
+}
+
+struct PreviewMessage {
+    user: bool,
+    text: String,
+}
+
+struct SessionPreview {
+    meta: SessionMeta,
+    messages: Vec<PreviewMessage>,
+    omitted: usize,
+    todo_count: usize,
+}
+
+impl SessionPreview {
+    fn from_state(meta: SessionMeta, state: SessionState) -> Self {
+        let mut messages = Vec::new();
+        for entry in &state.transcript {
+            match &entry.kind {
+                TranscriptKind::User(text) => messages.push(PreviewMessage {
+                    user: true,
+                    text: text.clone(),
+                }),
+                TranscriptKind::Assistant { text, .. } if !text.trim().is_empty() => {
+                    messages.push(PreviewMessage {
+                        user: false,
+                        text: text.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let keep = 8usize;
+        let omitted = messages.len().saturating_sub(keep);
+        if omitted > 0 {
+            messages = messages.split_off(omitted);
+        }
+        Self {
+            meta,
+            messages,
+            omitted,
+            todo_count: state.todos.len(),
+        }
+    }
+
+    fn from_meta(meta: SessionMeta) -> Self {
+        Self {
+            meta,
+            messages: Vec::new(),
+            omitted: 0,
+            todo_count: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionBrowser {
+    all: Vec<SessionMeta>,
+    filtered: Vec<usize>,
+    query: String,
+    selected: usize,
+    preview: Option<SessionPreview>,
+    preview_id: Option<String>,
+}
+
+impl SessionBrowser {
+    fn refilter(&mut self, reset_selection: bool) {
+        let tokens: Vec<String> = self
+            .query
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        self.filtered = self
+            .all
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let haystack = format!(
+                    "{} {} {} {}",
+                    meta.first_message, meta.id, meta.cwd, meta.model
+                )
+                .to_lowercase();
+                tokens
+                    .iter()
+                    .all(|token| fuzzy_subsequence(token, &haystack))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if reset_selection {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
+        }
+    }
+
+    fn selected_meta(&self) -> Option<&SessionMeta> {
+        self.filtered
+            .get(self.selected)
+            .and_then(|index| self.all.get(*index))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -316,6 +501,8 @@ struct App {
     trust_prompt: bool,
     trust_focus: usize,
     startup_action: Option<StartupAction>,
+    model_picker: Option<ModelPicker>,
+    session_browser: SessionBrowser,
 }
 
 pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
@@ -422,6 +609,8 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         trust_prompt,
         trust_focus: 0,
         startup_action: None,
+        model_picker: None,
+        session_browser: SessionBrowser::default(),
     };
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
     app.refresh_rx = Some(refresh_rx);
@@ -457,6 +646,11 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         .filter(|prompt| !prompt.trim().is_empty())
     {
         app.startup_action = Some(StartupAction::Chat(prompt));
+    }
+    if options.resume_picker
+        && let Err(error) = app.open_sessions()
+    {
+        app.set_notice(clean_text(&error.message), Tone::Error);
     }
     if !app.trust_prompt {
         app.run_startup_action();
@@ -531,6 +725,7 @@ impl App {
         self.notice = Some(Notice {
             text: text.into(),
             tone,
+            created: Instant::now(),
         });
     }
 
@@ -778,6 +973,24 @@ impl App {
             }
             ClickAction::TrustAccept => self.accept_trust(),
             ClickAction::TrustDecline => self.decline_trust(),
+            ClickAction::ModelChoice(index) => {
+                if let Err(error) = self.model_picker_click(index) {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+            ClickAction::SessionSelect(position) => {
+                if self.page == Page::Sessions {
+                    if self.session_browser.selected == position {
+                        if let Some(meta) = self.session_browser.selected_meta().cloned()
+                            && let Err(error) = self.resume_session(&meta.id)
+                        {
+                            self.set_notice(clean_text(&error.message), Tone::Error);
+                        }
+                    } else {
+                        self.session_select_position(position);
+                    }
+                }
+            }
         }
     }
 
@@ -792,6 +1005,29 @@ impl App {
                 self.handle_click(action);
             }
             return;
+        }
+        if self.model_picker.is_some() {
+            match mouse.kind {
+                MouseKind::ScrollUp => self.model_picker_move(-3),
+                MouseKind::ScrollDown => self.model_picker_move(3),
+                MouseKind::Down(MouseButton::Left) if !shift => {
+                    if let Some(action) = self.click_action_at(mouse.column, mouse.row)
+                        && let ClickAction::ModelChoice(index) = action
+                        && let Err(error) = self.model_picker_click(index)
+                    {
+                        self.set_notice(clean_text(&error.message), Tone::Error);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.page == Page::Sessions {
+            match mouse.kind {
+                MouseKind::ScrollUp => self.session_move_selection(-3),
+                MouseKind::ScrollDown => self.session_move_selection(3),
+                _ => {}
+            }
         }
         if self.page == Page::Connections
             && !shift
@@ -896,6 +1132,7 @@ impl App {
     fn paste(&mut self, text: &str) {
         match self.page {
             Page::Connections => self.settings.paste(text),
+            Page::Sessions => self.session_append_query(text),
             Page::Chat => {
                 let mut normalized = String::with_capacity(text.len());
                 let mut chars = text.chars().peekable();
@@ -1004,6 +1241,12 @@ impl App {
             }
             return false;
         }
+        if self.model_picker.is_some() {
+            if let Err(error) = self.model_picker_key(key) {
+                self.set_notice(clean_text(&error.message), Tone::Error);
+            }
+            return self.quit_requested;
+        }
         if control
             && key.modifiers.contains(KeyModifiers::SHIFT)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
@@ -1073,6 +1316,7 @@ impl App {
                     Err(error) => Err(error),
                 },
                 Page::Chat => self.chat_key(key),
+                Page::Sessions => self.sessions_key(key),
                 Page::Council | Page::ArenaView => self.council_key(key),
             },
         };
@@ -1159,17 +1403,7 @@ impl App {
             Some(id) => self.store.get(&id)?,
             None => None,
         };
-        let changed = match (&self.profile, &selected) {
-            (Some(previous), Some(next)) => {
-                previous.id != next.id || previous.model_ids.first() != next.model_ids.first()
-            }
-            (None, None) => false,
-            _ => true,
-        };
         self.profile = selected;
-        if changed {
-            self.reset_session()?;
-        }
         Ok(())
     }
 
@@ -1192,12 +1426,14 @@ impl App {
 
     fn output(&mut self, text: impl Into<String>) {
         let text = clean_text(&text.into());
-        for line in text.lines() {
-            self.session_state.transcript.push(TranscriptEntry {
-                turn: self.turn,
-                kind: TranscriptKind::Notice(line.to_owned()),
-            });
+        let text = text.trim_end_matches('\n').to_owned();
+        if text.is_empty() {
+            return;
         }
+        self.session_state.transcript.push(TranscriptEntry {
+            turn: self.turn,
+            kind: TranscriptKind::Notice(text),
+        });
     }
 
     fn palette_step(&mut self, delta: isize) -> bool {
@@ -1556,37 +1792,15 @@ impl App {
                 self.output(text.trim_end().to_owned());
             }
             "/sessions" => {
-                let sessions = self.session_store.list()?;
-                if sessions.is_empty() {
-                    self.output("No saved sessions.");
-                } else {
-                    let mut lines = vec!["Saved sessions:".to_owned()];
-                    for meta in sessions.iter().rev().take(20) {
-                        lines.push(format_meta_line(meta));
-                    }
-                    self.output(lines.join("\n"));
-                }
+                self.open_sessions()?;
             }
             "/resume" => {
                 let id = args.trim();
                 if id.is_empty() {
-                    return Err(AccordError::invalid("Usage: /resume <session-id>"));
+                    self.open_sessions()?;
+                } else {
+                    self.resume_session(id)?;
                 }
-                if self.pending.is_some() || self.council_run.is_some() {
-                    return Err(AccordError::invalid(
-                        "Stop the current response/Council before resuming a session.",
-                    ));
-                }
-                let (log, state) = self.session_store.load(id)?;
-                self.session = Arc::new(log);
-                self.history = state.history.clone();
-                *self.todos.lock().unwrap() = state.todos.clone();
-                self.turn = state.turn;
-                self.session_state = state;
-                self.scroll = 0;
-                self.expanded.borrow_mut().clear();
-                self.output(format!("Resumed session {id}"));
-                self.set_notice(format!("Resumed {}", id), Tone::Success);
             }
             "/rewind" => {
                 self.command_rewind(args)?;
@@ -1752,38 +1966,14 @@ impl App {
             self.output(output);
             return Ok(());
         }
+        if trimmed.is_empty() {
+            return self.open_model_picker();
+        }
         self.sync_profile()?;
         let Some(profile) = self.profile.clone() else {
             return Err(AccordError::invalid("Select a connection first"));
         };
         let entries = crate::models::cache_models(&profile);
-        if trimmed.is_empty() {
-            let current = profile
-                .model_ids
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "(none)".to_owned());
-            let mut lines = vec![
-                format!("Current model: {current}"),
-                "Available models:".to_owned(),
-            ];
-            for (index, model) in entries.iter().take(40).enumerate() {
-                lines.push(format!(
-                    "  {}. {}{}",
-                    index + 1,
-                    model.id,
-                    if model.free { " (free)" } else { "" }
-                ));
-            }
-            if entries.is_empty() {
-                lines.push(
-                    "  (no cached models; press Ctrl+R in Connections or /model refresh)"
-                        .to_owned(),
-                );
-            }
-            self.output(lines.join("\n"));
-            return Ok(());
-        }
         let chosen = if let Ok(index) = trimmed.parse::<usize>() {
             entries
                 .get(index.saturating_sub(1))
@@ -1802,6 +1992,326 @@ impl App {
         self.sync_profile()?;
         self.output(format!("Main session model set to {chosen}"));
         self.set_notice(format!("Model: {chosen}"), Tone::Success);
+        Ok(())
+    }
+
+    fn open_model_picker(&mut self) -> Result<()> {
+        if self.pending.is_some() || self.council_run.is_some() {
+            return Err(AccordError::invalid(
+                "Stop the current response/Council before changing the model.",
+            ));
+        }
+        self.sync_profile()?;
+        let profiles = self.store.list()?;
+        if profiles.is_empty() {
+            return Err(AccordError::invalid("Select a connection first"));
+        }
+        let mut choices = Vec::new();
+        for profile in &profiles {
+            for model in crate::models::cache_models(profile) {
+                choices.push(ModelChoice {
+                    connection_id: profile.id.clone(),
+                    connection_name: profile.name.clone(),
+                    model_id: model.id,
+                    free: model.free,
+                });
+            }
+        }
+        if choices.is_empty() {
+            return Err(AccordError::invalid(
+                "No models available; run /model refresh first",
+            ));
+        }
+        let selected_connection = self.store.selected_connection()?;
+        let current_connection = selected_connection
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .or_else(|| {
+                self.profile
+                    .as_ref()
+                    .map(|profile| profile.id.as_str().to_owned())
+            });
+        let current_model = self
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.model_ids.first().cloned());
+        let preferred = match (&current_connection, &current_model) {
+            (Some(connection), Some(model)) => choices.iter().position(|choice| {
+                choice.connection_id.as_str() == connection && &choice.model_id == model
+            }),
+            _ => None,
+        };
+        let mut picker = ModelPicker::new(choices, current_connection, current_model);
+        picker.refilter(preferred);
+        self.model_picker = Some(picker);
+        Ok(())
+    }
+
+    fn model_picker_key(&mut self, key: KeyEvent) -> Result<()> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let mut chosen: Option<ModelChoice> = None;
+        let mut close = false;
+        if let Some(picker) = self.model_picker.as_mut() {
+            match key.code {
+                KeyCode::Esc => close = true,
+                KeyCode::Enter => chosen = picker.selected_choice(),
+                KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    picker.selected =
+                        (picker.selected + 1).min(picker.filtered.len().saturating_sub(1));
+                }
+                KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
+                KeyCode::PageDown => {
+                    picker.selected =
+                        (picker.selected + 10).min(picker.filtered.len().saturating_sub(1));
+                }
+                KeyCode::Home => picker.selected = 0,
+                KeyCode::End => picker.selected = picker.filtered.len().saturating_sub(1),
+                KeyCode::Backspace | KeyCode::Delete => {
+                    picker.query.pop();
+                    picker.refilter(None);
+                }
+                KeyCode::Char('u') if control => {
+                    picker.query.clear();
+                    picker.refilter(None);
+                }
+                KeyCode::Char(ch) if !control && !alt => {
+                    picker.query.push(ch);
+                    picker.refilter(None);
+                }
+                _ => {}
+            }
+        }
+        if let Some(choice) = chosen {
+            self.set_model_choice(choice)?;
+        } else if close {
+            self.model_picker = None;
+        }
+        Ok(())
+    }
+
+    fn model_picker_click(&mut self, choice_index: usize) -> Result<()> {
+        let mut apply = None;
+        if let Some(picker) = self.model_picker.as_mut()
+            && let Some(position) = picker
+                .filtered
+                .iter()
+                .position(|index| *index == choice_index)
+        {
+            if position == picker.selected {
+                apply = picker.choices.get(choice_index).cloned();
+            } else {
+                picker.selected = position;
+            }
+        }
+        if let Some(choice) = apply {
+            self.set_model_choice(choice)?;
+        }
+        Ok(())
+    }
+
+    fn model_picker_move(&mut self, delta: isize) {
+        if let Some(picker) = self.model_picker.as_mut()
+            && !picker.filtered.is_empty()
+        {
+            let next = (picker.selected as isize + delta)
+                .clamp(0, picker.filtered.len().saturating_sub(1) as isize)
+                as usize;
+            picker.selected = next;
+        }
+    }
+
+    fn set_model_choice(&mut self, choice: ModelChoice) -> Result<()> {
+        let mut profile = self
+            .store
+            .get(&choice.connection_id)?
+            .ok_or_else(|| AccordError::invalid("Connection no longer exists"))?;
+        profile.model_ids.retain(|model| model != &choice.model_id);
+        profile.model_ids.insert(0, choice.model_id.clone());
+        self.store.save(&profile, None)?;
+        if self.store.selected_connection()?.as_ref() != Some(&choice.connection_id) {
+            self.store.select_connection(&choice.connection_id)?;
+        }
+        self.sync_profile()?;
+        self.model_picker = None;
+        self.set_notice(
+            format!("Model: {} · {}", choice.model_id, choice.connection_name),
+            Tone::Success,
+        );
+        Ok(())
+    }
+
+    fn open_sessions(&mut self) -> Result<()> {
+        if self.pending.is_some() || self.council_run.is_some() {
+            return Err(AccordError::invalid(
+                "Stop the current response/Council before browsing sessions.",
+            ));
+        }
+        let mut all: Vec<SessionMeta> = self
+            .session_store
+            .list()?
+            .into_iter()
+            .filter(|meta| meta.turns > 0 || !meta.first_message.trim().is_empty())
+            .collect();
+        all.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.created_at.cmp(&left.created_at))
+        });
+        let mut browser = SessionBrowser {
+            all,
+            ..SessionBrowser::default()
+        };
+        browser.refilter(true);
+        let current = self.session.id.clone();
+        if let Some(position) = browser
+            .filtered
+            .iter()
+            .position(|index| browser.all[*index].id == current)
+        {
+            browser.selected = position;
+        }
+        self.session_browser = browser;
+        self.open(Page::Sessions)?;
+        self.load_session_preview();
+        Ok(())
+    }
+
+    fn load_session_preview(&mut self) {
+        let Some(meta) = self.session_browser.selected_meta().cloned() else {
+            self.session_browser.preview = None;
+            self.session_browser.preview_id = None;
+            return;
+        };
+        if self.session_browser.preview_id.as_deref() == Some(meta.id.as_str()) {
+            return;
+        }
+        let preview = match self.session_store.load(&meta.id) {
+            Ok((_, state)) => SessionPreview::from_state(meta.clone(), state),
+            Err(_) => SessionPreview::from_meta(meta.clone()),
+        };
+        self.session_browser.preview_id = Some(meta.id);
+        self.session_browser.preview = Some(preview);
+    }
+
+    fn session_move_selection(&mut self, delta: isize) {
+        let len = self.session_browser.filtered.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.session_browser.selected as isize + delta)
+            .clamp(0, len.saturating_sub(1) as isize) as usize;
+        if next != self.session_browser.selected {
+            self.session_browser.selected = next;
+            self.load_session_preview();
+        }
+    }
+
+    fn session_select_position(&mut self, position: usize) -> bool {
+        if position < self.session_browser.filtered.len()
+            && position != self.session_browser.selected
+        {
+            self.session_browser.selected = position;
+            self.load_session_preview();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn session_append_query(&mut self, text: &str) {
+        let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        self.session_browser.query.push_str(&cleaned);
+        self.session_browser.refilter(true);
+        self.load_session_preview();
+    }
+
+    fn session_trim_query(&mut self) {
+        if self.session_browser.query.pop().is_some() {
+            self.session_browser.refilter(true);
+            self.load_session_preview();
+        }
+    }
+
+    fn sessions_key(&mut self, key: KeyEvent) -> Result<()> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up => self.session_move_selection(-1),
+            KeyCode::Down => self.session_move_selection(1),
+            KeyCode::PageUp => self.session_move_selection(-8),
+            KeyCode::PageDown => self.session_move_selection(8),
+            KeyCode::Home => {
+                if self.session_browser.selected != 0 && !self.session_browser.filtered.is_empty() {
+                    self.session_browser.selected = 0;
+                    self.load_session_preview();
+                }
+            }
+            KeyCode::End => {
+                let len = self.session_browser.filtered.len();
+                if len > 0 && self.session_browser.selected != len - 1 {
+                    self.session_browser.selected = len - 1;
+                    self.load_session_preview();
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(meta) = self.session_browser.selected_meta().cloned() {
+                    self.resume_session(&meta.id)?;
+                }
+            }
+            KeyCode::Esc => {
+                if !self.session_browser.query.is_empty() {
+                    self.session_browser.query.clear();
+                    self.session_browser.refilter(true);
+                    self.load_session_preview();
+                } else {
+                    self.open(Page::Chat)?;
+                }
+            }
+            KeyCode::Backspace | KeyCode::Delete => self.session_trim_query(),
+            KeyCode::Char('u') if control => {
+                if !self.session_browser.query.is_empty() {
+                    self.session_browser.query.clear();
+                    self.session_browser.refilter(true);
+                    self.load_session_preview();
+                }
+            }
+            KeyCode::Char(ch) if !control && !alt => {
+                self.session_browser.query.push(ch);
+                self.session_browser.refilter(true);
+                self.load_session_preview();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn resume_session(&mut self, id: &str) -> Result<()> {
+        if self.pending.is_some() || self.council_run.is_some() {
+            return Err(AccordError::invalid(
+                "Stop the current response/Council before resuming a session.",
+            ));
+        }
+        let (log, state) = self.session_store.load(id)?;
+        self.session = Arc::new(log);
+        self.history = state.history.clone();
+        *self.todos.lock().unwrap() = state.todos.clone();
+        self.turn = state.turn;
+        self.session_state = state;
+        self.scroll = 0;
+        self.expanded.borrow_mut().clear();
+        self.input.clear();
+        self.command_index = 0;
+        self.reset_history_nav();
+        self.open(Page::Chat)?;
+        self.sync_profile()?;
+        self.output(format!("Resumed session {id}"));
+        self.set_notice(format!("Resumed {id}"), Tone::Success);
         Ok(())
     }
 
@@ -2374,6 +2884,14 @@ impl App {
 
     fn tick(&mut self) -> bool {
         let mut redraw = false;
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.created.elapsed() >= Duration::from_secs(4))
+        {
+            self.notice = None;
+            redraw = true;
+        }
         let compact_result = self
             .compact_rx
             .as_mut()
@@ -2755,6 +3273,7 @@ impl App {
                                 } else {
                                     Tone::Error
                                 },
+                                created: Instant::now(),
                             });
                             if let Ok((_, state)) = self.session_store.load(&self.session.id) {
                                 self.session_state = state;
@@ -2787,6 +3306,10 @@ impl App {
             Page::Connections => self.settings.render(frame, body, &self.store),
             Page::Council => self.render_council(frame, body),
             Page::ArenaView => self.render_arena_view(frame, body),
+            Page::Sessions => self.render_sessions(frame, body),
+        }
+        if self.model_picker.is_some() {
+            self.render_model_picker(frame, body);
         }
         self.render_footer(frame, footer);
         if self.help_open {
@@ -2796,6 +3319,561 @@ impl App {
             self.render_memory_editor(frame, frame.area());
         }
         self.render_trust_prompt(frame, frame.area());
+    }
+
+    fn render_model_picker(&self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(picker) = &self.model_picker else {
+            return;
+        };
+        if area.width < 12 || area.height < 5 {
+            return;
+        }
+        enum PickerRow {
+            Group { name: String, count: usize },
+            Model { choice: usize },
+        }
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for index in &picker.filtered {
+            if let Some(choice) = picker.choices.get(*index) {
+                *counts.entry(choice.connection_id.as_str()).or_default() += 1;
+            }
+        }
+        let mut rows: Vec<PickerRow> = Vec::new();
+        let mut current_group: Option<&str> = None;
+        for index in &picker.filtered {
+            let Some(choice) = picker.choices.get(*index) else {
+                continue;
+            };
+            let connection = choice.connection_id.as_str();
+            if current_group != Some(connection) {
+                rows.push(PickerRow::Group {
+                    name: clean_text(&choice.connection_name),
+                    count: counts.get(connection).copied().unwrap_or(0),
+                });
+                current_group = Some(connection);
+            }
+            rows.push(PickerRow::Model { choice: *index });
+        }
+        let selected_choice = picker.filtered.get(picker.selected).copied();
+        let selected_row = rows
+            .iter()
+            .position(|row| matches!(row, PickerRow::Model { choice } if Some(*choice) == selected_choice))
+            .unwrap_or(0);
+        let width = area
+            .width
+            .saturating_sub(8)
+            .clamp(36, 86)
+            .min(area.width)
+            .max(1);
+        let desired = u16::try_from(rows.len().saturating_add(4).max(8)).unwrap_or(u16::MAX);
+        let max_height = area.height.saturating_sub(2).max(5).min(area.height);
+        let height = desired.min(max_height).max(1);
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, popup);
+        let block = tui_theme::panel(
+            "Models",
+            Some("type to filter · ↑↓ select · Enter use · Esc close"),
+            true,
+        );
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let search_area = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        };
+        let mut search_spans = vec![Span::styled("⌕  ", tui_theme::accent_bold())];
+        if picker.query.is_empty() {
+            search_spans.push(Span::styled(
+                "Filter models by name or provider…".to_owned(),
+                tui_theme::muted(),
+            ));
+        } else {
+            search_spans.push(Span::styled(picker.query.clone(), tui_theme::text()));
+        }
+        let cursor_offset = if picker.query.is_empty() {
+            0
+        } else {
+            Span::raw(picker.query.as_str()).width()
+        };
+        frame.render_widget(Paragraph::new(Line::from(search_spans)), search_area);
+        frame.set_cursor_position((
+            search_area
+                .x
+                .saturating_add(3)
+                .saturating_add(u16::try_from(cursor_offset).unwrap_or(u16::MAX))
+                .min(search_area.right().saturating_sub(1)),
+            search_area.y,
+        ));
+        if inner.height >= 2 {
+            frame.render_widget(
+                Paragraph::new(tui_theme::rule(usize::from(inner.width))),
+                Rect {
+                    x: inner.x,
+                    y: inner.y + 1,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+        }
+        let list_area = Rect {
+            x: inner.x,
+            y: inner.y + 2,
+            width: inner.width,
+            height: inner.height.saturating_sub(2),
+        };
+        if list_area.height == 0 || list_area.width == 0 {
+            return;
+        }
+        if rows.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        "No models match your search.".to_owned(),
+                        tui_theme::muted(),
+                    ),
+                ])),
+                list_area,
+            );
+            return;
+        }
+        let visible = usize::from(list_area.height);
+        let start = if rows.len() <= visible {
+            0
+        } else {
+            selected_row
+                .saturating_sub(visible / 2)
+                .min(rows.len().saturating_sub(visible))
+        };
+        let width = usize::from(list_area.width);
+        for (offset, row) in rows.iter().skip(start).take(visible).enumerate() {
+            let y = list_area.y + u16::try_from(offset).unwrap_or(u16::MAX);
+            match row {
+                PickerRow::Group { name, count } => {
+                    let label = format!("  {name}");
+                    let count_text = format!("{count}");
+                    let used = Span::raw(label.clone()).width();
+                    let gap = width
+                        .saturating_sub(used + Span::raw(count_text.clone()).width() + 2)
+                        .max(1);
+                    let line = Line::from(vec![
+                        Span::styled(label, tui_theme::accent_bold()),
+                        Span::raw(" ".repeat(gap)),
+                        Span::styled(count_text, tui_theme::muted()),
+                        Span::raw("  "),
+                    ]);
+                    frame.render_widget(
+                        Paragraph::new(line),
+                        Rect {
+                            x: list_area.x,
+                            y,
+                            width: list_area.width,
+                            height: 1,
+                        },
+                    );
+                }
+                PickerRow::Model { choice } => {
+                    let choice_index = *choice;
+                    let Some(choice) = picker.choices.get(choice_index) else {
+                        continue;
+                    };
+                    let is_selected = selected_choice == Some(choice_index);
+                    let is_current = picker.is_current(choice);
+                    let base = if is_selected {
+                        tui_theme::selected_row()
+                    } else {
+                        Style::default()
+                    };
+                    let marker = if is_selected { "▸ " } else { "  " };
+                    let marker_style = if is_selected {
+                        tui_theme::accent_bold()
+                    } else {
+                        Style::default()
+                    };
+                    let dot = if is_current { "● " } else { "  " };
+                    let mut badges: Vec<Span<'static>> = Vec::new();
+                    if choice.free {
+                        badges.push(Span::styled("free".to_owned(), Style::default().fg(ACTIVE)));
+                    }
+                    if is_current {
+                        badges.push(Span::styled(
+                            "current".to_owned(),
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    let badge_width = if badges.is_empty() {
+                        0
+                    } else {
+                        badges.iter().map(Span::width).sum::<usize>() + 2 * (badges.len() - 1)
+                    };
+                    let fixed = 4usize;
+                    let budget = width
+                        .saturating_sub(fixed + badge_width + usize::from(!badges.is_empty()))
+                        .max(4);
+                    let model_name = truncate_to_width(&clean_text(&choice.model_id), budget);
+                    let model_style = if is_selected {
+                        tui_theme::accent_bold()
+                    } else {
+                        Style::default()
+                            .fg(tui_theme::TEXT)
+                            .add_modifier(Modifier::BOLD)
+                    };
+                    let mut spans = vec![
+                        Span::styled(marker.to_owned(), marker_style),
+                        Span::styled(
+                            dot.to_owned(),
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(model_name, model_style),
+                    ];
+                    if !badges.is_empty() {
+                        let used = spans.iter().map(Span::width).sum::<usize>() + badge_width;
+                        spans.push(Span::raw(" ".repeat(width.saturating_sub(used).max(1))));
+                        for (index, badge) in badges.into_iter().enumerate() {
+                            if index > 0 {
+                                spans.push(Span::raw("  "));
+                            }
+                            spans.push(badge);
+                        }
+                    }
+                    let line = tui_theme::pad_line(Line::from(spans).style(base), width, base);
+                    frame.render_widget(
+                        Paragraph::new(line),
+                        Rect {
+                            x: list_area.x,
+                            y,
+                            width: list_area.width,
+                            height: 1,
+                        },
+                    );
+                    self.add_hit(
+                        Rect {
+                            x: list_area.x,
+                            y,
+                            width: list_area.width,
+                            height: 1,
+                        },
+                        ClickAction::ModelChoice(choice_index),
+                    );
+                }
+            }
+        }
+    }
+
+    fn render_sessions(&self, frame: &mut Frame<'_>, area: Rect) {
+        let content = tui_theme::inset(area, 1, 1, 1);
+        if content.width == 0 || content.height == 0 {
+            return;
+        }
+        if content.width >= 88 {
+            let list_width = (content.width * 46 / 100).clamp(36, 68);
+            let [list_area, preview_area] =
+                Layout::horizontal([Constraint::Length(list_width), Constraint::Min(30)])
+                    .areas(content);
+            self.render_session_list(frame, list_area);
+            self.render_session_preview(frame, preview_area);
+        } else {
+            self.render_session_list(frame, content);
+        }
+    }
+
+    fn render_session_list(&self, frame: &mut Frame<'_>, area: Rect) {
+        let browser = &self.session_browser;
+        let detail = if browser.query.is_empty() {
+            format!("{} saved", browser.all.len())
+        } else {
+            format!("{} of {}", browser.filtered.len(), browser.all.len())
+        };
+        let block = tui_theme::panel("Sessions", Some(&detail), true);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let mut search_spans = vec![Span::styled(" ⌕ ", tui_theme::accent_bold())];
+        if browser.query.is_empty() {
+            search_spans.push(Span::styled(
+                "Type to search sessions…".to_owned(),
+                tui_theme::muted(),
+            ));
+        } else {
+            search_spans.push(Span::styled(browser.query.clone(), tui_theme::text()));
+        }
+        let cursor_offset = if browser.query.is_empty() {
+            0
+        } else {
+            Span::raw(browser.query.as_str()).width()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(search_spans)),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        frame.set_cursor_position((
+            inner
+                .x
+                .saturating_add(3)
+                .saturating_add(u16::try_from(cursor_offset).unwrap_or(u16::MAX))
+                .min(inner.right().saturating_sub(1)),
+            inner.y,
+        ));
+        if inner.height >= 2 {
+            frame.render_widget(
+                Paragraph::new(tui_theme::rule(usize::from(inner.width))),
+                Rect {
+                    x: inner.x,
+                    y: inner.y + 1,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+        }
+        let list = Rect {
+            x: inner.x,
+            y: inner.y + 2,
+            width: inner.width,
+            height: inner.height.saturating_sub(2),
+        };
+        if list.height == 0 || list.width == 0 {
+            return;
+        }
+        if browser.all.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Text::from(vec![
+                    Line::from(""),
+                    Line::styled("No saved sessions yet", tui_theme::label()),
+                    Line::styled(
+                        "Start a chat and it will appear here to resume later.",
+                        tui_theme::muted(),
+                    ),
+                ]))
+                .wrap(Wrap { trim: false }),
+                list,
+            );
+            return;
+        }
+        if browser.filtered.is_empty() {
+            let line = format!("No sessions match “{}”", browser.query.trim());
+            frame.render_widget(
+                Paragraph::new(Line::styled(line, tui_theme::muted())),
+                Rect {
+                    x: list.x + 1,
+                    y: list.y,
+                    width: list.width.saturating_sub(1),
+                    height: 1,
+                },
+            );
+            return;
+        }
+        let visible_rows = (usize::from(list.height) / 2).max(1);
+        let total = browser.filtered.len();
+        let start = browser
+            .selected
+            .saturating_sub(visible_rows / 2)
+            .min(total.saturating_sub(visible_rows));
+        let now = unix_seconds();
+        let mut y = list.y;
+        for position in start..total.min(start + visible_rows) {
+            if y + 2 > list.bottom() {
+                break;
+            }
+            let meta = &browser.all[browser.filtered[position]];
+            let selected = position == browser.selected;
+            let current = meta.id == self.session.id;
+            let base = if selected {
+                tui_theme::selected_row()
+            } else {
+                Style::default()
+            };
+            let time = format_relative_time(meta.updated_at, now);
+            let title = meta
+                .first_message
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("Untitled session");
+            let title = truncate_to_width(
+                &clean_text(title),
+                usize::from(list.width).saturating_sub(Span::raw(time.as_str()).width() + 4),
+            );
+            let marker = if selected {
+                "▸ "
+            } else if current {
+                "● "
+            } else {
+                "  "
+            };
+            let marker_style = if selected {
+                tui_theme::accent_bold()
+            } else if current {
+                Style::default().fg(ACTIVE)
+            } else {
+                Style::default()
+            };
+            let title_style = if selected {
+                Style::default()
+                    .fg(tui_theme::TEXT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                tui_theme::text()
+            };
+            let title_width = Span::raw(title.as_str()).width();
+            let time_width = Span::raw(time.as_str()).width();
+            let gap = usize::from(list.width)
+                .saturating_sub(2 + title_width + time_width)
+                .max(1);
+            let row = Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled(title, title_style),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(time, tui_theme::muted()),
+            ])
+            .style(base);
+            let row = tui_theme::pad_line(row, usize::from(list.width), base);
+            frame.render_widget(
+                Paragraph::new(row),
+                Rect {
+                    x: list.x,
+                    y,
+                    width: list.width,
+                    height: 1,
+                },
+            );
+            let mut subtitle = format!(
+                "  {} · {} · {} {}",
+                pretty_home_path(&meta.cwd),
+                clean_text(&meta.model),
+                meta.turns,
+                if meta.turns == 1 { "turn" } else { "turns" }
+            );
+            if current {
+                subtitle.push_str(" · current");
+            }
+            let subtitle = truncate_to_width(&subtitle, usize::from(list.width));
+            let row = tui_theme::pad_line(
+                Line::from(Span::styled(subtitle, tui_theme::muted())).style(base),
+                usize::from(list.width),
+                base,
+            );
+            frame.render_widget(
+                Paragraph::new(row),
+                Rect {
+                    x: list.x,
+                    y: y + 1,
+                    width: list.width,
+                    height: 1,
+                },
+            );
+            self.add_hit(
+                Rect {
+                    x: list.x,
+                    y,
+                    width: list.width,
+                    height: 2,
+                },
+                ClickAction::SessionSelect(position),
+            );
+            y += 2;
+        }
+    }
+
+    fn render_session_preview(&self, frame: &mut Frame<'_>, area: Rect) {
+        let block = tui_theme::panel("Preview", Some("Enter to resume"), false);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let width = usize::from(inner.width).max(1);
+        let Some(preview) = &self.session_browser.preview else {
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    "Select a session to preview it.",
+                    tui_theme::muted(),
+                )),
+                inner,
+            );
+            return;
+        };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let now = unix_seconds();
+        push_preview_kv(&mut lines, "Session", &preview.meta.id, width);
+        push_preview_kv(
+            &mut lines,
+            "Directory",
+            &pretty_home_path(&preview.meta.cwd),
+            width,
+        );
+        push_preview_kv(&mut lines, "Model", &clean_text(&preview.meta.model), width);
+        push_preview_kv(
+            &mut lines,
+            "Updated",
+            &format!(
+                "{} · {}",
+                format_relative_time(preview.meta.updated_at, now),
+                format_date(preview.meta.updated_at, now)
+            ),
+            width,
+        );
+        let turns = format!(
+            "{} {} · {} todos",
+            preview.meta.turns,
+            if preview.meta.turns == 1 {
+                "turn"
+            } else {
+                "turns"
+            },
+            preview.todo_count
+        );
+        push_preview_kv(&mut lines, "Turns", &turns, width);
+        lines.push(Line::from(""));
+        lines.push(Line::styled("Conversation", tui_theme::accent_bold()));
+        if preview.messages.is_empty() {
+            lines.push(Line::styled("  (no messages yet)", tui_theme::muted()));
+        } else if preview.omitted > 0 {
+            lines.push(Line::styled(
+                format!("  … {} earlier messages", preview.omitted),
+                tui_theme::muted(),
+            ));
+        }
+        for message in &preview.messages {
+            let text: String = clean_text(&message.text).chars().take(600).collect();
+            let marker = if message.user { " ❯ " } else { " ⏺ " };
+            let marker_style = if message.user {
+                tui_theme::accent_bold()
+            } else {
+                Style::default().fg(ACTIVE).add_modifier(Modifier::BOLD)
+            };
+            push_preview_block(
+                &mut lines,
+                marker,
+                marker_style,
+                &text,
+                tui_theme::text(),
+                width,
+            );
+        }
+        if let Some(selection) = &self.selection
+            && selection.page == Page::Sessions
+        {
+            apply_selection_styles(&mut lines, selection);
+        }
+        self.record_view(Page::Sessions, inner, 0, &lines);
+        frame.render_widget(Paragraph::new(Text::from(lines)), inner);
     }
 
     fn render_trust_prompt(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -2981,11 +4059,18 @@ impl App {
             } else {
                 self.settings.hints()
             }
+        } else if self.page == Page::Sessions {
+            tui_theme::hint_bar(&[
+                ("↑↓", "select"),
+                ("Enter", "resume"),
+                ("type", "search"),
+                ("Esc", "cancel"),
+            ])
         } else {
             self.mode.line()
         };
         let left_width = left.width();
-        if self.page == Page::Chat && self.notice.is_none() {
+        if self.page == Page::Chat && self.notice.is_none() && self.model_picker.is_none() {
             let width =
                 u16::try_from(left_width.min(usize::from(area.width))).unwrap_or(area.width);
             self.add_hit(
@@ -3094,7 +4179,7 @@ impl App {
         let composer_height = composer_height(&self.input, composer_width, area.height);
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
-        let content = tui_theme::inset(conversation, 1, 3, 1);
+        let content = tui_theme::inset(conversation, 1, 2, 1);
         let width = usize::from(content.width).max(1);
         let rendered = if !self.session_state.transcript.is_empty() || self.pending.is_some() {
             self.chat_lines(width)
@@ -3983,6 +5068,230 @@ fn push_render_line(
     }
 }
 
+fn fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut haystack = haystack.chars();
+    needle
+        .chars()
+        .all(|needle_char| haystack.any(|candidate| candidate == needle_char))
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
+}
+
+fn format_date(timestamp: u64, now: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, day) = civil_from_days((timestamp / 86_400) as i64);
+    let (current_year, _, _) = civil_from_days((now / 86_400) as i64);
+    let month = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+    if year == current_year {
+        format!("{month} {day}")
+    } else {
+        format!("{month} {day}, {year}")
+    }
+}
+
+fn format_relative_time(timestamp: u64, now: u64) -> String {
+    if timestamp == 0 {
+        return "unknown".to_owned();
+    }
+    if timestamp > now {
+        let diff = timestamp.saturating_sub(now);
+        return if diff < 60 {
+            "just now".to_owned()
+        } else if diff < 3_600 {
+            format!("in {}m", diff / 60)
+        } else if diff < 86_400 {
+            format!("in {}h", diff / 3_600)
+        } else {
+            format_date(timestamp, now)
+        };
+    }
+    let diff = now.saturating_sub(timestamp);
+    match diff {
+        0..=59 => "just now".to_owned(),
+        60..=3_599 => format!("{}m ago", diff / 60),
+        3_600..=86_399 => format!("{}h ago", diff / 3_600),
+        86_400..=172_799 => "yesterday".to_owned(),
+        172_800..=2_591_999 => format!("{}d ago", diff / 86_400),
+        _ => format_date(timestamp, now),
+    }
+}
+
+fn pretty_home_path(path: &str) -> String {
+    let Some(home) = std::env::var_os("HOME") else {
+        return path.to_owned();
+    };
+    let home = home.to_string_lossy();
+    if path == home {
+        return "~".to_owned();
+    }
+    if let Some(rest) = path.strip_prefix(home.as_ref())
+        && let Some(rest) = rest.strip_prefix('/')
+    {
+        return format!("~/{rest}");
+    }
+    path.to_owned()
+}
+
+fn push_preview_kv(lines: &mut Vec<Line<'static>>, label: &str, value: &str, width: usize) {
+    const LABEL_WIDTH: usize = 10;
+    let value_width = width.saturating_sub(LABEL_WIDTH + 2).max(1);
+    let style = tui_theme::text();
+    let cleaned = clean_text(value);
+    for (line_index, raw) in cleaned.split('\n').enumerate() {
+        let tokens: Vec<(char, Style)> = raw.chars().map(|ch| (ch, style)).collect();
+        for (row_index, row) in wrap_styled_chars(&tokens, value_width)
+            .into_iter()
+            .enumerate()
+        {
+            let mut spans = Vec::new();
+            if line_index == 0 && row_index == 0 {
+                spans.push(Span::styled(
+                    format!("{label:<LABEL_WIDTH$}"),
+                    tui_theme::muted(),
+                ));
+                spans.push(Span::raw("  "));
+            } else {
+                spans.push(Span::raw(" ".repeat(LABEL_WIDTH + 2)));
+            }
+            spans.extend(row_spans(row));
+            lines.push(Line::from(spans));
+        }
+    }
+}
+
+fn push_preview_block(
+    lines: &mut Vec<Line<'static>>,
+    marker: &str,
+    marker_style: Style,
+    text: &str,
+    style: Style,
+    width: usize,
+) {
+    let marker_width = Span::raw(marker).width();
+    let body_width = width.saturating_sub(marker_width).max(1);
+    let cleaned = clean_text(text);
+    for (line_index, raw) in cleaned.split('\n').enumerate() {
+        let tokens: Vec<(char, Style)> = raw.chars().map(|ch| (ch, style)).collect();
+        for (row_index, row) in wrap_styled_chars(&tokens, body_width)
+            .into_iter()
+            .enumerate()
+        {
+            let mut spans = Vec::new();
+            if line_index == 0 && row_index == 0 {
+                spans.push(Span::styled(marker.to_owned(), marker_style));
+            } else {
+                spans.push(Span::raw(" ".repeat(marker_width)));
+            }
+            spans.extend(row_spans(row));
+            lines.push(Line::from(spans));
+        }
+    }
+    lines.push(Line::from(""));
+}
+
+fn push_notice_block(out: &mut Vec<RenderLine>, text: &str, width: usize) {
+    let cleaned = clean_text(text);
+    let raw_lines: Vec<&str> = cleaned.lines().collect();
+    if raw_lines.is_empty() {
+        return;
+    }
+    let bar_style = Style::default().fg(tui_theme::BORDER);
+    if raw_lines.len() == 1 {
+        let tokens: Vec<(char, Style)> = raw_lines[0]
+            .chars()
+            .map(|ch| (ch, tui_theme::muted()))
+            .collect();
+        let max = width.saturating_sub(4).max(1);
+        for (index, row) in wrap_styled_chars(&tokens, max).into_iter().enumerate() {
+            let mut spans = vec![Span::raw(if index == 0 { "  · " } else { "    " })];
+            spans.extend(row_spans(row));
+            out.push(RenderLine {
+                line: Line::from(spans),
+                action: None,
+            });
+        }
+        out.push(RenderLine {
+            line: Line::from(""),
+            action: None,
+        });
+        return;
+    }
+    for (index, raw) in raw_lines.iter().enumerate() {
+        if raw.trim().is_empty() {
+            out.push(RenderLine {
+                line: Line::from(""),
+                action: None,
+            });
+            continue;
+        }
+        let trimmed = raw.trim_start();
+        let indent = raw.len().saturating_sub(trimmed.len());
+        let tokens: Vec<(char, Style)> = if index == 0 {
+            raw.chars()
+                .map(|ch| (ch, tui_theme::accent_bold()))
+                .collect()
+        } else if indent == 0 && trimmed.ends_with(':') {
+            raw.chars().map(|ch| (ch, tui_theme::label())).collect()
+        } else if indent == 0
+            && let Some((key, value)) = trimmed.split_once(": ")
+            && key.len() <= 30
+            && !key.contains("  ")
+        {
+            let mut tokens = Vec::new();
+            tokens.extend(
+                key.chars()
+                    .map(|ch| (ch, Style::default().fg(TEXT).add_modifier(Modifier::BOLD))),
+            );
+            tokens.extend(": ".chars().map(|ch| (ch, tui_theme::muted())));
+            tokens.extend(value.chars().map(|ch| (ch, tui_theme::text())));
+            tokens
+        } else {
+            parse_inline(raw)
+        };
+        let prefix_width = 4usize;
+        let max = width.saturating_sub(prefix_width).max(1);
+        for row in wrap_styled_chars(&tokens, max) {
+            let mut spans = vec![
+                Span::raw("  "),
+                Span::styled("│", bar_style),
+                Span::raw(" "),
+            ];
+            spans.extend(row_spans(row));
+            out.push(RenderLine {
+                line: Line::from(spans),
+                action: None,
+            });
+        }
+    }
+    out.push(RenderLine {
+        line: Line::from(""),
+        action: None,
+    });
+}
+
 fn render_transcript_entry(
     lines: &mut Vec<RenderLine>,
     entry_index: usize,
@@ -4006,9 +5315,8 @@ fn render_transcript_entry(
                 let is_expanded = block_expanded_in(expanded, &key);
                 let tokens = reasoning.chars().count().div_ceil(4);
                 let header = format!(
-                    "{} thinking · {tokens} tok{}",
-                    if is_expanded { "▾" } else { "▸" },
-                    if is_expanded { "" } else { " (collapsed)" }
+                    "{} thinking · {tokens} tok",
+                    if is_expanded { "▾" } else { "▸" }
                 );
                 lines.push(RenderLine {
                     line: Line::from(vec![
@@ -4023,14 +5331,6 @@ fn render_transcript_entry(
             }
             if !text.is_empty() {
                 push_message_render(lines, &MessageRole::Assistant, text, None, width);
-            } else if !tool_calls.is_empty() {
-                lines.push(RenderLine {
-                    line: Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled("⏺ working…", Style::default().fg(ACTIVE)),
-                    ]),
-                    action: None,
-                });
             }
             if *interrupted {
                 lines.push(RenderLine {
@@ -4051,7 +5351,7 @@ fn render_transcript_entry(
                 let summary = truncate_to_width(&description, budget);
                 lines.push(RenderLine {
                     line: Line::from(vec![
-                        Span::raw(format!("  {arrow} ")),
+                        Span::styled(format!("  {arrow} "), tui_theme::muted()),
                         Span::styled("⚙ ", Style::default().fg(ACCENT)),
                         Span::styled(name.clone(), tui_theme::label()),
                         Span::styled(format!(" {summary}"), tui_theme::muted()),
@@ -4066,7 +5366,9 @@ fn render_transcript_entry(
                     }
                 }
             }
-            if let Some(metrics) = metrics {
+            if tool_calls.is_empty()
+                && let Some(metrics) = metrics
+            {
                 push_render_line(
                     lines,
                     Line::from(vec![
@@ -4092,8 +5394,14 @@ fn render_transcript_entry(
             push_render_line(
                 lines,
                 Line::from(vec![
-                    Span::raw(format!("  {arrow} ")),
-                    Span::styled(format!("↳ {name} · {status}"), Style::default().fg(color)),
+                    Span::styled(format!("  {arrow} "), tui_theme::muted()),
+                    Span::styled(
+                        format!("↳ {name}"),
+                        Style::default()
+                            .fg(if *is_error { ERROR } else { TEXT })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" · {status}"), Style::default().fg(color)),
                 ]),
                 Some(ClickAction::Toggle(key)),
                 width,
@@ -4168,10 +5476,7 @@ fn render_transcript_entry(
                     action: None,
                 });
             } else {
-                for (index, line) in text.lines().enumerate() {
-                    let prefix = if index == 0 { "  · " } else { "    " };
-                    push_indented_wrapped(lines, prefix, line, tui_theme::muted(), width);
-                }
+                push_notice_block(lines, text, width);
             }
         }
     }
@@ -4481,21 +5786,6 @@ fn chat_palette_matches(text: &str) -> Vec<(&'static str, &'static str)> {
     commands::palette_matches(text)
 }
 
-fn format_meta_line(meta: &SessionMeta) -> String {
-    let preview: String = meta
-        .first_message
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(50)
-        .collect();
-    format!(
-        "  {} · {} turns · {} · {} · updated {}",
-        meta.id, meta.turns, meta.model, preview, meta.updated_at
-    )
-}
-
 fn help_lines(full: bool) -> Vec<Line<'static>> {
     let sections: &[(&str, &[&str])] = if full {
         &[
@@ -4515,6 +5805,20 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 &[
                     "Enter Send · Ctrl+J New line · Esc Stop · Ctrl+L Clear",
                     "↑/↓ History · PgUp/PgDn Scroll · ←/→ Edit",
+                ],
+            ),
+            (
+                "Sessions",
+                &[
+                    "/sessions or /resume opens the session picker",
+                    "Type to search · ↑/↓ select · Enter resume · Esc cancel",
+                ],
+            ),
+            (
+                "Models",
+                &[
+                    "/model opens the searchable model picker",
+                    "Type to filter · ↑/↓ select · Enter use · Esc close",
                 ],
             ),
             (
@@ -4556,6 +5860,8 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             ),
             ("Modes", &["Shift+Tab Cycle auto · write · plan · council"]),
             ("Chat", &["Enter Send · Ctrl+J Newline · Esc Stop"]),
+            ("Sessions", &["/sessions or /resume opens the picker"]),
+            ("Models", &["/model opens the searchable model picker"]),
             (
                 "Connections",
                 &["Enter Use · A Add · E Edit · M Model · D Delete"],
@@ -4633,13 +5939,64 @@ fn push_message(
             in_code = !in_code;
             continue;
         }
-        let tokens = if in_code {
+        let mut code_line = false;
+        let tokens: Vec<(char, Style)> = if is_user {
+            expanded.chars().map(|ch| (ch, tui_theme::text())).collect()
+        } else if in_code {
+            code_line = true;
             expanded
                 .chars()
                 .map(|ch| (ch, tui_theme::code_block()))
-                .collect::<Vec<_>>()
+                .collect()
         } else {
-            parse_inline(&expanded)
+            let indent = &expanded[..expanded.len().saturating_sub(trimmed.len())];
+            let heading = if trimmed.starts_with('#') {
+                let count = trimmed.chars().take_while(|ch| *ch == '#').count();
+                if count <= 6 && trimmed.chars().nth(count) == Some(' ') {
+                    Some(trimmed[count..].trim_start().to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(heading) = heading {
+                heading
+                    .chars()
+                    .map(|ch| (ch, tui_theme::accent_bold()))
+                    .collect()
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("• "))
+            {
+                let mut tokens: Vec<(char, Style)> =
+                    indent.chars().map(|ch| (ch, tui_theme::text())).collect();
+                tokens.push(('•', tui_theme::accent_bold()));
+                tokens.push((' ', tui_theme::text()));
+                tokens.extend(parse_inline(rest));
+                tokens
+            } else if let Some(rest) = trimmed.strip_prefix("> ") {
+                let mut tokens: Vec<(char, Style)> =
+                    indent.chars().map(|ch| (ch, tui_theme::muted())).collect();
+                tokens.push(('│', Style::default().fg(tui_theme::BORDER)));
+                tokens.push((' ', tui_theme::text()));
+                tokens.extend(parse_inline(rest).into_iter().map(|(ch, style)| {
+                    (
+                        ch,
+                        style.fg(tui_theme::MUTED).add_modifier(Modifier::ITALIC),
+                    )
+                }));
+                tokens
+            } else if matches!(trimmed, "---" | "***" | "___") {
+                "─"
+                    .repeat(body_width)
+                    .chars()
+                    .map(|ch| (ch, Style::default().fg(tui_theme::BORDER)))
+                    .collect()
+            } else {
+                parse_inline(&expanded)
+            }
         };
         for row in wrap_styled_chars(&tokens, body_width) {
             let mut spans = Vec::new();
@@ -4664,7 +6021,7 @@ fn push_message(
                 lines.push(Line::from(spans).style(user_base));
             } else {
                 spans.extend(row_spans(row));
-                if in_code {
+                if code_line {
                     spans.push(Span::styled(
                         " ".repeat(body_width.saturating_sub(used)),
                         tui_theme::code_block(),
@@ -4685,17 +6042,27 @@ fn push_message(
 
 fn parse_inline(line: &str) -> Vec<(char, Style)> {
     let mut inline = false;
+    let mut bold = false;
     let mut tokens = Vec::new();
-    for ch in line.chars() {
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch == '`' {
             inline = !inline;
             continue;
         }
-        let style = if inline {
+        if ch == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            bold = !bold;
+            continue;
+        }
+        let mut style = if inline {
             tui_theme::inline_code()
         } else {
             tui_theme::text()
         };
+        if bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
         tokens.push((ch, style));
     }
     tokens
@@ -5022,6 +6389,8 @@ mod tests {
             trust_prompt: false,
             trust_focus: 0,
             startup_action: None,
+            model_picker: None,
+            session_browser: SessionBrowser::default(),
         }
     }
 
@@ -5155,7 +6524,7 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert!(rendered.contains("read_file a.txt"));
-        assert!(rendered.contains("200.0 t/s"));
+        assert!(!rendered.contains("200.0 t/s"));
     }
     #[test]
     fn base64_and_selection_text_work_on_logical_lines() {
@@ -5434,5 +6803,176 @@ mod tests {
         });
         assert!(!app.trust_prompt);
         assert!(app.quit_requested);
+    }
+
+    fn rendered_text(app: &App, width: usize) -> String {
+        app.chat_text(width)
+            .lines
+            .iter()
+            .map(line_plain)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn metrics_and_command_output_render_cleanly() {
+        let mut app = test_app().await;
+        let metrics = ResponseMetrics::new(
+            1500,
+            400,
+            10,
+            50,
+            88.8,
+            "model".to_owned(),
+            "assistant".to_owned(),
+            None,
+            false,
+        );
+        app.session_state.transcript.push(TranscriptEntry {
+            turn: 1,
+            kind: TranscriptKind::Assistant {
+                text: "Answer".to_owned(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                interrupted: false,
+                metrics: Some(metrics),
+            },
+        });
+        app.output("Permission rules:\n  allow: none\n  deny: file*");
+        assert_eq!(
+            app.session_state
+                .transcript
+                .iter()
+                .filter(|entry| matches!(entry.kind, TranscriptKind::Notice(_)))
+                .count(),
+            1
+        );
+        let rendered = rendered_text(&app, 80);
+        assert!(rendered.contains("88.8 t/s · thought 1.5s"));
+        assert!(!rendered.contains("TTFT"));
+        assert!(!rendered.contains(" out "));
+        assert!(rendered.contains("  │ Permission rules:"));
+        assert!(rendered.contains("  │   allow: none"));
+        assert!(rendered.contains("  │   deny: file*"));
+        assert_eq!(rendered.matches("  · ").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn model_picker_filters_by_provider_and_model() {
+        let mut app = test_app().await;
+        let first = ConnectionId::try_from("conn-a".to_owned()).unwrap();
+        let second = ConnectionId::try_from("conn-b".to_owned()).unwrap();
+        let choices = vec![
+            ModelChoice {
+                connection_id: first.clone(),
+                connection_name: "Alpha".to_owned(),
+                model_id: "gpt-6.1-sol".to_owned(),
+                free: false,
+            },
+            ModelChoice {
+                connection_id: first,
+                connection_name: "Alpha".to_owned(),
+                model_id: "gpt-6-luna".to_owned(),
+                free: true,
+            },
+            ModelChoice {
+                connection_id: second,
+                connection_name: "Beta".to_owned(),
+                model_id: "am/laguna-xs".to_owned(),
+                free: true,
+            },
+        ];
+        let mut picker = ModelPicker::new(
+            choices,
+            Some("conn-a".to_owned()),
+            Some("gpt-6.1-sol".to_owned()),
+        );
+        assert_eq!(picker.filtered.len(), 3);
+        assert_eq!(picker.selected_choice().unwrap().model_id, "gpt-6.1-sol");
+        picker.query = "luna".to_owned();
+        picker.refilter(None);
+        assert_eq!(picker.selected_choice().unwrap().model_id, "gpt-6-luna");
+        picker.query = "beta".to_owned();
+        picker.refilter(None);
+        assert_eq!(picker.filtered.len(), 1);
+        assert_eq!(picker.selected_choice().unwrap().connection_name, "Beta");
+        app.model_picker = Some(picker);
+        render_test_app(&app, 120, 35);
+        assert!(
+            app.hit_regions
+                .borrow()
+                .iter()
+                .any(|region| matches!(region.action, ClickAction::ModelChoice(_)))
+        );
+        app.model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.model_picker.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_picker_filters_previews_and_resumes() {
+        let mut app = test_app().await;
+        let other_id = new_session_id();
+        let log = app
+            .session_store
+            .create(&other_id, &app.cwd, "conn", "model-x")
+            .unwrap();
+        let user = SessionEvent::UserMessage {
+            turn: 1,
+            text: "refactor parser".to_owned(),
+            timestamp: unix_seconds(),
+        };
+        log.append(&user).unwrap();
+        let assistant = SessionEvent::AssistantMessage {
+            turn: 1,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "done refactor".to_owned(),
+                }],
+            },
+            reasoning: None,
+            interrupted: false,
+        };
+        log.append(&assistant).unwrap();
+        app.open_sessions().unwrap();
+        assert_eq!(app.page, Page::Sessions);
+        app.session_append_query("refactor");
+        assert_eq!(app.session_browser.filtered.len(), 1);
+        let preview = app.session_browser.preview.as_ref().unwrap();
+        assert!(
+            preview
+                .messages
+                .iter()
+                .any(|message| message.text.contains("done refactor"))
+        );
+        render_test_app(&app, 120, 36);
+        assert!(
+            app.hit_regions
+                .borrow()
+                .iter()
+                .any(|region| matches!(region.action, ClickAction::SessionSelect(0)))
+        );
+        app.sessions_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.page, Page::Chat);
+        assert_eq!(app.session.id, other_id);
+        assert_eq!(app.session_state.history.len(), 2);
+        app.open_sessions().unwrap();
+        app.sessions_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.page, Page::Chat);
+    }
+
+    #[test]
+    fn relative_time_and_fuzzy_matching_work() {
+        assert!(fuzzy_subsequence("g61", "gpt-6.1-sol"));
+        assert!(fuzzy_subsequence("luna", "gpt-6-luna"));
+        assert!(!fuzzy_subsequence("xyz", "gpt-6.1-sol"));
+        let now = 1_797_749_000;
+        assert_eq!(format_relative_time(now - 30, now), "just now");
+        assert_eq!(format_relative_time(now - 120, now), "2m ago");
+        assert_eq!(format_relative_time(now - 7200, now), "2h ago");
+        assert_eq!(format_relative_time(now - 90_000, now), "yesterday");
     }
 }

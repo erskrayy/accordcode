@@ -38,6 +38,7 @@ pub struct LaunchOptions {
     pub arena: bool,
     pub budget: Option<String>,
     pub resume: Option<String>,
+    pub resume_picker: bool,
     pub prompt: Option<String>,
     pub print: bool,
     pub plain: bool,
@@ -50,7 +51,7 @@ Usage:
   accordcode [agent] --print \"<prompt>\"       non-interactive, answer to stdout
   accordcode [agent] --arena [\"<task>\"]       start Council arena immediately
   accordcode [agent] --plan                   start in read-only plan mode
-  accordcode [agent] --resume <id> | --continue
+  accordcode resume | [agent] --resume [<id>] | --continue
   accordcode [agent] --cwd <path> --model <name> --budget <tokens|$amount>
   accordcode --plain [options]                line-mode REPL without mouse capture
   accordcode --storage <directory> [options]
@@ -66,7 +67,15 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
         .collect();
     let mut options = LaunchOptions::default();
     let mut index = 0usize;
-    if strings.first().is_some_and(|value| value == "agent") {
+    if strings.first().is_some_and(|value| value == "resume") {
+        index = 1;
+        if let Some(id) = strings.get(1).filter(|value| !value.starts_with('-')) {
+            options.resume = Some(id.clone());
+            index = 2;
+        } else {
+            options.resume_picker = true;
+        }
+    } else if strings.first().is_some_and(|value| value == "agent") {
         index = 1;
     }
     let mut prompt_parts = Vec::new();
@@ -97,11 +106,15 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
             }
             "--continue" => options.resume = Some("continue".to_owned()),
             "--resume" => {
-                index += 1;
-                let id = strings
-                    .get(index)
-                    .ok_or_else(|| AccordError::invalid("--resume requires a session ID"))?;
-                options.resume = Some(id.clone());
+                if let Some(id) = strings
+                    .get(index + 1)
+                    .filter(|value| !value.starts_with('-'))
+                {
+                    options.resume = Some(id.clone());
+                    index += 1;
+                } else {
+                    options.resume_picker = true;
+                }
             }
             "--cwd" => {
                 index += 1;
