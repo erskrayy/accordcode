@@ -232,6 +232,240 @@ pub fn rule_matches(rule: &str, tool: &str, input: &Value) -> bool {
     wildcard_match(pattern, &candidate)
 }
 
+/// Returns true when a shell command looks destructive (deletes data or wipes changes).
+pub fn is_destructive_command(command: &str) -> bool {
+    shell_segments(command)
+        .iter()
+        .any(|segment| destructive_segment(segment))
+}
+
+fn shell_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut segment: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let mut token_started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(ch) = chars.next() {
+        if let Some(active) = quote {
+            match ch {
+                '\\' if active == '"' => {
+                    if let Some(next) = chars.next() {
+                        token.push(next);
+                    }
+                    token_started = true;
+                }
+                c if c == active => quote = None,
+                c => {
+                    token.push(c);
+                    token_started = true;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                token_started = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    token.push(next);
+                    token_started = true;
+                }
+            }
+            ' ' | '\t' | '\r' => {
+                if token_started {
+                    segment.push(std::mem::take(&mut token));
+                    token_started = false;
+                }
+            }
+            '\n' | ';' | '|' | '&' | '(' | ')' => {
+                if token_started {
+                    segment.push(std::mem::take(&mut token));
+                    token_started = false;
+                }
+                if !segment.is_empty() {
+                    segments.push(std::mem::take(&mut segment));
+                }
+            }
+            c => {
+                token.push(c);
+                token_started = true;
+            }
+        }
+    }
+    if token_started {
+        segment.push(token);
+    }
+    if !segment.is_empty() {
+        segments.push(segment);
+    }
+    segments
+}
+
+fn basename(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+fn is_destructive_name(name: &str) -> bool {
+    matches!(
+        name,
+        "rm" | "rmdir"
+            | "unlink"
+            | "shred"
+            | "truncate"
+            | "dd"
+            | "wipefs"
+            | "fdisk"
+            | "parted"
+            | "sfdisk"
+            | "sgdisk"
+            | "mkfs"
+    ) || name.starts_with("mkfs.")
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn destructive_segment(tokens: &[String]) -> bool {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        if is_env_assignment(token) {
+            index += 1;
+            continue;
+        }
+        match basename(token) {
+            "sudo" | "doas" => {
+                index += 1;
+                while index < tokens.len() {
+                    let arg = tokens[index].as_str();
+                    if matches!(arg, "-u" | "-g" | "-h" | "-p" | "-C" | "-U") {
+                        index = index.saturating_add(2);
+                    } else if arg.starts_with('-') || is_env_assignment(arg) {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            "env" | "nohup" | "time" | "command" | "exec" | "builtin" | "nice" | "ionice" => {
+                index += 1;
+                while index < tokens.len()
+                    && (tokens[index].starts_with('-') || is_env_assignment(&tokens[index]))
+                {
+                    index += 1;
+                }
+                continue;
+            }
+            "timeout" => {
+                index += 1;
+                while index < tokens.len() && tokens[index].starts_with('-') {
+                    index += 1;
+                }
+                if index < tokens.len() {
+                    index += 1;
+                }
+                continue;
+            }
+            _ => break,
+        }
+    }
+    let Some(word) = tokens.get(index) else {
+        return false;
+    };
+    let name = basename(word.as_str());
+    if is_destructive_name(name) {
+        return true;
+    }
+    let args = &tokens[index + 1..];
+    match name {
+        "git" => {
+            let mut sub = None;
+            let mut rest_start = args.len();
+            for (offset, arg) in args.iter().enumerate() {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                sub = Some(arg.as_str());
+                rest_start = offset + 1;
+                break;
+            }
+            let rest = &args[rest_start.min(args.len())..];
+            match sub {
+                Some("rm" | "clean" | "restore") => true,
+                Some("reset") => rest
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "--hard" | "--merge" | "--keep")),
+                Some("checkout") => rest.iter().any(|arg| arg == "--" || arg == "."),
+                _ => false,
+            }
+        }
+        "find" => {
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                let arg = arg.as_str();
+                if arg == "-delete" {
+                    return true;
+                }
+                if matches!(arg, "-exec" | "-execdir" | "-ok" | "-okdir")
+                    && let Some(cmd) = iter.next()
+                {
+                    let cmd_name = basename(cmd.as_str());
+                    if is_destructive_name(cmd_name) || matches!(cmd_name, "sh" | "bash" | "zsh") {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        "xargs" => {
+            let mut rest_index = 0usize;
+            while rest_index < args.len() {
+                let arg = args[rest_index].as_str();
+                if matches!(arg, "-n" | "-I" | "-P" | "-L" | "-d" | "-E" | "-s" | "-a") {
+                    rest_index += 2;
+                } else if arg.starts_with('-') {
+                    rest_index += 1;
+                } else {
+                    break;
+                }
+            }
+            rest_index < args.len() && destructive_segment(&args[rest_index..])
+        }
+        "rsync" => args
+            .iter()
+            .any(|arg| arg == "--delete" || arg.starts_with("--delete-")),
+        "sh" | "bash" | "zsh" | "dash" => {
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "-c"
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c'))
+                {
+                    return iter
+                        .next()
+                        .is_some_and(|script| is_destructive_command(script));
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn wildcard_match(pattern: &str, value: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
@@ -1078,5 +1312,43 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(outcome.is_error);
         assert!(outcome.output.contains("cancelled"));
+    }
+
+    #[test]
+    fn destructive_command_detection_covers_deletion_and_safe_commands() {
+        for safe in [
+            "ls -la",
+            "cargo test --quiet",
+            "echo rm -rf build",
+            "git status",
+            "grep delete src/main.rs",
+            "printf 'ok' > out.txt",
+            "bash -c 'echo safe'",
+        ] {
+            assert!(!is_destructive_command(safe), "should be safe: {safe}");
+        }
+        for destructive in [
+            "rm file.txt",
+            "rm -rf build",
+            "sudo rm -f /tmp/x",
+            "FOO=1 rm x",
+            "echo hi && rm -rf /tmp/x",
+            "unlink file",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} ;",
+            "git reset --hard HEAD",
+            "git clean -fd",
+            "git rm old.txt",
+            "xargs rm -rf",
+            "rsync -a --delete src/ dst/",
+            "bash -lc 'rm -rf build'",
+            "/bin/rm file",
+            "mkfs.ext4 /dev/sdz",
+        ] {
+            assert!(
+                is_destructive_command(destructive),
+                "should be destructive: {destructive}"
+            );
+        }
     }
 }

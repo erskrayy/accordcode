@@ -275,6 +275,12 @@ impl InputParser {
             };
             return ParseOutcome::Event(InputEvent::Key(KeyEvent::new(key, modifiers)), consumed);
         }
+        if final_byte == b'Z' {
+            return ParseOutcome::Event(
+                InputEvent::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+                consumed,
+            );
+        }
         if final_byte == b'u' {
             // Kitty keyboard protocol: CSI code[:alts] ; mods[:kind] ; text u
             let mut parts = params.split(';');
@@ -612,6 +618,16 @@ mod tests {
         assert_eq!(parsed[1], KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(parsed[2].code, KeyCode::Char('j'));
         assert!(parsed[2].modifiers.contains(KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn parses_shift_tab_from_csi_z() {
+        let mut parser = InputParser::default();
+        let events = parser.push(b"\x1b[Z");
+        let parsed = keys(&events);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].code, KeyCode::BackTab);
+        assert!(parsed[0].modifiers.contains(KeyModifiers::SHIFT));
     }
 
     #[test]

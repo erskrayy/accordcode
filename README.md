@@ -30,10 +30,19 @@ accordcode
 
 Команды `/chat`, `/connections`, `/council` переключают экраны (они
 работают из палитры `/`; `Ctrl+Q` закрывает приложение).
+При запуске полноэкранного TUI в незнакомом каталоге появляется запрос
+`Trust this directory?` с кнопками `Yes, trust (y)` и `No, exit (n)`:
+`Yes` сохраняет каталог (вместе с дочерними) в `trusted_directories`
+в `config.json`, `No` закрывает приложение. Повторно для доверенного
+каталога запрос не показывается.
 В чате `Enter` отправляет сообщение, `Shift+Enter` добавляет строку
 (`Ctrl+J` — fallback), `Shift+Tab` циклически переключает режим:
-`trust this directory`, `auto mode on`, `write mode on`, `plan mode on`
-(только чтение и план) и `council mode` (открывает Council). `Esc`
+`auto mode on`, `write mode on`, `plan mode on` и `council mode`
+(открывает Council). `auto mode` не спрашивает подтверждений для чтения,
+правок и обычных команд — только для разрушительных shell-команд
+(`rm`, `rmdir`, `unlink`, `git reset --hard`, `find -delete` и т.п.);
+`write mode` разрешает только чтение и `edit_file` (shell-команды
+отключены), `plan mode` — только чтение и план. `Esc`
 останавливает ответ и дочерние команды `bash`, `Ctrl+L` очищает
 историю. Мышь выделяет и копирует текст (OSC 52 + системный буфер;
 двойной клик — слово, тройной — строка, `Shift+драг` — нативное
@@ -47,9 +56,10 @@ accordcode
 `t/s`, output-токены и TTFT.
 
 Агентный цикл поддерживает инструменты `read_file`, `edit_file`, `glob`,
-`grep`, `bash`, `todo_write` с правами ask/allow/deny и запоминанием
-правил; `edit_file` делает search-replace с фаззи по пробелам и отчётом
-при промахе. История и события пишутся append-only JSONL в
+`grep`, `bash`, `todo_write` с правилами allow/deny и запоминанием
+правил (`/permissions`); запрос разрешения в `auto mode` возникает
+только для разрушительных shell-команд. `edit_file` делает
+search-replace с фаззи по пробелам и отчётом при промахе. История и события пишутся append-only JSONL в
 `<storage>/sessions/`. Команды (`/` — палитра из единого реестра):
 `/help`, `/init`, `/memory`, `/plan`, `/arena`, `/arena-view`, `/roles`,
 `/diff`, `/permissions`, `/model`, `/agents`, `/todo`, `/context`,

@@ -12,7 +12,7 @@ use accordcode_domain::{
 use accordcode_gateway::HttpModelTransport;
 
 use crate::{
-    agent::{self, AgentEvent, AgentRun, Budget, PermissionReply},
+    agent::{self, AgentEvent, AgentRun, Budget, PermissionPolicy, PermissionReply},
     commands,
     config::{AppConfig, ConfigStore},
     connections::{self, Store},
@@ -217,7 +217,7 @@ impl Repl {
             turn,
             read_only: plan,
             allowed_tools: None,
-            ask_permissions: false,
+            permission_policy: PermissionPolicy::AllowAll,
             session: Some(Arc::clone(&self.session)),
             config: self.config.clone(),
             config_store: Some(Arc::clone(&self.config_store)),
@@ -339,7 +339,7 @@ impl Repl {
             whole_cancel: Cancellation::default(),
             phase_cancel: Arc::new(Mutex::new(None)),
             no_review,
-            ask_permissions: false,
+            permission_policy: PermissionPolicy::AllowAll,
         };
         let result = council_engine::run_council(&self.transport, request, &mut |event| {
             match event {

@@ -65,6 +65,8 @@ pub struct AppConfig {
     pub context_window: u64,
     #[serde(default)]
     pub arena_display: String,
+    #[serde(default)]
+    pub trusted_directories: Vec<String>,
 }
 
 fn default_context_window() -> u64 {
@@ -80,7 +82,29 @@ impl Default for AppConfig {
             prices: BTreeMap::new(),
             context_window: default_context_window(),
             arena_display: "arena".to_owned(),
+            trusted_directories: Vec::new(),
         }
+    }
+}
+
+impl AppConfig {
+    pub fn is_directory_trusted(&self, cwd: &Path) -> bool {
+        let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        self.trusted_directories.iter().any(|entry| {
+            let trusted = Path::new(entry);
+            let trusted = fs::canonicalize(trusted).unwrap_or_else(|_| trusted.to_path_buf());
+            canonical == trusted || canonical.starts_with(&trusted)
+        })
+    }
+
+    pub fn trust_directory(&mut self, cwd: &Path) -> bool {
+        if self.is_directory_trusted(cwd) {
+            return false;
+        }
+        let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        self.trusted_directories
+            .push(canonical.to_string_lossy().into_owned());
+        true
     }
 }
 
@@ -213,4 +237,34 @@ pub fn estimate_tokens(messages: &[accordcode_domain::Message], system: Option<&
         chars += 8;
     }
     ((chars as u64) / 4).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_trust_matches_children_and_persists() {
+        let base = std::env::temp_dir().join(format!(
+            "accordcode-config-trust-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let child = base.join("sub");
+        fs::create_dir_all(&child).unwrap();
+        let mut config = AppConfig::default();
+        assert!(!config.is_directory_trusted(&base));
+        assert!(config.trust_directory(&base));
+        assert!(!config.trust_directory(&base));
+        assert!(config.is_directory_trusted(&base));
+        assert!(config.is_directory_trusted(&child));
+        let store = ConfigStore::open(&base).unwrap();
+        store.save(&config).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.is_directory_trusted(&child));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

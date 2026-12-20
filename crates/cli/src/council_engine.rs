@@ -14,7 +14,7 @@ use accordcode_gateway::HttpModelTransport;
 use serde_json::{Value, json};
 
 use crate::{
-    agent::{self, AgentEvent, AgentRun, Budget},
+    agent::{self, AgentEvent, AgentRun, Budget, PermissionPolicy},
     config::{AppConfig, ConfigStore, RoleConfig},
     session::{ResponseMetrics, SessionEvent, SessionLog},
     tools::TodoItem,
@@ -72,7 +72,7 @@ pub struct CouncilRequest {
     pub whole_cancel: Cancellation,
     pub phase_cancel: Arc<Mutex<Option<Cancellation>>>,
     pub no_review: bool,
-    pub ask_permissions: bool,
+    pub permission_policy: PermissionPolicy,
 }
 
 pub struct CouncilSummary {
@@ -418,7 +418,7 @@ async fn run_phase(
         turn: request.turn,
         read_only,
         allowed_tools,
-        ask_permissions: request.ask_permissions,
+        permission_policy: request.permission_policy,
         session: request.session.clone(),
         config: request.config.clone(),
         config_store: request.config_store.clone(),

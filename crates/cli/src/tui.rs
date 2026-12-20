@@ -29,7 +29,7 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::{
-    agent::{self, AgentEvent, AgentResult, AgentRun, Budget, PermissionReply},
+    agent::{self, AgentEvent, AgentResult, AgentRun, Budget, PermissionPolicy, PermissionReply},
     commands,
     config::{AppConfig, ConfigStore},
     connections::Store,
@@ -53,7 +53,6 @@ const MAX_INPUT_HISTORY: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccessMode {
-    Trust,
     Auto,
     Write,
     Plan,
@@ -63,17 +62,15 @@ enum AccessMode {
 impl AccessMode {
     fn next(self) -> Self {
         match self {
-            Self::Trust => Self::Auto,
             Self::Auto => Self::Write,
             Self::Write => Self::Plan,
             Self::Plan => Self::Council,
-            Self::Council => Self::Trust,
+            Self::Council => Self::Auto,
         }
     }
 
     fn line(self) -> Line<'static> {
         let text = match self {
-            Self::Trust => "trust this directory",
             Self::Auto => "auto mode on",
             Self::Write => "write mode on",
             Self::Plan => "plan mode on",
@@ -98,7 +95,6 @@ impl AccessMode {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Trust => "trust this directory",
             Self::Auto => "auto mode on",
             Self::Write => "write mode on",
             Self::Plan => "plan mode on",
@@ -106,20 +102,29 @@ impl AccessMode {
         }
     }
 
-    fn system_prompt(self, cwd: &str) -> Option<String> {
+    fn system_prompt(self, _cwd: &str) -> Option<String> {
         match self {
-            Self::Trust => Some(format!(
-                "The working directory {cwd} is trusted for this session."
-            )),
             Self::Auto | Self::Council => None,
             Self::Write => Some(
-                "Write mode: provide concrete code, complete file contents, or patches in fenced code blocks instead of only high-level advice."
+                "Write mode: inspect files and modify them with edit_file. Shell commands (bash) are disabled in this mode."
                     .to_owned(),
             ),
             Self::Plan => Some(
                 "Plan mode: respond with a concise, ordered implementation plan and key trade-offs. Do not write full implementation code unless explicitly asked."
                     .to_owned(),
             ),
+        }
+    }
+
+    fn allowed_tools(self) -> Option<Vec<String>> {
+        match self {
+            Self::Write => Some(
+                ["read_file", "edit_file", "glob", "grep", "todo_write"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            _ => None,
         }
     }
 }
@@ -135,6 +140,14 @@ enum Page {
 enum CouncilReply {
     Event(CouncilEvent),
     Done(Result<CouncilSummary>),
+}
+
+enum StartupAction {
+    Chat(String),
+    Council {
+        prompt: String,
+        budget: Option<String>,
+    },
 }
 
 struct CouncilRun {
@@ -238,6 +251,8 @@ enum ClickAction {
     CycleMode,
     OpenConnections,
     CloseHelp,
+    TrustAccept,
+    TrustDecline,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +313,9 @@ struct App {
     expanded: RefCell<HashMap<CollapseKey, bool>>,
     hit_regions: RefCell<Vec<HitRegion>>,
     permission_focus: usize,
+    trust_prompt: bool,
+    trust_focus: usize,
+    startup_action: Option<StartupAction>,
 }
 
 pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
@@ -310,6 +328,10 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     let config_store = Arc::new(ConfigStore::open(storage)?);
     let config = config_store.load()?;
     let session_store = SessionStore::open(storage)?;
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| ".".to_owned());
+    let trust_prompt = !config.is_directory_trusted(Path::new(&cwd));
     let resume_id = match options.resume.as_deref() {
         Some("continue") | Some("--continue") => session_store.latest_id()?,
         Some(id) if !id.is_empty() => Some(id.to_owned()),
@@ -323,9 +345,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         let session = Arc::new(
             session_store.create(
                 &session_id,
-                &std::env::current_dir()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|_| ".".to_owned()),
+                &cwd,
                 active.as_ref().map_or("", |profile| profile.id.as_str()),
                 active
                     .as_ref()
@@ -366,9 +386,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         scroll: 0,
         notice: None,
         anim_poll: Instant::now(),
-        cwd: std::env::current_dir()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| ".".to_owned()),
+        cwd,
         mode: if options.plan {
             AccessMode::Plan
         } else if options.arena {
@@ -401,6 +419,9 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         expanded: RefCell::new(HashMap::new()),
         hit_regions: RefCell::new(Vec::new()),
         permission_focus: 0,
+        trust_prompt,
+        trust_focus: 0,
+        startup_action: None,
     };
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
     app.refresh_rx = Some(refresh_rx);
@@ -424,19 +445,21 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
             .prompt
             .clone()
             .filter(|prompt| !prompt.trim().is_empty())
-            && let Err(error) = app.start_council(prompt, options.budget.clone(), false)
         {
-            app.set_notice(clean_text(&error.message), Tone::Error);
+            app.startup_action = Some(StartupAction::Council {
+                prompt,
+                budget: options.budget.clone(),
+            });
         }
     } else if let Some(prompt) = options
         .prompt
         .clone()
         .filter(|prompt| !prompt.trim().is_empty())
     {
-        app.input.set(prompt);
-        if let Err(error) = app.send() {
-            app.set_notice(clean_text(&error.message), Tone::Error);
-        }
+        app.startup_action = Some(StartupAction::Chat(prompt));
+    }
+    if !app.trust_prompt {
+        app.run_startup_action();
     }
     let mut terminal = ratatui::try_init().map_err(terminal_error)?;
     let modes = TerminalModes::enable(true);
@@ -489,6 +512,9 @@ async fn event_loop(
                 InputEvent::Mouse(mouse) => {
                     app.mouse(mouse);
                 }
+            }
+            if app.quit_requested {
+                return Ok(());
             }
             dirty = true;
         }
@@ -693,6 +719,40 @@ impl App {
         }
     }
 
+    fn accept_trust(&mut self) {
+        self.trust_prompt = false;
+        if self.config.trust_directory(Path::new(&self.cwd))
+            && let Err(error) = self.config_store.save(&self.config)
+        {
+            self.set_notice(clean_text(&error.message), Tone::Error);
+        }
+        self.run_startup_action();
+    }
+
+    fn decline_trust(&mut self) {
+        self.trust_prompt = false;
+        self.quit_requested = true;
+    }
+
+    fn run_startup_action(&mut self) {
+        let Some(action) = self.startup_action.take() else {
+            return;
+        };
+        match action {
+            StartupAction::Chat(prompt) => {
+                self.input.set(prompt);
+                if let Err(error) = self.send() {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+            StartupAction::Council { prompt, budget } => {
+                if let Err(error) = self.start_council(prompt, budget, false) {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+        }
+    }
+
     fn handle_click(&mut self, action: ClickAction) {
         match action {
             ClickAction::Toggle(key) => self.toggle_block(key),
@@ -716,12 +776,23 @@ impl App {
             ClickAction::CloseHelp => {
                 self.help_open = false;
             }
+            ClickAction::TrustAccept => self.accept_trust(),
+            ClickAction::TrustDecline => self.decline_trust(),
         }
     }
 
     fn mouse(&mut self, mouse: MouseInput) {
         let now = Instant::now();
         let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        if self.trust_prompt {
+            if matches!(mouse.kind, MouseKind::Down(MouseButton::Left))
+                && let Some(action @ (ClickAction::TrustAccept | ClickAction::TrustDecline)) =
+                    self.click_action_at(mouse.column, mouse.row)
+            {
+                self.handle_click(action);
+            }
+            return;
+        }
         if self.page == Page::Connections
             && !shift
             && matches!(mouse.kind, MouseKind::Down(MouseButton::Left))
@@ -854,6 +925,24 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('q') {
             return true;
+        }
+        if self.trust_prompt {
+            match key.code {
+                KeyCode::Char('y' | 'Y') => self.accept_trust(),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => self.decline_trust(),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    self.trust_focus = (self.trust_focus + 1) % 2;
+                }
+                KeyCode::Enter => {
+                    if self.trust_focus == 0 {
+                        self.accept_trust();
+                    } else {
+                        self.decline_trust();
+                    }
+                }
+                _ => {}
+            }
+            return self.quit_requested;
         }
         if self.memory_editor.is_some() {
             let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1925,7 +2014,7 @@ impl App {
             whole_cancel: whole.clone(),
             phase_cancel: Arc::clone(&phase_cancel),
             no_review,
-            ask_permissions: true,
+            permission_policy: PermissionPolicy::Auto,
         };
         let transport = Arc::clone(&self.transport);
         let (sender, replies) = mpsc::unbounded_channel();
@@ -2223,7 +2312,7 @@ impl App {
                     .to_owned(),
             ),
             AccessMode::Write => Some(
-                "Write mode: implement the requested changes directly with edit_file/bash and verify them."
+                "Write mode: modify files directly with edit_file. Shell commands (bash) are disabled; do not call bash."
                     .to_owned(),
             ),
             _ => self.mode.system_prompt(&self.cwd),
@@ -2241,8 +2330,8 @@ impl App {
             role: "assistant".to_owned(),
             turn,
             read_only: self.mode == AccessMode::Plan,
-            allowed_tools: None,
-            ask_permissions: true,
+            allowed_tools: self.mode.allowed_tools(),
+            permission_policy: PermissionPolicy::Auto,
             session: Some(Arc::clone(&self.session)),
             config: self.config.clone(),
             config_store: Some(Arc::clone(&self.config_store)),
@@ -2706,6 +2795,107 @@ impl App {
         if self.memory_editor.is_some() {
             self.render_memory_editor(frame, frame.area());
         }
+        self.render_trust_prompt(frame, frame.area());
+    }
+
+    fn render_trust_prompt(&self, frame: &mut Frame<'_>, area: Rect) {
+        if !self.trust_prompt {
+            return;
+        }
+        let width = area.width.saturating_sub(4).clamp(1, 78).min(area.width);
+        let height = 8.min(area.height);
+        if width < 20 || height < 5 {
+            return;
+        }
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, popup);
+        let block = tui_theme::panel(
+            "Trust this directory?",
+            Some("←/→ choose · Enter confirm"),
+            true,
+        );
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let text = format!(
+            "Do you trust the files in this folder?\n{}",
+            clean_text(&self.cwd)
+        );
+        let top_height = inner.height.saturating_sub(2).max(1);
+        frame.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: false })
+                .style(tui_theme::text()),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: top_height,
+            },
+        );
+        let labels: [(ClickAction, &str, bool); 2] = [
+            (
+                ClickAction::TrustAccept,
+                " Yes, trust (y) ",
+                self.trust_focus == 0,
+            ),
+            (
+                ClickAction::TrustDecline,
+                " No, exit (n) ",
+                self.trust_focus == 1,
+            ),
+        ];
+        let y = inner.y + inner.height.saturating_sub(1);
+        let mut spans = Vec::new();
+        let mut cursor = 0u16;
+        for (index, (action, label, focused)) in labels.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw("  "));
+                cursor = cursor.saturating_add(2);
+            }
+            let width = u16::try_from(Span::raw(label).width()).unwrap_or(u16::MAX);
+            if cursor.saturating_add(width) > inner.width {
+                break;
+            }
+            let style = if focused {
+                Style::default()
+                    .bg(ACCENT)
+                    .fg(Color::Rgb(24, 24, 28))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .bg(tui_theme::SELECTED_BG)
+                    .fg(tui_theme::TEXT)
+                    .add_modifier(Modifier::BOLD)
+            };
+            spans.push(Span::styled(label.to_owned(), style));
+            self.add_hit(
+                Rect {
+                    x: inner.x.saturating_add(cursor),
+                    y,
+                    width,
+                    height: 1,
+                },
+                action,
+            );
+            cursor = cursor.saturating_add(width);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: 1,
+            },
+        );
     }
 
     fn render_memory_editor(&self, frame: &mut Frame, area: Rect) {
@@ -4316,7 +4506,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             (
                 "Modes",
                 &[
-                    "Shift+Tab Cycle trust · auto · write · plan · council",
+                    "Shift+Tab Cycle auto · write · plan · council",
                     "Council mode switches to the Council screen",
                 ],
             ),
@@ -4364,10 +4554,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 "Navigate",
                 &["/chat · /connections · /council · Ctrl+Q Quit"],
             ),
-            (
-                "Modes",
-                &["Shift+Tab Cycle trust · auto · write · plan · council"],
-            ),
+            ("Modes", &["Shift+Tab Cycle auto · write · plan · council"]),
             ("Chat", &["Enter Send · Ctrl+J Newline · Esc Stop"]),
             (
                 "Connections",
@@ -4650,12 +4837,11 @@ mod tests {
     #[test]
     fn access_modes_cycle_and_build_prompts() {
         let order = [
-            AccessMode::Trust,
             AccessMode::Auto,
             AccessMode::Write,
             AccessMode::Plan,
             AccessMode::Council,
-            AccessMode::Trust,
+            AccessMode::Auto,
         ];
         for pair in order.windows(2) {
             assert_eq!(pair[0].next(), pair[1]);
@@ -4667,12 +4853,13 @@ mod tests {
                 .unwrap()
                 .contains("plan")
         );
-        assert!(
-            AccessMode::Trust
-                .system_prompt("/tmp")
-                .unwrap()
-                .contains("/tmp")
-        );
+        let write_prompt = AccessMode::Write.system_prompt("/tmp").unwrap();
+        assert!(write_prompt.contains("edit_file"));
+        assert!(write_prompt.contains("disabled"));
+        let write_tools = AccessMode::Write.allowed_tools().unwrap();
+        assert!(write_tools.contains(&"edit_file".to_owned()));
+        assert!(!write_tools.contains(&"bash".to_owned()));
+        assert!(AccessMode::Auto.allowed_tools().is_none());
     }
 
     #[test]
@@ -4832,6 +5019,9 @@ mod tests {
             expanded: RefCell::new(HashMap::new()),
             hit_regions: RefCell::new(Vec::new()),
             permission_focus: 0,
+            trust_prompt: false,
+            trust_focus: 0,
+            startup_action: None,
         }
     }
 
@@ -5200,5 +5390,49 @@ mod tests {
             matches!(action, ClickAction::OpenConnections)
         });
         assert_eq!(app.page, Page::Connections);
+    }
+
+    #[tokio::test]
+    async fn trust_prompt_accept_saves_directory_and_decline_quits() {
+        let mut app = test_app().await;
+        app.trust_prompt = true;
+        render_test_app(&app, 100, 30);
+        assert!(
+            app.hit_regions
+                .borrow()
+                .iter()
+                .any(|region| matches!(region.action, ClickAction::TrustAccept))
+        );
+        let mode_region = app
+            .hit_regions
+            .borrow()
+            .iter()
+            .find(|region| matches!(region.action, ClickAction::CycleMode))
+            .map(|region| (region.rect.x + 1, region.rect.y))
+            .expect("footer mode hit should exist");
+        app.mouse(MouseInput {
+            kind: MouseKind::Down(MouseButton::Left),
+            column: mode_region.0,
+            row: mode_region.1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.mode, AccessMode::Auto);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::TrustAccept)
+        });
+        assert!(!app.trust_prompt);
+        assert!(!app.quit_requested);
+        assert!(app.config.is_directory_trusted(Path::new(&app.cwd)));
+        let loaded = app.config_store.load().unwrap();
+        assert!(loaded.is_directory_trusted(Path::new(&app.cwd)));
+
+        let mut app = test_app().await;
+        app.trust_prompt = true;
+        render_test_app(&app, 100, 30);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::TrustDecline)
+        });
+        assert!(!app.trust_prompt);
+        assert!(app.quit_requested);
     }
 }

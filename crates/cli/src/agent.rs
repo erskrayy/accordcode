@@ -29,6 +29,29 @@ pub enum PermissionReply {
     DenyAlways,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionPolicy {
+    Auto,
+    AllowAll,
+}
+
+impl PermissionPolicy {
+    fn needs_prompt(self, name: &str, input: &Value) -> bool {
+        if !matches!(name, "edit_file" | "bash") {
+            return false;
+        }
+        match self {
+            Self::AllowAll => false,
+            Self::Auto => {
+                name == "bash"
+                    && tools::is_destructive_command(
+                        input.get("command").and_then(Value::as_str).unwrap_or(""),
+                    )
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AgentEvent {
     TextDelta(String),
@@ -141,7 +164,7 @@ pub struct AgentRun {
     pub turn: u64,
     pub read_only: bool,
     pub allowed_tools: Option<Vec<String>>,
-    pub ask_permissions: bool,
+    pub permission_policy: PermissionPolicy,
     pub session: Option<Arc<SessionLog>>,
     pub config: AppConfig,
     pub config_store: Option<Arc<ConfigStore>>,
@@ -211,12 +234,7 @@ pub async fn run(
     let all_tools = tools::definitions();
     let tools_for_model: Vec<ToolDefinition> = all_tools
         .into_iter()
-        .filter(|tool| {
-            run.allowed_tools
-                .as_ref()
-                .is_none_or(|allowed| allowed.iter().any(|name| name == &tool.name))
-                && (!run.read_only || !matches!(tool.name.as_str(), "edit_file" | "bash"))
-        })
+        .filter(|tool| tool_enabled(&run, &tool.name))
         .collect();
 
     let mut messages = std::mem::take(&mut run.messages);
@@ -571,6 +589,13 @@ pub async fn run(
                         diff: None,
                         files_changed: Vec::new(),
                     }
+                } else if !tool_enabled(&run, &name) {
+                    tools::ToolOutcome {
+                        output: format!("Tool {name} is not available in the current mode"),
+                        is_error: true,
+                        diff: None,
+                        files_changed: Vec::new(),
+                    }
                 } else {
                     let permitted = check_permission(
                         &mut run,
@@ -712,6 +737,15 @@ fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
     None
 }
 
+fn tool_enabled(run: &AgentRun, name: &str) -> bool {
+    tools::TOOL_NAMES.contains(&name)
+        && run
+            .allowed_tools
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|allowed| allowed == name))
+        && (!run.read_only || !matches!(name, "edit_file" | "bash"))
+}
+
 async fn check_permission(
     run: &mut AgentRun,
     name: &str,
@@ -738,7 +772,7 @@ async fn check_permission(
     {
         return Ok(true);
     }
-    if !run.ask_permissions {
+    if !run.permission_policy.needs_prompt(name, input) {
         return Ok(true);
     }
     let pattern = permission_pattern(name, input);
@@ -995,4 +1029,21 @@ fn deterministic_compact(messages: &[Message]) -> Vec<Message> {
     });
     result.extend_from_slice(&messages[split..]);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn permission_policy_prompts_only_for_destructive_auto_commands() {
+        assert!(!PermissionPolicy::Auto.needs_prompt("read_file", &json!({"path": "a"})));
+        assert!(!PermissionPolicy::Auto.needs_prompt("edit_file", &json!({"path": "a"})));
+        assert!(!PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "cargo test"})));
+        assert!(PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "rm -rf build"})));
+        assert!(
+            !PermissionPolicy::AllowAll.needs_prompt("bash", &json!({"command": "rm -rf build"}))
+        );
+    }
 }
