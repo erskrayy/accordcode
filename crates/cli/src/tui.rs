@@ -975,7 +975,12 @@ impl App {
         match action {
             ClickAction::Toggle(key) => self.toggle_block(key),
             ClickAction::PaletteCommand(command) => {
-                if let Err(error) = self.execute_chat_command(command) {
+                let result = if self.page == Page::Council {
+                    self.execute_council_command(command)
+                } else {
+                    self.execute_chat_command(command)
+                };
+                if let Err(error) = result {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
@@ -1402,6 +1407,14 @@ impl App {
         self.history.clear();
         self.turn = 0;
         self.expanded.borrow_mut().clear();
+        self.council_view = CouncilView::default();
+        self.council_input.clear();
+        self.command_index = 0;
+        self.reset_history_nav();
+        self.selection = None;
+        self.dragging = false;
+        self.pending_click = None;
+        self.scroll = 0;
         if let Ok(mut todos) = self.todos.lock() {
             todos.clear();
         }
@@ -1433,6 +1446,19 @@ impl App {
         Some(matches[index].0)
     }
 
+    fn council_palette(&self) -> Vec<(&'static str, &'static str)> {
+        chat_palette_matches(self.council_input.text())
+    }
+
+    fn selected_council_palette_command(&self) -> Option<&'static str> {
+        let matches = self.council_palette();
+        if matches.is_empty() {
+            return None;
+        }
+        let index = self.command_index.min(matches.len() - 1);
+        Some(matches[index].0)
+    }
+
     fn exact_chat_command(text: &str) -> Option<&'static str> {
         commands::canonical(text.trim())
     }
@@ -1451,6 +1477,16 @@ impl App {
 
     fn palette_step(&mut self, delta: isize) -> bool {
         let len = self.chat_palette().len();
+        if len == 0 {
+            return false;
+        }
+        self.command_index =
+            ((self.command_index as isize + delta).rem_euclid(len as isize)) as usize;
+        true
+    }
+
+    fn council_palette_step(&mut self, delta: isize) -> bool {
+        let len = self.council_palette().len();
         if len == 0 {
             return false;
         }
@@ -1856,26 +1892,7 @@ impl App {
                     self.input.clear();
                     self.command_index = 0;
                     self.reset_history_nav();
-                    let new_id = new_session_id();
-                    let log = self.session_store.create(
-                        &new_id,
-                        &self.cwd,
-                        self.profile
-                            .as_ref()
-                            .map_or("", |profile| profile.id.as_str()),
-                        self.profile
-                            .as_ref()
-                            .and_then(|profile| profile.model_ids.first())
-                            .map_or("", String::as_str),
-                    )?;
-                    self.session = Arc::new(log);
-                    self.session_state = SessionState::new(new_id);
-                    self.history.clear();
-                    self.todos.lock().unwrap().clear();
-                    self.turn = 0;
-                    self.budget = Arc::new(Mutex::new(Budget::empty()));
-                    self.scroll = 0;
-                    self.expanded.borrow_mut().clear();
+                    self.reset_session()?;
                     self.output(format!("Started new session {}", self.session.id));
                     self.set_notice("Context cleared; new session started.", Tone::Success);
                 }
@@ -2697,64 +2714,83 @@ impl App {
         Ok(())
     }
 
+    fn execute_council_command(&mut self, command: &str) -> Result<()> {
+        let command = command.trim();
+        if command.is_empty() {
+            return Ok(());
+        }
+        if command == "/arena-view" {
+            self.council_input.clear();
+            self.command_index = 0;
+            self.reset_history_nav();
+            return self.open(Page::ArenaView);
+        }
+        if command == "/chat" {
+            self.council_input.clear();
+            self.command_index = 0;
+            self.reset_history_nav();
+            return self.open(Page::Chat);
+        }
+        if self.council_run.is_some() {
+            self.set_notice(
+                "Council is running — wait, Esc stops it, Ctrl+Esc stops the current phase.",
+                Tone::Info,
+            );
+            return Ok(());
+        }
+        if command.starts_with('/') {
+            self.council_input.clear();
+            self.command_index = 0;
+            self.reset_history_nav();
+            let (name, args) = command
+                .split_once(char::is_whitespace)
+                .unwrap_or((command, ""));
+            match name {
+                "/chat" => return self.open(Page::Chat),
+                "/connections" => return self.open(Page::Connections),
+                "/arena-view" => return self.open(Page::ArenaView),
+                "/arena" | "/council" => {
+                    if args.trim().is_empty() {
+                        return Ok(());
+                    }
+                    let (task, budget, no_review) = parse_arena_args(args)?;
+                    return self.start_council(task, budget, no_review);
+                }
+                _ => {
+                    self.execute_chat_command_args(name, args.trim())?;
+                    return Ok(());
+                }
+            }
+        }
+        self.council_input.clear();
+        self.command_index = 0;
+        self.reset_history_nav();
+        self.start_council(command.to_owned(), None, false)
+    }
+
     fn council_key(&mut self, key: KeyEvent) -> Result<()> {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::BackTab => self.cycle_mode()?,
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.cycle_mode()?,
             KeyCode::Tab => {
-                if self.council_input.text().starts_with('/') {
-                    let prefix = self.council_input.text().trim();
-                    if let Some((command, _)) = commands::palette_matches(prefix).into_iter().next()
-                    {
-                        self.council_input.set(command.to_owned());
-                    }
+                if let Some(command) = self.selected_council_palette_command() {
+                    self.council_input.set(command.to_owned());
+                    self.command_index = 0;
                 }
             }
             KeyCode::Enter => {
-                let command = self.council_input.text().trim().to_owned();
+                let mut command = self.council_input.text().trim().to_owned();
                 if command.is_empty() {
                     return Ok(());
                 }
-                if command == "/arena-view" {
-                    self.council_input.clear();
-                    return self.open(Page::ArenaView);
-                }
-                if command == "/chat" {
-                    self.council_input.clear();
-                    return self.open(Page::Chat);
-                }
-                if self.council_run.is_some() {
-                    self.set_notice(
-                        "Council is running — wait, Esc stops it, Ctrl+Esc stops the current phase.",
-                        Tone::Info,
-                    );
-                    return Ok(());
-                }
-                if command.starts_with('/') {
-                    self.council_input.clear();
-                    let (name, args) = command
-                        .split_once(char::is_whitespace)
-                        .unwrap_or((command.as_str(), ""));
-                    match name {
-                        "/chat" => return self.open(Page::Chat),
-                        "/connections" => return self.open(Page::Connections),
-                        "/arena-view" => return self.open(Page::ArenaView),
-                        "/arena" | "/council" => {
-                            if args.trim().is_empty() {
-                                return Ok(());
-                            }
-                            let (task, budget, no_review) = parse_arena_args(args)?;
-                            return self.start_council(task, budget, no_review);
-                        }
-                        _ => {
-                            self.execute_chat_command_args(name, args.trim())?;
-                            return Ok(());
-                        }
+                if command.starts_with('/') && !command.contains(char::is_whitespace) {
+                    if let Some(selected) = self.selected_council_palette_command() {
+                        command = selected.to_owned();
+                    } else if let Some(exact) = Self::exact_chat_command(&command) {
+                        command = exact.to_owned();
                     }
                 }
-                self.council_input.clear();
-                self.start_council(command, None, false)?;
+                self.execute_council_command(&command)?;
             }
             KeyCode::Esc => {
                 if let Some(run) = &self.council_run {
@@ -2765,17 +2801,21 @@ impl App {
                         phase.cancel();
                     }
                     self.set_notice("Stopping Council…", Tone::Info);
+                } else if !self.council_palette().is_empty() {
+                    self.council_input.clear();
+                    self.command_index = 0;
+                    self.reset_history_nav();
                 } else {
                     return self.open(Page::Chat);
                 }
             }
             KeyCode::Up => {
-                if !self.council_input.move_up_line() {
+                if !self.council_palette_step(-1) && !self.council_input.move_up_line() {
                     self.history_previous();
                 }
             }
             KeyCode::Down => {
-                if !self.council_input.move_down_line() {
+                if !self.council_palette_step(1) && !self.council_input.move_down_line() {
                     self.history_next();
                 }
             }
@@ -2786,8 +2826,10 @@ impl App {
                 self.scroll = self.scroll.saturating_sub(12);
             }
             _ => {
-                let _ = control;
-                self.council_input.apply_key(key, INPUT_LIMIT);
+                if self.council_input.apply_key(key, INPUT_LIMIT) {
+                    self.command_index = 0;
+                    self.reset_history_nav();
+                }
             }
         }
         Ok(())
@@ -4545,10 +4587,20 @@ impl App {
 
     fn render_chat_palette(&self, frame: &mut Frame, content_area: Rect) {
         let matches = self.chat_palette();
+        self.render_palette(frame, content_area, &matches, self.command_index);
+    }
+
+    fn render_palette(
+        &self,
+        frame: &mut Frame,
+        content_area: Rect,
+        matches: &[(&'static str, &'static str)],
+        selected_index: usize,
+    ) {
         if matches.is_empty() || content_area.height < 3 || content_area.width < 12 {
             return;
         }
-        let selected = self.command_index.min(matches.len() - 1);
+        let selected = selected_index.min(matches.len() - 1);
         let rows_capacity = usize::from(content_area.height.saturating_sub(2)).max(1);
         let start = selected.saturating_sub(rows_capacity - 1);
         let visible = matches.len().min(rows_capacity);
@@ -4629,135 +4681,20 @@ impl App {
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
         let content = tui_theme::inset(conversation, 2, 1, 1);
-        let width = usize::from(content.width).max(1);
-        let expanded = self.expanded.borrow();
-        let mut rendered: Vec<RenderLine> = Vec::new();
         if self.council_view.phases.is_empty() {
-            let mut push_line = |line: Line<'static>| {
-                rendered.push(RenderLine { line, action: None });
-            };
-            push_line(Line::styled("Council", tui_theme::accent_bold()));
-            push_line(Line::from(""));
-            push_line(Line::styled(
-                "Type a task and press Enter. Shift+Tab switches auto / write / plan mode for Council.",
-                tui_theme::text(),
-            ));
-            push_line(Line::styled(
-                "Roles: Planner → Critic → Implementer → Reviewer. /roles configures models; /arena \"task\" starts directly.",
-                tui_theme::muted(),
-            ));
-            push_line(Line::from(""));
-            push_line(Line::styled(
-                "auto: full tools, destructive shell asks first  ·  write: edit_file only, no shell  ·  plan: read-only planning only",
-                tui_theme::muted(),
-            ));
-            push_line(Line::styled(
-                "Esc cancels the whole Council run · Ctrl+Esc cancels only the current phase.",
-                tui_theme::muted(),
-            ));
-            if !self.council_view.report.is_empty() {
-                push_line(Line::from(""));
-                for line in self.council_view.report.lines() {
-                    push_line(Line::styled(line.to_owned(), tui_theme::muted()));
-                }
-            }
+            let rendered = self.council_welcome_lines(usize::from(content.width).max(1));
+            self.render_council_scrolled(frame, content, rendered);
         } else {
-            if !self.council_view.task.is_empty() {
-                push_message_render(
-                    &mut rendered,
-                    &MessageRole::User,
-                    &self.council_view.task,
-                    None,
-                    width,
-                );
-            }
-            for (index, phase) in self.council_view.phases.iter().enumerate() {
-                let active = self.council_view.current == Some(index) && phase.status == "running";
-                push_council_phase(
-                    &mut rendered,
-                    Some(&phase.model),
-                    &phase.role,
-                    &phase.phase,
-                    &phase.status,
-                    &phase.text,
-                    &phase.reasoning,
-                    &phase.tools,
-                    phase.metrics.as_ref(),
-                    width,
-                    &expanded,
-                    CollapseKey::CouncilReasoning(index),
-                    CollapseKey::CouncilTools(index),
-                    active,
-                );
-            }
-            if !self.council_view.diff.trim().is_empty() {
-                push_indented_wrapped(&mut rendered, "  ", "diff", tui_theme::label(), width);
-                for line in self.council_view.diff.lines().take(120) {
-                    let color = if line.starts_with('+') {
-                        ACTIVE
-                    } else if line.starts_with('-') {
-                        ERROR
-                    } else {
-                        MUTED
-                    };
-                    push_indented_wrapped(
-                        &mut rendered,
-                        "    ",
-                        line,
-                        Style::default().fg(color),
-                        width,
-                    );
-                }
-                rendered.push(RenderLine {
-                    line: Line::from(""),
-                    action: None,
-                });
-            }
-            if !self.council_view.report.is_empty() {
-                if rendered.last().is_some_and(|line| line.line.width() > 0) {
-                    rendered.push(RenderLine {
-                        line: Line::from(""),
-                        action: None,
-                    });
-                }
-                for (index, line) in self.council_view.report.lines().enumerate() {
-                    let style = if index == 0 {
-                        tui_theme::accent_bold()
-                    } else {
-                        tui_theme::muted()
-                    };
-                    push_indented_wrapped(&mut rendered, "  ", line, style, width);
-                }
+            let workspace = tui_theme::inset(conversation, 1, 1, 1);
+            if workspace.width >= 76 && workspace.height >= 16 {
+                self.render_council_workspace(frame, workspace);
+            } else {
+                let rendered = self.council_transcript_lines(usize::from(content.width).max(1));
+                self.render_council_scrolled(frame, content, rendered);
             }
         }
-        let bottom = rendered.len().saturating_sub(usize::from(content.height));
-        let follow = bottom.saturating_sub(usize::from(self.scroll));
-        for (index, item) in rendered.iter().enumerate() {
-            let Some(action) = &item.action else {
-                continue;
-            };
-            if index >= follow && index < follow.saturating_add(usize::from(content.height)) {
-                let row = content.y + u16::try_from(index - follow).unwrap_or(u16::MAX);
-                let hit_width = u16::try_from(item.line.width())
-                    .unwrap_or(content.width)
-                    .clamp(1, content.width);
-                self.add_hit(
-                    Rect {
-                        x: content.x,
-                        y: row,
-                        width: hit_width,
-                        height: 1,
-                    },
-                    action.clone(),
-                );
-            }
-        }
-        let lines: Vec<Line<'static>> = rendered.into_iter().map(|item| item.line).collect();
-        let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-        frame.render_widget(
-            paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
-            content,
-        );
+        let matches = self.council_palette();
+        self.render_palette(frame, conversation, &matches, self.command_index);
         if self.diff_panel && conversation.width > 40 {
             let width = conversation.width / 2;
             let popup = Rect {
@@ -4797,6 +4734,401 @@ impl App {
             "❯",
             &self.council_input,
             "Describe a task for Council… or / for commands",
+        );
+    }
+
+    fn render_council_scrolled(&self, frame: &mut Frame, content: Rect, rendered: Vec<RenderLine>) {
+        let bottom = rendered.len().saturating_sub(usize::from(content.height));
+        let follow = bottom.saturating_sub(usize::from(self.scroll));
+        for (index, item) in rendered.iter().enumerate() {
+            let Some(action) = &item.action else {
+                continue;
+            };
+            if index >= follow && index < follow.saturating_add(usize::from(content.height)) {
+                let row = content.y + u16::try_from(index - follow).unwrap_or(u16::MAX);
+                let hit_width = u16::try_from(item.line.width())
+                    .unwrap_or(content.width)
+                    .clamp(1, content.width);
+                self.add_hit(
+                    Rect {
+                        x: content.x,
+                        y: row,
+                        width: hit_width,
+                        height: 1,
+                    },
+                    action.clone(),
+                );
+            }
+        }
+        let lines: Vec<Line<'static>> = rendered.into_iter().map(|item| item.line).collect();
+        let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+        frame.render_widget(
+            paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
+            content,
+        );
+    }
+
+    fn council_welcome_lines(&self, width: usize) -> Vec<RenderLine> {
+        let mut rendered: Vec<RenderLine> = Vec::new();
+        let mut push_line = |line: Line<'static>| {
+            rendered.push(RenderLine { line, action: None });
+        };
+        push_line(Line::styled("Council", tui_theme::accent_bold()));
+        push_line(Line::from(""));
+        push_line(Line::styled(
+            "Type a task and press Enter. Shift+Tab switches auto / write / plan mode for Council.",
+            tui_theme::text(),
+        ));
+        push_line(Line::styled(
+            "Four live panes open for Planner, Critic, Implementer and Reviewer; the final output appears below them.",
+            tui_theme::text(),
+        ));
+        push_line(Line::styled(
+            "Roles: Planner → Critic → Implementer → Reviewer. /roles configures models; /arena \"task\" starts directly.",
+            tui_theme::muted(),
+        ));
+        push_line(Line::from(""));
+        push_line(Line::styled(
+            "auto: full tools, destructive shell asks first  ·  write: edit_file only, no shell  ·  plan: read-only planning only",
+            tui_theme::muted(),
+        ));
+        push_line(Line::styled(
+            "Esc cancels the whole Council run · Ctrl+Esc cancels only the current phase.",
+            tui_theme::muted(),
+        ));
+        if !self.council_view.report.is_empty() {
+            push_line(Line::from(""));
+            for line in self.council_view.report.lines() {
+                push_line(Line::styled(line.to_owned(), tui_theme::muted()));
+            }
+        }
+        let _ = width;
+        rendered
+    }
+
+    fn council_transcript_lines(&self, width: usize) -> Vec<RenderLine> {
+        let mut rendered: Vec<RenderLine> = Vec::new();
+        let expanded = self.expanded.borrow();
+        if !self.council_view.task.is_empty() {
+            push_message_render(
+                &mut rendered,
+                &MessageRole::User,
+                &self.council_view.task,
+                None,
+                width,
+            );
+        }
+        for (index, phase) in self.council_view.phases.iter().enumerate() {
+            let active = self.council_view.current == Some(index) && phase.status == "running";
+            push_council_phase(
+                &mut rendered,
+                Some(&phase.model),
+                &phase.role,
+                &phase.phase,
+                &phase.status,
+                &phase.text,
+                &phase.reasoning,
+                &phase.tools,
+                phase.metrics.as_ref(),
+                width,
+                &expanded,
+                CollapseKey::CouncilReasoning(index),
+                CollapseKey::CouncilTools(index),
+                active,
+            );
+        }
+        if !self.council_view.diff.trim().is_empty() {
+            push_indented_wrapped(&mut rendered, "  ", "diff", tui_theme::label(), width);
+            for line in self.council_view.diff.lines().take(120) {
+                let color = if line.starts_with('+') {
+                    ACTIVE
+                } else if line.starts_with('-') {
+                    ERROR
+                } else {
+                    MUTED
+                };
+                push_indented_wrapped(
+                    &mut rendered,
+                    "    ",
+                    line,
+                    Style::default().fg(color),
+                    width,
+                );
+            }
+            rendered.push(RenderLine {
+                line: Line::from(""),
+                action: None,
+            });
+        }
+        if !self.council_view.report.is_empty() {
+            if rendered.last().is_some_and(|line| line.line.width() > 0) {
+                rendered.push(RenderLine {
+                    line: Line::from(""),
+                    action: None,
+                });
+            }
+            for (index, line) in self.council_view.report.lines().enumerate() {
+                let style = if index == 0 {
+                    tui_theme::accent_bold()
+                } else {
+                    tui_theme::muted()
+                };
+                push_indented_wrapped(&mut rendered, "  ", line, style, width);
+            }
+        }
+        rendered
+    }
+
+    fn render_council_workspace(&self, frame: &mut Frame, area: Rect) {
+        let grid_height = (u32::from(area.height) * 56 / 100)
+            .max(10)
+            .min(u32::from(area.height.saturating_sub(5)));
+        let grid_height = u16::try_from(grid_height).unwrap_or(area.height);
+        let [grid, output] =
+            Layout::vertical([Constraint::Length(grid_height), Constraint::Min(4)]).areas(area);
+        let [top, bottom] =
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(grid);
+        let [top_left, top_right] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(top);
+        let [bottom_left, bottom_right] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .areas(bottom);
+        let panes: [(Rect, &str, &[&str]); 4] = [
+            (top_left, "Planner", &["planner"]),
+            (top_right, "Critic", &["critic"]),
+            (bottom_left, "Implementer", &["implementer", "fixer"]),
+            (bottom_right, "Reviewer", &["reviewer"]),
+        ];
+        for (rect, title, roles) in panes {
+            self.render_council_pane(frame, rect, title, roles);
+        }
+        self.render_council_output(frame, output);
+    }
+
+    fn render_council_pane(&self, frame: &mut Frame, rect: Rect, title: &str, roles: &[&str]) {
+        if rect.width < 4 || rect.height < 3 {
+            return;
+        }
+        let matching: Vec<&PhaseView> = self
+            .council_view
+            .phases
+            .iter()
+            .filter(|phase| roles.contains(&phase.role.as_str()))
+            .collect();
+        let active = matching.iter().any(|phase| phase.status == "running");
+        let detail = match matching.last() {
+            Some(phase) if phase.status == "running" => {
+                let spinner = tui_theme::spinner(self.anim_poll.elapsed().as_millis() as u64 / 80);
+                format!("{spinner} {} · {}", phase.status, phase.model)
+            }
+            Some(phase) => format!("{} · {}", phase.status, phase.model),
+            None if self.council_view.running => "waiting".to_owned(),
+            None => "not run".to_owned(),
+        };
+        let block = tui_theme::panel(title, Some(&detail), active);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let width = usize::from(inner.width).max(1);
+        let mut lines: Vec<RenderLine> = Vec::new();
+        if matching.is_empty() {
+            let text = if self.council_view.running {
+                "Waiting for its turn…"
+            } else {
+                "Not run."
+            };
+            push_indented_wrapped(&mut lines, "", text, tui_theme::muted(), width);
+        } else {
+            let count = matching.len();
+            for phase in &matching {
+                let show_header = count > 1
+                    || phase.role != roles[0]
+                    || !phase.phase.eq_ignore_ascii_case(&phase.role);
+                if show_header {
+                    push_render_line(
+                        &mut lines,
+                        Line::from(vec![
+                            Span::styled("◆ ", tui_theme::accent_bold()),
+                            Span::styled(council_role_label(&phase.role), tui_theme::label()),
+                            Span::styled(format!(" · {}", phase.phase), tui_theme::muted()),
+                            Span::styled(
+                                format!(" · {}", phase.status),
+                                Style::default().fg(council_status_color(&phase.status)),
+                            ),
+                        ]),
+                        None,
+                        width,
+                    );
+                }
+                if !phase.reasoning.trim().is_empty() {
+                    push_reasoning(&mut lines, &phase.reasoning, width);
+                }
+                if !phase.tools.is_empty() {
+                    let failed = phase.tools.iter().filter(|tool| tool.is_error).count();
+                    let mut label = format!(
+                        "⚙ {} tool call{}",
+                        phase.tools.len(),
+                        if phase.tools.len() == 1 { "" } else { "s" }
+                    );
+                    if failed > 0 {
+                        label.push_str(&format!(" · {failed} failed"));
+                    }
+                    if let Some(last) = phase.tools.last() {
+                        label.push_str(&format!(" · {}", last.name));
+                    }
+                    push_render_line(
+                        &mut lines,
+                        Line::from(Span::styled(label, tui_theme::muted())),
+                        None,
+                        width,
+                    );
+                    if let Some(last) = phase.tools.last()
+                        && !last.output.trim().is_empty()
+                    {
+                        let preview = truncate_to_width(
+                            &clean_text(last.output.trim().lines().next().unwrap_or("")),
+                            width.saturating_sub(4).max(8),
+                        );
+                        push_indented_wrapped(
+                            &mut lines,
+                            "  ",
+                            &format!("↳ {preview}"),
+                            tui_theme::muted(),
+                            width,
+                        );
+                    }
+                }
+                if !phase.text.trim().is_empty() {
+                    let formatted = format_council_phase_markdown(&phase.phase, &phase.text);
+                    push_message_render(
+                        &mut lines,
+                        &MessageRole::Assistant,
+                        &formatted,
+                        None,
+                        width,
+                    );
+                }
+                if let Some(metrics) = &phase.metrics {
+                    push_indented_wrapped(
+                        &mut lines,
+                        "",
+                        &metrics.tps_text(),
+                        tui_theme::muted(),
+                        width,
+                    );
+                }
+                lines.push(RenderLine {
+                    line: Line::from(""),
+                    action: None,
+                });
+            }
+        }
+        let inner_height = usize::from(inner.height);
+        let start = lines.len().saturating_sub(inner_height);
+        let visible: Vec<Line<'static>> = lines
+            .into_iter()
+            .skip(start)
+            .map(|item| item.line)
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+    }
+
+    fn render_council_output(&self, frame: &mut Frame, rect: Rect) {
+        if rect.width < 4 || rect.height < 3 {
+            return;
+        }
+        let detail = if self.council_view.running {
+            "live · agents thinking in panes above"
+        } else {
+            "final answer · diff · report"
+        };
+        let block = tui_theme::panel("Output", Some(detail), false);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let width = usize::from(inner.width).max(1);
+        let mut lines: Vec<RenderLine> = Vec::new();
+        let final_phase = ["implementer", "fixer", "planner", "critic", "reviewer"]
+            .iter()
+            .find_map(|role| {
+                self.council_view
+                    .phases
+                    .iter()
+                    .rev()
+                    .find(|phase| phase.role == *role && !phase.text.trim().is_empty())
+            });
+        if let Some(phase) = final_phase {
+            let label = if self.council_view.running {
+                "Latest output"
+            } else {
+                "Final output"
+            };
+            push_render_line(
+                &mut lines,
+                Line::from(vec![
+                    Span::styled(label, tui_theme::accent_bold()),
+                    Span::styled(
+                        format!(" · {} · {}", council_role_label(&phase.role), phase.status),
+                        tui_theme::muted(),
+                    ),
+                ]),
+                None,
+                width,
+            );
+            let formatted = format_council_phase_markdown(&phase.phase, &phase.text);
+            push_message_render(&mut lines, &MessageRole::Assistant, &formatted, None, width);
+        }
+        if !self.council_view.diff.trim().is_empty() {
+            push_render_line(
+                &mut lines,
+                Line::from(Span::styled("diff", tui_theme::label())),
+                None,
+                width,
+            );
+            for line in self.council_view.diff.lines().take(200) {
+                let color = if line.starts_with('+') {
+                    ACTIVE
+                } else if line.starts_with('-') {
+                    ERROR
+                } else {
+                    MUTED
+                };
+                push_indented_wrapped(&mut lines, "  ", line, Style::default().fg(color), width);
+            }
+            lines.push(RenderLine {
+                line: Line::from(""),
+                action: None,
+            });
+        }
+        if !self.council_view.report.is_empty() {
+            for (index, line) in self.council_view.report.lines().enumerate() {
+                let style = if index == 0 {
+                    tui_theme::accent_bold()
+                } else {
+                    tui_theme::muted()
+                };
+                push_indented_wrapped(&mut lines, "", line, style, width);
+            }
+        }
+        if lines.is_empty() {
+            let text = if self.council_view.running {
+                "Agents are working… the final answer, diff and report will appear here."
+            } else {
+                "No output yet."
+            };
+            push_indented_wrapped(&mut lines, "", text, tui_theme::muted(), width);
+        }
+        let bottom = lines.len().saturating_sub(usize::from(inner.height));
+        let follow = bottom.saturating_sub(usize::from(self.scroll));
+        let visible: Vec<Line<'static>> = lines.into_iter().map(|item| item.line).collect();
+        frame.render_widget(
+            Paragraph::new(Text::from(visible))
+                .scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
+            inner,
         );
     }
 
@@ -7188,6 +7520,148 @@ mod tests {
             .map(line_plain)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn rendered_screen(app: &App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        extract_screen_lines(terminal.backend().buffer(), Rect::new(0, 0, width, height)).join("\n")
+    }
+
+    #[tokio::test]
+    async fn council_palette_lists_commands_and_clear_resets_council_view() {
+        let mut app = test_app().await;
+        app.execute_chat_command_args("/council", "").unwrap();
+        app.council_view.phases.push(PhaseView {
+            role: "planner".to_owned(),
+            phase: "planner".to_owned(),
+            model: "model".to_owned(),
+            status: "completed".to_owned(),
+            text: "old plan".to_owned(),
+            ..Default::default()
+        });
+        app.council_input.set("/".to_owned());
+        render_test_app(&app, 100, 30);
+        assert!(
+            app.hit_regions
+                .borrow()
+                .iter()
+                .any(|region| { matches!(region.action, ClickAction::PaletteCommand("/help")) })
+        );
+        assert!(
+            app.hit_regions
+                .borrow()
+                .iter()
+                .any(|region| { matches!(region.action, ClickAction::PaletteCommand("/clear")) })
+        );
+        let screen = rendered_screen(&app, 100, 30);
+        assert!(screen.contains("Commands"));
+        assert!(screen.contains("/clear"));
+
+        app.council_input.set("/cl".to_owned());
+        render_test_app(&app, 100, 30);
+        assert!(
+            app.hit_regions
+                .borrow()
+                .iter()
+                .any(|region| { matches!(region.action, ClickAction::PaletteCommand("/clear")) })
+        );
+        let old_session = app.session.id.clone();
+        app.council_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.page, Page::Council);
+        assert_ne!(app.session.id, old_session);
+        assert!(app.council_view.phases.is_empty());
+        assert!(app.council_input.is_empty());
+
+        // /clear from chat also clears the cached Council workspace.
+        app.council_view.phases.push(PhaseView {
+            role: "critic".to_owned(),
+            phase: "critic".to_owned(),
+            text: "stale".to_owned(),
+            ..Default::default()
+        });
+        app.execute_chat_command_args("/clear", "").unwrap();
+        assert!(app.council_view.phases.is_empty());
+        assert!(app.council_view.report.is_empty());
+    }
+
+    #[tokio::test]
+    async fn council_workspace_shows_four_agents_and_output() {
+        let mut app = test_app().await;
+        app.page = Page::Council;
+        app.council_view = CouncilView {
+            phases: vec![
+                PhaseView {
+                    role: "planner".to_owned(),
+                    phase: "planner".to_owned(),
+                    model: "model".to_owned(),
+                    status: "completed".to_owned(),
+                    text: r#"{"steps":["Plan step"],"files_to_touch":[],"risks":[]}"#.to_owned(),
+                    reasoning: "planner thoughts".to_owned(),
+                    ..Default::default()
+                },
+                PhaseView {
+                    role: "critic".to_owned(),
+                    phase: "critic".to_owned(),
+                    model: "model".to_owned(),
+                    status: "completed".to_owned(),
+                    text: "APPROVE".to_owned(),
+                    reasoning: "critic thoughts".to_owned(),
+                    ..Default::default()
+                },
+                PhaseView {
+                    role: "implementer".to_owned(),
+                    phase: "implementer".to_owned(),
+                    model: "model".to_owned(),
+                    status: "completed".to_owned(),
+                    text: "Implemented feature".to_owned(),
+                    reasoning: "implementer thoughts".to_owned(),
+                    tools: vec![CouncilToolTrace {
+                        id: "t1".to_owned(),
+                        name: "edit_file".to_owned(),
+                        description: "main.rs".to_owned(),
+                        output: "edited main.rs".to_owned(),
+                        is_error: false,
+                    }],
+                    ..Default::default()
+                },
+                PhaseView {
+                    role: "reviewer".to_owned(),
+                    phase: "reviewer".to_owned(),
+                    model: "model".to_owned(),
+                    status: "completed".to_owned(),
+                    text: "APPROVE".to_owned(),
+                    reasoning: "reviewer thoughts".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            current: Some(3),
+            diff: "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new".to_owned(),
+            report: "Council report · auto mode · spent 10 tokens".to_owned(),
+            running: false,
+            ok: true,
+            task: "Build feature".to_owned(),
+        };
+        let screen = rendered_screen(&app, 120, 50);
+        for needle in [
+            "Planner",
+            "Critic",
+            "Implementer",
+            "Reviewer",
+            "Output",
+            "planner thoughts",
+            "critic thoughts",
+            "implementer thoughts",
+            "reviewer thoughts",
+            "Final output",
+            "Plan step",
+            "Implemented feature",
+            "Council report",
+        ] {
+            assert!(screen.contains(needle), "missing {needle} in:\n{screen}");
+        }
     }
 
     #[tokio::test]

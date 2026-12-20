@@ -173,7 +173,6 @@ struct State {
 
 struct Inner<S> {
     directory: PathBuf,
-    _lock: File,
     secrets: S,
     state: Mutex<State>,
 }
@@ -256,7 +255,7 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .map_err(|_| storage_error("Cannot resolve connections directory"))?;
         let lock_path = directory.join(".connections.lock");
         private_file(&lock_path)?;
-        let lock = OpenOptions::new()
+        let _lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
@@ -264,9 +263,6 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .mode(0o600)
             .open(lock_path)
             .map_err(|_| storage_error("Cannot open connections lock"))?;
-        lock.try_lock().map_err(|_| {
-            storage_error("Connections directory is already in use or cannot be locked")
-        })?;
         let path = directory.join("connections.json");
         private_file(&path)?;
         let document: Document = match fs::read(path) {
@@ -279,7 +275,6 @@ impl<S: SecretStore> FileConnectionStore<S> {
         Ok(Self {
             inner: Arc::new(Inner {
                 directory,
-                _lock: lock,
                 secrets,
                 state: Mutex::new(State {
                     document,
@@ -294,6 +289,46 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .state
             .lock()
             .map_err(|_| storage_error("Connections state lock failed"))
+    }
+
+    fn acquire_file_lock(&self) -> Result<File> {
+        let lock_path = self.inner.directory.join(".connections.lock");
+        private_file(&lock_path)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|_| storage_error("Cannot open connections lock"))?;
+        lock.lock()
+            .map_err(|_| storage_error("Cannot lock connections directory"))?;
+        Ok(lock)
+    }
+
+    fn read_document(&self) -> Result<Document> {
+        let path = self.inner.directory.join("connections.json");
+        private_file(&path)?;
+        let document: Document = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| storage_error("Invalid connections JSON; file left unchanged"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Document::default(),
+            Err(_) => return Err(storage_error("Cannot read connection metadata")),
+        };
+        document.validate()?;
+        Ok(document)
+    }
+
+    /// Serialize one operation across processes with a short-lived file lock and
+    /// refresh the cached metadata from disk first. The lock is never held for
+    /// the lifetime of the store, so multiple AccordCode sessions can share one
+    /// storage directory (and one working directory) at the same time.
+    fn locked_state(&self) -> Result<(MutexGuard<'_, State>, File)> {
+        let mut state = self.state()?;
+        let lock = self.acquire_file_lock()?;
+        state.document = self.read_document()?;
+        Ok((state, lock))
     }
 
     fn persist(&self, state: &mut State, next: Document) -> Result<()> {
@@ -340,20 +375,22 @@ impl<S: SecretStore> FileConnectionStore<S> {
     }
 
     pub fn retry_cleanup(&self) -> Result<()> {
-        let mut state = self.state()?;
+        let (mut state, _lock) = self.locked_state()?;
         self.clean_pending(&mut state)
     }
 
     pub fn cleanup_pending(&self) -> Result<bool> {
-        Ok(!self.state()?.document.pending_cleanup.is_empty())
+        let (state, _lock) = self.locked_state()?;
+        Ok(!state.document.pending_cleanup.is_empty())
     }
 
     pub fn selected_connection(&self) -> Result<Option<ConnectionId>> {
-        Ok(self.state()?.document.selected_connection.clone())
+        let (state, _lock) = self.locked_state()?;
+        Ok(state.document.selected_connection.clone())
     }
 
     pub fn select_connection(&self, id: &ConnectionId) -> Result<()> {
-        let mut state = self.state()?;
+        let (mut state, _lock) = self.locked_state()?;
         if !state
             .document
             .connections
@@ -398,7 +435,7 @@ impl<S: SecretStore> FileConnectionStore<S> {
         if let Some(key) = key {
             validate_key(key)?;
         }
-        let mut state = self.state()?;
+        let (mut state, _lock) = self.locked_state()?;
         let previous = state
             .document
             .connections
@@ -464,7 +501,7 @@ impl<S: SecretStore> FileConnectionStore<S> {
     }
 
     pub fn acquire(&self, connection_id: &ConnectionId) -> Result<ConnectionLease<S>> {
-        let mut state = self.state()?;
+        let (mut state, _lock) = self.locked_state()?;
         let profile = state
             .document
             .connections
@@ -493,12 +530,13 @@ impl<S: SecretStore> FileConnectionStore<S> {
 
 impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
     fn list(&self) -> Result<Vec<ConnectionProfile>> {
-        Ok(self.state()?.document.connections.clone())
+        let (state, _lock) = self.locked_state()?;
+        Ok(state.document.connections.clone())
     }
 
     fn get(&self, connection_id: &ConnectionId) -> Result<Option<ConnectionProfile>> {
-        Ok(self
-            .state()?
+        let (state, _lock) = self.locked_state()?;
+        Ok(state
             .document
             .connections
             .iter()
@@ -516,7 +554,7 @@ impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
     }
 
     fn delete(&self, connection_id: &ConnectionId) -> Result<()> {
-        let mut state = self.state()?;
+        let (mut state, _lock) = self.locked_state()?;
         if state.active.contains_key(connection_id) {
             return Err(AccordError::invalid(
                 "Connection is active; release all task leases before deleting it",

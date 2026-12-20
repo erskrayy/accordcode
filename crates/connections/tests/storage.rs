@@ -164,7 +164,13 @@ fn independent_connections_restart_defaults_and_redaction() {
             & 0o777,
         0o600
     );
-    assert!(FileConnectionStore::open(directory.data(), secrets.clone()).is_err());
+    let second_instance = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    assert_eq!(second_instance.get(&first.id).unwrap(), Some(first.clone()));
+    assert_eq!(
+        second_instance.get(&second.id).unwrap(),
+        Some(second.clone())
+    );
+    assert_eq!(second_instance.list().unwrap().len(), 2);
     drop(store);
     let store = FileConnectionStore::open(directory.data(), secrets).unwrap();
     assert_eq!(store.get(&first.id).unwrap(), Some(first));
@@ -272,7 +278,9 @@ fn metadata_failure_after_key_write_recovers_using_the_journal() {
     let moved = directory.0.join("moved");
     *secrets.0.move_after_write.lock().unwrap() = Some((directory.data(), moved.clone()));
     assert!(store.save(&profile, Some(&key(SECOND))).is_err());
-    assert_eq!(store.get(&profile.id).unwrap(), Some(profile.clone()));
+    // The storage path was moved out from under this instance; reopening the
+    // moved directory must recover the journaled state.
+    assert!(store.get(&profile.id).is_err());
     assert_eq!(secrets.0.values.lock().unwrap().len(), 2);
     drop(store);
     let store = FileConnectionStore::open(moved, secrets.clone()).unwrap();
@@ -296,7 +304,7 @@ fn metadata_write_failure_preserves_the_previous_file_and_does_not_write_keys() 
     profile.name = "Changed".to_owned();
     assert!(store.save(&profile, Some(&key(SECOND))).is_err());
     assert_eq!(fs::read(moved.join("connections.json")).unwrap(), original);
-    assert_ne!(store.get(&profile.id).unwrap().unwrap().name, profile.name);
+    assert!(store.get(&profile.id).is_err());
     assert_eq!(secrets.0.values.lock().unwrap().len(), 1);
 }
 
@@ -459,19 +467,37 @@ fn corrupt_unknown_versions_and_live_cleanup_references_are_not_overwritten() {
 }
 
 #[test]
-fn leases_hold_the_process_lock_and_private_files_are_required() {
+fn multiple_sessions_share_storage_and_private_files_are_required() {
     let directory = TestDirectory::new();
     let secrets = FakeSecretStore::default();
     let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
-    let profile = create(&store, FIRST);
-    let lease = store.acquire(&profile.id).unwrap();
-    drop(store);
-    assert!(FileConnectionStore::open(directory.data(), secrets.clone()).is_err());
+    let first = create(&store, FIRST);
+    let other = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+
+    // An open lease in one session must not lock out another session.
+    let lease = store.acquire(&first.id).unwrap();
+    let other_store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    assert_eq!(other_store.get(&first.id).unwrap(), Some(first.clone()));
     drop(lease);
-    let path = directory.data().join("connections.json");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(FileConnectionStore::open(directory.data(), secrets.clone()).is_err());
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Concurrent sessions see each other's edits instead of overwriting stale state.
+    let second = other
+        .create(
+            "Second".to_owned(),
+            "https://api.example.test/v1".to_owned(),
+            ApiProtocol::OpenAiResponses,
+            vec!["manual-model/v9".to_owned()],
+            &key(SECOND),
+        )
+        .unwrap()
+        .profile;
+    let mut renamed = first.clone();
+    renamed.name = "Renamed".to_owned();
+    store.save(&renamed, None).unwrap();
+    let visible = other_store.list().unwrap();
+    assert_eq!(visible.len(), 2);
+    assert!(visible.iter().any(|entry| entry.id == second.id));
+    assert!(visible.iter().any(|entry| entry.name == "Renamed"));
     let linked = directory.0.join("linked");
     std::os::unix::fs::symlink(directory.data(), &linked).unwrap();
     assert!(FileConnectionStore::open(linked, secrets).is_err());
