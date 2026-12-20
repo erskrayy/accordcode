@@ -737,6 +737,7 @@ async fn event_loop(
     mut input_events: mpsc::UnboundedReceiver<InputEvent>,
 ) -> Result<()> {
     let mut dirty = true;
+    let mut deferred = VecDeque::new();
     let mut last_size = terminal_size().unwrap_or((0, 0));
     loop {
         if app.collect() || app.collect_council() || app.tick() || dirty {
@@ -752,12 +753,23 @@ async fn event_loop(
             dirty = true;
         }
         let mut handled = false;
-        while let Ok(event) = input_events.try_recv() {
+        while let Some(event) = deferred
+            .pop_front()
+            .or_else(|| input_events.try_recv().ok())
+        {
             handled = true;
             match event {
                 InputEvent::Key(key) => {
-                    if app.key(key).await {
-                        return Ok(());
+                    let result =
+                        interruptible_key(app.key(key), &mut input_events, &mut deferred).await;
+                    match result {
+                        Some(true) => return Ok(()),
+                        None => {
+                            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+                                .await;
+                            return Ok(());
+                        }
+                        Some(false) => {}
                     }
                 }
                 InputEvent::Paste(text) => {
@@ -778,6 +790,31 @@ async fn event_loop(
             tokio::time::sleep(Duration::from_millis(24)).await;
         }
     }
+}
+
+async fn interruptible_key<F: std::future::Future<Output = bool>>(
+    future: F,
+    input_events: &mut mpsc::UnboundedReceiver<InputEvent>,
+    deferred: &mut VecDeque<InputEvent>,
+) -> Option<bool> {
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result = &mut future => return Some(result),
+            event = input_events.recv() => match event {
+                Some(InputEvent::Key(key)) if is_quit_key(key) => return None,
+                Some(event) => deferred.push_back(event),
+                None => return Some(future.await),
+            }
+        }
+    }
+}
+
+fn is_quit_key(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && (matches!(key.code, KeyCode::Char('q' | 'Q'))
+            || (matches!(key.code, KeyCode::Char('c' | 'C'))
+                && !key.modifiers.contains(KeyModifiers::SHIFT)))
 }
 
 impl App {
@@ -1343,11 +1380,7 @@ impl App {
 
     async fn key(&mut self, key: KeyEvent) -> bool {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if control
-            && (matches!(key.code, KeyCode::Char('q' | 'Q'))
-                || (matches!(key.code, KeyCode::Char('c' | 'C'))
-                    && !key.modifiers.contains(KeyModifiers::SHIFT)))
-        {
+        if is_quit_key(key) {
             if let Some(pending) = &self.pending {
                 pending.cancel.cancel();
             }
@@ -8610,6 +8643,23 @@ mod tests {
             matches!(action, ClickAction::OpenConnections)
         });
         assert_eq!(app.page, Page::Connections);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_interrupts_waiting_input_and_preserves_other_events() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut deferred = VecDeque::new();
+        let typed = InputEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        sender.send(typed.clone()).unwrap();
+        sender
+            .send(InputEvent::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )))
+            .unwrap();
+        let result = interruptible_key(std::future::pending(), &mut receiver, &mut deferred).await;
+        assert_eq!(result, None);
+        assert_eq!(deferred.pop_front(), Some(typed));
     }
 
     #[tokio::test]

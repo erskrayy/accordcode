@@ -138,6 +138,13 @@ impl InputParser {
                     3,
                 );
             }
+            // An interrupt immediately after Escape is a separate key, not Alt+Ctrl+C.
+            if bytes[1] == 0x03 {
+                return ParseOutcome::Event(
+                    InputEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                    1,
+                );
+            }
             if bytes[1] == 0x1b {
                 return ParseOutcome::Event(
                     InputEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
@@ -599,6 +606,19 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn ctrl_c_after_escape_is_not_swallowed() {
+        let mut parser = InputParser::default();
+        let events = parser.push(b"\x1b\x03");
+        let parsed = keys(&events);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].code, KeyCode::Esc);
+        assert_eq!(
+            parsed[1],
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        );
     }
 
     #[test]
