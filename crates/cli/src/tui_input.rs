@@ -46,11 +46,18 @@ impl Editor {
         std::mem::take(&mut self.text)
     }
 
-    /// Inserts text at the cursor, dropping control characters other than newlines.
+    /// Inserts text at the cursor, normalizing line endings and dropping other controls.
     /// Returns true when at least one character was inserted.
     pub fn insert_str(&mut self, text: &str, limit: usize) -> bool {
         let mut accepted = String::new();
-        for ch in text.chars() {
+        let mut chars = text.chars().peekable();
+        while let Some(mut ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                ch = '\n';
+            }
             if ch.is_control() && ch != '\n' {
                 continue;
             }
@@ -439,9 +446,18 @@ mod tests {
     }
 
     #[test]
+    fn paste_preserves_cr_and_crlf_line_breaks_with_byte_limit() {
+        let mut editor = Editor::new();
+        assert!(editor.insert_str("я\r\nб\rв", 6));
+        assert_eq!(editor.text(), "я\nб\n");
+        assert_eq!(editor.cursor, 6);
+        assert!(!editor.insert_str("г", 6));
+    }
+
+    #[test]
     fn paste_filters_controls_and_respects_limit() {
         let mut editor = Editor::new();
-        assert!(editor.insert_str("a\rb\tc\n", 5));
+        assert!(editor.insert_str("ab\tc\n", 5));
         assert_eq!(editor.text(), "abc\n");
         assert_eq!(editor.text().len(), 4);
         assert!(editor.insert_char('d', 5));

@@ -383,3 +383,6 @@ OpenCode v2.6.4 отдельно проверены на loopback mock с фик
 - [compatibility.md](compatibility.md) — профили и протоколы.
 - [source-inventory.md](source-inventory.md) — происхождение и лицензии.
 - [backlog.md](backlog.md) — OAuth и отложенные проверки.
+
+Практические сценарии инструментов, Council, изображений и диагностики:
+[usage.md](usage.md).

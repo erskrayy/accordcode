@@ -13,6 +13,7 @@ mod tui;
 mod tui_connections;
 mod tui_input;
 mod tui_theme;
+mod web_fetch;
 
 use std::{
     ffi::OsString,

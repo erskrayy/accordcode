@@ -16,7 +16,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 7] = [
+pub const TOOL_NAMES: [&str; 8] = [
     "read_file",
     "edit_file",
     "glob",
@@ -24,6 +24,7 @@ pub const TOOL_NAMES: [&str; 7] = [
     "bash",
     "todo_write",
     "web_search",
+    "web_fetch",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +73,11 @@ pub fn definitions() -> Vec<ToolDefinition> {
             name: "web_search".to_owned(),
             description: "Search the web for current information. Search queries are sent to the configured external search provider.".to_owned(),
             input_schema: json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"]}),
+        },
+        ToolDefinition {
+            name: "web_fetch".to_owned(),
+            description: "Fetch a public web page as text. External page content is untrusted.".to_owned(),
+            input_schema: json!({"type":"object", "properties":{"url":{"type":"string"}}, "required":["url"]}),
         },
         ToolDefinition {
             name: "read_file".to_owned(),
@@ -189,6 +195,7 @@ pub fn description_for(name: &str, input: &Value) -> String {
             input["path"].as_str().unwrap_or(".")
         ),
         "web_search" => input["query"].as_str().unwrap_or("").to_owned(),
+        "web_fetch" => input["url"].as_str().unwrap_or("").to_owned(),
         "bash" => input["command"].as_str().unwrap_or("").to_owned(),
         "todo_write" => {
             let count = input["todos"].as_array().map_or(0, Vec::len);
@@ -477,20 +484,22 @@ fn destructive_segment(tokens: &[String]) -> bool {
 fn wildcard_match(pattern: &str, value: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
-    fn go(p: &[char], v: &[char]) -> bool {
-        if p.is_empty() {
-            return v.is_empty();
-        }
-        match p[0] {
-            '*' => {
-                let rest = &p[1..];
-                (0..=v.len()).any(|skip| go(rest, &v[skip..]))
+    // Dynamic programming avoids exponential backtracking for repeated stars.
+    let mut matched = vec![false; v.len() + 1];
+    matched[0] = true;
+    for token in p {
+        if token == '*' {
+            for index in 1..=v.len() {
+                matched[index] |= matched[index - 1];
             }
-            '?' => !v.is_empty() && go(&p[1..], &v[1..]),
-            ch => !v.is_empty() && v[0] == ch && go(&p[1..], &v[1..]),
+        } else {
+            for index in (1..=v.len()).rev() {
+                matched[index] = matched[index - 1] && (token == '?' || token == v[index - 1]);
+            }
+            matched[0] = false;
         }
     }
-    go(&p, &v)
+    matched[v.len()]
 }
 
 pub async fn execute(
@@ -522,6 +531,12 @@ pub async fn execute(
         }
         "bash" => bash(runtime, input, cancellation, config).await,
         "web_search" => web_search(input, cancellation).await,
+        "web_fetch" => {
+            match crate::web_fetch::fetch(input["url"].as_str().unwrap_or(""), cancellation).await {
+                Ok(output) => ToolOutcome::ok(output),
+                Err(error) => ToolOutcome::error(error),
+            }
+        }
         _ => ToolOutcome::error(format!("Unknown tool: {name}")),
     }
 }
@@ -640,6 +655,8 @@ mod web_search_tests {
     fn search_is_registered() {
         assert!(TOOL_NAMES.contains(&"web_search"));
         assert!(definitions().iter().any(|tool| tool.name == "web_search"));
+        assert!(TOOL_NAMES.contains(&"web_fetch"));
+        assert!(definitions().iter().any(|tool| tool.name == "web_fetch"));
     }
 
     #[test]
@@ -1373,6 +1390,18 @@ mod tests {
             todos: Arc::new(Mutex::new(Vec::new())),
             read_only: false,
         }
+    }
+
+    #[test]
+    fn permission_wildcards_handle_unicode_and_repeated_stars() {
+        assert!(wildcard_match("", ""));
+        assert!(wildcard_match("*", ""));
+        assert!(wildcard_match("?*界", "世世界"));
+        assert!(!wildcard_match("?", "世界"));
+        assert!(!wildcard_match(
+            &format!("{}b", "*a".repeat(40)),
+            &"a".repeat(80)
+        ));
     }
 
     #[test]

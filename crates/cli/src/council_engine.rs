@@ -641,17 +641,22 @@ fn role_model(roles: &[RoleConfig], role: &str, main: &ModelRef) -> (ModelRef, f
 
 pub fn extract_plan_json(text: &str) -> Value {
     let trimmed = text.trim();
-    let candidate = if let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}') {
-            &trimmed[start..=end]
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    };
-    match serde_json::from_str::<Value>(candidate) {
-        Ok(value) if value.is_object() => {
+    // Decode one object at a time: model prose can contain braces before or
+    // after the plan, so taking the outermost braces loses valid responses.
+    let plan = trimmed.match_indices('{').find_map(|(start, _)| {
+        serde_json::Deserializer::from_str(&trimmed[start..])
+            .into_iter::<Value>()
+            .next()
+            .and_then(|result| result.ok())
+            .filter(|value| {
+                value.is_object()
+                    && ["steps", "files_to_touch", "risks"]
+                        .iter()
+                        .any(|key| value.get(*key).is_some_and(Value::is_array))
+            })
+    });
+    match plan {
+        Some(value) => {
             let steps = value.get("steps").and_then(Value::as_array).cloned();
             let files = value
                 .get("files_to_touch")
@@ -860,6 +865,22 @@ fn line_diff(old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_json_survives_prose_braces_and_fences() {
+        let plan = extract_plan_json(
+            "Context {placeholder}\n```json\n{\"steps\":[\"ship\"],\"risks\":[]}\n```\nDone {ok}",
+        );
+        assert_eq!(plan["steps"], json!(["ship"]));
+        assert_eq!(plan["files_to_touch"], json!([]));
+    }
+
+    #[test]
+    fn plan_json_preserves_plain_text_fallback() {
+        let plan = extract_plan_json(" first step \n\n second step ");
+        assert_eq!(plan["steps"], json!(["first step", "second step"]));
+        assert_eq!(extract_plan_json("")["steps"], json!([]));
+    }
 
     #[test]
     fn report_distinguishes_budget_from_actual_cost() {

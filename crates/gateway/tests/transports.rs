@@ -852,3 +852,40 @@ async fn blocking_secret_read_does_not_block_request_timeout_or_cancellation() {
         setup.store.delete(&setup.profile.id).unwrap();
     }
 }
+
+#[tokio::test]
+async fn interrupted_tool_only_output_is_never_replayed() {
+    // A tool call is observable output even when no text has arrived yet.
+    let body = CHAT
+        .split("\n\n")
+        .skip(1)
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        + "\n\n";
+    for end in [End::Complete, End::Disconnect] {
+        let mut reply = Reply::sse(&body);
+        reply.end = end;
+        let server = MockServer::new(vec![reply, Reply::sse(CHAT)]).await;
+        let setup = Setup::new(
+            server.url.clone(),
+            ApiProtocol::OpenAiChatCompletions,
+            ClientProfile::Default,
+        );
+        let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
+        assert_terminal(&events, &result);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Transport);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::ToolStart { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::TextDelta { .. }))
+        );
+        assert_eq!(server.requests().len(), 1);
+        setup.store.delete(&setup.profile.id).unwrap();
+    }
+}

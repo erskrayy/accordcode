@@ -1192,6 +1192,12 @@ mod tests {
         );
         assert!(!parse_tool_arguments("{broken").1);
         assert!(!parse_tool_arguments("[]").1);
+        for invalid in ["null", "true", "42", "\"text\"", "{} trailing"] {
+            let (input, valid) = parse_tool_arguments(invalid);
+            assert!(!valid, "{invalid}");
+            assert_eq!(input["_raw"], invalid);
+        }
+        assert_eq!(parse_tool_arguments(" \n\t"), (json!({}), true));
     }
 
     #[test]

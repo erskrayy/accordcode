@@ -1264,6 +1264,24 @@ impl App {
         }
     }
 
+    fn attach_image(&mut self, path: &std::path::Path) -> bool {
+        let Some(path) = path
+            .to_str()
+            .filter(|path| !path.contains(']') && !path.chars().any(char::is_control))
+        else {
+            self.set_notice("Image path contains unsupported characters", Tone::Error);
+            return false;
+        };
+        let marker = format!("[image:{path}]");
+        if self.input.text().len() + marker.len() > INPUT_LIMIT {
+            self.set_notice("Not enough space to attach image", Tone::Warning);
+            return false;
+        }
+        self.paste(&marker);
+        self.set_notice("Image attached", Tone::Success);
+        true
+    }
+
     async fn key(&mut self, key: KeyEvent) -> bool {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('q') {
@@ -1295,8 +1313,9 @@ impl App {
                 if chat && let Some(image) = read_clipboard_image().await {
                     match save_clipboard_image(&image) {
                         Ok(path) => {
-                            self.paste(&format!("[image:{}]", path.display()));
-                            self.set_notice("Image attached", Tone::Success);
+                            if !self.attach_image(&path) {
+                                let _ = std::fs::remove_file(path);
+                            }
                         }
                         Err(_) => self.set_notice("Could not save clipboard image", Tone::Error),
                     }
@@ -1321,8 +1340,7 @@ impl App {
         {
             match choose_image().await {
                 Ok(Some(path)) => {
-                    self.paste(&format!("[image:{}]", path.display()));
-                    self.set_notice("Image attached", Tone::Success);
+                    self.attach_image(&path);
                 }
                 Ok(None) => {}
                 Err(message) => self.set_notice(message, Tone::Warning),
@@ -8275,6 +8293,20 @@ mod tests {
         assert!(screen.contains("AccordCode"));
         assert!(!screen.contains("Welcome to AccordCode"));
         assert!(!screen.contains("Ask a question or describe a task"));
+    }
+
+    #[tokio::test]
+    async fn image_attachment_is_atomic_when_input_is_full() {
+        let mut app = test_app().await;
+        app.input.set("x".repeat(INPUT_LIMIT - 5));
+        let before = app.input.text().to_owned();
+        assert!(!app.attach_image(std::path::Path::new("/tmp/test.png")));
+        assert_eq!(app.input.text(), before);
+        app.input.clear();
+        assert!(!app.attach_image(std::path::Path::new("/tmp/bad\nname.png")));
+        assert!(app.input.is_empty());
+        assert!(app.attach_image(std::path::Path::new("/tmp/test.png")));
+        assert_eq!(app.input.text(), "[image:/tmp/test.png]");
     }
 
     #[tokio::test]
