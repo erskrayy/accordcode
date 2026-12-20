@@ -70,6 +70,8 @@ impl Decoder {
             let usage = self.usage.take().unwrap_or_else(|| Usage {
                 input_tokens: 0,
                 output_tokens: self.output_chars.div_ceil(4),
+                cached_input_tokens: 0,
+                cache_write_tokens: 0,
             });
             return Ok(vec![
                 StreamEvent::Usage(usage),
@@ -83,9 +85,37 @@ impl Decoder {
             ));
         }
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+            let prompt_tokens = counter(usage, "prompt_tokens")?;
+            let cached_input_tokens = if usage
+                .get("prompt_cache_hit_tokens")
+                .is_some_and(|value| !value.is_null())
+            {
+                counter(usage, "prompt_cache_hit_tokens")?
+            } else if usage
+                .get("cached_tokens")
+                .is_some_and(|value| !value.is_null())
+            {
+                counter(usage, "cached_tokens")?
+            } else if let Some(details) = usage
+                .get("prompt_tokens_details")
+                .filter(|value| value.is_object())
+            {
+                if details
+                    .get("cached_tokens")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    counter(details, "cached_tokens")?
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             let parsed = Usage {
-                input_tokens: counter(usage, "prompt_tokens")?,
+                input_tokens: prompt_tokens,
                 output_tokens: counter(usage, "completion_tokens")?,
+                cached_input_tokens: cached_input_tokens.min(prompt_tokens),
+                cache_write_tokens: 0,
             };
             if self
                 .usage

@@ -20,7 +20,7 @@ use crate::{
     models,
     session::{
         SessionEvent, SessionLog, SessionState, SessionStore, TranscriptKind, human_tokens,
-        new_session_id, unix_seconds,
+        metric_cost, new_session_id, summarize_costs_with, unix_seconds,
     },
     tools::TodoItem,
 };
@@ -594,7 +594,6 @@ impl Repl {
                 let metrics = &self.state.metrics;
                 let mut total_in = 0u64;
                 let mut total_out = 0u64;
-                let mut total_cost = 0.0f64;
                 let mut known = true;
                 let mut by_model: std::collections::BTreeMap<String, (u64, u64, Option<f64>)> =
                     std::collections::BTreeMap::new();
@@ -603,9 +602,7 @@ impl Repl {
                 for metric in metrics {
                     total_in += metric.input_tokens;
                     total_out += metric.output_tokens;
-                    if let Some(cost) = metric.cost_usd {
-                        total_cost += cost;
-                    } else {
+                    if metric_cost(metric, Some(&self.config.prices)).is_none() {
                         known = false;
                     }
                     let entry = by_model
@@ -613,7 +610,7 @@ impl Repl {
                         .or_insert((0, 0, Some(0.0)));
                     entry.0 += metric.input_tokens;
                     entry.1 += metric.output_tokens;
-                    if let Some(cost) = metric.cost_usd {
+                    if let Some(cost) = metric_cost(metric, Some(&self.config.prices)) {
                         if let Some(existing) = &mut entry.2 {
                             *existing += cost;
                         }
@@ -624,18 +621,26 @@ impl Repl {
                     role.0 += metric.input_tokens;
                     role.1 += metric.output_tokens;
                 }
+                let summary = summarize_costs_with(metrics, Some(&self.config.prices));
                 println!(
-                    "Session cost: in {} · out {} tokens · ${total_cost:.4}{}",
+                    "Session cost: in {} · out {} tokens · {}",
                     human_tokens(total_in),
                     human_tokens(total_out),
-                    if known { "" } else { " + unknown pricing" }
+                    crate::pricing::format_total_cost(summary.total_usd, known)
                 );
+                if summary.cached_input_tokens > 0 || summary.cache_write_tokens > 0 {
+                    println!(
+                        "Cache tokens: read {} · write {}",
+                        human_tokens(summary.cached_input_tokens),
+                        human_tokens(summary.cache_write_tokens)
+                    );
+                }
                 for (model, (input, output, cost)) in by_model {
                     println!(
                         "  {model} · in {} · out {} · {}",
                         human_tokens(input),
                         human_tokens(output),
-                        cost.map_or_else(|| "$?".to_owned(), |cost| format!("${cost:.4}"))
+                        cost.map_or_else(|| "$?".to_owned(), crate::pricing::format_usd)
                     );
                 }
                 for (role, (input, output)) in by_role {

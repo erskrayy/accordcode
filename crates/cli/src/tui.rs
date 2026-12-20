@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     io::{self, Write},
     path::Path,
@@ -38,8 +38,8 @@ use crate::{
     session::SessionMeta,
     session::{
         CouncilToolTrace, ResponseMetrics, SessionEvent, SessionLog, SessionState, SessionStore,
-        TranscriptEntry, TranscriptKind, human_tokens, new_session_id, truncate_trace_output,
-        unix_seconds,
+        TranscriptEntry, TranscriptKind, human_tokens, metric_cost, new_session_id,
+        summarize_costs_with, truncate_trace_output, unix_seconds,
     },
     terminal::clean_text,
     terminal_input::{
@@ -139,6 +139,7 @@ enum Page {
     Sessions,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum CouncilReply {
     Event(CouncilEvent),
     Done(Result<CouncilSummary>),
@@ -343,8 +344,14 @@ impl ModelPicker {
     }
 }
 
+enum PreviewRole {
+    User,
+    Assistant,
+    Council { role: String, status: String },
+}
+
 struct PreviewMessage {
-    user: bool,
+    role: PreviewRole,
     text: String,
 }
 
@@ -361,13 +368,38 @@ impl SessionPreview {
         for entry in &state.transcript {
             match &entry.kind {
                 TranscriptKind::User(text) => messages.push(PreviewMessage {
-                    user: true,
+                    role: PreviewRole::User,
                     text: text.clone(),
                 }),
                 TranscriptKind::Assistant { text, .. } if !text.trim().is_empty() => {
                     messages.push(PreviewMessage {
-                        user: false,
+                        role: PreviewRole::Assistant,
                         text: text.clone(),
+                    });
+                }
+                TranscriptKind::Council {
+                    role,
+                    phase,
+                    status,
+                    text,
+                    ..
+                } if status != "running"
+                    && (!text.trim().is_empty()
+                        || matches!(status.as_str(), "cancelled" | "failed")) =>
+                {
+                    let formatted = if text.trim().is_empty() {
+                        "(no output)".to_owned()
+                    } else {
+                        format_council_phase_markdown(phase, text)
+                            .replace("**", "")
+                            .replace('`', "")
+                    };
+                    messages.push(PreviewMessage {
+                        role: PreviewRole::Council {
+                            role: role.clone(),
+                            status: status.clone(),
+                        },
+                        text: formatted,
                     });
                 }
                 _ => {}
@@ -422,9 +454,10 @@ impl SessionBrowser {
                 if tokens.is_empty() {
                     return true;
                 }
+                let kind = if meta.has_council { "council" } else { "chat" };
                 let haystack = format!(
-                    "{} {} {} {}",
-                    meta.first_message, meta.id, meta.cwd, meta.model
+                    "{} {} {} {} {}",
+                    meta.first_message, meta.id, meta.cwd, meta.model, kind
                 )
                 .to_lowercase();
                 tokens
@@ -491,6 +524,8 @@ struct App {
     refresh_rx: Option<mpsc::UnboundedReceiver<Result<String>>>,
     council_run: Option<CouncilRun>,
     council_view: CouncilView,
+    council_output_scroll: u16,
+    council_workspace: Cell<bool>,
     refresh_tx: Option<mpsc::UnboundedSender<Result<String>>>,
     diff_panel: bool,
     diff_text: String,
@@ -599,6 +634,8 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         refresh_rx: None,
         council_run: None,
         council_view: CouncilView::default(),
+        council_output_scroll: 0,
+        council_workspace: Cell::new(false),
         refresh_tx: None,
         diff_panel: false,
         diff_text: String::new(),
@@ -1041,7 +1078,15 @@ impl App {
                     return;
                 }
                 if matches!(self.page, Page::Chat | Page::Council | Page::ArenaView) {
-                    if up {
+                    if self.page == Page::Council && self.council_workspace.get() {
+                        if up {
+                            self.council_output_scroll =
+                                self.council_output_scroll.saturating_sub(3);
+                        } else {
+                            self.council_output_scroll =
+                                self.council_output_scroll.saturating_add(3);
+                        }
+                    } else if up {
                         self.scroll = self.scroll.saturating_add(3);
                     } else {
                         self.scroll = self.scroll.saturating_sub(3);
@@ -1409,6 +1454,8 @@ impl App {
         self.turn = 0;
         self.expanded.borrow_mut().clear();
         self.council_view = CouncilView::default();
+        self.council_output_scroll = 0;
+        self.council_workspace.set(false);
         self.council_input.clear();
         self.command_index = 0;
         self.reset_history_nav();
@@ -1785,7 +1832,6 @@ impl App {
                 let metrics = &self.session_state.metrics;
                 let mut total_in = 0u64;
                 let mut total_out = 0u64;
-                let mut total_cost = 0.0f64;
                 let mut cost_known = true;
                 let mut by_model: std::collections::BTreeMap<String, (u64, u64, Option<f64>)> =
                     std::collections::BTreeMap::new();
@@ -1794,9 +1840,7 @@ impl App {
                 for metric in metrics {
                     total_in += metric.input_tokens;
                     total_out += metric.output_tokens;
-                    if let Some(cost) = metric.cost_usd {
-                        total_cost += cost;
-                    } else {
+                    if metric_cost(metric, Some(&self.config.prices)).is_none() {
                         cost_known = false;
                     }
                     let entry = by_model
@@ -1804,7 +1848,7 @@ impl App {
                         .or_insert((0, 0, Some(0.0)));
                     entry.0 += metric.input_tokens;
                     entry.1 += metric.output_tokens;
-                    if let Some(cost) = metric.cost_usd {
+                    if let Some(cost) = metric_cost(metric, Some(&self.config.prices)) {
                         if let Some(existing) = &mut entry.2 {
                             *existing += cost;
                         }
@@ -1815,23 +1859,28 @@ impl App {
                     role.0 += metric.input_tokens;
                     role.1 += metric.output_tokens;
                 }
+                let summary = summarize_costs_with(metrics, Some(&self.config.prices));
                 let mut text = format!(
-                    "Session cost: in {} · out {} tokens · {}\nBy model:\n",
+                    "Session cost: in {} · out {} tokens · {}\n",
                     human_tokens(total_in),
                     human_tokens(total_out),
-                    if cost_known {
-                        format!("${total_cost:.4}")
-                    } else {
-                        format!("${total_cost:.4} + unknown pricing")
-                    }
+                    crate::pricing::format_total_cost(summary.total_usd, cost_known)
                 );
+                if summary.cached_input_tokens > 0 || summary.cache_write_tokens > 0 {
+                    text.push_str(&format!(
+                        "Cache tokens: read {} · write {}\n",
+                        human_tokens(summary.cached_input_tokens),
+                        human_tokens(summary.cache_write_tokens)
+                    ));
+                }
+                text.push_str("By model:\n");
                 for (model, (input, output, cost)) in by_model {
                     text.push_str(&format!(
                         "  {} · in {} · out {} · {}\n",
                         model,
                         human_tokens(input),
                         human_tokens(output),
-                        cost.map_or_else(|| "$?".to_owned(), |cost| format!("${cost:.4}"))
+                        cost.map_or_else(|| "$?".to_owned(), crate::pricing::format_usd)
                     ));
                 }
                 text.push_str("By role:\n");
@@ -1932,6 +1981,14 @@ impl App {
                         profile.model_ids.first().map_or("(none)", String::as_str)
                     ));
                 }
+                let costs =
+                    summarize_costs_with(&self.session_state.metrics, Some(&self.config.prices));
+                lines.push(format!(
+                    "Session spend: {} · {} requests · {} tokens",
+                    crate::pricing::format_total_cost(costs.total_usd, costs.known),
+                    costs.requests,
+                    human_tokens(costs.input_tokens.saturating_add(costs.output_tokens))
+                ));
                 let estimated = crate::config::estimate_tokens(&self.session_state.history, None);
                 lines.push(format!(
                     "Context: ~{} / {} tokens ({:.1}%)",
@@ -2340,6 +2397,9 @@ impl App {
         self.history = state.history.clone();
         *self.todos.lock().unwrap() = state.todos.clone();
         self.turn = state.turn;
+        self.council_view = council_view_from_state(&state);
+        self.council_output_scroll = 0;
+        self.council_workspace.set(false);
         self.session_state = state;
         self.scroll = 0;
         self.expanded.borrow_mut().clear();
@@ -2544,6 +2604,7 @@ impl App {
             ok: true,
             task: task.clone(),
         };
+        self.council_output_scroll = 0;
         let whole = Cancellation::default();
         let phase_cancel = Arc::new(Mutex::new(None));
         let request = CouncilRequest {
@@ -2830,10 +2891,18 @@ impl App {
                 }
             }
             KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_add(12);
+                if self.council_workspace.get() {
+                    self.council_output_scroll = self.council_output_scroll.saturating_sub(12);
+                } else {
+                    self.scroll = self.scroll.saturating_add(12);
+                }
             }
             KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_sub(12);
+                if self.council_workspace.get() {
+                    self.council_output_scroll = self.council_output_scroll.saturating_add(12);
+                } else {
+                    self.scroll = self.scroll.saturating_sub(12);
+                }
             }
             _ => {
                 if self.council_input.apply_key(key, INPUT_LIMIT) {
@@ -3172,8 +3241,12 @@ impl App {
                         if let Some(index) = self.council_view.current
                             && let Some(view) = self.council_view.phases.get_mut(index)
                         {
-                            view.metrics = Some(metrics);
+                            view.metrics = Some(metrics.clone());
                         }
+                        self.session_state.apply(&SessionEvent::UsageRecord {
+                            turn: self.turn,
+                            metrics,
+                        });
                     }
                     AgentEvent::Notice { text, tone } => {
                         self.set_notice(text, tone);
@@ -3220,6 +3293,7 @@ impl App {
                     self.council_view.running = false;
                     self.council_view.ok = ok;
                     self.council_view.report = report;
+                    self.council_output_scroll = 0;
                     if let Ok((_, state)) = self.session_store.load(&self.session.id) {
                         self.session_state = state;
                         *self.todos.lock().unwrap() = self.session_state.todos.clone();
@@ -3727,9 +3801,13 @@ impl App {
     fn render_session_list(&self, frame: &mut Frame<'_>, area: Rect) {
         let browser = &self.session_browser;
         let detail = if browser.query.is_empty() {
-            format!("{} saved", browser.all.len())
+            format!("{} saved · recent first", browser.all.len())
         } else {
-            format!("{} of {}", browser.filtered.len(), browser.all.len())
+            format!(
+                "{} of {} matches",
+                browser.filtered.len(),
+                browser.all.len()
+            )
         };
         let block = tui_theme::panel("Sessions", Some(&detail), true);
         let inner = block.inner(area);
@@ -3890,12 +3968,16 @@ impl App {
                     height: 1,
                 },
             );
+            let cost = crate::pricing::format_total_cost(meta.cost_usd, meta.cost_known);
+            let kind = if meta.has_council { "Council" } else { "Chat" };
             let mut subtitle = format!(
-                "  {} · {} · {} {}",
-                pretty_home_path(&meta.cwd),
-                clean_text(&meta.model),
+                "  {kind} · {} · {} tok · {} {} · {} · {}",
+                cost,
+                human_tokens(meta.input_tokens.saturating_add(meta.output_tokens)),
                 meta.turns,
-                if meta.turns == 1 { "turn" } else { "turns" }
+                if meta.turns == 1 { "turn" } else { "turns" },
+                clean_text(&meta.model),
+                pretty_home_path(&meta.cwd)
             );
             if current {
                 subtitle.push_str(" · current");
@@ -3966,7 +4048,7 @@ impl App {
             ),
             width,
         );
-        let turns = format!(
+        let mut turns = format!(
             "{} {} · {} todos",
             preview.meta.turns,
             if preview.meta.turns == 1 {
@@ -3976,7 +4058,34 @@ impl App {
             },
             preview.todo_count
         );
+        if preview.meta.has_council {
+            turns.push_str(" · Council");
+        }
         push_preview_kv(&mut lines, "Turns", &turns, width);
+        let mut tokens = format!(
+            "{} · in {} · out {}",
+            human_tokens(
+                preview
+                    .meta
+                    .input_tokens
+                    .saturating_add(preview.meta.output_tokens)
+            ),
+            human_tokens(preview.meta.input_tokens),
+            human_tokens(preview.meta.output_tokens)
+        );
+        if preview.meta.cached_input_tokens > 0 {
+            tokens.push_str(&format!(
+                " · cached {}",
+                human_tokens(preview.meta.cached_input_tokens)
+            ));
+        }
+        push_preview_kv(&mut lines, "Tokens", &tokens, width);
+        let mut cost =
+            crate::pricing::format_total_cost(preview.meta.cost_usd, preview.meta.cost_known);
+        if !preview.meta.cost_known {
+            cost.push_str(" · some models have no price");
+        }
+        push_preview_kv(&mut lines, "Cost", &cost, width);
         lines.push(Line::from(""));
         lines.push(Line::styled("Conversation", tui_theme::accent_bold()));
         if preview.messages.is_empty() {
@@ -3989,20 +4098,43 @@ impl App {
         }
         for message in &preview.messages {
             let text: String = clean_text(&message.text).chars().take(600).collect();
-            let marker = if message.user { " ❯ " } else { " ⏺ " };
-            let marker_style = if message.user {
-                tui_theme::accent_bold()
-            } else {
-                Style::default().fg(ACTIVE).add_modifier(Modifier::BOLD)
-            };
-            push_preview_block(
-                &mut lines,
-                marker,
-                marker_style,
-                &text,
-                tui_theme::text(),
-                width,
-            );
+            match &message.role {
+                PreviewRole::User => push_preview_block(
+                    &mut lines,
+                    " ❯ ",
+                    tui_theme::accent_bold(),
+                    &text,
+                    tui_theme::text(),
+                    width,
+                ),
+                PreviewRole::Assistant => push_preview_block(
+                    &mut lines,
+                    " ⏺ ",
+                    Style::default().fg(ACTIVE).add_modifier(Modifier::BOLD),
+                    &text,
+                    tui_theme::text(),
+                    width,
+                ),
+                PreviewRole::Council { role, status } => {
+                    lines.push(Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled("◆ ", tui_theme::accent_bold()),
+                        Span::styled(council_role_label(role), tui_theme::label()),
+                        Span::styled(
+                            format!(" · {status}"),
+                            Style::default().fg(council_status_color(status)),
+                        ),
+                    ]));
+                    push_preview_block(
+                        &mut lines,
+                        "   ",
+                        tui_theme::muted(),
+                        &text,
+                        tui_theme::text(),
+                        width,
+                    );
+                }
+            }
         }
         self.record_view(Page::Sessions, inner, 0, &lines);
         frame.render_widget(Paragraph::new(Text::from(lines)), inner);
@@ -4256,7 +4388,7 @@ impl App {
             .flatten()
             .and_then(|id| self.store.get(&id).ok().flatten());
         let mut suffixes = Vec::new();
-        if self.scroll > 0 {
+        if self.scroll > 0 || self.council_output_scroll > 0 {
             suffixes.push(Span::styled(" · ↑ scrolled", tui_theme::muted()));
         }
         if let Some(pending) = &self.pending {
@@ -4273,6 +4405,8 @@ impl App {
             ));
         }
         let mut lines = Vec::new();
+        let costs = summarize_costs_with(&self.session_state.metrics, Some(&self.config.prices));
+        let cost = crate::pricing::format_total_cost(costs.total_usd, costs.known);
         if let Some(profile) = active {
             let model = profile
                 .model_ids
@@ -4287,18 +4421,22 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            let detail = format!("  {model}");
+            let detail = format!("  {model} · {cost}");
             let mut full = head.clone();
             full.push(Span::styled(detail, tui_theme::muted()));
             full.extend(suffixes.iter().cloned());
             full.push(Span::raw(" "));
             lines.push(Line::from(full));
             let mut compact = head;
+            compact.push(Span::styled(format!("  {cost}"), tui_theme::muted()));
             compact.extend(suffixes.iter().cloned());
             compact.push(Span::raw(" "));
             lines.push(Line::from(compact));
         } else {
-            let mut spans = vec![Span::styled(" ○ no connection", tui_theme::muted())];
+            let mut spans = vec![Span::styled(
+                format!(" ○ no connection · {cost}"),
+                tui_theme::muted(),
+            )];
             spans.extend(suffixes.iter().cloned());
             spans.push(Span::raw(" "));
             lines.push(Line::from(spans));
@@ -4711,13 +4849,16 @@ impl App {
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
         let content = tui_theme::inset(conversation, 2, 1, 1);
         if self.council_view.phases.is_empty() {
+            self.council_workspace.set(false);
             let rendered = self.council_welcome_lines(usize::from(content.width).max(1));
             self.render_council_scrolled(frame, content, rendered);
         } else {
             let workspace = tui_theme::inset(conversation, 1, 1, 1);
             if workspace.width >= 76 && workspace.height >= 16 {
+                self.council_workspace.set(true);
                 self.render_council_workspace(frame, workspace);
             } else {
+                self.council_workspace.set(false);
                 let rendered = self.council_transcript_lines(usize::from(content.width).max(1));
                 self.render_council_scrolled(frame, content, rendered);
             }
@@ -5074,20 +5215,19 @@ impl App {
         if rect.width < 4 || rect.height < 3 {
             return;
         }
-        let detail = if self.council_view.running {
-            match self
-                .council_view
-                .current
-                .and_then(|index| self.council_view.phases.get(index))
-            {
+        let view = &self.council_view;
+        let detail = if view.running {
+            match view.current.and_then(|index| view.phases.get(index)) {
                 Some(phase) => format!(
                     "live · {} running · other agents wait for their turn",
                     council_role_label(&phase.role)
                 ),
                 None => "live · agents thinking in panes above".to_owned(),
             }
+        } else if view.ok {
+            "final answer · diff · report · PageUp/PageDown".to_owned()
         } else {
-            "final answer · diff · report".to_owned()
+            "stopped · last output · report · PageUp/PageDown".to_owned()
         };
         let block = tui_theme::panel("Output", Some(&detail), false);
         let inner = block.inner(rect);
@@ -5097,20 +5237,95 @@ impl App {
         }
         let width = usize::from(inner.width).max(1);
         let mut lines: Vec<RenderLine> = Vec::new();
-        let final_phase = ["implementer", "fixer", "planner", "critic", "reviewer"]
-            .iter()
-            .find_map(|role| {
-                self.council_view
-                    .phases
-                    .iter()
-                    .rev()
-                    .find(|phase| phase.role == *role && !phase.text.trim().is_empty())
+
+        if !view.running {
+            let failed = view
+                .phases
+                .iter()
+                .rev()
+                .find(|phase| phase.status == "failed");
+            let cancelled = view
+                .phases
+                .iter()
+                .rev()
+                .find(|phase| phase.status == "cancelled");
+            let (marker, text, color) = if view.ok {
+                ("✓", "Council finished".to_owned(), ACTIVE)
+            } else if let Some(phase) = failed {
+                (
+                    "✕",
+                    format!(
+                        "Council stopped during {} — failed",
+                        council_role_label(&phase.role)
+                    ),
+                    ERROR,
+                )
+            } else if let Some(phase) = cancelled {
+                (
+                    "!",
+                    format!(
+                        "Council stopped during {} — cancelled; remaining phases did not run",
+                        council_role_label(&phase.role)
+                    ),
+                    WARNING,
+                )
+            } else {
+                ("✕", "Council finished with issues".to_owned(), ERROR)
+            };
+            push_render_line(
+                &mut lines,
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {marker} "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(text, Style::default().fg(color)),
+                ]),
+                None,
+                width,
+            );
+            let plan_mode = !view
+                .phases
+                .iter()
+                .any(|phase| phase.role == "implementer" || phase.role == "fixer")
+                && view.report.contains("Plan mode");
+            let note = if view.ok && plan_mode {
+                "Plan mode · no files changed."
+            } else if view.diff.trim().is_empty() {
+                "No files changed."
+            } else {
+                "Changes are listed below."
+            };
+            push_indented_wrapped(&mut lines, "   ", note, tui_theme::muted(), width);
+            lines.push(RenderLine {
+                line: Line::from(""),
+                action: None,
             });
+        }
+
+        let completed =
+            |phase: &PhaseView| phase.status == "completed" && !phase.text.trim().is_empty();
+        let final_phase = view
+            .phases
+            .iter()
+            .rev()
+            .find(|phase| {
+                matches!(phase.role.as_str(), "implementer" | "fixer") && completed(phase)
+            })
+            .or_else(|| view.phases.iter().rev().find(|phase| completed(phase)));
         if let Some(phase) = final_phase {
-            let label = if self.council_view.running {
+            let implementation_ran = view
+                .phases
+                .iter()
+                .any(|phase| matches!(phase.role.as_str(), "implementer" | "fixer"));
+            let label = if matches!(phase.role.as_str(), "implementer" | "fixer") {
+                "Final output"
+            } else if view.ok && !implementation_ran {
+                "Plan output"
+            } else if view.running {
                 "Latest output"
             } else {
-                "Final output"
+                "Last completed output"
             };
             push_render_line(
                 &mut lines,
@@ -5126,55 +5341,138 @@ impl App {
             );
             let formatted = format_council_phase_markdown(&phase.phase, &phase.text);
             push_message_render(&mut lines, &MessageRole::Assistant, &formatted, None, width);
-        }
-        if !self.council_view.diff.trim().is_empty() {
-            push_render_line(
+        } else if view.running {
+            push_indented_wrapped(
                 &mut lines,
-                Line::from(Span::styled("diff", tui_theme::label())),
-                None,
+                "",
+                "Agents are working… the final answer, diff and report will appear here.",
+                tui_theme::muted(),
                 width,
             );
-            for line in self.council_view.diff.lines().take(200) {
-                let color = if line.starts_with('+') {
-                    ACTIVE
-                } else if line.starts_with('-') {
-                    ERROR
-                } else {
-                    MUTED
-                };
-                push_indented_wrapped(&mut lines, "  ", line, Style::default().fg(color), width);
-            }
+        } else {
+            let text = match view.phases.last() {
+                Some(phase) => format!(
+                    "No completed output. Last phase: {} · {} ({}).",
+                    council_role_label(&phase.role),
+                    phase.phase,
+                    phase.status
+                ),
+                None => "No output was produced.".to_owned(),
+            };
+            push_indented_wrapped(&mut lines, "", &text, tui_theme::muted(), width);
+        }
+        if !view.running
+            && let Some(last) = view
+                .phases
+                .last()
+                .filter(|phase| matches!(phase.status.as_str(), "failed" | "cancelled"))
+            && !last.text.trim().is_empty()
+            && !final_phase
+                .is_some_and(|phase| phase.role == last.role && phase.phase == last.phase)
+        {
+            push_indented_wrapped(
+                &mut lines,
+                "",
+                &format!(
+                    "{}: {}",
+                    council_role_label(&last.role),
+                    clean_text(last.text.trim())
+                ),
+                tui_theme::muted(),
+                width,
+            );
+        }
+
+        if !view.diff.trim().is_empty() {
             lines.push(RenderLine {
                 line: Line::from(""),
                 action: None,
             });
+            let files = view
+                .diff
+                .lines()
+                .filter(|line| line.starts_with("diff --git "))
+                .count()
+                .max(1);
+            push_render_line(
+                &mut lines,
+                Line::from(vec![
+                    Span::styled("Changes", tui_theme::accent_bold()),
+                    Span::styled(
+                        format!(
+                            " · {files} file{} · {} diff lines",
+                            if files == 1 { "" } else { "s" },
+                            view.diff.lines().count()
+                        ),
+                        tui_theme::muted(),
+                    ),
+                ]),
+                None,
+                width,
+            );
+            let diff_lines: Vec<&str> = view.diff.lines().collect();
+            let cap = 120usize;
+            for line in &diff_lines[..diff_lines.len().min(cap)] {
+                let style = if line.starts_with("diff --git ") {
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+                } else if line.starts_with('+') {
+                    Style::default().fg(ACTIVE)
+                } else if line.starts_with('-') {
+                    Style::default().fg(ERROR)
+                } else {
+                    Style::default().fg(MUTED)
+                };
+                push_indented_wrapped(&mut lines, "  ", line, style, width);
+            }
+            if diff_lines.len() > cap {
+                push_indented_wrapped(
+                    &mut lines,
+                    "  ",
+                    &format!("… {} more diff lines", diff_lines.len() - cap),
+                    tui_theme::muted(),
+                    width,
+                );
+            }
         }
-        if !self.council_view.report.is_empty() {
-            for (index, line) in self.council_view.report.lines().enumerate() {
-                let style = if index == 0 {
-                    tui_theme::accent_bold()
+
+        if !view.report.is_empty() {
+            lines.push(RenderLine {
+                line: Line::from(""),
+                action: None,
+            });
+            push_render_line(
+                &mut lines,
+                Line::from(Span::styled("Report", tui_theme::accent_bold())),
+                None,
+                width,
+            );
+            for line in view.report.lines() {
+                let style = if line.starts_with("Council report") {
+                    tui_theme::label()
                 } else {
                     tui_theme::muted()
                 };
-                push_indented_wrapped(&mut lines, "", line, style, width);
+                push_indented_wrapped(&mut lines, "  ", line, style, width);
             }
         }
+
         if lines.is_empty() {
-            let text = if self.council_view.running {
+            let text = if view.running {
                 "Agents are working… the final answer, diff and report will appear here."
             } else {
                 "No output yet."
             };
             push_indented_wrapped(&mut lines, "", text, tui_theme::muted(), width);
         }
-        let bottom = lines.len().saturating_sub(usize::from(inner.height));
-        let follow = bottom.saturating_sub(usize::from(self.scroll));
-        let visible: Vec<Line<'static>> = lines.into_iter().map(|item| item.line).collect();
-        frame.render_widget(
-            Paragraph::new(Text::from(visible))
-                .scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
-            inner,
-        );
+        let max_scroll = lines.len().saturating_sub(usize::from(inner.height));
+        let top = usize::from(self.council_output_scroll).min(max_scroll);
+        let visible: Vec<Line<'static>> = lines
+            .into_iter()
+            .skip(top)
+            .take(usize::from(inner.height))
+            .map(|item| item.line)
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     }
 
     fn render_arena_view(&self, frame: &mut Frame, area: Rect) {
@@ -5750,6 +6048,58 @@ fn tail_text_lines(text: &str, max_lines: usize) -> String {
         return text.to_owned();
     }
     format!("…\n{}", lines[lines.len() - max_lines..].join("\n"))
+}
+
+fn council_view_from_state(state: &SessionState) -> CouncilView {
+    let mut view = CouncilView {
+        running: false,
+        ok: true,
+        ..CouncilView::default()
+    };
+    for entry in &state.transcript {
+        match &entry.kind {
+            TranscriptKind::User(text) => {
+                if let Some(task) = text.strip_prefix("[arena] ") {
+                    view.task = task.to_owned();
+                }
+            }
+            TranscriptKind::Council {
+                role,
+                phase,
+                status,
+                text,
+                reasoning,
+                tools,
+                metrics,
+            } => {
+                view.phases.push(PhaseView {
+                    role: role.clone(),
+                    phase: phase.clone(),
+                    model: state.model.clone(),
+                    status: status.clone(),
+                    text: text.clone(),
+                    reasoning: reasoning.clone(),
+                    reasoning_break: false,
+                    tools: tools.clone(),
+                    metrics: metrics.clone(),
+                    started_at: None,
+                });
+            }
+            TranscriptKind::ToolResult {
+                name,
+                diff: Some(diff),
+                ..
+            } if name == "council_diff" => {
+                if !view.diff.is_empty() {
+                    view.diff.push('\n');
+                }
+                view.diff.push_str(diff);
+            }
+            _ => {}
+        }
+    }
+    view.current = view.phases.len().checked_sub(1);
+    view
 }
 
 fn council_role_label(role: &str) -> String {
@@ -7133,6 +7483,8 @@ mod tests {
             refresh_rx: None,
             council_run: None,
             council_view: CouncilView::default(),
+            council_output_scroll: 0,
+            council_workspace: Cell::new(false),
             refresh_tx: None,
             diff_panel: false,
             diff_text: String::new(),
@@ -8037,5 +8389,149 @@ mod tests {
         assert_eq!(format_relative_time(now - 120, now), "2m ago");
         assert_eq!(format_relative_time(now - 7200, now), "2h ago");
         assert_eq!(format_relative_time(now - 90_000, now), "yesterday");
+    }
+    #[tokio::test]
+    async fn council_output_explains_cancelled_run_and_shows_last_plan() {
+        let mut app = test_app().await;
+        app.page = Page::Council;
+        app.council_view = CouncilView {
+            phases: vec![
+                PhaseView {
+                    role: "planner".to_owned(),
+                    phase: "planner".to_owned(),
+                    model: "model".to_owned(),
+                    status: "completed".to_owned(),
+                    text: r#"{"steps":["Plan step"],"files_to_touch":["a.txt"],"risks":[]}"#
+                        .to_owned(),
+                    ..Default::default()
+                },
+                PhaseView {
+                    role: "critic".to_owned(),
+                    phase: "critic".to_owned(),
+                    model: "model".to_owned(),
+                    status: "cancelled".to_owned(),
+                    text: "Operation cancelled".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            current: Some(1),
+            diff: String::new(),
+            report: "Council report · auto mode · spent 10 tokens".to_owned(),
+            running: false,
+            ok: false,
+            task: "Install tailscale".to_owned(),
+        };
+        let screen = rendered_screen(&app, 120, 44);
+        for needle in [
+            "Council stopped during Critic",
+            "No files changed",
+            "Last completed output",
+            "Plan step",
+            "Report",
+        ] {
+            assert!(screen.contains(needle), "missing {needle} in:\n{screen}");
+        }
+        assert!(!screen.contains("Final output"));
+        app.council_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.council_output_scroll, 12);
+    }
+
+    #[tokio::test]
+    async fn footer_shows_session_spend_and_status_reports_it() {
+        let mut app = test_app().await;
+        let metrics = ResponseMetrics::new(
+            1000,
+            500,
+            1_000_000,
+            500_000,
+            50.0,
+            "deepseek-flash".to_owned(),
+            "assistant".to_owned(),
+            Some(0.45),
+            false,
+        );
+        app.session_state.metrics.push(metrics.clone());
+        let footer = app
+            .footer_summaries()
+            .into_iter()
+            .map(|line| line_plain(&line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(footer.contains("$0.4500"), "{footer}");
+        app.execute_chat_command_args("/status", "").unwrap();
+        let status = rendered_text(&app, 120);
+        assert!(status.contains("Session spend: $0.4500"), "{status}");
+        assert!(status.contains("1 requests"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn session_preview_shows_spend_and_council_phases() {
+        let mut app = test_app().await;
+        let other_id = new_session_id();
+        let log = app
+            .session_store
+            .create(&other_id, &app.cwd, "conn", "deepseek-flash")
+            .unwrap();
+        let user = SessionEvent::UserMessage {
+            turn: 1,
+            text: "[arena] fix parser".to_owned(),
+            timestamp: unix_seconds(),
+        };
+        log.append(&user).unwrap();
+        let usage = SessionEvent::UsageRecord {
+            turn: 1,
+            metrics: ResponseMetrics::new(
+                1000,
+                500,
+                1000,
+                500,
+                10.0,
+                "deepseek-flash".to_owned(),
+                "planner".to_owned(),
+                Some(0.0015),
+                false,
+            ),
+        };
+        log.append(&usage).unwrap();
+        let plan = SessionEvent::CouncilPhase {
+            turn: 1,
+            role: "planner".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            phase: "planner".to_owned(),
+            status: "completed".to_owned(),
+            text: r#"{"steps":["Fix parser"],"files_to_touch":["src/lib.rs"],"risks":[]}"#
+                .to_owned(),
+            budget_spent: 1500,
+            reasoning: String::new(),
+            tools: Vec::new(),
+            metrics: None,
+        };
+        log.append(&plan).unwrap();
+        let critic = SessionEvent::CouncilPhase {
+            turn: 1,
+            role: "critic".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            phase: "critic".to_owned(),
+            status: "completed".to_owned(),
+            text: "APPROVE".to_owned(),
+            budget_spent: 1500,
+            reasoning: String::new(),
+            tools: Vec::new(),
+            metrics: None,
+        };
+        log.append(&critic).unwrap();
+        app.open_sessions().unwrap();
+        let screen = rendered_screen(&app, 120, 40);
+        for needle in [
+            "Council",
+            "Tokens",
+            "Cost",
+            "$0.0015",
+            "Planner",
+            "Fix parser",
+        ] {
+            assert!(screen.contains(needle), "missing {needle} in:\n{screen}");
+        }
     }
 }

@@ -336,9 +336,19 @@ impl Decoder {
                 } else {
                     FinishReason::Stop
                 };
+                let input_tokens = counter(&response["usage"], "input_tokens")?;
+                let cached_input_tokens = response["usage"]
+                    .pointer("/input_tokens_details/cached_tokens")
+                    .filter(|value| !value.is_null())
+                    .map(|_| counter(&response["usage"]["input_tokens_details"], "cached_tokens"))
+                    .transpose()?
+                    .unwrap_or(0)
+                    .min(input_tokens);
                 events.push(StreamEvent::Usage(Usage {
-                    input_tokens: counter(&response["usage"], "input_tokens")?,
+                    input_tokens,
                     output_tokens: counter(&response["usage"], "output_tokens")?,
+                    cached_input_tokens,
+                    cache_write_tokens: 0,
                 }));
                 events.push(StreamEvent::Finished(reason));
             }

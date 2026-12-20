@@ -70,6 +70,8 @@ impl ModelTransport for Discussion {
             emit(StreamEvent::Usage(Usage {
                 input_tokens: 10,
                 output_tokens: 2,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0,
             }))?;
             emit(StreamEvent::Finished(FinishReason::Stop))
         })

@@ -431,12 +431,20 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
         let (events, result) = setup.run(&request, Cancellation::default()).await;
         assert_terminal(&events, &result);
         result.unwrap();
+        let (cached_input_tokens, cache_write_tokens) =
+            if protocol == ApiProtocol::AnthropicMessages {
+                (3, 2)
+            } else {
+                (0, 0)
+            };
         assert_eq!(
             &events[events.len() - 2..],
             &[
                 StreamEvent::Usage(Usage {
                     input_tokens: 9,
-                    output_tokens: 7
+                    output_tokens: 7,
+                    cached_input_tokens,
+                    cache_write_tokens,
                 }),
                 StreamEvent::Finished(FinishReason::ToolUse)
             ]

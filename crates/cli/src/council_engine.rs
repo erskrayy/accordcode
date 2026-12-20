@@ -134,15 +134,15 @@ pub async fn run_council(
         Ok(result) => result,
         Err(_error) if request.whole_cancel.is_cancelled() => {
             let report = format_report(&reports, &request);
-            let _ = emit(CouncilEvent::Finished {
+            emit(CouncilEvent::Finished {
                 ok: false,
                 interrupted: true,
-                report,
-            });
+                report: report.clone(),
+            })?;
             return Ok(CouncilSummary {
                 ok: false,
                 interrupted: true,
-                report: String::new(),
+                report,
             });
         }
         Err(error) => return Err(error),
@@ -224,14 +224,13 @@ pub async fn run_council(
     if request.mode == CouncilMode::Plan {
         final_text = plan_text.clone();
     }
-    let before = if request.mode != CouncilMode::Plan && !interrupted && !budget_exhausted(&request)
-    {
-        snapshot_files(&request.cwd)
-    } else {
-        BTreeMap::new()
-    };
+    let run_implementer =
+        request.mode != CouncilMode::Plan && !interrupted && !budget_exhausted(&request);
+    let before_files = run_implementer.then(|| snapshot_files(&request.cwd));
+    let mut after_files: Option<BTreeMap<String, String>> = None;
+    let mut diff = String::new();
     let mut implementer_text = String::new();
-    if request.mode != CouncilMode::Plan && !interrupted && !budget_exhausted(&request) {
+    if run_implementer {
         let implementer_prompt = format!(
             "Task: {}\nApproved plan JSON:\n{}\nWorking directory: {}\nImplement this task now. Use the available tools to inspect the repository and actually create or modify the necessary files. Do not only describe changes. Verify the result, then give a short summary in the language of the Task.",
             request.task,
@@ -266,25 +265,24 @@ pub async fn run_council(
             interrupted = true;
             ok = false;
         }
-    }
-    let after = snapshot_files(&request.cwd);
-    let diff = if request.mode == CouncilMode::Plan {
-        String::new()
-    } else {
-        diff_trees(&before, &after, &request.cwd)
-    };
-    if !diff.trim().is_empty() {
-        if let Some(session) = &request.session {
-            let _ = session.append(&SessionEvent::ToolResult {
-                turn: request.turn,
-                id: "council-diff".to_owned(),
-                name: "council_diff".to_owned(),
-                output: format!("{} changed lines", diff.lines().count()),
-                is_error: false,
-                diff: Some(diff.clone()),
-            });
+        if let Some(before) = &before_files {
+            let after = snapshot_files(&request.cwd);
+            diff = diff_trees(before, &after, &request.cwd);
+            after_files = Some(after);
+            if !diff.trim().is_empty() {
+                if let Some(session) = &request.session {
+                    let _ = session.append(&SessionEvent::ToolResult {
+                        turn: request.turn,
+                        id: "council-diff".to_owned(),
+                        name: "council_diff".to_owned(),
+                        output: format!("{} changed lines", diff.lines().count()),
+                        is_error: false,
+                        diff: Some(diff.clone()),
+                    });
+                }
+                emit(CouncilEvent::Diff { text: diff.clone() })?;
+            }
         }
-        emit(CouncilEvent::Diff { text: diff.clone() })?;
     }
 
     // Phase 4: Reviewer (sees diff; only blocking) and one fix round.
@@ -356,10 +354,12 @@ pub async fn run_council(
             } else if !fixer.cancelled && !fixer.text.trim().is_empty() {
                 final_text = fixer.text;
             }
-            let final_after = snapshot_files(&request.cwd);
-            let fix_diff = diff_trees(&after, &final_after, &request.cwd);
-            if !fix_diff.trim().is_empty() {
-                emit(CouncilEvent::Diff { text: fix_diff })?;
+            if let Some(after) = &after_files {
+                let final_after = snapshot_files(&request.cwd);
+                let fix_diff = diff_trees(after, &final_after, &request.cwd);
+                if !fix_diff.trim().is_empty() {
+                    emit(CouncilEvent::Diff { text: fix_diff })?;
+                }
             }
         }
     }
@@ -712,7 +712,7 @@ fn format_report(reports: &BTreeMap<String, RoleReport>, request: &CouncilReques
         .max_usd
         .or(Some(budget.spent_usd).filter(|value| *value > 0.0))
     {
-        lines.push(format!("Cost: ${usd:.4}"));
+        lines.push(format!("Cost: {}", crate::pricing::format_usd(usd)));
     }
     for (role, report) in reports {
         lines.push(format!(
@@ -724,7 +724,7 @@ fn format_report(reports: &BTreeMap<String, RoleReport>, request: &CouncilReques
             human_tokens(report.output_tokens),
             report
                 .cost_usd
-                .map_or_else(|| "$?".to_owned(), |cost| format!("${cost:.4}")),
+                .map_or_else(|| "$?".to_owned(), crate::pricing::format_usd),
             report
                 .last_metrics
                 .as_ref()

@@ -63,6 +63,10 @@ pub struct ResponseMetrics {
     pub role: String,
     pub cost_usd: Option<f64>,
     pub estimated: bool,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -519,6 +523,8 @@ impl ResponseMetrics {
             role,
             cost_usd,
             estimated,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
         }
     }
 
@@ -529,6 +535,66 @@ impl ResponseMetrics {
             self.ttft_ms as f64 / 1000.0
         )
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CostSummary {
+    pub total_usd: f64,
+    pub known: bool,
+    pub requests: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+pub fn metric_cost(
+    metric: &ResponseMetrics,
+    prices: Option<&BTreeMap<String, crate::config::Price>>,
+) -> Option<f64> {
+    if let Some(cost) = metric.cost_usd {
+        return Some(cost);
+    }
+    let price = prices
+        .and_then(|prices| crate::pricing::resolve_price(prices, "", &metric.model))
+        .or_else(|| crate::pricing::builtin_price(&metric.model))?;
+    let usage = Usage {
+        input_tokens: metric.input_tokens,
+        output_tokens: metric.output_tokens,
+        cached_input_tokens: metric.cached_input_tokens,
+        cache_write_tokens: metric.cache_write_tokens,
+    };
+    usage_cost(&usage, Some(&price))
+}
+
+pub fn summarize_costs_with(
+    metrics: &[ResponseMetrics],
+    prices: Option<&BTreeMap<String, crate::config::Price>>,
+) -> CostSummary {
+    let mut summary = CostSummary {
+        known: true,
+        requests: metrics.len(),
+        ..CostSummary::default()
+    };
+    for metric in metrics {
+        summary.input_tokens = summary.input_tokens.saturating_add(metric.input_tokens);
+        summary.output_tokens = summary.output_tokens.saturating_add(metric.output_tokens);
+        summary.cached_input_tokens = summary
+            .cached_input_tokens
+            .saturating_add(metric.cached_input_tokens);
+        summary.cache_write_tokens = summary
+            .cache_write_tokens
+            .saturating_add(metric.cache_write_tokens);
+        match metric_cost(metric, prices) {
+            Some(cost) => summary.total_usd += cost,
+            None => summary.known = false,
+        }
+    }
+    summary
+}
+
+pub fn summarize_costs(metrics: &[ResponseMetrics]) -> CostSummary {
+    summarize_costs_with(metrics, None)
 }
 
 pub fn human_tokens(tokens: u64) -> String {
@@ -687,6 +753,11 @@ impl SessionStore {
                 .checkpoints
                 .first()
                 .map_or_else(String::new, |point| point.user_text.clone());
+            let costs = summarize_costs(&state.metrics);
+            let has_council = state
+                .transcript
+                .iter()
+                .any(|entry| matches!(entry.kind, TranscriptKind::Council { .. }));
             sessions.push(SessionMeta {
                 id: id.to_owned(),
                 updated_at,
@@ -695,6 +766,12 @@ impl SessionStore {
                 model: state.model,
                 turns: state.checkpoints.len(),
                 first_message: first,
+                input_tokens: costs.input_tokens,
+                output_tokens: costs.output_tokens,
+                cached_input_tokens: costs.cached_input_tokens,
+                cost_usd: costs.total_usd,
+                cost_known: costs.known,
+                has_council,
             });
         }
         sessions.sort_by_key(|meta| meta.updated_at);
@@ -1021,12 +1098,34 @@ pub struct SessionMeta {
     pub model: String,
     pub turns: usize,
     pub first_message: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cost_usd: f64,
+    pub cost_known: bool,
+    pub has_council: bool,
 }
 
 pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option<f64> {
     let price = price?;
+    let cached = usage.cached_input_tokens.min(usage.input_tokens);
+    let cache_write = usage
+        .cache_write_tokens
+        .min(usage.input_tokens.saturating_sub(cached));
+    let uncached = usage
+        .input_tokens
+        .saturating_sub(cached)
+        .saturating_sub(cache_write);
+    let cached_rate = price
+        .cached_input_per_million
+        .unwrap_or(price.input_per_million);
+    let write_rate = price
+        .cache_write_per_million
+        .unwrap_or(price.input_per_million);
     Some(
-        usage.input_tokens as f64 / 1_000_000.0 * price.input_per_million
+        uncached as f64 / 1_000_000.0 * price.input_per_million
+            + cached as f64 / 1_000_000.0 * cached_rate
+            + cache_write as f64 / 1_000_000.0 * write_rate
             + usage.output_tokens as f64 / 1_000_000.0 * price.output_per_million,
     )
 }
@@ -1295,12 +1394,30 @@ mod tests {
         let usage = Usage {
             input_tokens: 1_000_000,
             output_tokens: 500_000,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
         };
         let price = crate::config::Price {
             input_per_million: 2.0,
             output_per_million: 4.0,
+            cached_input_per_million: None,
+            cache_write_per_million: None,
         };
         let cost = usage_cost(&usage, Some(&price)).unwrap();
         assert!((cost - 4.0).abs() < 1e-9);
+        let cached_usage = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cached_input_tokens: 800_000,
+            cache_write_tokens: 100_000,
+        };
+        let cached_price = crate::config::Price {
+            input_per_million: 2.0,
+            output_per_million: 4.0,
+            cached_input_per_million: Some(0.5),
+            cache_write_per_million: Some(2.5),
+        };
+        let cached_cost = usage_cost(&cached_usage, Some(&cached_price)).unwrap();
+        assert!((cached_cost - (0.1 * 2.0 + 0.8 * 0.5 + 0.1 * 2.5)).abs() < 1e-9);
     }
 }

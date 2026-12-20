@@ -522,6 +522,20 @@ pub fn git_diff(cwd: &Path) -> String {
     text
 }
 
+fn format_price(price: &crate::config::Price) -> String {
+    let mut text = format!(
+        "${:.4}/M in, ${:.4}/M out",
+        price.input_per_million, price.output_per_million
+    );
+    if let Some(cached) = price.cached_input_per_million {
+        text.push_str(&format!(", ${cached:.4}/M cached"));
+    }
+    if let Some(write) = price.cache_write_per_million {
+        text.push_str(&format!(", ${write:.4}/M cache write"));
+    }
+    text
+}
+
 pub fn format_config(store: &Store, config: &AppConfig) -> String {
     let mut out = String::from("Configuration:\nProviders:\n");
     match store.list() {
@@ -584,31 +598,41 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
             let mut shown = 0usize;
             for model in &cache {
                 known.insert(model.id.clone());
-                let price = config.prices.get(&model.id);
-                if shown < 12 && (model.free || price.is_some()) {
+                let configured = config.prices.get(&model.id);
+                let builtin = crate::pricing::builtin_price(&model.id);
+                let priced = model.free
+                    || configured.is_some()
+                    || builtin
+                        .as_ref()
+                        .is_some_and(|price| price.input_per_million > 0.0);
+                let price = configured.or(builtin.as_ref());
+                if shown < 12 && priced {
+                    let source = if configured.is_some() {
+                        "config"
+                    } else {
+                        "built-in"
+                    };
                     out.push_str(&format!(
-                        "  {} {} · {}\n",
+                        "  {} {} · {} · {}\n",
                         if model.free { "free" } else { "paid" },
                         model.id,
-                        price.map_or_else(
-                            || "free".to_owned(),
-                            |price| format!(
-                                "${:.4}/M in, ${:.4}/M out",
-                                price.input_per_million, price.output_per_million
-                            )
-                        )
+                        price.map_or_else(|| "free".to_owned(), format_price),
+                        source
                     ));
                     shown += 1;
                 }
             }
             out.push_str(&format!(
-                "  {} cached models for {} ({} free, {} priced)\n",
+                "  {} cached models for {} ({} free, {} with pricing)\n",
                 cache.len(),
                 profile.name,
                 cache.iter().filter(|model| model.free).count(),
                 cache
                     .iter()
-                    .filter(|model| config.prices.contains_key(&model.id))
+                    .filter(|model| {
+                        config.prices.contains_key(&model.id)
+                            || crate::pricing::builtin_price(&model.id).is_some()
+                    })
                     .count()
             ));
         }
@@ -616,14 +640,18 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
     for (model, price) in &config.prices {
         if !known.contains(model) {
             out.push_str(&format!(
-                "  price {} · ${:.4}/M in, ${:.4}/M out\n",
-                model, price.input_per_million, price.output_per_million
+                "  price {} · {} · config\n",
+                model,
+                format_price(price)
             ));
         }
     }
     if config.prices.is_empty() && known.is_empty() {
         out.push_str("  (no cached models yet)\n");
     }
+    out.push_str(
+        "  Built-in pricing: DeepSeek, Kimi/Moonshot, Anthropic, OpenAI (USD per 1M tokens).\n  Override in config.json \"prices\" with input_per_million, output_per_million,\n  optional cached_input_per_million and cache_write_per_million.\n",
+    );
     out.push_str(&format!(
         "Context window: {} tokens\nPermissions allow: {}\nPermissions deny: {}\nHooks: {}\n",
         config.context_window,

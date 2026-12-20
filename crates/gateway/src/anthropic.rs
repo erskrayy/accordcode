@@ -71,6 +71,8 @@ impl Decoder {
             .checked_add(self.cache_creation)
             .and_then(|value| value.checked_add(self.cache_read))
             .ok_or_else(invalid_stream)?;
+        self.usage.cached_input_tokens = self.cache_read;
+        self.usage.cache_write_tokens = self.cache_creation;
         Ok(())
     }
 

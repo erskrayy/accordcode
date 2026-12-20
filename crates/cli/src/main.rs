@@ -4,6 +4,7 @@ mod config;
 mod connections;
 mod council_engine;
 mod models;
+mod pricing;
 mod session;
 mod terminal;
 mod terminal_input;

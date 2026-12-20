@@ -443,6 +443,8 @@ pub async fn run(
         let mut usage = usage_from_gateway.unwrap_or_else(|| Usage {
             input_tokens: estimate_tokens(&messages, Some(&run.system)),
             output_tokens: output_chars.div_ceil(4),
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
         });
         if usage.input_tokens == 0 {
             usage.input_tokens = estimate_tokens(&messages, Some(&run.system));
@@ -469,7 +471,7 @@ pub async fn run(
         };
         let price = price_for(&run, &run.model.model_id);
         let cost = usage_cost(&usage, price.as_ref());
-        let metrics = ResponseMetrics::new(
+        let mut metrics = ResponseMetrics::new(
             ttft_ms,
             decode_ms,
             usage.input_tokens,
@@ -480,6 +482,8 @@ pub async fn run(
             cost,
             estimated,
         );
+        metrics.cached_input_tokens = usage.cached_input_tokens;
+        metrics.cache_write_tokens = usage.cache_write_tokens;
         {
             let mut budget = run.budget.lock().unwrap();
             budget.add(usage.input_tokens.saturating_add(usage.output_tokens), cost);
@@ -737,17 +741,7 @@ pub async fn run(
 }
 
 fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
-    if let Some(price) = run.config.prices.get(model_id) {
-        return Some(price.clone());
-    }
-    if let Some(price) = run
-        .config
-        .prices
-        .get(&format!("{}:{}", run.connection_id, model_id))
-    {
-        return Some(price.clone());
-    }
-    None
+    crate::pricing::resolve_price(&run.config.prices, &run.connection_id, model_id)
 }
 
 fn tool_enabled(run: &AgentRun, name: &str) -> bool {

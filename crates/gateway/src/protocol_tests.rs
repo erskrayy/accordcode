@@ -48,7 +48,7 @@ fn decode<'chunk>(
     (events, result)
 }
 
-fn check_output(events: &[StreamEvent]) {
+fn check_output(protocol: ApiProtocol, events: &[StreamEvent]) {
     let mut text = String::new();
     let mut tools = BTreeMap::new();
     for event in events {
@@ -101,12 +101,19 @@ fn check_output(events: &[StreamEvent]) {
         ("weather".to_owned(), json!({"city": "Москва"}))
     );
     assert_eq!(calls["call_b"], ("clock".to_owned(), json!({})));
+    let (cached_input_tokens, cache_write_tokens) = if protocol == ApiProtocol::AnthropicMessages {
+        (3, 2)
+    } else {
+        (0, 0)
+    };
     assert_eq!(
         &events[events.len() - 2..],
         &[
             StreamEvent::Usage(Usage {
                 input_tokens: 9,
-                output_tokens: 7
+                output_tokens: 7,
+                cached_input_tokens,
+                cache_write_tokens,
             }),
             StreamEvent::Finished(FinishReason::ToolUse)
         ]
@@ -119,7 +126,7 @@ fn all_protocols_preserve_tools_usage_and_every_byte_boundary() {
         let bytes = fixture.as_bytes();
         let (expected, result) = decode(protocol, [bytes]);
         result.unwrap();
-        check_output(&expected);
+        check_output(protocol, &expected);
         for split in 0..=bytes.len() {
             let (events, result) = decode(protocol, [&bytes[..split], &bytes[split..]]);
             result.unwrap();
@@ -245,7 +252,9 @@ fn anthropic_stream_emits_thinking_and_ignores_signature_delta() {
             },
             StreamEvent::Usage(Usage {
                 input_tokens: 1,
-                output_tokens: 2
+                output_tokens: 2,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0
             }),
             StreamEvent::Finished(FinishReason::Stop),
         ]
@@ -276,7 +285,9 @@ fn chat_stream_emits_reasoning_and_accepts_repeated_identical_usage() {
             },
             StreamEvent::Usage(Usage {
                 input_tokens: 3,
-                output_tokens: 1
+                output_tokens: 1,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0
             }),
             StreamEvent::Finished(FinishReason::Stop),
         ]
@@ -409,4 +420,52 @@ fn tool_error_results_are_encoded_for_every_protocol() {
     assert_eq!(responses["input"][2]["output"], "Error: Permission denied");
     let anthropic = crate::anthropic::body(&request).unwrap();
     assert_eq!(anthropic["messages"][2]["content"][0]["is_error"], true);
+}
+
+#[test]
+fn chat_and_responses_usage_preserve_cached_input_tokens() {
+    let chat = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (events, result) = decode(ApiProtocol::OpenAiChatCompletions, [chat.as_bytes()]);
+    result.unwrap();
+    assert!(events.contains(&StreamEvent::Usage(Usage {
+        input_tokens: 100,
+        output_tokens: 5,
+        cached_input_tokens: 80,
+        cache_write_tokens: 0,
+    })));
+    let deepseek = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_cache_hit_tokens\":60,\"prompt_cache_miss_tokens\":40}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (events, result) = decode(ApiProtocol::OpenAiChatCompletions, [deepseek.as_bytes()]);
+    result.unwrap();
+    assert!(events.contains(&StreamEvent::Usage(Usage {
+        input_tokens: 100,
+        output_tokens: 5,
+        cached_input_tokens: 60,
+        cache_write_tokens: 0,
+    })));
+    let responses = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"},\"sequence_number\":0}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]},\"sequence_number\":1}\n\n",
+        "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"item_id\":\"msg\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]},\"sequence_number\":2}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg\",\"content_index\":0,\"delta\":\"ok\",\"sequence_number\":3}\n\n",
+        "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"item_id\":\"msg\",\"content_index\":0,\"text\":\"ok\",\"sequence_number\":4}\n\n",
+        "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"output_index\":0,\"item_id\":\"msg\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"ok\",\"annotations\":[]},\"sequence_number\":5}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\",\"annotations\":[]}]},\"sequence_number\":6}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":70}}},\"sequence_number\":7}\n\n",
+    );
+    let (events, result) = decode(ApiProtocol::OpenAiResponses, [responses.as_bytes()]);
+    result.unwrap();
+    assert!(events.contains(&StreamEvent::Usage(Usage {
+        input_tokens: 100,
+        output_tokens: 5,
+        cached_input_tokens: 70,
+        cache_write_tokens: 0,
+    })));
 }

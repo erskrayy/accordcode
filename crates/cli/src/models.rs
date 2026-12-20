@@ -27,6 +27,8 @@ pub fn apply_prices(config: &mut AppConfig, models: &[ModelInfo]) {
             Price {
                 input_per_million: input,
                 output_per_million: output,
+                cached_input_per_million: None,
+                cache_write_per_million: None,
             },
         );
     }

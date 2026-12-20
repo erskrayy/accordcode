@@ -49,6 +49,10 @@ fn default_temperature() -> f32 {
 pub struct Price {
     pub input_per_million: f64,
     pub output_per_million: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_million: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

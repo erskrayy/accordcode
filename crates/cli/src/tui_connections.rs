@@ -45,7 +45,7 @@ struct Preset {
     profile: ClientProfile,
 }
 
-const PRESETS: [Preset; 6] = [
+const PRESETS: [Preset; 8] = [
     Preset {
         name: "Custom",
         url: "",
@@ -61,6 +61,18 @@ const PRESETS: [Preset; 6] = [
     Preset {
         name: "OpenRouter",
         url: "https://openrouter.ai/api/v1",
+        protocol: ApiProtocol::OpenAiChatCompletions,
+        profile: ClientProfile::Default,
+    },
+    Preset {
+        name: "DeepSeek",
+        url: "https://api.deepseek.com",
+        protocol: ApiProtocol::OpenAiChatCompletions,
+        profile: ClientProfile::Default,
+    },
+    Preset {
+        name: "Moonshot (Kimi)",
+        url: "https://api.moonshot.ai/v1",
         protocol: ApiProtocol::OpenAiChatCompletions,
         profile: ClientProfile::Default,
     },
