@@ -151,7 +151,11 @@ fn is_text(content_type: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    mime.starts_with("text/")
+    let structured_text = mime.strip_prefix("application/").is_some_and(|subtype| {
+        !subtype.is_empty() && (subtype.ends_with("+json") || subtype.ends_with("+xml"))
+    });
+    structured_text
+        || mime.starts_with("text/")
         || matches!(
             mime.as_str(),
             "application/json" | "application/xml" | "application/xhtml+xml"
@@ -215,6 +219,10 @@ mod tests {
     fn accepts_text_and_rejects_binary() {
         assert!(is_text("text/html; charset=utf-8"));
         assert!(is_text("application/json"));
+        assert!(is_text("application/problem+json; charset=UTF-8"));
+        assert!(is_text("APPLICATION/ATOM+XML"));
+        assert!(!is_text("image/svg+xml"));
+        assert!(!is_text("application/json-seq"));
         assert!(!is_text("application/pdf"));
         assert!(!is_text(""));
     }

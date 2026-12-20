@@ -17,7 +17,7 @@ pub struct CommandSpec {
     pub description: &'static str,
 }
 
-/// Single command registry. The palette and help are generated from this array.
+/// Commands displayed by the palette and help. Compatibility aliases are resolved separately.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/help",
@@ -36,12 +36,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Toggle plan mode (read-only planning)",
     },
     CommandSpec {
-        name: "/arena",
-        description: "Run Council arena on a task (--budget, --no-review)",
-    },
-    CommandSpec {
         name: "/council",
-        description: "Alias for /arena or open Council",
+        description: "Open Council or run a task (--budget, --no-review)",
     },
     CommandSpec {
         name: "/arena-view",
@@ -85,11 +81,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/sessions",
-        description: "Browse and resume past sessions",
-    },
-    CommandSpec {
-        name: "/resume",
-        description: "Open session picker or /resume <id>",
+        description: "Browse and resume sessions (/resume <id>)",
     },
     CommandSpec {
         name: "/rewind",
@@ -138,8 +130,16 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 pub fn palette_matches(prefix: &str) -> Vec<(&'static str, &'static str)> {
+    palette_matches_for_context(prefix, false)
+}
+
+pub fn palette_matches_for_context(
+    prefix: &str,
+    in_council: bool,
+) -> Vec<(&'static str, &'static str)> {
     COMMANDS
         .iter()
+        .filter(|spec| visible_in_context(spec.name, in_council))
         .filter(|spec| spec.name.starts_with(prefix))
         .map(|spec| (spec.name, spec.description))
         .collect()
@@ -151,13 +151,23 @@ pub fn canonical(raw: &str) -> Option<&'static str> {
         return Some(spec.name);
     }
     match name {
+        "/arena" => Some("/arena"),
+        "/resume" => Some("/resume"),
         "/quit" => Some("/exit"),
         "/reset" => Some("/clear"),
         _ => None,
     }
 }
 
+fn visible_in_context(name: &str, in_council: bool) -> bool {
+    in_council || !matches!(name, "/arena-view" | "/roles" | "/chat")
+}
+
 pub fn help_text() -> String {
+    help_text_for_context(false)
+}
+
+pub fn help_text_for_context(in_council: bool) -> String {
     let mut lines = vec![
         "Commands (palette: type /, ↑/↓ choose, Tab complete, Enter run)".to_owned(),
         "Keys: Enter send · Shift+Enter newline (Ctrl+J fallback) · Esc stop · Ctrl+C copy/stop"
@@ -165,7 +175,10 @@ pub fn help_text() -> String {
         "      Shift+Tab cycle modes · Ctrl+Q exit · Ctrl+O mouse selection".to_owned(),
         String::new(),
     ];
-    for spec in COMMANDS {
+    for spec in COMMANDS
+        .iter()
+        .filter(|spec| visible_in_context(spec.name, in_council))
+    {
         lines.push(format!("  {:<14} {}", spec.name, spec.description));
     }
     lines.push(String::new());
@@ -668,4 +681,39 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
         config.hooks.len()
     ));
     out
+}
+
+#[cfg(test)]
+mod command_palette_tests {
+    use super::*;
+
+    #[test]
+    fn chat_hides_council_controls_and_duplicate_commands() {
+        let names: Vec<_> = palette_matches("/")
+            .into_iter()
+            .map(|item| item.0)
+            .collect();
+        assert!(names.contains(&"/council"));
+        for name in ["/arena", "/arena-view", "/roles", "/chat", "/resume"] {
+            assert!(!names.contains(&name), "{name}");
+        }
+        assert!(!help_text().contains("/arena-view"));
+    }
+
+    #[test]
+    fn council_exposes_controls_and_aliases_remain_accepted() {
+        let names: Vec<_> = palette_matches_for_context("/", true)
+            .into_iter()
+            .map(|item| item.0)
+            .collect();
+        for name in ["/arena-view", "/roles", "/chat"] {
+            assert!(names.contains(&name), "{name}");
+            assert!(help_text_for_context(true).contains(name));
+        }
+        for name in ["/arena", "/resume", "/arena-view", "/roles", "/chat"] {
+            assert_eq!(canonical(name), Some(name));
+        }
+        assert_eq!(canonical("/quit"), Some("/exit"));
+        assert_eq!(canonical("/reset"), Some("/clear"));
+    }
 }

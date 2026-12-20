@@ -1588,7 +1588,11 @@ impl App {
     }
 
     fn council_palette(&self) -> Vec<(&'static str, &'static str)> {
-        chat_palette_matches(self.council_input.text())
+        let text = self.council_input.text();
+        if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
+            return Vec::new();
+        }
+        commands::palette_matches_for_context(text, true)
     }
 
     fn selected_council_palette_command(&self) -> Option<&'static str> {
@@ -4382,7 +4386,7 @@ impl App {
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
         // Braille rendering of the orange path in assets/accordcode-mascot.svg.
-        const MASCOT: [&str; 4] = [" ⠰⣹⡱ ⠰⣹⡱  ", "⢎⣏⠆⣿ ⢸⡇⢎⣏⠆ ", " ⢽⣾⣿⣿⣿⣿⣾⣅ ", "  ⠈⠙⠛⠛⠉ ⠈⠃ "];
+        const MASCOT: [&str; 4] = ["⠀⠀⣿⣿⡇⠀⣿⣿⡇⠀", "⢠⢲⢫⢹⡇⠀⣿⢩⢳⢢", "⠀⢙⣧⣾⣷⣶⣿⣦⣟⠁", "⠀⠈⠛⠿⣿⣿⡿⠟⠛⠂"];
         let mascot_width = 11;
         let brand = vec![
             Span::styled(
@@ -4652,7 +4656,7 @@ impl App {
             composer,
             "❯",
             &self.input,
-            "Ask anything… / commands · Ctrl+Shift+V paste · Ctrl+G image",
+            "Ask anything… / commands",
         );
     }
 
@@ -7081,7 +7085,19 @@ fn render_composer(
         } else {
             spans.push(Span::raw("   "));
         }
-        spans.push(Span::styled(line.clone(), tui_theme::text()));
+        let mut previous = 0;
+        for range in &layout.attachment_ranges[index] {
+            spans.push(Span::styled(
+                line[previous..range.start].to_owned(),
+                tui_theme::text(),
+            ));
+            spans.push(Span::styled(
+                line[range.clone()].to_owned(),
+                Style::default().fg(Color::Rgb(255, 153, 85)),
+            ));
+            previous = range.end;
+        }
+        spans.push(Span::styled(line[previous..].to_owned(), tui_theme::text()));
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
@@ -7194,7 +7210,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 "Modes",
                 &[
                     "Shift+Tab Cycle auto · write · plan (chat and Council)",
-                    "Council is a separate screen: open with /council or /arena",
+                    "Council is a separate screen: open with /council",
                 ],
             ),
             (
@@ -7208,7 +7224,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             (
                 "Sessions",
                 &[
-                    "/sessions or /resume opens the session picker",
+                    "/sessions opens the session picker",
                     "Type to search · ↑/↓ select · Enter resume · Esc cancel",
                 ],
             ),
@@ -7580,7 +7596,7 @@ mod tests {
 
     #[test]
     fn chat_palette_filters_prefixes_and_exact_commands() {
-        assert_eq!(chat_palette_matches("/").len(), commands::COMMANDS.len());
+        assert!(chat_palette_matches("/").len() < commands::COMMANDS.len());
         let names: Vec<_> = chat_palette_matches("/c")
             .into_iter()
             .map(|(command, _)| command)
@@ -7592,11 +7608,11 @@ mod tests {
             "/cost",
             "/clear",
             "/config",
-            "/chat",
             "/connections",
         ] {
             assert!(names.contains(&expected), "missing {expected} in {names:?}");
         }
+        assert!(!names.contains(&"/chat"));
         assert!(chat_palette_matches("/h ").is_empty());
         assert!(chat_palette_matches("hello").is_empty());
         assert!(chat_palette_matches("/zzz").is_empty());
@@ -8289,7 +8305,7 @@ mod tests {
     async fn empty_chat_shows_mascot_without_welcome_block() {
         let app = test_app().await;
         let screen = rendered_screen(&app, 100, 24);
-        assert!(screen.contains("⢽⣾⣿⣿⣿⣿⣾⣅"));
+        assert!(screen.contains("⣿⣿⡇⠀⣿⣿⡇"));
         assert!(screen.contains("AccordCode"));
         assert!(!screen.contains("Welcome to AccordCode"));
         assert!(!screen.contains("Ask a question or describe a task"));
@@ -8307,6 +8323,21 @@ mod tests {
         assert!(app.input.is_empty());
         assert!(app.attach_image(std::path::Path::new("/tmp/test.png")));
         assert_eq!(app.input.text(), "[image:/tmp/test.png]");
+    }
+
+    #[tokio::test]
+    async fn attached_images_have_short_labels_and_backspace_removes_one() {
+        let mut app = test_app().await;
+        assert!(app.attach_image(std::path::Path::new("/tmp/first.png")));
+        assert!(app.attach_image(std::path::Path::new("/tmp/second.jpg")));
+        assert_eq!(
+            app.input.visual_lines(80).lines,
+            vec!["@image1.png@image2.jpg"]
+        );
+        app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.input.text(), "[image:/tmp/first.png]");
+        assert_eq!(app.input.visual_lines(80).lines, vec!["@image1.png"]);
     }
 
     #[tokio::test]

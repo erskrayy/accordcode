@@ -7,6 +7,7 @@ pub const INPUT_LIMIT: usize = 32 * 1024;
 
 pub struct VisualLayout {
     pub lines: Vec<String>,
+    pub attachment_ranges: Vec<Vec<std::ops::Range<usize>>>,
     pub cursor_row: usize,
     pub cursor_col: usize,
 }
@@ -93,6 +94,12 @@ impl Editor {
     }
 
     fn prev_boundary(&self) -> Option<usize> {
+        if let Some((start, _)) = image_ranges(&self.text)
+            .into_iter()
+            .find(|&(start, end)| start < self.cursor && self.cursor <= end)
+        {
+            return Some(start);
+        }
         self.text[..self.cursor]
             .char_indices()
             .next_back()
@@ -100,6 +107,12 @@ impl Editor {
     }
 
     fn next_boundary(&self) -> Option<usize> {
+        if let Some((_, end)) = image_ranges(&self.text)
+            .into_iter()
+            .find(|&(start, end)| start <= self.cursor && self.cursor < end)
+        {
+            return Some(end);
+        }
         let ch = self.text[self.cursor..].chars().next()?;
         Some(self.cursor + ch.len_utf8())
     }
@@ -160,6 +173,13 @@ impl Editor {
         true
     }
 
+    fn snap_attachment_boundary(&self, index: usize, forward: bool) -> usize {
+        image_ranges(&self.text)
+            .into_iter()
+            .find(|&(start, end)| start < index && index < end)
+            .map_or(index, |(start, end)| if forward { end } else { start })
+    }
+
     fn word_left_index(&self) -> usize {
         let mut index = self.cursor;
         while let Some((prev, ch)) = self.text[..index].char_indices().next_back() {
@@ -176,7 +196,7 @@ impl Editor {
                 break;
             }
         }
-        index
+        self.snap_attachment_boundary(index, false)
     }
 
     fn word_right_index(&self) -> usize {
@@ -195,7 +215,7 @@ impl Editor {
                 break;
             }
         }
-        index
+        self.snap_attachment_boundary(index, true)
     }
 
     fn backspace(&mut self) -> bool {
@@ -276,7 +296,10 @@ impl Editor {
             let prev_start = self.text[..prev_end]
                 .rfind('\n')
                 .map_or(0, |index| index + 1);
-            self.cursor = prev_start + nth_char_boundary(&self.text[prev_start..prev_end], column);
+            self.cursor = self.snap_attachment_boundary(
+                prev_start + nth_char_boundary(&self.text[prev_start..prev_end], column),
+                false,
+            );
             true
         } else {
             let end = self.line_end();
@@ -287,7 +310,10 @@ impl Editor {
             let next_end = self.text[next_start..]
                 .find('\n')
                 .map_or(self.text.len(), |index| next_start + index);
-            self.cursor = next_start + nth_char_boundary(&self.text[next_start..next_end], column);
+            self.cursor = self.snap_attachment_boundary(
+                next_start + nth_char_boundary(&self.text[next_start..next_end], column),
+                true,
+            );
             true
         }
     }
@@ -333,39 +359,90 @@ impl Editor {
         let mut lines = vec![String::new()];
         let mut column = 0usize;
         let mut cursor = None;
-        for (index, ch) in self.text.char_indices() {
-            if index == self.cursor && cursor.is_none() {
+        let mut display = String::new();
+        let mut display_cursor = self.cursor;
+        let mut previous = 0;
+        let mut labels = Vec::new();
+        let mut attachment_ranges = vec![Vec::new()];
+        for (number, (start, end)) in image_ranges(&self.text).into_iter().enumerate() {
+            display.push_str(&self.text[previous..start]);
+            let path = &self.text[start + 7..end - 1];
+            let extension = std::path::Path::new(path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("png");
+            let label = format!("@image{}.{}", number + 1, extension);
+            if end <= self.cursor {
+                display_cursor = display_cursor - (end - start) + label.len();
+            }
+            labels.push(display.len()..display.len() + label.len());
+            display.push_str(&label);
+            previous = end;
+        }
+        display.push_str(&self.text[previous..]);
+        for (index, ch) in display.char_indices() {
+            if index == display_cursor && cursor.is_none() {
                 if column >= width
-                    && let Some(next) = self.text[index..].chars().next()
+                    && let Some(next) = display[index..].chars().next()
                     && next != '\n'
                 {
                     lines.push(String::new());
+                    attachment_ranges.push(Vec::new());
                     column = 0;
                 }
                 cursor = Some((lines.len() - 1, column));
             }
             if ch == '\n' {
                 lines.push(String::new());
+                attachment_ranges.push(Vec::new());
                 column = 0;
                 continue;
             }
             let char_width = char_width(ch);
             if column > 0 && column + char_width > width {
                 lines.push(String::new());
+                attachment_ranges.push(Vec::new());
                 column = 0;
             }
             if let Some(line) = lines.last_mut() {
+                let start = line.len();
                 line.push(ch);
+                if labels.iter().any(|range| range.contains(&index)) {
+                    let ranges = attachment_ranges.last_mut().unwrap();
+                    if let Some(last) = ranges
+                        .last_mut()
+                        .filter(|last: &&mut std::ops::Range<usize>| last.end == start)
+                    {
+                        last.end = line.len();
+                    } else {
+                        ranges.push(start..line.len());
+                    }
+                }
             }
             column += char_width;
         }
         let (cursor_row, cursor_col) = cursor.unwrap_or((lines.len().saturating_sub(1), column));
         VisualLayout {
             lines,
+            attachment_ranges,
             cursor_row,
             cursor_col,
         }
     }
+}
+
+fn image_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    while let Some(relative) = text[offset..].find("[image:") {
+        let start = offset + relative;
+        let Some(close) = text[start..].find(']') else {
+            break;
+        };
+        offset = start + close + 1;
+        ranges.push((start, offset));
+    }
+    ranges
 }
 
 fn truncate_to_limit(text: &mut String, limit: usize) {
@@ -398,6 +475,72 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn navigation_preserves_attachment_with_spaces() {
+        let mut editor = Editor::new();
+        let marker = "[image:/tmp/fake folder/image.png]";
+        editor.set(format!("{marker} tail"));
+        editor.move_home();
+        editor.move_word_right();
+        assert_eq!(editor.cursor, marker.len());
+        editor.move_word_left();
+        assert_eq!(editor.cursor, 0);
+        editor.move_end();
+        assert_eq!(editor.cursor, editor.text.len());
+        editor.set(format!("1234567890\n{marker}\n1234567890"));
+        editor.move_up_line();
+        assert_eq!(editor.cursor, 11);
+        editor.move_down_line();
+        editor.move_home();
+        editor.move_up_line();
+        assert_eq!(editor.cursor, 11);
+        editor.insert_char('!', INPUT_LIMIT);
+        assert!(editor.text().contains(marker));
+        editor.set(marker.into());
+        editor.delete_word_backward();
+        assert!(editor.is_empty());
+    }
+
+    #[test]
+    fn attachment_highlight_wraps_and_excludes_plain_text() {
+        let mut editor = Editor::new();
+        let source = "@image1.png [image:/tmp/fake.jpg]tail[image:/tmp/fake.png]";
+        editor.set(source.into());
+        let layout = editor.visual_lines(7);
+        let colored: String = layout
+            .lines
+            .iter()
+            .zip(&layout.attachment_ranges)
+            .flat_map(|(line, ranges)| ranges.iter().map(|range| &line[range.clone()]))
+            .collect();
+        assert_eq!(colored, "@image1.jpg@image2.png");
+        assert_eq!(editor.take(), source);
+        editor.set("@image1.png".into());
+        assert!(editor.backspace());
+        assert_eq!(editor.text(), "@image1.pn");
+        assert!(
+            editor
+                .visual_lines(3)
+                .attachment_ranges
+                .iter()
+                .all(Vec::is_empty)
+        );
+    }
+
+    #[test]
+    fn image_labels_keep_paths_and_delete_atomically() {
+        let mut editor = Editor::new();
+        editor.set("hello [image:/tmp/fake.jpg][image:/tmp/fake.png]".into());
+        assert_eq!(
+            editor.visual_lines(100).lines,
+            vec!["hello @image1.jpg@image2.png"]
+        );
+        assert!(editor.backspace());
+        assert_eq!(editor.text(), "hello [image:/tmp/fake.jpg]");
+        assert_eq!(editor.take(), "hello [image:/tmp/fake.jpg]");
+        assert!(editor.is_empty());
     }
 
     #[test]
