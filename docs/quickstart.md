@@ -50,7 +50,7 @@ accordcode
 (также доступен по `/connections` из чата):
 
 1. Нажмите `A` (или `a`) — откроется форма. В начале формы выберите
-   пресет провайдера (`Custom`, `AnyModel`, `OpenRouter`, `DeepSeek`,
+   пресет провайдера (`Custom`, `OpenRouter`, `DeepSeek`,
    `Moonshot (Kimi)`, `Anthropic`, `OpenAI`, `Ollama`) стрелками
    `←`/`→`: он подставит базовый URL,
    протокол и имя.
@@ -181,7 +181,7 @@ todo-листа.
 
 Для официальных API DeepSeek, Moonshot (Kimi), Anthropic и OpenAI цены за
 1M токенов встроены в приложение и применяются автоматически, без
-настройки; для OpenRouter/AnyModel и других совместимых API цены из
+настройки; для OpenRouter и других совместимых API цены из
 `/models` подхватываются при обновлении подключения. Учитываются
 cached-input и cache-write токены, если провайдер их возвращает; для
 DeepSeek — peak/off-peak окна UTC. Трата текущей сессии показывается

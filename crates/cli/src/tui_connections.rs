@@ -45,16 +45,10 @@ struct Preset {
     profile: ClientProfile,
 }
 
-const PRESETS: [Preset; 8] = [
+const PRESETS: [Preset; 7] = [
     Preset {
         name: "Custom",
         url: "",
-        protocol: ApiProtocol::OpenAiChatCompletions,
-        profile: ClientProfile::Default,
-    },
-    Preset {
-        name: "AnyModel",
-        url: "https://anymodel.org/v1",
         protocol: ApiProtocol::OpenAiChatCompletions,
         profile: ClientProfile::Default,
     },
