@@ -170,9 +170,9 @@ pub fn help_text() -> String {
 pub fn help_text_for_context(in_council: bool) -> String {
     let mut lines = vec![
         "Commands (palette: type /, ↑/↓ choose, Tab complete, Enter run)".to_owned(),
-        "Keys: Enter send · Shift+Enter newline (Ctrl+J fallback) · Esc stop · Ctrl+C copy/stop"
+        "Keys: Enter send · Shift+Enter newline (Ctrl+J fallback) · Esc stop · Ctrl+C quit"
             .to_owned(),
-        "      Shift+Tab cycle modes · Ctrl+Q exit · Ctrl+O mouse selection".to_owned(),
+        "      Shift+Tab cycle modes · Ctrl+Shift+C copy · Ctrl+O mouse selection".to_owned(),
         String::new(),
     ];
     for spec in COMMANDS

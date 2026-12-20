@@ -1284,7 +1284,20 @@ impl App {
 
     async fn key(&mut self, key: KeyEvent) -> bool {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if control && key.code == KeyCode::Char('q') {
+        if control
+            && (matches!(key.code, KeyCode::Char('q' | 'Q'))
+                || (matches!(key.code, KeyCode::Char('c' | 'C'))
+                    && !key.modifiers.contains(KeyModifiers::SHIFT)))
+        {
+            if let Some(pending) = &self.pending {
+                pending.cancel.cancel();
+            }
+            if let Some(run) = &self.council_run {
+                run.cancel.cancel();
+            }
+            if self.permission_prompt.is_some() {
+                self.resolve_permission(PermissionReply::Deny);
+            }
             return true;
         }
         if self.trust_prompt {
@@ -1418,29 +1431,6 @@ impl App {
             && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
             self.copy_selection();
-            return false;
-        }
-        if control && matches!(key.code, KeyCode::Char('c' | 'C')) {
-            if self.selection.is_some() {
-                self.copy_selection();
-                return false;
-            }
-            if let Some(pending) = &self.pending {
-                pending.cancel.cancel();
-                self.set_notice("Stopping response…", Tone::Info);
-                return false;
-            }
-            if let Some(run) = &self.council_run {
-                run.cancel.cancel();
-                self.set_notice("Stopping Council…", Tone::Info);
-                return false;
-            }
-            if !self.input.is_empty() {
-                self.input.clear();
-                self.command_index = 0;
-                self.reset_history_nav();
-                self.set_notice("Input cleared", Tone::Info);
-            }
             return false;
         }
         if control && key.code == KeyCode::Esc {
@@ -7204,7 +7194,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
         &[
             (
                 "Navigate",
-                &["/chat · /connections · /council · Ctrl+Q Quit"],
+                &["/chat · /connections · /council · Ctrl+C Quit"],
             ),
             (
                 "Modes",
@@ -7270,7 +7260,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
         &[
             (
                 "Navigate",
-                &["/chat · /connections · /council · Ctrl+Q Quit"],
+                &["/chat · /connections · /council · Ctrl+C Quit"],
             ),
             (
                 "Modes",
@@ -8239,6 +8229,31 @@ mod tests {
             matches!(action, ClickAction::OpenConnections)
         });
         assert_eq!(app.page, Page::Connections);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_quits_with_draft_or_dialog_and_cancels_running_response() {
+        let mut app = test_app().await;
+        app.input.set("unsent draft".into());
+        app.trust_prompt = true;
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let cancel = Cancellation::default();
+        app.pending = Some(Pending {
+            request: String::new(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: cancel.clone(),
+            replies: receiver,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        assert!(
+            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+                .await
+        );
+        assert!(cancel.is_cancelled());
     }
 
     #[tokio::test]
