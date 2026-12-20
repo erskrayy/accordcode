@@ -477,7 +477,9 @@ fn decode_utf8(bytes: &[u8]) -> Option<(char, usize)> {
     if bytes.len() < len {
         return None;
     }
-    let text = std::str::from_utf8(&bytes[..len]).ok()?;
+    let Ok(text) = std::str::from_utf8(&bytes[..len]) else {
+        return Some(('\u{fffd}', 1));
+    };
     let ch = text.chars().next()?;
     Some((ch, len))
 }
@@ -544,6 +546,9 @@ impl TerminalModes {
             let _ = stdout.write_all(b"\x1b[>4;2m");
         }
         let _ = stdout.write_all(b"\x1b[?2004h");
+        if std::env::var_os("KITTY_WINDOW_ID").is_some() {
+            let _ = stdout.write_all(b"\x1b]1337;SetUserVar=accordcode=MQ==\x07");
+        }
         if mouse {
             let _ = stdout.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
         }
@@ -560,6 +565,9 @@ impl TerminalModes {
 impl Drop for TerminalModes {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
+        if std::env::var_os("KITTY_WINDOW_ID").is_some() {
+            let _ = stdout.write_all(b"\x1b]1337;SetUserVar=accordcode\x07");
+        }
         if self.mouse {
             let _ = stdout.write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
         }
@@ -594,6 +602,15 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_does_not_block_following_input() {
+        let mut parser = InputParser::default();
+        let events = parser.push(&[0xc2, b'a']);
+        let parsed = keys(&events);
+        assert_eq!(parsed[0].code, KeyCode::Char('\u{fffd}'));
+        assert_eq!(parsed[1].code, KeyCode::Char('a'));
+    }
+
+    #[test]
     fn parses_kitty_shift_enter_and_ctrl_shift_c() {
         let mut parser = InputParser::default();
         let events = parser.push(b"\x1b[13;2u\x1b[99;6u");
@@ -604,6 +621,21 @@ mod tests {
         assert_eq!(parsed[1].code, KeyCode::Char('c'));
         assert!(parsed[1].modifiers.contains(KeyModifiers::CONTROL));
         assert!(parsed[1].modifiers.contains(KeyModifiers::SHIFT));
+    }
+
+    #[test]
+    fn parses_ctrl_shift_v_from_kitty_and_modify_other_keys() {
+        let mut parser = InputParser::default();
+        let events = parser.push(b"\x1b[118;6u\x1b[27;6;118~");
+        let parsed = keys(&events);
+        assert_eq!(parsed.len(), 2);
+        for key in parsed {
+            assert_eq!(key.code, KeyCode::Char('v'));
+            assert!(
+                key.modifiers
+                    .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+            );
+        }
     }
 
     #[test]

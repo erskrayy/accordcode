@@ -420,6 +420,35 @@ fn tool_error_results_are_encoded_for_every_protocol() {
     assert_eq!(responses["input"][2]["output"], "Error: Permission denied");
     let anthropic = crate::anthropic::body(&request).unwrap();
     assert_eq!(anthropic["messages"][2]["content"][0]["is_error"], true);
+    let mut image_request = request.clone();
+    image_request.messages = vec![Message {
+        role: MessageRole::User,
+        content: vec![
+            ContentBlock::Text {
+                text: "Describe".into(),
+            },
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "aGVsbG8=".into(),
+            },
+        ],
+    }];
+    assert!(crate::transport::validate(&image_request, ApiProtocol::OpenAiChatCompletions).is_ok());
+    let chat = crate::openai_chat::body(&image_request).unwrap();
+    assert_eq!(
+        chat["messages"][0]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,aGVsbG8="
+    );
+    let responses = crate::openai_responses::body(&image_request).unwrap();
+    assert_eq!(
+        responses["input"][1]["content"][0]["image_url"],
+        "data:image/png;base64,aGVsbG8="
+    );
+    let anthropic = crate::anthropic::body(&image_request).unwrap();
+    assert_eq!(
+        anthropic["messages"][0]["content"][1]["source"]["data"],
+        "aGVsbG8="
+    );
 }
 
 #[test]

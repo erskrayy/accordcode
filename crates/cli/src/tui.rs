@@ -503,6 +503,8 @@ struct App {
     history_draft: String,
     command_index: usize,
     help_open: bool,
+    help_scroll: u16,
+    help_max_scroll: Cell<u16>,
     quit_requested: bool,
     history: Vec<Message>,
     profile: Option<ConnectionProfile>,
@@ -604,11 +606,13 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         store,
         council_input: Editor::new(),
         input: Editor::new(),
-        input_history: Vec::new(),
+        input_history: input_history_from_session(&session_state),
         history_index: None,
         history_draft: String::new(),
         command_index: 0,
         help_open: false,
+        help_scroll: 0,
+        help_max_scroll: Cell::new(0),
         quit_requested: false,
         profile: active,
         history: session_state.history.clone(),
@@ -1069,6 +1073,10 @@ impl App {
                 if self.trust_prompt {
                     return;
                 }
+                if self.help_open {
+                    self.scroll_help(if up { -3 } else { 3 });
+                    return;
+                }
                 if self.model_picker.is_some() {
                     self.model_picker_move(if up { -3 } else { 3 });
                     return;
@@ -1212,10 +1220,25 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        if self.trust_prompt || self.permission_prompt.is_some() || self.help_open {
+            return;
+        }
+        if let Some(editor) = &mut self.memory_editor {
+            editor.insert_str(text, INPUT_LIMIT);
+            return;
+        }
+        if let Some(picker) = &mut self.model_picker {
+            let remaining = INPUT_LIMIT.saturating_sub(picker.query.len());
+            picker
+                .query
+                .extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
+            picker.refilter(None);
+            return;
+        }
         match self.page {
             Page::Connections => self.settings.paste(text),
             Page::Sessions => self.session_append_query(text),
-            Page::Chat => {
+            Page::Chat | Page::Council | Page::ArenaView => {
                 let mut normalized = String::with_capacity(text.len());
                 let mut chars = text.chars().peekable();
                 while let Some(ch) = chars.next() {
@@ -1228,14 +1251,15 @@ impl App {
                         normalized.push(ch);
                     }
                 }
-                if self.input.insert_str(&normalized, INPUT_LIMIT) {
+                let editor = if self.page == Page::Chat {
+                    &mut self.input
+                } else {
+                    &mut self.council_input
+                };
+                if editor.insert_str(&normalized, INPUT_LIMIT) {
                     self.command_index = 0;
                     self.reset_history_nav();
                 }
-            }
-            Page::Council | Page::ArenaView => {
-                let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                self.council_input.insert_str(&cleaned, INPUT_LIMIT);
             }
         }
     }
@@ -1262,6 +1286,48 @@ impl App {
                 _ => {}
             }
             return self.quit_requested;
+        }
+        if control && matches!(key.code, KeyCode::Char('v' | 'V')) {
+            if self.permission_prompt.is_none() && !self.help_open {
+                let chat = matches!(self.page, Page::Chat)
+                    && self.model_picker.is_none()
+                    && self.memory_editor.is_none();
+                if chat && let Some(image) = read_clipboard_image().await {
+                    match save_clipboard_image(&image) {
+                        Ok(path) => {
+                            self.paste(&format!("[image:{}]", path.display()));
+                            self.set_notice("Image attached", Tone::Success);
+                        }
+                        Err(_) => self.set_notice("Could not save clipboard image", Tone::Error),
+                    }
+                } else if let Some(text) = read_clipboard().await {
+                    self.paste(&Zeroizing::new(text));
+                } else {
+                    self.set_notice(
+                        "Clipboard unavailable. Try Ctrl+Shift+V or install wl-paste/xclip.",
+                        Tone::Warning,
+                    );
+                }
+            }
+            return false;
+        }
+        if control
+            && matches!(key.code, KeyCode::Char('g' | 'G'))
+            && matches!(self.page, Page::Chat)
+            && !self.help_open
+            && self.permission_prompt.is_none()
+            && self.memory_editor.is_none()
+            && self.model_picker.is_none()
+        {
+            match choose_image().await {
+                Ok(Some(path)) => {
+                    self.paste(&format!("[image:{}]", path.display()));
+                    self.set_notice("Image attached", Tone::Success);
+                }
+                Ok(None) => {}
+                Err(message) => self.set_notice(message, Tone::Warning),
+            }
+            return false;
         }
         if self.memory_editor.is_some() {
             let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1378,8 +1444,15 @@ impl App {
             return false;
         }
         if self.help_open {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')) {
-                self.help_open = false;
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => self.help_open = false,
+                KeyCode::Up => self.scroll_help(-1),
+                KeyCode::Down => self.scroll_help(1),
+                KeyCode::PageUp => self.scroll_help(-8),
+                KeyCode::PageDown => self.scroll_help(8),
+                KeyCode::Home => self.help_scroll = 0,
+                KeyCode::End => self.help_scroll = self.help_max_scroll.get(),
+                _ => {}
             }
             return false;
         }
@@ -1451,6 +1524,8 @@ impl App {
         self.session = session;
         self.session_state = SessionState::new(id);
         self.history.clear();
+        self.input_history.clear();
+        self.reset_history_nav();
         self.turn = 0;
         self.expanded.borrow_mut().clear();
         self.council_view = CouncilView::default();
@@ -1579,6 +1654,7 @@ impl App {
                 self.reset_history_nav();
                 self.clear_notice();
                 self.help_open = true;
+                self.help_scroll = 0;
             }
             "/chat" => {
                 self.input.clear();
@@ -2400,6 +2476,7 @@ impl App {
         self.council_view = council_view_from_state(&state);
         self.council_output_scroll = 0;
         self.council_workspace.set(false);
+        self.input_history = input_history_from_session(&state);
         self.session_state = state;
         self.scroll = 0;
         self.expanded.borrow_mut().clear();
@@ -2472,6 +2549,8 @@ impl App {
         self.session_state.apply(&event);
         if rewind_dialog {
             self.history = self.session_state.history.clone();
+            self.input_history = input_history_from_session(&self.session_state);
+            self.reset_history_nav();
             *self.todos.lock().unwrap() = self.session_state.todos.clone();
             self.turn = self.session_state.turn;
             self.expanded.borrow_mut().clear();
@@ -2847,6 +2926,22 @@ impl App {
                 if let Some(command) = self.selected_council_palette_command() {
                     self.council_input.set(command.to_owned());
                     self.command_index = 0;
+                }
+            }
+            KeyCode::Enter
+                if key.modifiers.intersects(
+                    KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+                ) =>
+            {
+                if self.council_input.newline(INPUT_LIMIT) {
+                    self.command_index = 0;
+                    self.reset_history_nav();
+                }
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.council_input.newline(INPUT_LIMIT) {
+                    self.command_index = 0;
+                    self.reset_history_nav();
                 }
             }
             KeyCode::Enter => {
@@ -3483,7 +3578,7 @@ impl App {
     fn render(&self, frame: &mut Frame) {
         self.hit_regions.borrow_mut().clear();
         let [header, body, footer] = Layout::vertical([
-            Constraint::Length(2),
+            Constraint::Length(if frame.area().height >= 16 { 4 } else { 2 }),
             Constraint::Min(4),
             Constraint::Length(1),
         ])
@@ -4268,11 +4363,10 @@ impl App {
     }
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
+        // Braille rendering of the orange path in assets/accordcode-mascot.svg.
+        const MASCOT: [&str; 4] = [" ⠰⣹⡱ ⠰⣹⡱  ", "⢎⣏⠆⣿ ⢸⡇⢎⣏⠆ ", " ⢽⣾⣿⣿⣿⣿⣾⣅ ", "  ⠈⠙⠛⠛⠉ ⠈⠃ "];
+        let mascot_width = 11;
         let brand = vec![
-            Span::styled(
-                " ◆ ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
             Span::styled(
                 "AccordCode",
                 Style::default()
@@ -4285,19 +4379,32 @@ impl App {
             ),
         ];
         let cwd = Line::from(vec![
-            Span::raw("   "),
             Span::styled(self.cwd.clone(), tui_theme::muted()),
             Span::styled(
                 format!("  ·  session {}", self.session.id),
                 tui_theme::muted(),
             ),
         ]);
+        if area.height >= 4 {
+            for (row, glyphs) in MASCOT.iter().enumerate() {
+                frame.render_widget(
+                    Paragraph::new(*glyphs).style(Style::default().fg(ACCENT)),
+                    Rect {
+                        x: area.x,
+                        y: area.y + row as u16,
+                        width: area.width.min(mascot_width),
+                        height: 1,
+                    },
+                );
+            }
+        }
+        let offset = if area.height >= 4 { mascot_width } else { 1 };
         frame.render_widget(
             Paragraph::new(Line::from(brand)),
             Rect {
-                x: area.x,
-                y: area.y,
-                width: area.width,
+                x: area.x.saturating_add(offset.min(area.width)),
+                y: area.y + u16::from(area.height >= 4),
+                width: area.width.saturating_sub(offset),
                 height: 1,
             },
         );
@@ -4305,9 +4412,9 @@ impl App {
             frame.render_widget(
                 Paragraph::new(cwd),
                 Rect {
-                    x: area.x,
-                    y: area.y + 1,
-                    width: area.width,
+                    x: area.x.saturating_add(offset.min(area.width)),
+                    y: area.y + 1 + u16::from(area.height >= 4),
+                    width: area.width.saturating_sub(offset),
                     height: 1,
                 },
             );
@@ -4405,9 +4512,8 @@ impl App {
             ));
         }
         let mut lines = Vec::new();
-        let costs = summarize_costs_with(&self.session_state.metrics, Some(&self.config.prices));
-        let cost = crate::pricing::format_total_cost(costs.total_usd, costs.known);
         if let Some(profile) = active {
+            let cost = footer_cost(&profile, &self.session_state.metrics, &self.config.prices);
             let model = profile
                 .model_ids
                 .first()
@@ -4421,22 +4527,24 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            let detail = format!("  {model} · {cost}");
+            let detail = match &cost {
+                Some(cost) => format!("  {model} · {cost}"),
+                None => format!("  {model}"),
+            };
             let mut full = head.clone();
             full.push(Span::styled(detail, tui_theme::muted()));
             full.extend(suffixes.iter().cloned());
             full.push(Span::raw(" "));
             lines.push(Line::from(full));
             let mut compact = head;
-            compact.push(Span::styled(format!("  {cost}"), tui_theme::muted()));
+            if let Some(cost) = cost {
+                compact.push(Span::styled(format!("  {cost}"), tui_theme::muted()));
+            }
             compact.extend(suffixes.iter().cloned());
             compact.push(Span::raw(" "));
             lines.push(Line::from(compact));
         } else {
-            let mut spans = vec![Span::styled(
-                format!(" ○ no connection · {cost}"),
-                tui_theme::muted(),
-            )];
+            let mut spans = vec![Span::styled(" ○ no connection", tui_theme::muted())];
             spans.extend(suffixes.iter().cloned());
             spans.push(Span::raw(" "));
             lines.push(Line::from(spans));
@@ -4526,7 +4634,7 @@ impl App {
             composer,
             "❯",
             &self.input,
-            "Ask anything… / commands · Shift+Enter newline",
+            "Ask anything… / commands · Ctrl+Shift+V paste · Ctrl+G image",
         );
     }
 
@@ -5609,14 +5717,14 @@ impl App {
     }
 
     fn render_help(&self, frame: &mut Frame, area: Rect) {
-        let lines = help_lines(area.height >= 22);
+        let lines = help_lines(true);
         let longest = lines.iter().map(Line::width).max().unwrap_or(0);
         let max_width = area.width.saturating_sub(4).clamp(1, 82);
         let width = u16::try_from(longest + 4)
             .unwrap_or(u16::MAX)
             .min(max_width)
             .max(1);
-        let inner_width = usize::from(width.saturating_sub(4)).max(1);
+        let inner_width = usize::from(width.saturating_sub(2)).max(1);
         let total_lines = Paragraph::new(Text::from(lines.clone()))
             .wrap(Wrap { trim: false })
             .line_count(u16::try_from(inner_width).unwrap_or(u16::MAX));
@@ -5625,6 +5733,10 @@ impl App {
             .unwrap_or(u16::MAX)
             .min(max_height)
             .max(1);
+        let max_scroll =
+            u16::try_from(total_lines.saturating_sub(usize::from(height.saturating_sub(2))))
+                .unwrap_or(u16::MAX);
+        self.help_max_scroll.set(max_scroll);
         let popup = Rect {
             x: area.x + area.width.saturating_sub(width) / 2,
             y: area.y + area.height.saturating_sub(height) / 2,
@@ -5632,14 +5744,22 @@ impl App {
             height,
         };
         frame.render_widget(Clear, popup);
-        let block = tui_theme::panel("Help", Some("Esc, Enter or click to close"), true);
+        let block = tui_theme::panel("Help", Some("↑/↓ scroll · Esc close"), true);
         self.add_hit(popup, ClickAction::CloseHelp);
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
+                .scroll((self.help_scroll.min(max_scroll), 0))
                 .block(block),
             popup,
         );
+    }
+
+    fn scroll_help(&mut self, delta: i16) {
+        self.help_scroll = self
+            .help_scroll
+            .saturating_add_signed(delta)
+            .min(self.help_max_scroll.get());
     }
 }
 
@@ -6742,6 +6862,141 @@ fn copy_external(text: &str) -> bool {
     false
 }
 
+async fn read_clipboard() -> Option<String> {
+    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        candidates.push(("wl-paste", &["--type", "text"]));
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        candidates.push(("xclip", &["-selection", "clipboard", "-o"]));
+        candidates.push(("xsel", &["--clipboard", "--output"]));
+    }
+    #[cfg(target_os = "macos")]
+    candidates.push(("pbpaste", &[]));
+
+    let bytes = read_clipboard_candidates(&candidates, INPUT_LIMIT).await?;
+    String::from_utf8(bytes).ok()
+}
+
+async fn read_clipboard_image() -> Option<Vec<u8>> {
+    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        candidates.push(("wl-paste", &["--type", "image/png"]));
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        candidates.push((
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "image/png"],
+        ));
+    }
+    let bytes = read_clipboard_candidates(&candidates, 10 * 1024 * 1024).await?;
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes)
+}
+
+async fn read_clipboard_candidates(
+    candidates: &[(&str, &[&str])],
+    limit: usize,
+) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    for (program, args) in candidates {
+        let Ok(mut child) = tokio::process::Command::new(program)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            continue;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            continue;
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut bytes = Vec::new();
+            stdout
+                .take((limit + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await
+                .ok()?;
+            let status = child.wait().await.ok()?;
+            (status.success() && bytes.len() <= limit).then_some(bytes)
+        })
+        .await;
+        if let Ok(Some(bytes)) = result {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn save_clipboard_image(bytes: &[u8]) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "accordcode-image-{}-{nonce}.png",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    if let Err(error) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+async fn choose_image() -> std::result::Result<Option<std::path::PathBuf>, &'static str> {
+    let output = tokio::process::Command::new("zenity")
+        .args(["--file-selection", "--title=Choose an image", "--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp *.PNG *.JPG *.JPEG *.GIF *.WEBP"])
+        .kill_on_drop(true)
+        .output().await.map_err(|_| "Image picker unavailable (install zenity)")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let selected = String::from_utf8(output.stdout).map_err(|_| "Invalid image path")?;
+    let path = std::fs::canonicalize(selected.trim_end_matches(['\r', '\n']))
+        .map_err(|_| "Cannot open image")?;
+    if path.to_str().is_none_or(|value| value.contains(']')) {
+        return Err("Image path contains unsupported characters");
+    }
+    Ok(Some(path))
+}
+
+fn footer_cost(
+    profile: &ConnectionProfile,
+    metrics: &[ResponseMetrics],
+    prices: &std::collections::BTreeMap<String, crate::config::Price>,
+) -> Option<String> {
+    let model = profile.model_ids.first()?;
+    let metadata = profile
+        .model_cache
+        .as_ref()?
+        .models
+        .iter()
+        .find(|item| &item.id == model)?;
+    if ![metadata.price_in?, metadata.price_out?]
+        .iter()
+        .all(|price| price.is_finite() && *price >= 0.0)
+        || metrics.is_empty()
+        || metrics.iter().any(|metric| &metric.model != model)
+    {
+        return None;
+    }
+    let costs = summarize_costs_with(metrics, Some(prices));
+    costs
+        .known
+        .then(|| crate::pricing::format_usd(costs.total_usd))
+}
+
 fn composer_height(editor: &Editor, width: u16, available: u16) -> u16 {
     let text_width = usize::from(width.saturating_sub(3)).max(1);
     let lines = editor.visual_lines(text_width).lines.len().max(1);
@@ -6884,6 +7139,25 @@ fn parse_arena_args(args: &str) -> Result<(String, Option<String>, bool)> {
     Ok((task_parts.join(" "), budget, no_review))
 }
 
+fn input_history_from_session(state: &SessionState) -> Vec<String> {
+    let mut history: Vec<String> = state
+        .transcript
+        .iter()
+        .rev()
+        .filter_map(|entry| {
+            if let TranscriptKind::User(text) = &entry.kind {
+                Some(text.clone())
+            } else {
+                None
+            }
+        })
+        .take(MAX_INPUT_HISTORY)
+        .collect();
+    history.reverse();
+    history.dedup();
+    history
+}
+
 fn chat_palette_matches(text: &str) -> Vec<(&'static str, &'static str)> {
     if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
         return Vec::new();
@@ -6910,7 +7184,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 &[
                     "Enter Send · Ctrl+J New line · Esc Stop · Ctrl+L Clear",
                     "↑/↓ History · PgUp/PgDn Scroll · ←/→ Edit",
-                    "Mouse drag selects any visible text · Ctrl+C copies",
+                    "Ctrl+Shift+V Paste text/image · Ctrl+G Choose image",
                 ],
             ),
             (
@@ -7462,6 +7736,8 @@ mod tests {
             history_draft: String::new(),
             command_index: 0,
             help_open: false,
+            help_scroll: 0,
+            help_max_scroll: Cell::new(0),
             quit_requested: false,
             history: Vec::new(),
             profile: None,
@@ -7507,6 +7783,20 @@ mod tests {
             pending_click: None,
             pending_connections_click: None,
         }
+    }
+
+    #[tokio::test]
+    async fn paste_targets_the_active_editor_and_respects_dialogs() {
+        let mut app = test_app().await;
+        app.paste("hello\r\nworld");
+        assert_eq!(app.input.text(), "hello\nworld");
+        app.memory_editor = Some(Editor::new());
+        app.paste("memory");
+        assert_eq!(app.memory_editor.as_ref().unwrap().text(), "memory");
+        assert_eq!(app.input.text(), "hello\nworld");
+        app.help_open = true;
+        app.paste("ignored");
+        assert_eq!(app.memory_editor.as_ref().unwrap().text(), "memory");
     }
 
     #[tokio::test]
@@ -7724,6 +8014,47 @@ mod tests {
         terminal.draw(|frame| app.render(frame)).unwrap();
     }
 
+    #[tokio::test]
+    async fn help_scrolls_on_small_terminals_and_resets_when_reopened() {
+        let mut app = test_app().await;
+        app.execute_chat_command_args("/help", "").unwrap();
+        render_test_app(&app, 50, 12);
+        assert!(app.help_max_scroll.get() > 0);
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.help_scroll, app.help_max_scroll.get());
+        app.mouse(MouseInput {
+            kind: MouseKind::ScrollUp,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.help_scroll < app.help_max_scroll.get());
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+        app.execute_chat_command_args("/help", "").unwrap();
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn resumed_session_restores_its_prompt_history() {
+        let mut app = test_app().await;
+        let id = app.session.id.clone();
+        app.session
+            .append(&SessionEvent::UserMessage {
+                turn: 1,
+                text: "earlier prompt".into(),
+                timestamp: 1,
+            })
+            .unwrap();
+        app.input_history.push("other session".into());
+        app.resume_session(&id).unwrap();
+        app.history_previous();
+        assert_eq!(app.input.text(), "earlier prompt");
+        app.reset_session().unwrap();
+        assert!(app.input_history.is_empty());
+    }
+
     fn click_action<F>(app: &mut App, predicate: F)
     where
         F: Fn(&ClickAction) -> bool,
@@ -7937,6 +8268,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_chat_shows_mascot_without_welcome_block() {
+        let app = test_app().await;
+        let screen = rendered_screen(&app, 100, 24);
+        assert!(screen.contains("⢽⣾⣿⣿⣿⣿⣾⣅"));
+        assert!(screen.contains("AccordCode"));
+        assert!(!screen.contains("Welcome to AccordCode"));
+        assert!(!screen.contains("Ask a question or describe a task"));
+    }
+
+    #[tokio::test]
+    async fn council_multiline_input_preserves_pasted_lines() {
+        let mut app = test_app().await;
+        app.open(Page::Council).unwrap();
+        app.paste("first\r\nsecond\nthird");
+        assert_eq!(app.council_input.text(), "first\nsecond\nthird");
+        app.council_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
+            .unwrap();
+        app.paste("fourth");
+        assert_eq!(app.council_input.text(), "first\nsecond\nthird\nfourth");
+    }
+
+    #[tokio::test]
     async fn council_palette_lists_commands_and_clear_resets_council_view() {
         let mut app = test_app().await;
         app.execute_chat_command_args("/council", "").unwrap();
@@ -7949,7 +8302,7 @@ mod tests {
             ..Default::default()
         });
         app.council_input.set("/".to_owned());
-        render_test_app(&app, 100, 30);
+        render_test_app(&app, 100, 32);
         assert!(
             app.hit_regions
                 .borrow()
@@ -7962,7 +8315,7 @@ mod tests {
                 .iter()
                 .any(|region| { matches!(region.action, ClickAction::PaletteCommand("/clear")) })
         );
-        let screen = rendered_screen(&app, 100, 30);
+        let screen = rendered_screen(&app, 100, 32);
         assert!(screen.contains("Commands"));
         assert!(screen.contains("/clear"));
 
@@ -8458,11 +8811,47 @@ mod tests {
             .map(|line| line_plain(&line))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(footer.contains("$0.4500"), "{footer}");
+        assert!(!footer.contains('$'), "{footer}");
         app.execute_chat_command_args("/status", "").unwrap();
         let status = rendered_text(&app, 120);
         assert!(status.contains("Session spend: $0.4500"), "{status}");
         assert!(status.contains("1 requests"), "{status}");
+    }
+
+    #[test]
+    fn footer_cost_requires_provider_prices_and_complete_usage() {
+        let mut profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": "test", "name": "Test", "base_url": "https://example.com",
+            "protocol": "open_ai_chat_completions", "auth": {"type": "api_key", "data": "test"},
+            "model_ids": ["test-model"], "model_cache": {"models": [{"id": "test-model"}], "fetched_at": 0}
+        })).unwrap();
+        let metrics = vec![ResponseMetrics {
+            model: "test-model".to_owned(),
+            cost_usd: Some(0.0),
+            ..Default::default()
+        }];
+        let prices = std::collections::BTreeMap::new();
+        assert_eq!(footer_cost(&profile, &metrics, &prices), None);
+        let model = &mut profile.model_cache.as_mut().unwrap().models[0];
+        model.price_in = Some(0.0);
+        assert_eq!(footer_cost(&profile, &metrics, &prices), None);
+        profile.model_cache.as_mut().unwrap().models[0].price_out = Some(0.0);
+        assert_eq!(footer_cost(&profile, &[], &prices), None);
+        assert_eq!(
+            footer_cost(&profile, &metrics, &prices).as_deref(),
+            Some("$0.0000")
+        );
+        let unknown = vec![ResponseMetrics {
+            model: "test-model".to_owned(),
+            ..Default::default()
+        }];
+        assert_eq!(footer_cost(&profile, &unknown, &prices), None);
+        let other_model = vec![ResponseMetrics {
+            model: "other".to_owned(),
+            cost_usd: Some(1.0),
+            ..Default::default()
+        }];
+        assert_eq!(footer_cost(&profile, &other_model, &prices), None);
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
         for block in &message.content {
             input.push(match block {
                 ContentBlock::Text { text } => json!({"role": message.role, "content": text}),
+                ContentBlock::Image { media_type, data } => json!({"role":message.role,"content":[{"type":"input_image","image_url":format!("data:{media_type};base64,{data}")}]}),
                 ContentBlock::ToolUse { id, name, input } => json!({"type": "function_call", "call_id": id, "name": name, "arguments": input.to_string()}),
                 ContentBlock::ToolResult { tool_use_id, content, is_error } => {
                     let output = if *is_error {

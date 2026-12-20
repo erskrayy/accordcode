@@ -147,6 +147,13 @@ pub(crate) fn validate(request: &NormalizedRequest, _protocol: ApiProtocol) -> R
         for block in &message.content {
             match block {
                 ContentBlock::Text { .. } => {}
+                ContentBlock::Image { media_type, data }
+                    if message.role == MessageRole::User
+                        && matches!(
+                            media_type.as_str(),
+                            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                        )
+                        && !data.is_empty() => {}
                 ContentBlock::ToolUse { id, name, input }
                     if message.role == MessageRole::Assistant
                         && !id.trim().is_empty()

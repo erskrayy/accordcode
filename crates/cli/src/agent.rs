@@ -106,7 +106,7 @@ impl Budget {
             let limit: f64 = dollars
                 .parse()
                 .map_err(|_| AccordError::invalid("Budget must be token count or $amount"))?;
-            if limit <= 0.0 {
+            if !limit.is_finite() || limit <= 0.0 {
                 return Err(AccordError::invalid("Budget must be positive"));
             }
             Ok(Self {
@@ -219,6 +219,83 @@ fn truncate_text(text: &str, limit: usize) -> String {
     format!("{}…\n[truncated]", &text[..end])
 }
 
+// Image markers are expanded only for the current turn and only in the outgoing request.
+fn expand_images(text: &str) -> Result<Vec<ContentBlock>> {
+    let mut blocks = Vec::new();
+    let mut remaining = text;
+    while let Some(start) = remaining.find("[image:") {
+        let after = &remaining[start + 7..];
+        let end = after
+            .find(']')
+            .ok_or_else(|| AccordError::invalid("Unclosed image marker"))?;
+        let path = std::path::Path::new(&after[..end]);
+        if !path.is_absolute() {
+            return Err(AccordError::invalid("Image path must be absolute"));
+        }
+        use std::io::Read;
+        let file = std::fs::File::open(path)
+            .map_err(|_| AccordError::invalid("Cannot read attached image"))?;
+        let mut bytes = Vec::new();
+        file.take(10 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| AccordError::invalid("Cannot read attached image"))?;
+        if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+            return Err(AccordError::invalid(
+                "Image must be between 1 byte and 10 MiB",
+            ));
+        }
+        let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            "image/jpeg"
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            "image/gif"
+        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp"
+        } else {
+            return Err(AccordError::invalid(
+                "Unsupported image; use PNG, JPEG, GIF, or WebP",
+            ));
+        };
+        if start > 0 {
+            blocks.push(ContentBlock::Text {
+                text: remaining[..start].to_owned(),
+            });
+        }
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut data = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let n = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            data.push(TABLE[((n >> 18) & 63) as usize] as char);
+            data.push(TABLE[((n >> 12) & 63) as usize] as char);
+            data.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            data.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        blocks.push(ContentBlock::Image {
+            media_type: media_type.to_owned(),
+            data,
+        });
+        remaining = &after[end + 1..];
+    }
+    if !remaining.is_empty() {
+        blocks.push(ContentBlock::Text {
+            text: remaining.to_owned(),
+        });
+    }
+    Ok(blocks)
+}
+
 /// Runs the shared agent loop (streaming -> tool calls -> tool results -> repeat).
 pub async fn run(
     transport: &HttpModelTransport<SecretToolStore>,
@@ -238,6 +315,17 @@ pub async fn run(
         .collect();
 
     let mut messages = std::mem::take(&mut run.messages);
+    let current_image = messages
+        .last()
+        .filter(|m| m.role == MessageRole::User)
+        .and_then(|m| {
+            m.content.iter().find_map(|block| match block {
+                ContentBlock::Text { text } if text.contains("[image:") => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .map(|text| expand_images(&text).map(|blocks| (text, blocks)))
+        .transpose()?;
     let mut full_text = String::new();
     let mut final_text = String::new();
     let mut full_reasoning = String::new();
@@ -330,10 +418,31 @@ pub async fn run(
                 }
             }
         }
+        let mut request_messages = messages.clone();
+        if let Some((original, expanded)) = &current_image {
+            if let Some(message) = request_messages.iter_mut().rev().find(|m| {
+                m.role == MessageRole::User
+                    && m.content
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::Text { text } if text == original))
+            }) {
+                if let Some(index) = message
+                    .content
+                    .iter()
+                    .position(|b| matches!(b, ContentBlock::Text { text } if text == original))
+                {
+                    message.content.splice(index..=index, expanded.clone());
+                }
+            } else {
+                return Err(AccordError::invalid(
+                    "Current image was lost during context compaction; retry the request",
+                ));
+            }
+        }
         let request = NormalizedRequest {
             model: run.model.clone(),
             system: Some(run.system.clone()),
-            messages: messages.clone(),
+            messages: request_messages,
             tools: tools_for_model.clone(),
             limits: RequestLimits {
                 max_output_tokens: run.max_output_tokens,
@@ -507,16 +616,12 @@ pub async fn run(
             full_reasoning.push_str(&reasoning);
         }
 
-        let calls: Vec<(u32, String, String, Value)> = tool_calls
+        let calls: Vec<(u32, String, String, Value, bool)> = tool_calls
             .into_iter()
             .filter(|(_, (id, name, _))| !id.is_empty() && !name.is_empty())
             .map(|(index, (id, name, arguments))| {
-                let input = if arguments.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&arguments).unwrap_or_else(|_| json!({"_raw": arguments}))
-                };
-                (index, id, name, input)
+                let (input, valid) = parse_tool_arguments(&arguments);
+                (index, id, name, input, valid)
             })
             .collect();
 
@@ -530,7 +635,7 @@ pub async fn run(
                 text: assistant_text.clone(),
             });
         }
-        for (_, id, name, input) in &calls {
+        for (_, id, name, input, _) in &calls {
             assistant_blocks.push(ContentBlock::ToolUse {
                 id: id.clone(),
                 name: name.clone(),
@@ -571,7 +676,7 @@ pub async fn run(
             break;
         } else {
             let mut needs_followup = false;
-            for (_, id, name, input) in calls {
+            for (_, id, name, input, valid) in calls {
                 if cancellation.is_cancelled() {
                     interrupted = true;
                     break;
@@ -592,7 +697,14 @@ pub async fn run(
                         input: input.clone(),
                     });
                 }
-                let outcome = if !tools::TOOL_NAMES.contains(&name.as_str()) {
+                let outcome = if !valid {
+                    tools::ToolOutcome {
+                        output: "Invalid tool arguments: expected a JSON object. Please retry with valid arguments.".to_owned(),
+                        is_error: true,
+                        diff: None,
+                        files_changed: Vec::new(),
+                    }
+                } else if !tools::TOOL_NAMES.contains(&name.as_str()) {
                     tools::ToolOutcome {
                         output: format!(
                             "Unknown tool: {name}. Available tools: {}",
@@ -843,7 +955,7 @@ async fn run_hooks(
             .env("ACCORDCODE_TOOL_INPUT", input.to_string())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .process_group(0)
             .spawn()
             .map_err(|error| AccordError::invalid(format!("Hook spawn failed: {error}")))?;
@@ -869,6 +981,12 @@ async fn run_hooks(
                     Ok(Ok(status)) => status,
                     Ok(Err(_)) => return Err(AccordError::invalid("Hook wait failed")),
                     Err(_) => {
+                        if let Some(pid) = pid {
+                            let _ = nix::sys::signal::killpg(
+                                nix::unistd::Pid::from_raw(pid as i32),
+                                nix::sys::signal::Signal::SIGKILL,
+                            );
+                        }
                         let _ = child.kill().await;
                         return Err(AccordError::invalid("Hook timed out"));
                     }
@@ -918,6 +1036,10 @@ pub async fn compact_messages(
                     transcript.push_str(text);
                     transcript.push('\n');
                 }
+                ContentBlock::Image { .. } => transcript.push_str(
+                    "[image]
+",
+                ),
                 ContentBlock::ToolUse { name, input, .. } => {
                     transcript.push_str(&format!(
                         "TOOL_CALL {name}: {}\n",
@@ -1038,10 +1160,108 @@ fn deterministic_compact(messages: &[Message]) -> Vec<Message> {
     result
 }
 
+fn parse_tool_arguments(arguments: &str) -> (Value, bool) {
+    if arguments.trim().is_empty() {
+        return (json!({}), true);
+    }
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(value) if value.is_object() => (value, true),
+        _ => (json!({"_raw": arguments}), false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dollar_budget_rejects_non_finite_values() {
+        for value in ["$NaN", "$inf", "$-inf", "$0"] {
+            assert!(Budget::parse(value).is_err(), "{value}");
+        }
+        assert_eq!(Budget::parse("$1.25").unwrap().max_usd, Some(1.25));
+    }
+
+    #[test]
+    fn tool_arguments_must_be_json_objects() {
+        assert_eq!(parse_tool_arguments(""), (json!({}), true));
+        assert_eq!(
+            parse_tool_arguments(r#"{"_raw":"valid"}"#),
+            (json!({"_raw":"valid"}), true)
+        );
+        assert!(!parse_tool_arguments("{broken").1);
+        assert!(!parse_tool_arguments("[]").1);
+    }
+
+    #[test]
+    fn image_markers_load_png_and_keep_surrounding_text() {
+        let path = std::env::temp_dir().join(format!("accord-image-{}.png", std::process::id()));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let blocks = expand_images(&format!("before [image:{}] after", path.display())).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            blocks,
+            vec![
+                ContentBlock::Text {
+                    text: "before ".into()
+                },
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into()
+                },
+                ContentBlock::Text {
+                    text: " after".into()
+                }
+            ]
+        );
+        assert!(expand_images("[image:relative.png]").is_err());
+        assert!(expand_images("[image:/missing").is_err());
+    }
+
+    #[tokio::test]
+    async fn hook_handles_large_stderr_and_kills_children_on_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "accord-hook-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut hook = HookConfig {
+            event: "pre_tool".into(),
+            matcher: "*".into(),
+            command: "head -c 262144 /dev/zero >&2".into(),
+            timeout_ms: 1000,
+        };
+        run_hooks(
+            &[hook.clone()],
+            "pre_tool",
+            "bash",
+            &json!({}),
+            &dir,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+        hook.command = "(sleep 0.5; printf x > marker) & wait".into();
+        hook.timeout_ms = 100;
+        let result = run_hooks(
+            &[hook],
+            "pre_tool",
+            "bash",
+            &json!({}),
+            &dir,
+            Cancellation::default(),
+        )
+        .await;
+        assert!(result.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert!(!dir.join("marker").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn permission_policy_prompts_only_for_destructive_auto_commands() {

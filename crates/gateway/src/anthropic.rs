@@ -16,6 +16,7 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
     let messages: Vec<Value> = request.messages.iter().map(|message| {
         let content: Vec<Value> = message.content.iter().map(|block| match block {
             ContentBlock::Text { text } => json!({"type": "text", "text": text}),
+            ContentBlock::Image { media_type, data } => json!({"type":"image","source":{"type":"base64","media_type":media_type,"data":data}}),
             ContentBlock::ToolUse { id, name, input } => json!({"type": "tool_use", "id": id, "name": name, "input": input}),
             ContentBlock::ToolResult { tool_use_id, content, is_error } => json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error}),
         }).collect();

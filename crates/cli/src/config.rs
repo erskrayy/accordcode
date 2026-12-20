@@ -232,6 +232,7 @@ pub fn estimate_tokens(messages: &[accordcode_domain::Message], system: Option<&
         for block in &message.content {
             chars += match block {
                 accordcode_domain::ContentBlock::Text { text } => text.len(),
+                accordcode_domain::ContentBlock::Image { data, .. } => data.len(),
                 accordcode_domain::ContentBlock::ToolUse { name, input, .. } => {
                     name.len() + input.to_string().len()
                 }

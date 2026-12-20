@@ -454,7 +454,10 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
         assert_eq!(first.headers["accept"], "text/event-stream");
         assert_eq!(first.body["model"], "dummy-model");
         assert_eq!(first.body["stream"], true);
-        assert_eq!(first.headers["user-agent"], "AccordCode/0.1.0");
+        assert_eq!(
+            first.headers["user-agent"],
+            format!("AccordCode/{}", env!("CARGO_PKG_VERSION"))
+        );
         match protocol {
             ApiProtocol::AnthropicMessages => {
                 assert_eq!(first.headers["x-api-key"].as_bytes(), KEY);

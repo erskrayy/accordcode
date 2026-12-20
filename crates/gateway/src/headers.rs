@@ -4,7 +4,7 @@ use accordcode_domain::{ClientProfile, ConnectionProfile};
 
 static LAST_HEADERS: Mutex<Option<BTreeMap<String, String>>> = Mutex::new(None);
 
-const CLIENT_VERSION: &str = "0.1.0";
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn os_release() -> String {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")

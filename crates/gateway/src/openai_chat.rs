@@ -21,6 +21,7 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
         for block in &message.content {
             match block {
                 ContentBlock::Text { text } => content.push(json!({"type": "text", "text": text})),
+                ContentBlock::Image { media_type, data } => content.push(json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,{data}")}})),
                 ContentBlock::ToolUse { id, name, input } => calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": input.to_string()}})),
                 ContentBlock::ToolResult { tool_use_id, content: output, is_error } => {
                     if !content.is_empty() { messages.push(json!({"role": message.role, "content": std::mem::take(&mut content)})); }

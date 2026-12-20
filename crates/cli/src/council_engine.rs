@@ -708,11 +708,11 @@ fn format_report(reports: &BTreeMap<String, RoleReport>, request: &CouncilReques
     if request.mode == CouncilMode::Plan {
         lines.push("Plan mode: stopped after planning; no files were changed.".to_owned());
     }
-    if let Some(usd) = budget
-        .max_usd
-        .or(Some(budget.spent_usd).filter(|value| *value > 0.0))
-    {
-        lines.push(format!("Cost: {}", crate::pricing::format_usd(usd)));
+    if budget.spent_usd > 0.0 {
+        lines.push(format!(
+            "Cost: {}",
+            crate::pricing::format_usd(budget.spent_usd)
+        ));
     }
     for (role, report) in reports {
         lines.push(format!(
@@ -855,4 +855,40 @@ fn line_diff(old: &str, new: &str) -> String {
         out.push_str(&format!("+{line}\n"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_distinguishes_budget_from_actual_cost() {
+        let budget = Arc::new(Mutex::new(Budget::parse("$10").unwrap()));
+        let request = CouncilRequest {
+            task: "test".into(),
+            cwd: PathBuf::from("."),
+            main_model: ModelRef {
+                connection_id: "test".to_owned().try_into().unwrap(),
+                model_id: "test".into(),
+            },
+            roles: vec![],
+            config: AppConfig::default(),
+            config_store: None,
+            session: None,
+            turn: 0,
+            budget: budget.clone(),
+            whole_cancel: Cancellation::default(),
+            phase_cancel: Arc::new(Mutex::new(None)),
+            no_review: false,
+            mode: CouncilMode::Plan,
+            permission_policy: PermissionPolicy::Auto,
+        };
+        let report = format_report(&BTreeMap::new(), &request);
+        assert!(report.contains("budget $10.00"));
+        assert!(!report.contains("Cost:"));
+        budget.lock().unwrap().spent_usd = 0.25;
+        let report = format_report(&BTreeMap::new(), &request);
+        assert!(report.contains("budget $10.00"));
+        assert!(report.contains("Cost: $0.2500"));
+    }
 }

@@ -16,13 +16,14 @@ use tokio::io::AsyncReadExt;
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 6] = [
+pub const TOOL_NAMES: [&str; 7] = [
     "read_file",
     "edit_file",
     "glob",
     "grep",
     "bash",
     "todo_write",
+    "web_search",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,11 @@ impl ToolOutcome {
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
+        ToolDefinition {
+            name: "web_search".to_owned(),
+            description: "Search the web for current information. Search queries are sent to the configured external search provider.".to_owned(),
+            input_schema: json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"]}),
+        },
         ToolDefinition {
             name: "read_file".to_owned(),
             description: "Read a text file or a line range (1-based inclusive). Use start_line and end_line to page through large files.".to_owned(),
@@ -182,6 +188,7 @@ pub fn description_for(name: &str, input: &Value) -> String {
             input["pattern"].as_str().unwrap_or(""),
             input["path"].as_str().unwrap_or(".")
         ),
+        "web_search" => input["query"].as_str().unwrap_or("").to_owned(),
         "bash" => input["command"].as_str().unwrap_or("").to_owned(),
         "todo_write" => {
             let count = input["todos"].as_array().map_or(0, Vec::len);
@@ -514,7 +521,136 @@ pub async fn execute(
             .unwrap_or_else(|_| ToolOutcome::error("Tool execution task failed"))
         }
         "bash" => bash(runtime, input, cancellation, config).await,
+        "web_search" => web_search(input, cancellation).await,
         _ => ToolOutcome::error(format!("Unknown tool: {name}")),
+    }
+}
+
+async fn web_search(input: &Value, cancellation: &Cancellation) -> ToolOutcome {
+    let query = input["query"].as_str().unwrap_or("").trim();
+    if query.is_empty() || query.len() > 2000 {
+        return ToolOutcome::error("web_search requires a nonempty query of at most 2000 bytes");
+    }
+    let endpoint =
+        std::env::var("ACCORDCODE_SEARXNG_URL").unwrap_or_else(|_| "https://searx.be".to_owned());
+    let url = format!("{}/search", endpoint.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return ToolOutcome::error("Cannot initialize web search"),
+    };
+    let mut url = match reqwest::Url::parse(&url) {
+        Ok(url) => url,
+        Err(_) => return ToolOutcome::error("Invalid ACCORDCODE_SEARXNG_URL"),
+    };
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("format", "json");
+    let request = client.get(url).send();
+    let response = tokio::select! {
+        _ = wait_cancel(cancellation) => return ToolOutcome::error("Web search cancelled"),
+        result = request => match result {
+            Ok(response) => response,
+            Err(_) => return ToolOutcome::error("Web search failed; check the network and ACCORDCODE_SEARXNG_URL"),
+        },
+    };
+    if !response.status().is_success() {
+        return ToolOutcome::error(format!(
+            "Search provider returned HTTP {}; configure another SearXNG instance with ACCORDCODE_SEARXNG_URL",
+            response.status()
+        ));
+    }
+    const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+    let mut response = response;
+    let mut body = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            _ = wait_cancel(cancellation) => return ToolOutcome::error("Web search cancelled"),
+            result = response.chunk() => match result {
+                Ok(chunk) => chunk,
+                Err(_) => return ToolOutcome::error("Search provider response was interrupted"),
+            },
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
+            return ToolOutcome::error("Search provider response exceeds 1 MiB");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let data = match serde_json::from_slice::<Value>(&body) {
+        Ok(data) => data,
+        Err(_) => {
+            return ToolOutcome::error(
+                "Search provider did not return valid JSON; ensure its JSON API is enabled",
+            );
+        }
+    };
+    format_search_results(&data)
+}
+
+fn format_search_results(data: &Value) -> ToolOutcome {
+    let Some(results) = data.get("results").and_then(Value::as_array) else {
+        return ToolOutcome::error("Search provider returned an invalid response");
+    };
+    let mut output = String::new();
+    let mut accepted = 0;
+    for result in results {
+        let title = result["title"].as_str().unwrap_or("Untitled");
+        let url = result["url"].as_str().unwrap_or("");
+        let snippet = result["content"].as_str().unwrap_or("");
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            continue;
+        }
+        if accepted == 8 {
+            break;
+        }
+        accepted += 1;
+        output.push_str(&format!(
+            "{}\n{}\n{}\n\n",
+            title.chars().take(300).collect::<String>(),
+            url.chars().take(2000).collect::<String>(),
+            snippet.chars().take(1000).collect::<String>()
+        ));
+    }
+    if output.is_empty() {
+        ToolOutcome::ok("No web search results found")
+    } else {
+        ToolOutcome::ok(output)
+    }
+}
+
+#[cfg(test)]
+mod web_search_tests {
+    use super::*;
+
+    #[test]
+    fn skips_invalid_search_results_before_applying_limit() {
+        let mut results = vec![serde_json::json!({"url": "javascript:bad"}); 8];
+        results.push(serde_json::json!({"title": "Valid", "url": "https://example.com"}));
+        let outcome = format_search_results(&serde_json::json!({"results": results}));
+        assert!(outcome.output.contains("https://example.com"));
+    }
+
+    #[test]
+    fn search_is_registered() {
+        assert!(TOOL_NAMES.contains(&"web_search"));
+        assert!(definitions().iter().any(|tool| tool.name == "web_search"));
+    }
+
+    #[test]
+    fn formats_valid_results_and_rejects_invalid_response() {
+        let result = format_search_results(
+            &json!({"results":[{"title":"Rust", "url":"https://www.rust-lang.org/", "content":"Programming language"}, {"url":"javascript:bad"}]}),
+        );
+        assert!(!result.is_error);
+        assert!(result.output.contains("https://www.rust-lang.org/"));
+        assert!(!result.output.contains("javascript:"));
+        assert!(format_search_results(&json!({})).is_error);
     }
 }
 
@@ -920,7 +1056,14 @@ fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
                         stack.push(path);
                     }
                 } else if file_type.is_file() {
-                    if filter.is_some_and(|glob| !glob_match(glob, &name)) {
+                    let relative = path
+                        .strip_prefix(&base)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if filter.is_some_and(|glob| {
+                        !glob_match(glob, &name) && !glob_match(glob, &relative)
+                    }) {
                         continue;
                     }
                     files.push(path);
@@ -1008,8 +1151,10 @@ async fn bash(
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let read_stdout = tokio::spawn(read_capped(stdout, 64 * 1024));
-    let read_stderr = tokio::spawn(read_capped(stderr, 32 * 1024));
+    let stdout_output = Arc::new(Mutex::new(CappedOutput::default()));
+    let stderr_output = Arc::new(Mutex::new(CappedOutput::default()));
+    let mut read_stdout = tokio::spawn(read_capped(stdout, 64 * 1024, stdout_output.clone()));
+    let mut read_stderr = tokio::spawn(read_capped(stderr, 32 * 1024, stderr_output.clone()));
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(deadline);
     let mut interrupted = false;
@@ -1030,8 +1175,24 @@ async fn bash(
         }
         status = child.wait() => status.ok(),
     };
-    let out = read_stdout.await.unwrap_or_default();
-    let err = read_stderr.await.unwrap_or_default();
+    tokio::select! {
+        biased;
+        _ = wait_cancel(cancellation) => {
+            interrupted = true;
+            kill_group(pid);
+            read_stdout.abort();
+            read_stderr.abort();
+        }
+        _ = &mut deadline => {
+            timed_out = true;
+            kill_group(pid);
+            read_stdout.abort();
+            read_stderr.abort();
+        }
+        _ = async { tokio::join!(&mut read_stdout, &mut read_stderr) } => {}
+    }
+    let out = stdout_output.lock().unwrap().text(64 * 1024);
+    let err = stderr_output.lock().unwrap().text(32 * 1024);
     let _ = config;
     let mut output = String::new();
     if !out.trim().is_empty() {
@@ -1085,34 +1246,48 @@ fn kill_group(pid: Option<u32>) {
     }
 }
 
-async fn read_capped<R: AsyncReadExt + Unpin>(reader: Option<R>, limit: usize) -> String {
+#[derive(Default)]
+struct CappedOutput {
+    kept: Vec<u8>,
+    truncated: bool,
+}
+
+impl CappedOutput {
+    fn text(&self, limit: usize) -> String {
+        let mut text = String::from_utf8_lossy(&self.kept).into_owned();
+        if self.truncated {
+            text.push_str(&format!("\n… output truncated at {limit} bytes\n"));
+        }
+        text
+    }
+}
+
+async fn read_capped<R: AsyncReadExt + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+    output: Arc<Mutex<CappedOutput>>,
+) {
     let Some(mut reader) = reader else {
-        return String::new();
+        return;
     };
-    let mut kept = Vec::new();
     let mut buffer = [0u8; 8192];
-    let mut truncated = false;
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(size) => {
-                if kept.len() < limit {
-                    let take = size.min(limit - kept.len());
-                    kept.extend_from_slice(&buffer[..take]);
+                let mut output = output.lock().unwrap();
+                if output.kept.len() < limit {
+                    let take = size.min(limit - output.kept.len());
+                    output.kept.extend_from_slice(&buffer[..take]);
                     if take < size {
-                        truncated = true;
+                        output.truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    output.truncated = true;
                 }
             }
         }
     }
-    let mut text = String::from_utf8_lossy(&kept).into_owned();
-    if truncated {
-        text.push_str(&format!("\n… output truncated at {limit} bytes\n"));
-    }
-    text
 }
 
 fn todo_write(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
@@ -1270,6 +1445,12 @@ mod tests {
         let grep_result = grep(&rt, &json!({"pattern": "needle"}), &Cancellation::default());
         assert!(grep_result.output.contains("src/main.rs:2:"));
         assert!(!grep_result.output.contains("README.md"));
+        let filtered = grep(
+            &rt,
+            &json!({"pattern": "needle", "glob": "src/*.rs"}),
+            &Cancellation::default(),
+        );
+        assert!(filtered.output.contains("src/main.rs:2:"));
         let insensitive = grep(
             &rt,
             &json!({"pattern": "needle", "case_sensitive": false}),
@@ -1333,7 +1514,7 @@ mod tests {
         let outcome = execute(
             &rt,
             "bash",
-            &json!({"command": "sleep 5; echo finished"}),
+            &json!({"command": "printf 'before cancel'; sleep 5; echo finished"}),
             &cancellation,
             &config,
         )
@@ -1341,6 +1522,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(outcome.is_error);
         assert!(outcome.output.contains("cancelled"));
+        assert!(outcome.output.contains("before cancel"));
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_covers_inherited_output_pipes() {
+        let dir = temp_dir("bash-background");
+        let started = std::time::Instant::now();
+        let outcome = execute(
+            &runtime(&dir),
+            "bash",
+            &json!({"command": "printf 'before timeout'; sleep 5 &", "timeout_ms": 150}),
+            &Cancellation::default(),
+            &AppConfig::default(),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("timed out"));
+        assert!(outcome.output.contains("before timeout"));
     }
 
     #[test]

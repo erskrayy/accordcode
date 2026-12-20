@@ -3,7 +3,7 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -849,12 +849,18 @@ impl SessionStore {
         let mut stack = vec![cwd.to_path_buf()];
         while let Some(directory) = stack.pop() {
             let Ok(entries) = fs::read_dir(&directory) else {
+                truncated = true;
                 continue;
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    truncated = true;
+                    continue;
+                };
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 let Ok(file_type) = entry.file_type() else {
+                    truncated = true;
                     continue;
                 };
                 if file_type.is_dir() {
@@ -871,6 +877,7 @@ impl SessionStore {
                     break;
                 }
                 let Ok(metadata) = entry.metadata() else {
+                    truncated = true;
                     continue;
                 };
                 if metadata.len() > SNAPSHOT_MAX_FILE_BYTES {
@@ -878,16 +885,18 @@ impl SessionStore {
                     continue;
                 }
                 let Ok(bytes) = fs::read(&path) else {
+                    truncated = true;
                     continue;
                 };
                 let Ok(text) = String::from_utf8(bytes) else {
+                    truncated = true;
                     continue;
                 };
-                let relative = path
-                    .strip_prefix(cwd)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .to_string();
+                let Some(relative) = path.strip_prefix(cwd).ok().and_then(Path::to_str) else {
+                    truncated = true;
+                    continue;
+                };
+                let relative = relative.to_owned();
                 files.insert(relative, text);
             }
         }
@@ -923,10 +932,42 @@ impl SessionStore {
         })?;
         let payload: Value =
             serde_json::from_str(&text).map_err(|_| storage_error("Invalid workspace snapshot"))?;
-        let cwd = PathBuf::from(payload["cwd"].as_str().unwrap_or("."));
-        let files = payload["files"].as_object().cloned().unwrap_or_default();
+        let cwd = payload["cwd"]
+            .as_str()
+            .filter(|cwd| !cwd.is_empty())
+            .ok_or_else(|| storage_error("Invalid workspace snapshot directory"))?;
+        let cwd =
+            fs::canonicalize(cwd).map_err(|_| storage_error("Cannot access snapshot workspace"))?;
+        let files = payload["files"]
+            .as_object()
+            .ok_or_else(|| storage_error("Invalid workspace snapshot files"))?;
         let truncated = payload["truncated"].as_bool().unwrap_or(true);
         let mut restored = 0usize;
+        for (relative, content) in files {
+            if content.as_str().is_none() {
+                return Err(storage_error("Invalid workspace snapshot content"));
+            }
+            let mut path = cwd.clone();
+            let mut components = Path::new(relative).components().peekable();
+            if components.peek().is_none() {
+                return Err(storage_error("Invalid workspace snapshot path"));
+            }
+            for component in components {
+                let Component::Normal(name) = component else {
+                    return Err(storage_error("Invalid workspace snapshot path"));
+                };
+                path.push(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(storage_error("Cannot restore through a symbolic link"));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(storage_error("Cannot inspect snapshot path")),
+                }
+            }
+        }
+        let mut to_remove = Vec::new();
         if !truncated {
             let mut current = BTreeSet::new();
             let mut stack = vec![cwd.clone()];
@@ -946,27 +987,42 @@ impl SessionStore {
                         }
                     } else if file_type.is_file()
                         && let Ok(relative) = path.strip_prefix(&cwd)
+                        && let Some(relative) = relative.to_str()
                     {
-                        current.insert(relative.to_string_lossy().to_string());
+                        current.insert(relative.to_owned());
                     }
                 }
             }
             for relative in current {
                 if !files.contains_key(&relative) {
-                    let _ = fs::remove_file(cwd.join(&relative));
+                    let path = cwd.join(&relative);
+                    if fs::metadata(&path)
+                        .is_ok_and(|metadata| metadata.len() <= SNAPSHOT_MAX_FILE_BYTES)
+                        && fs::read(&path)
+                            .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                            .is_some()
+                    {
+                        to_remove.push(path);
+                    }
                 }
             }
         }
         for (relative, content) in files {
-            let path = cwd.join(&relative);
+            let path = cwd.join(relative);
             if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent)
+                    .map_err(|_| storage_error("Cannot create snapshot directory"))?;
             }
-            if let Some(content) = content.as_str()
-                && fs::write(&path, content).is_ok()
-            {
-                restored += 1;
-            }
+            let content = content
+                .as_str()
+                .ok_or_else(|| storage_error("Invalid workspace snapshot content"))?;
+            fs::write(&path, content).map_err(|_| storage_error("Cannot restore snapshot file"))?;
+            restored += 1;
+        }
+        for path in to_remove {
+            fs::remove_file(path)
+                .map_err(|_| storage_error("Cannot remove file during snapshot restore"))?;
         }
         Ok(restored)
     }
@@ -1219,6 +1275,59 @@ mod tests {
         assert!(store.directory.join(format!("{fork_id}.jsonl")).is_file());
         let (_, fork_state) = store.load(&fork_id).unwrap();
         assert_eq!(fork_state.history.len(), 2);
+    }
+
+    #[test]
+    fn snapshot_restore_rejects_symlink_before_deleting_files() {
+        use std::os::unix::fs::symlink;
+        let storage = temp_storage("rewind-symlink");
+        let workspace = storage.join("work");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "original").unwrap();
+        let outside = storage.join("outside.txt");
+        fs::write(&outside, "outside").unwrap();
+        let store = SessionStore::open(&storage).unwrap();
+        let log = store
+            .create("ses-link", &workspace.to_string_lossy(), "conn", "model")
+            .unwrap();
+        log.snapshot_workspace(&workspace, 1).unwrap();
+        fs::remove_file(workspace.join("a.txt")).unwrap();
+        symlink(&outside, workspace.join("a.txt")).unwrap();
+        fs::write(workspace.join("new.txt"), "keep").unwrap();
+        assert!(store.restore_workspace("ses-link", 1).is_err());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+        assert_eq!(
+            fs::read_to_string(workspace.join("new.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn incomplete_snapshot_preserves_binary_files_on_restore() {
+        let storage = temp_storage("rewind-binary");
+        let workspace = storage.join("work");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("binary"), [0xff, 0x00]).unwrap();
+        fs::write(workspace.join("a.txt"), "original").unwrap();
+        let store = SessionStore::open(&storage).unwrap();
+        let log = store
+            .create("ses-binary", &workspace.to_string_lossy(), "conn", "model")
+            .unwrap();
+        assert!(log.snapshot_workspace(&workspace, 1).unwrap());
+        fs::write(workspace.join("a.txt"), "changed").unwrap();
+        store.restore_workspace("ses-binary", 1).unwrap();
+        assert_eq!(fs::read(workspace.join("binary")).unwrap(), [0xff, 0x00]);
+        assert_eq!(
+            fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "original"
+        );
+        // Older snapshots did not mark skipped binary files as incomplete.
+        let snapshot = store.snapshot_dir("ses-binary").join("1.json");
+        let mut payload: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+        payload["truncated"] = Value::Bool(false);
+        fs::write(&snapshot, serde_json::to_vec(&payload).unwrap()).unwrap();
+        store.restore_workspace("ses-binary", 1).unwrap();
+        assert_eq!(fs::read(workspace.join("binary")).unwrap(), [0xff, 0x00]);
     }
 
     #[test]
