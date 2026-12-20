@@ -169,6 +169,7 @@ struct PhaseView {
     reasoning_break: bool,
     tools: Vec<CouncilToolTrace>,
     metrics: Option<ResponseMetrics>,
+    started_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -3048,7 +3049,8 @@ impl App {
             self.anim_poll = Instant::now();
             redraw = true;
         }
-        if self.council_run.is_some() {
+        if self.council_run.is_some() && self.anim_poll.elapsed() >= Duration::from_millis(80) {
+            self.anim_poll = Instant::now();
             redraw = true;
         }
         redraw
@@ -3074,9 +3076,16 @@ impl App {
                         phase: phase.clone(),
                         model: model.clone(),
                         status: "running".to_owned(),
+                        started_at: Some(Instant::now()),
                         ..PhaseView::default()
                     });
                     self.council_view.current = Some(self.council_view.phases.len() - 1);
+                    let label = if phase.eq_ignore_ascii_case(&role) {
+                        council_role_label(&role)
+                    } else {
+                        format!("{} · {phase}", council_role_label(&role))
+                    };
+                    self.set_notice(format!("{label} started…"), Tone::Info);
                     let _ = read_only;
                 }
                 CouncilReply::Event(CouncilEvent::Agent { event }) => match event {
@@ -3187,7 +3196,18 @@ impl App {
                         view.reasoning = reasoning.clone();
                         view.metrics = metrics;
                     }
-                    let _ = (role, phase);
+                    let label = if phase.eq_ignore_ascii_case(&role) {
+                        council_role_label(&role)
+                    } else {
+                        format!("{} · {phase}", council_role_label(&role))
+                    };
+                    let tone = match status.as_str() {
+                        "completed" => Tone::Success,
+                        "cancelled" => Tone::Warning,
+                        "failed" => Tone::Error,
+                        _ => Tone::Info,
+                    };
+                    self.set_notice(format!("{label} {status}"), tone);
                 }
                 CouncilReply::Event(CouncilEvent::Diff { text }) => {
                     self.council_view.diff.push_str(&text);
@@ -4928,7 +4948,10 @@ impl App {
         let detail = match matching.last() {
             Some(phase) if phase.status == "running" => {
                 let spinner = tui_theme::spinner(self.anim_poll.elapsed().as_millis() as u64 / 80);
-                format!("{spinner} {} · {}", phase.status, phase.model)
+                let elapsed = phase
+                    .started_at
+                    .map_or(0, |started| started.elapsed().as_secs());
+                format!("{spinner} running {elapsed}s · {}", phase.model)
             }
             Some(phase) => format!("{} · {}", phase.status, phase.model),
             None if self.council_view.running => "waiting".to_owned(),
@@ -4972,7 +4995,8 @@ impl App {
                     );
                 }
                 if !phase.reasoning.trim().is_empty() {
-                    push_reasoning(&mut lines, &phase.reasoning, width);
+                    let reasoning = tail_text_lines(&phase.reasoning, 12);
+                    push_reasoning(&mut lines, &reasoning, width);
                 }
                 if !phase.tools.is_empty() {
                     let failed = phase.tools.iter().filter(|tool| tool.is_error).count();
@@ -5019,7 +5043,9 @@ impl App {
                         width,
                     );
                 }
-                if let Some(metrics) = &phase.metrics {
+                if phase.status != "running"
+                    && let Some(metrics) = &phase.metrics
+                {
                     push_indented_wrapped(
                         &mut lines,
                         "",
@@ -5049,11 +5075,21 @@ impl App {
             return;
         }
         let detail = if self.council_view.running {
-            "live · agents thinking in panes above"
+            match self
+                .council_view
+                .current
+                .and_then(|index| self.council_view.phases.get(index))
+            {
+                Some(phase) => format!(
+                    "live · {} running · other agents wait for their turn",
+                    council_role_label(&phase.role)
+                ),
+                None => "live · agents thinking in panes above".to_owned(),
+            }
         } else {
-            "final answer · diff · report"
+            "final answer · diff · report".to_owned()
         };
-        let block = tui_theme::panel("Output", Some(detail), false);
+        let block = tui_theme::panel("Output", Some(&detail), false);
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
         if inner.width == 0 || inner.height == 0 {
@@ -5708,6 +5744,14 @@ fn push_notice_block(out: &mut Vec<RenderLine>, text: &str, width: usize) {
     });
 }
 
+fn tail_text_lines(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max_lines {
+        return text.to_owned();
+    }
+    format!("…\n{}", lines[lines.len() - max_lines..].join("\n"))
+}
+
 fn council_role_label(role: &str) -> String {
     match role.to_ascii_lowercase().as_str() {
         "planner" => "Planner".to_owned(),
@@ -5930,7 +5974,9 @@ fn push_council_phase(
         let formatted = format_council_phase_markdown(phase, text);
         push_message_render(out, &MessageRole::Assistant, &formatted, None, width);
     }
-    if let Some(metrics) = metrics {
+    if status != "running"
+        && let Some(metrics) = metrics
+    {
         push_render_line(
             out,
             Line::from(vec![

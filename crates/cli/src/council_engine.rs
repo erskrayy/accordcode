@@ -111,7 +111,7 @@ pub async fn run_council(
         request.task,
         request.cwd.display()
     );
-    let planner_system = "You are the Planner in an AccordCode Council. Produce a concrete implementation plan as JSON only. Keep JSON keys in English, but write plan values in the language of the Task. Do not edit files.".to_owned();
+    let planner_system = "You are the Planner in an AccordCode Council. Produce a concrete implementation plan as JSON only. Keep JSON keys in English, but write plan values in the language of the Task. Do not edit files. Keep exploration minimal: use only a few targeted read-only calls, never scan the whole home directory with broad recursive glob/grep, and return the JSON plan promptly. If the task is unclear or tiny, return a short generic plan immediately.".to_owned();
     let planner = match run_phase(
         transport,
         &request,
@@ -161,7 +161,7 @@ pub async fn run_council(
             "Task: {}\nPlan JSON:\n{}\nReview the plan. Respond with either APPROVE or REVISE followed by a list of issues. Tag each issue severity blocking or nit.",
             request.task, plan_text
         );
-        let critic_system = "You are the Critic in an AccordCode Council. Find gaps, risks and unnecessary work. Report only concrete issues with severity blocking or nit, in the language of the Task. Do not edit files.".to_owned();
+        let critic_system = "You are the Critic in an AccordCode Council. Find gaps, risks and unnecessary work. Report only concrete issues with severity blocking or nit, in the language of the Task. Do not edit files. Use read-only tools sparingly; usually the plan JSON is enough to answer promptly.".to_owned();
         let critic = run_phase(
             transport,
             &request,
@@ -297,7 +297,7 @@ pub async fn run_council(
             "Task: {}\nPlan JSON:\n{}\nImplementer summary:\n{}\nCurrent diff:\n{}\nReview the implementation. Report ONLY blocking issues. Respond APPROVE if there are no blocking issues; otherwise respond REVISE with blocking issues marked severity blocking. Write explanations in the language of the Task.",
             request.task, plan_text, implementer_text, diff
         );
-        let reviewer_system = "You are the Reviewer in an AccordCode Council. Check correctness against the task and plan. Ignore nits. Report only blocking issues, or APPROVE. Do not edit files.".to_owned();
+        let reviewer_system = "You are the Reviewer in an AccordCode Council. Check correctness against the task and plan. Ignore nits. Report only blocking issues, or APPROVE. Do not edit files. Use read-only tools only for targeted checks and answer promptly.".to_owned();
         let reviewer = run_phase(
             transport,
             &request,
@@ -475,7 +475,11 @@ async fn run_phase(
         budget: Arc::clone(&request.budget),
         max_output_tokens: 4096,
         timeout_ms: 180_000,
-        max_iterations: 30,
+        max_iterations: if matches!(role, "implementer" | "fixer") {
+            24
+        } else {
+            8
+        },
         temperature: Some(temperature),
     };
     let mut trace: Vec<CouncilToolTrace> = Vec::new();

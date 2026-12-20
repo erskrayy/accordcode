@@ -31,6 +31,7 @@ pub struct TodoItem {
     pub status: String,
 }
 
+#[derive(Clone)]
 pub struct ToolRuntime {
     pub root: PathBuf,
     pub todos: Arc<Mutex<Vec<TodoItem>>>,
@@ -496,12 +497,23 @@ pub async fn execute(
         return ToolOutcome::error("Plan mode is read-only: this tool is disabled");
     }
     match name {
-        "read_file" => read_file(runtime, input),
-        "edit_file" => edit_file(runtime, input),
-        "glob" => glob(runtime, input),
-        "grep" => grep(runtime, input),
+        "read_file" | "edit_file" | "glob" | "grep" | "todo_write" => {
+            let runtime = runtime.clone();
+            let name = name.to_owned();
+            let input = input.clone();
+            let cancellation = cancellation.clone();
+            tokio::task::spawn_blocking(move || match name.as_str() {
+                "read_file" => read_file(&runtime, &input),
+                "edit_file" => edit_file(&runtime, &input),
+                "glob" => glob(&runtime, &input, &cancellation),
+                "grep" => grep(&runtime, &input, &cancellation),
+                "todo_write" => todo_write(&runtime, &input),
+                _ => unreachable!(),
+            })
+            .await
+            .unwrap_or_else(|_| ToolOutcome::error("Tool execution task failed"))
+        }
         "bash" => bash(runtime, input, cancellation, config).await,
-        "todo_write" => todo_write(runtime, input),
         _ => ToolOutcome::error(format!("Unknown tool: {name}")),
     }
 }
@@ -758,7 +770,7 @@ const SKIP_DIRS: [&str; 7] = [
     ".DS_Store",
 ];
 
-fn glob(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+fn glob(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> ToolOutcome {
     let pattern = input["pattern"].as_str().unwrap_or("");
     if pattern.is_empty() {
         return ToolOutcome::error("glob requires pattern");
@@ -774,6 +786,9 @@ fn glob(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     let mut stack = vec![base.clone()];
     let mut visited = 0usize;
     while let Some(directory) = stack.pop() {
+        if cancellation.is_cancelled() {
+            return ToolOutcome::error("glob cancelled");
+        }
         visited += 1;
         if visited > 20_000 || matches.len() >= 2000 {
             break;
@@ -862,7 +877,7 @@ fn glob_match(pattern: &str, value: &str) -> bool {
     go(&p, &v)
 }
 
-fn grep(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> ToolOutcome {
     let pattern = input["pattern"].as_str().unwrap_or("");
     if pattern.is_empty() {
         return ToolOutcome::error("grep requires pattern");
@@ -888,6 +903,9 @@ fn grep(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     } else {
         let mut stack = vec![base.clone()];
         while let Some(directory) = stack.pop() {
+            if cancellation.is_cancelled() {
+                return ToolOutcome::error("grep cancelled");
+            }
             let Ok(entries) = fs::read_dir(&directory) else {
                 continue;
             };
@@ -913,6 +931,9 @@ fn grep(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     }
     let mut results = Vec::new();
     for path in files {
+        if cancellation.is_cancelled() {
+            return ToolOutcome::error("grep cancelled");
+        }
         if results.len() >= max_results {
             break;
         }
@@ -1239,13 +1260,21 @@ mod tests {
         fs::write(dir.join("src/main.rs"), "fn main() {}\n// needle here\n").unwrap();
         fs::write(dir.join("README.md"), "Needle docs\n").unwrap();
         let rt = runtime(&dir);
-        let listing = glob(&rt, &json!({"pattern": "**/*.rs"}));
+        let listing = glob(
+            &rt,
+            &json!({"pattern": "**/*.rs"}),
+            &Cancellation::default(),
+        );
         assert!(!listing.is_error);
         assert_eq!(listing.output.trim(), "src/main.rs");
-        let grep_result = grep(&rt, &json!({"pattern": "needle"}));
+        let grep_result = grep(&rt, &json!({"pattern": "needle"}), &Cancellation::default());
         assert!(grep_result.output.contains("src/main.rs:2:"));
         assert!(!grep_result.output.contains("README.md"));
-        let insensitive = grep(&rt, &json!({"pattern": "needle", "case_sensitive": false}));
+        let insensitive = grep(
+            &rt,
+            &json!({"pattern": "needle", "case_sensitive": false}),
+            &Cancellation::default(),
+        );
         assert!(insensitive.output.contains("README.md:1:"));
 
         let rt = runtime(&dir);
