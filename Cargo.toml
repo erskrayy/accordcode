@@ -23,7 +23,7 @@ tokio = { version = "=1.54.2", features = ["rt", "macros", "time", "net", "io-ut
 hyper = { version = "=1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.22", features = ["tokio"] }
 http-body-util = "=0.1.5"
-nix = { version = "=0.31.4", features = ["signal", "term", "process"] }
+nix = { version = "=0.31.4", features = ["signal", "term", "process", "poll", "fs"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -54,6 +54,8 @@ pub struct NormalizedRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
     pub limits: RequestLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
 }
 
 impl NormalizedRequest {

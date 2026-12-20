@@ -52,6 +52,10 @@ pub enum StreamEvent {
         block_index: u32,
         text: String,
     },
+    ReasoningDelta {
+        block_index: u32,
+        text: String,
+    },
     ToolStart {
         block_index: u32,
         id: String,

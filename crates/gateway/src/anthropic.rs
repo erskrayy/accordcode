@@ -31,11 +31,15 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools.iter().map(|tool| json!({"name": tool.name, "description": tool.description, "input_schema": tool.input_schema})).collect::<Vec<_>>());
     }
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = json!(temperature);
+    }
     Ok(body)
 }
 
 enum Block {
     Text { ended: bool },
+    Thinking { ended: bool },
     Tool(ToolCall),
 }
 
@@ -114,6 +118,21 @@ impl Decoder {
                         }
                         Block::Text { ended: false }
                     }
+                    "thinking" => {
+                        let initial = block.get("thinking").and_then(Value::as_str).unwrap_or("");
+                        let delta = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|_| initial.is_empty())
+                            .unwrap_or(initial);
+                        if !delta.is_empty() {
+                            events.push(StreamEvent::ReasoningDelta {
+                                block_index,
+                                text: delta.to_owned(),
+                            });
+                        }
+                        Block::Thinking { ended: false }
+                    }
                     "tool_use" => {
                         let mut tool = ToolCall {
                             id: text(block, "id")?.to_owned(),
@@ -146,6 +165,13 @@ impl Decoder {
                             text: text(delta, "text")?.to_owned(),
                         })
                     }
+                    (Block::Thinking { ended: false }, "thinking_delta") => {
+                        events.push(StreamEvent::ReasoningDelta {
+                            block_index,
+                            text: text(delta, "thinking")?.to_owned(),
+                        })
+                    }
+                    (Block::Thinking { ended: false }, "signature_delta") => {}
                     (Block::Tool(tool), "input_json_delta") => {
                         events.push(tool.delta(block_index, text(delta, "partial_json")?)?)
                     }
@@ -160,6 +186,7 @@ impl Decoder {
                     .ok_or_else(invalid_stream)?
                 {
                     Block::Text { ended } if !*ended => *ended = true,
+                    Block::Thinking { ended } if !*ended => *ended = true,
                     Block::Tool(tool) => events.extend(tool.end(block_index)?),
                     _ => return Err(invalid_stream()),
                 }
@@ -177,7 +204,7 @@ impl Decoder {
             }
             "message_stop" if self.started => {
                 if self.blocks.values().any(|block| match block {
-                    Block::Text { ended } => !ended,
+                    Block::Text { ended } | Block::Thinking { ended } => !ended,
                     Block::Tool(tool) => !tool.ended,
                 }) {
                     return Err(invalid_stream());

@@ -233,10 +233,20 @@ async fn forward<S: SecretStore + 'static>(
     let mut key = HeaderValue::from_bytes(lease.secret().expose())
         .map_err(|_| AccordError::invalid("Invalid API credential"))?;
     key.set_sensitive(true);
+    crate::headers::record_request(lease.profile(), lease.secret().expose());
+    let mut upstream_headers = routing::native_headers(&parts.headers, false);
+    for (name, value) in crate::headers::effective_headers(lease.profile()) {
+        if let (Ok(name), Ok(value)) = (
+            hyper::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            upstream_headers.insert(name, value);
+        }
+    }
     let mut upstream = state
         .client
         .post(url)
-        .headers(routing::native_headers(&parts.headers, false))
+        .headers(upstream_headers)
         .header("x-api-key", key)
         .body(bytes)
         .send()

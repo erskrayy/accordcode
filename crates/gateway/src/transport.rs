@@ -274,6 +274,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         .await?;
         let profile = lease.profile();
         let adapted = ClientAdapters.adapt(profile, request)?;
+        crate::headers::record_request(profile, lease.secret().expose());
         let mut url = Url::parse(&profile.base_url)
             .map_err(|_| AccordError::invalid("Invalid connection URL"))?;
         let prefix = if url.path().trim_end_matches('/').is_empty() {
@@ -302,6 +303,11 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 .header("accept", "text/event-stream")
                 .json(&adapted.body);
             for (name, value) in &adapted.headers {
+                if name.eq_ignore_ascii_case("authorization")
+                    || name.eq_ignore_ascii_case("x-api-key")
+                {
+                    continue;
+                }
                 builder = builder.header(name.as_str(), value.as_str());
             }
             if profile.protocol == ApiProtocol::AnthropicMessages {

@@ -1,24 +1,29 @@
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
-use accordcode_claude_bridge::CouncilUi;
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
     AccordError, Cancellation, ConnectionProfile, ConnectionStore, ContentBlock, Message,
-    MessageRole, ModelRef, ModelTransport, NormalizedRequest, RequestLimits, Result, StreamEvent,
+    MessageRole, ModelRef, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 
-use crate::{connections, terminal_council};
-
-const HELP: &str = "\
-/connections [list|add|edit|rekey|delete|activate|model|check]  Manage API connections
-/council help                                             Council commands
-/reset                                                    Clear chat history
-/exit                                                     Exit AccordCode";
+use crate::{
+    agent::{self, AgentEvent, AgentRun, Budget, PermissionReply},
+    commands,
+    config::{AppConfig, ConfigStore},
+    connections::{self, Store},
+    council_engine::{self, CouncilEvent, CouncilRequest},
+    models,
+    session::{
+        SessionEvent, SessionLog, SessionState, SessionStore, TranscriptKind, new_session_id,
+        unix_seconds,
+    },
+    tools::TodoItem,
+};
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 const MAX_TURNS: usize = 12;
@@ -35,62 +40,929 @@ pub fn default_storage() -> Result<PathBuf> {
     Ok(base.join("accordcode/connections"))
 }
 
-pub async fn run(storage: &Path) -> Result<()> {
+struct Repl {
+    store: Arc<Store>,
+    config_store: Arc<ConfigStore>,
+    config: AppConfig,
+    session_store: SessionStore,
+    session: Arc<SessionLog>,
+    state: SessionState,
+    history: Vec<Message>,
+    todos: Arc<Mutex<Vec<TodoItem>>>,
+    budget: Arc<Mutex<Budget>>,
+    transport: Arc<HttpModelTransport<SecretToolStore>>,
+    plan: bool,
+    cwd: PathBuf,
+    turn: u64,
+}
+
+pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     let store = Arc::new(connections::Store::open(
         storage,
         SecretToolStore::default(),
     )?);
-    let mut council = CouncilUi::new(Arc::clone(&store), storage)?;
-    let transport = HttpModelTransport::new(Arc::clone(&store))?;
-    let mut history = Vec::new();
-    let mut previous_profile = None;
+    let config_store = Arc::new(ConfigStore::open(storage)?);
+    let config = config_store.load()?;
+    let session_store = SessionStore::open(storage)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resume_id = match options.resume.as_deref() {
+        Some("continue") | Some("--continue") => session_store.latest_id()?,
+        Some(id) if !id.is_empty() => Some(id.to_owned()),
+        _ => None,
+    };
+    let (session, state) = if let Some(id) = resume_id {
+        let (log, state) = session_store.load(&id)?;
+        (Arc::new(log), state)
+    } else {
+        let id = new_session_id();
+        let log = session_store.create(
+            &id,
+            &cwd.to_string_lossy(),
+            store
+                .selected_connection()?
+                .as_ref()
+                .map_or("", |id| id.as_str()),
+            "",
+        )?;
+        (Arc::new(log), SessionState::new(id))
+    };
+    let budget = match options.budget.clone() {
+        Some(value) => Budget::parse(&value)?,
+        None => Budget::empty(),
+    };
+    let mut repl = Repl {
+        transport: Arc::new(HttpModelTransport::new(Arc::clone(&store))?),
+        store,
+        config_store,
+        config,
+        session_store,
+        history: state.history.clone(),
+        session,
+        state,
+        todos: Arc::new(Mutex::new(Vec::new())),
+        budget: Arc::new(Mutex::new(budget)),
+        plan: options.plan,
+        cwd,
+        turn: 0,
+    };
+    *repl.todos.lock().unwrap() = repl.state.todos.clone();
+    repl.turn = repl.state.turn;
 
-    println!("AccordCode\n{HELP}");
-    if store.list()?.is_empty() {
+    if options.print {
+        let prompt = options
+            .prompt
+            .clone()
+            .ok_or_else(|| AccordError::invalid("--print requires a prompt"))?;
+        let text = repl.run_once(&prompt, options.plan, false).await?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    println!("AccordCode\n{}", commands::help_text());
+    if repl.store.list()?.is_empty() {
         println!("Add an API connection with /connections add.");
-    } else if store.selected_connection()?.is_none() {
+    } else if repl.store.selected_connection()?.is_none() {
         println!("Pick a connection with /connections list and /connections activate <id>.");
+    }
+    if options.arena {
+        if let Some(prompt) = options
+            .prompt
+            .clone()
+            .filter(|prompt| !prompt.trim().is_empty())
+        {
+            repl.run_arena(&prompt, options.budget.clone(), false)
+                .await?;
+            if !io::stdin().is_terminal() {
+                return Ok(());
+            }
+        }
+    } else if let Some(prompt) = options
+        .prompt
+        .clone()
+        .filter(|prompt| !prompt.trim().is_empty())
+    {
+        repl.chat(&prompt).await?;
     }
 
     while let Some(line) = read_line().await? {
-        let input = line.trim();
-        let (command, args) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let result = match command {
-            "" => continue,
-            "/exit" | "/quit" => break,
-            "/help" => {
-                println!("{HELP}");
-                continue;
+        let input = line.trim().to_owned();
+        if input.is_empty() {
+            continue;
+        }
+        if input.starts_with('/') {
+            match repl.command(&input).await {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => eprintln!("{}", clean_text(&error.message)),
             }
-            "/reset" => {
-                history.clear();
-                println!("Chat history cleared.");
-                continue;
-            }
-            "/connections" => {
-                let arguments: Vec<_> = args.split_whitespace().collect();
-                connections::operate(&store, &arguments).await
-            }
-            "/council" => terminal_council::command(&mut council, &store, args.trim()),
-            command if command.starts_with('/') => {
-                Err(AccordError::invalid("Unknown command. Use /help."))
-            }
-            _ => {
-                chat(
-                    &store,
-                    &transport,
-                    &mut previous_profile,
-                    &mut history,
-                    input,
-                )
-                .await
-            }
-        };
-        if let Err(error) = result {
+        } else if let Err(error) = repl.chat(&input).await {
             eprintln!("{}", clean_text(&error.message));
         }
     }
     Ok(())
+}
+
+impl Repl {
+    fn selected_profile(&self) -> Result<ConnectionProfile> {
+        let id = self.store.selected_connection()?.ok_or_else(|| {
+            AccordError::invalid("Select a connection with /connections activate <id>.")
+        })?;
+        self.store
+            .get(&id)?
+            .ok_or_else(|| AccordError::invalid("The selected connection no longer exists"))
+    }
+
+    fn main_model(&self, profile: &ConnectionProfile) -> Result<ModelRef> {
+        let model_id = profile
+            .model_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| AccordError::invalid("The selected connection has no models"))?;
+        Ok(ModelRef {
+            connection_id: profile.id.clone(),
+            model_id,
+        })
+    }
+
+    async fn run_once(&mut self, prompt: &str, plan: bool, stream: bool) -> Result<String> {
+        let profile = self.selected_profile()?;
+        let model = self.main_model(&profile)?;
+        self.turn += 1;
+        let turn = self.turn;
+        let _ = self.session.snapshot_workspace(&self.cwd, turn);
+        let event = SessionEvent::UserMessage {
+            turn,
+            text: prompt.to_owned(),
+            timestamp: unix_seconds(),
+        };
+        let _ = self.session.append(&event);
+        self.state.apply(&event);
+        let extra = plan.then(|| {
+            "Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()
+        });
+        let mut messages = self.history.clone();
+        messages.push(Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: prompt.to_owned(),
+            }],
+        });
+        let run = AgentRun {
+            model,
+            connection_id: profile.id.as_str().to_owned(),
+            system: agent::base_system_prompt(&self.cwd.to_string_lossy(), extra.as_deref()),
+            messages,
+            cwd: self.cwd.clone(),
+            role: "assistant".to_owned(),
+            turn,
+            read_only: plan,
+            allowed_tools: None,
+            ask_permissions: false,
+            session: Some(Arc::clone(&self.session)),
+            config: self.config.clone(),
+            config_store: Some(Arc::clone(&self.config_store)),
+            todos: Arc::clone(&self.todos),
+            budget: Arc::clone(&self.budget),
+            max_output_tokens: 8192,
+            timeout_ms: 180_000,
+            max_iterations: 50,
+            temperature: None,
+        };
+        let result = agent::run(
+            &self.transport,
+            run,
+            Cancellation::default(),
+            &mut |event| {
+                match event {
+                    AgentEvent::Notice { text, .. } => eprintln!("{text}"),
+                    AgentEvent::PermissionRequest { reply, .. } => {
+                        let _ = reply.send(PermissionReply::Deny);
+                    }
+                    AgentEvent::TextDelta(text) if stream => {
+                        print!("{}", clean_text(&text));
+                        let _ = io::stdout().flush();
+                    }
+                    AgentEvent::ToolStart {
+                        name, description, ..
+                    } if stream => {
+                        eprintln!("\n⚙ {name} {description}");
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        let final_text = result
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| {
+                if message.role != MessageRole::Assistant {
+                    return None;
+                }
+                let mut text = String::new();
+                for block in &message.content {
+                    if let ContentBlock::Text { text: part } = block {
+                        text.push_str(part);
+                    }
+                }
+                (!text.is_empty()).then_some(text)
+            })
+            .unwrap_or_else(|| result.text.clone());
+        self.history = result.messages;
+        if let Ok((_, state)) = self.session_store.load(&self.session.id) {
+            self.state = state;
+            self.history = self.state.history.clone();
+            *self.todos.lock().unwrap() = self.state.todos.clone();
+        }
+        if result.interrupted {
+            return Err(AccordError {
+                kind: accordcode_domain::ErrorKind::Cancelled,
+                message: "Response stopped.".to_owned(),
+            });
+        }
+        let messages = self.history.clone();
+        let remove = messages.len().saturating_sub(MAX_TURNS * 2);
+        if remove > 0 {
+            self.history.drain(..remove);
+        }
+        Ok(final_text)
+    }
+
+    async fn chat(&mut self, input: &str) -> Result<()> {
+        if input.len() > MAX_MESSAGE_BYTES {
+            return Err(AccordError::invalid("Chat message exceeds 32 KiB"));
+        }
+        let profile = self.selected_profile()?;
+        let model = self.main_model(&profile)?;
+        println!("{} · {}", profile.name, model.model_id);
+        let _ = self.run_once(input, self.plan, true).await?;
+        println!();
+        Ok(())
+    }
+
+    async fn run_arena(
+        &mut self,
+        args: &str,
+        budget_arg: Option<String>,
+        _no_review: bool,
+    ) -> Result<()> {
+        let (task, budget_opt, no_review) = parse_arena_args(args)?;
+        let budget_value = match budget_arg.or(budget_opt) {
+            Some(value) => Budget::parse(&value)?,
+            None => Budget::empty(),
+        };
+        self.budget = Arc::new(Mutex::new(budget_value));
+        let profile = self.selected_profile()?;
+        let model = self.main_model(&profile)?;
+        self.turn += 1;
+        let turn = self.turn;
+        let _ = self.session.snapshot_workspace(&self.cwd, turn);
+        let event = SessionEvent::UserMessage {
+            turn,
+            text: format!("[arena] {task}"),
+            timestamp: unix_seconds(),
+        };
+        let _ = self.session.append(&event);
+        self.state.apply(&event);
+        let request = CouncilRequest {
+            task,
+            cwd: self.cwd.clone(),
+            main_model: model,
+            roles: self.config.roles.clone(),
+            config: self.config.clone(),
+            config_store: Some(Arc::clone(&self.config_store)),
+            session: Some(Arc::clone(&self.session)),
+            turn,
+            budget: Arc::clone(&self.budget),
+            whole_cancel: Cancellation::default(),
+            phase_cancel: Arc::new(Mutex::new(None)),
+            no_review,
+            ask_permissions: false,
+        };
+        let result = council_engine::run_council(&self.transport, request, &mut |event| {
+            match event {
+                CouncilEvent::PhaseStart {
+                    role, phase, model, ..
+                } => {
+                    println!("\n◆ {role} · {phase} · {model}");
+                }
+                CouncilEvent::Agent { event } => match event {
+                    AgentEvent::TextDelta(text) => {
+                        print!("{}", clean_text(&text));
+                        let _ = io::stdout().flush();
+                    }
+                    AgentEvent::ToolStart {
+                        name, description, ..
+                    } => {
+                        println!("\n  ⚙ {name} {description}");
+                    }
+                    AgentEvent::Notice { text, .. } => eprintln!("\n{text}"),
+                    AgentEvent::PermissionRequest { reply, .. } => {
+                        let _ = reply.send(PermissionReply::Allow);
+                    }
+                    _ => {}
+                },
+                CouncilEvent::PhaseDone {
+                    role,
+                    phase,
+                    status,
+                    ..
+                } => {
+                    println!("\n  [{role} · {phase} · {status}]");
+                }
+                CouncilEvent::Diff { text } => {
+                    println!("\n{text}");
+                }
+                CouncilEvent::Finished { report, .. } => {
+                    println!("\n{report}");
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        self.todos.lock().unwrap().clear();
+        if let Ok((_, state)) = self.session_store.load(&self.session.id) {
+            self.state = state;
+            self.history = self.state.history.clone();
+            *self.todos.lock().unwrap() = self.state.todos.clone();
+        }
+        if !result.ok && !result.interrupted {
+            // report already printed
+        }
+        Ok(())
+    }
+
+    async fn command(&mut self, input: &str) -> Result<bool> {
+        let (raw, args) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        let args = args.trim();
+        if raw == "/models" && args == "refresh" {
+            self.command_model("refresh").await?;
+            return Ok(false);
+        }
+        let Some(name) = commands::canonical(raw) else {
+            eprintln!("Unknown command: {raw}. Use /help.");
+            return Ok(false);
+        };
+        match name {
+            "/help" => println!("{}", commands::help_text()),
+            "/chat" | "/connections" => {
+                println!(
+                    "Use accordcode TUI for the {} screen in interactive mode.",
+                    &name[1..]
+                );
+            }
+            "/exit" => return Ok(true),
+            "/init" => {
+                let path = commands::init_memory(&self.cwd)?;
+                println!("Created project memory at {}", path.display());
+            }
+            "/memory" => {
+                let path = commands::memory_path(&self.cwd);
+                if args.is_empty() {
+                    let content = std::fs::read_to_string(&path).unwrap_or_default();
+                    if content.is_empty() {
+                        println!("No .agent.md yet; run /init or /memory append <text>.");
+                    } else {
+                        println!("{content}");
+                    }
+                } else if args == "show" {
+                    println!(
+                        "{}",
+                        std::fs::read_to_string(&path)
+                            .map_err(|_| AccordError::invalid("No .agent.md yet; run /init"))?
+                    );
+                } else if let Some(extra) = args.strip_prefix("append ") {
+                    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+                    if !existing.ends_with('\n') && !existing.is_empty() {
+                        existing.push('\n');
+                    }
+                    existing.push_str(extra);
+                    existing.push('\n');
+                    std::fs::write(&path, existing).map_err(|error| {
+                        AccordError::invalid(format!("Cannot write memory: {error}"))
+                    })?;
+                    println!("Project memory updated");
+                } else {
+                    return Err(AccordError::invalid(
+                        "Usage: /memory [show | append <text>]",
+                    ));
+                }
+            }
+            "/plan" => {
+                self.plan = !self.plan;
+                println!(
+                    "Plan mode {}",
+                    if self.plan { "on (read-only)" } else { "off" }
+                );
+            }
+            "/arena" | "/council" => {
+                if name == "/council" && args.is_empty() {
+                    println!("Usage: /council \"<task>\" [--budget <tokens|$>] [--no-review]");
+                } else {
+                    self.run_arena(args, None, false).await?;
+                }
+            }
+            "/arena-view" => {
+                println!("Arena roles/timeline (plain mode):");
+                for role in &self.config.roles {
+                    println!(
+                        "  {} · {} · temp {:.1}",
+                        role.name,
+                        role.model.as_ref().map_or_else(
+                            || "main".to_owned(),
+                            |model| format!("{}:{}", model.connection_id.as_str(), model.model_id)
+                        ),
+                        role.temperature
+                    );
+                }
+                for entry in &self.state.transcript {
+                    if let TranscriptKind::Council {
+                        role,
+                        phase,
+                        status,
+                        text,
+                    } = &entry.kind
+                    {
+                        println!("  [{role} · {phase} · {status}] {text}");
+                    }
+                }
+            }
+            "/roles" => {
+                let profile = self.selected_profile().ok();
+                let main = profile
+                    .as_ref()
+                    .and_then(|profile| self.main_model(profile).ok());
+                let output = commands::handle_roles(&mut self.config, args, main.as_ref())?;
+                if !args.is_empty() && args != "list" {
+                    self.config_store.save(&self.config)?;
+                }
+                println!("{output}");
+            }
+            "/diff" => println!("{}", commands::git_diff(&self.cwd)),
+            "/permissions" => {
+                let output = commands::handle_permissions(&mut self.config, args)?;
+                if !args.is_empty() {
+                    self.config_store.save(&self.config)?;
+                }
+                println!("{output}");
+            }
+            "/model" => self.command_model(args).await?,
+            "/agents" => {
+                println!("Arena roles:");
+                for role in &self.config.roles {
+                    println!(
+                        "  {} · temp {:.1} · {}",
+                        role.name,
+                        role.temperature,
+                        role.model.as_ref().map_or_else(
+                            || "main".to_owned(),
+                            |model| format!("{}:{}", model.connection_id.as_str(), model.model_id)
+                        )
+                    );
+                }
+                println!("Background sessions: none (plain REPL)");
+            }
+            "/todo" => {
+                let mut todos = self.todos.lock().unwrap().clone();
+                let output = commands::handle_todo(&mut todos, args)?;
+                *self.todos.lock().unwrap() = todos.clone();
+                let event = SessionEvent::Todo {
+                    turn: self.turn,
+                    todos,
+                };
+                let _ = self.session.append(&event);
+                self.state.apply(&event);
+                println!("{output}");
+            }
+            "/context" => {
+                let estimated = crate::config::estimate_tokens(&self.state.history, None);
+                let window = self.config.context_window.max(1000);
+                let percent = estimated as f64 / window as f64 * 100.0;
+                println!(
+                    "Context: ~{} / {} tokens ({:.1}%) · {} remaining",
+                    estimated,
+                    window,
+                    percent,
+                    window.saturating_sub(estimated)
+                );
+                if percent >= 95.0 {
+                    println!("WARNING: above 95% — run /compact or /clear now.");
+                } else if percent >= 80.0 {
+                    println!("Warning: above 80% — consider /compact.");
+                }
+            }
+            "/compact" => {
+                let profile = self.selected_profile()?;
+                let model = self.main_model(&profile)?;
+                let messages = self.state.history.clone();
+                let (summary, kept) = agent::compact_messages(
+                    &self.transport,
+                    &model,
+                    &messages,
+                    &self.todos,
+                    (),
+                    Cancellation::default(),
+                )
+                .await?;
+                let compacted = messages.len().saturating_sub(kept.len());
+                let todos = self.todos.lock().unwrap().clone();
+                let event = SessionEvent::Compaction {
+                    turn: self.turn,
+                    summary,
+                    messages: kept.clone(),
+                    todos,
+                };
+                let _ = self.session.append(&event);
+                self.state.apply(&event);
+                self.history = kept;
+                println!("Compacted {compacted} messages into a summary.");
+            }
+            "/cost" => {
+                let metrics = &self.state.metrics;
+                let mut total_in = 0u64;
+                let mut total_out = 0u64;
+                let mut total_cost = 0.0f64;
+                let mut known = true;
+                let mut by_model: std::collections::BTreeMap<String, (u64, u64, Option<f64>)> =
+                    std::collections::BTreeMap::new();
+                let mut by_role: std::collections::BTreeMap<String, (u64, u64)> =
+                    std::collections::BTreeMap::new();
+                for metric in metrics {
+                    total_in += metric.input_tokens;
+                    total_out += metric.output_tokens;
+                    if let Some(cost) = metric.cost_usd {
+                        total_cost += cost;
+                    } else {
+                        known = false;
+                    }
+                    let entry = by_model
+                        .entry(metric.model.clone())
+                        .or_insert((0, 0, Some(0.0)));
+                    entry.0 += metric.input_tokens;
+                    entry.1 += metric.output_tokens;
+                    if let Some(cost) = metric.cost_usd {
+                        if let Some(existing) = &mut entry.2 {
+                            *existing += cost;
+                        }
+                    } else {
+                        entry.2 = None;
+                    }
+                    let role = by_role.entry(metric.role.clone()).or_default();
+                    role.0 += metric.input_tokens;
+                    role.1 += metric.output_tokens;
+                }
+                println!(
+                    "Session cost: in {total_in} · out {total_out} tokens · ${total_cost:.4}{}",
+                    if known { "" } else { " + unknown pricing" }
+                );
+                for (model, (input, output, cost)) in by_model {
+                    println!(
+                        "  {model} · in {input} · out {output} · {}",
+                        cost.map_or_else(|| "$?".to_owned(), |cost| format!("${cost:.4}"))
+                    );
+                }
+                for (role, (input, output)) in by_role {
+                    println!("  role {role} · in {input} · out {output}");
+                }
+            }
+            "/sessions" => {
+                for meta in self.session_store.list()? {
+                    println!(
+                        "  {} · {} turns · {} · {} · updated {}",
+                        meta.id,
+                        meta.turns,
+                        meta.model,
+                        meta.first_message
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(50)
+                            .collect::<String>(),
+                        meta.updated_at
+                    );
+                }
+            }
+            "/resume" => {
+                if args.is_empty() {
+                    return Err(AccordError::invalid("Usage: /resume <session-id>"));
+                }
+                let (log, state) = self.session_store.load(args)?;
+                self.session = Arc::new(log);
+                self.history = state.history.clone();
+                *self.todos.lock().unwrap() = state.todos.clone();
+                self.turn = state.turn;
+                self.state = state;
+                println!("Resumed session {args}");
+            }
+            "/rewind" => {
+                let tokens: Vec<&str> = args.split_whitespace().collect();
+                if tokens.is_empty() {
+                    for (index, point) in self.state.checkpoints.iter().enumerate() {
+                        println!(
+                            "  {} (turn {}) · {}",
+                            index + 1,
+                            point.turn,
+                            point.user_text.lines().next().unwrap_or("")
+                        );
+                    }
+                    if self.state.checkpoints.is_empty() {
+                        println!("No rewind checkpoints in this session.");
+                    }
+                    println!("Usage: /rewind <point> [code|dialog|both]");
+                } else {
+                    let selected: usize = tokens[0]
+                        .parse()
+                        .map_err(|_| AccordError::invalid("Rewind point must be a number"))?;
+                    if selected == 0 || selected > self.state.checkpoints.len() {
+                        return Err(AccordError::invalid("Rewind point out of range"));
+                    }
+                    let point = self.state.checkpoints[selected - 1].clone();
+                    let mode = tokens.get(1).copied().unwrap_or("both");
+                    if !matches!(mode, "code" | "dialog" | "both") {
+                        return Err(AccordError::invalid(
+                            "Rewind mode must be code, dialog or both",
+                        ));
+                    }
+                    let rewind_code = matches!(mode, "code" | "both");
+                    let rewind_dialog = matches!(mode, "dialog" | "both");
+                    let mut restored = 0usize;
+                    if rewind_code {
+                        restored = self
+                            .session_store
+                            .restore_workspace(&self.session.id, point.turn)?;
+                    }
+                    let event = SessionEvent::Rewind {
+                        turn: point.turn,
+                        code: rewind_code,
+                        dialog: rewind_dialog,
+                    };
+                    let _ = self.session.append(&event);
+                    self.state.apply(&event);
+                    if rewind_dialog {
+                        self.history = self.state.history.clone();
+                        *self.todos.lock().unwrap() = self.state.todos.clone();
+                        self.turn = self.state.turn;
+                    }
+                    println!(
+                        "Rewound to point {selected} (turn {}): code={} ({} files), dialog={}",
+                        point.turn, rewind_code, restored, rewind_dialog
+                    );
+                }
+            }
+            "/fork" => {
+                let new_id = self.session_store.fork(&self.session.id)?;
+                println!(
+                    "Forked session {new_id} (current {} unchanged). Resume the fork in a new process: accordcode --resume {new_id}",
+                    self.session.id
+                );
+            }
+            "/export" => {
+                let markdown = self.session_store.export_markdown(&self.state);
+                let target = if args.is_empty() {
+                    self.cwd.join(format!("accordcode-{}.md", self.session.id))
+                } else {
+                    PathBuf::from(args)
+                };
+                std::fs::write(&target, markdown).map_err(|error| {
+                    AccordError::invalid(format!("Cannot write export: {error}"))
+                })?;
+                println!("Exported session to {}", target.display());
+            }
+            "/clear" => {
+                let new_id = new_session_id();
+                let profile = self.selected_profile().ok();
+                let log = self.session_store.create(
+                    &new_id,
+                    &self.cwd.to_string_lossy(),
+                    profile.as_ref().map_or("", |profile| profile.id.as_str()),
+                    profile
+                        .as_ref()
+                        .and_then(|profile| profile.model_ids.first())
+                        .map_or("", String::as_str),
+                )?;
+                self.session = Arc::new(log);
+                self.state = SessionState::new(new_id);
+                self.history.clear();
+                self.todos.lock().unwrap().clear();
+                self.turn = 0;
+                self.budget = Arc::new(Mutex::new(Budget::empty()));
+                println!("Started new session {}", self.session.id);
+            }
+            "/hooks" => {
+                let output = commands::handle_hooks(&mut self.config, args)?;
+                if !args.is_empty() {
+                    self.config_store.save(&self.config)?;
+                }
+                println!("{output}");
+            }
+            "/config" => println!("{}", commands::format_config(&self.store, &self.config)),
+            "/status" => {
+                println!("AccordCode v{}", env!("CARGO_PKG_VERSION"));
+                println!("Session: {}", self.session.id);
+                println!("Directory: {}", self.cwd.display());
+                println!(
+                    "Mode: {}",
+                    if self.plan {
+                        "plan mode on"
+                    } else {
+                        "auto mode on"
+                    }
+                );
+                match self.selected_profile() {
+                    Ok(profile) => {
+                        println!(
+                            "Provider: {} ({}) · protocol {:?} · profile {:?}",
+                            profile.name,
+                            profile.id.as_str(),
+                            profile.protocol,
+                            profile.client_profile
+                        );
+                        println!(
+                            "Model: {}",
+                            profile.model_ids.first().map_or("(none)", String::as_str)
+                        );
+                    }
+                    Err(_) => println!("Provider: none selected"),
+                }
+                let estimated = crate::config::estimate_tokens(&self.state.history, None);
+                println!(
+                    "Context: ~{} / {} tokens ({:.1}%)",
+                    estimated,
+                    self.config.context_window,
+                    estimated as f64 / self.config.context_window.max(1) as f64 * 100.0
+                );
+                let mut warnings = Vec::new();
+                if self.store.cleanup_pending().unwrap_or(true) {
+                    warnings.push("secret cleanup pending".to_owned());
+                }
+                if self.store.selected_connection()?.is_none() {
+                    warnings.push("no active connection".to_owned());
+                }
+                println!(
+                    "Warnings: {}",
+                    if warnings.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        warnings.join("; ")
+                    }
+                );
+            }
+            "/doctor" => {
+                println!("AccordCode v{}", env!("CARGO_PKG_VERSION"));
+                println!("Connections: {}", self.store.list()?.len());
+                match self.selected_profile() {
+                    Ok(profile) => match self.store.acquire(&profile.id) {
+                        Ok(lease) => {
+                            println!("Key: readable ({})", profile.name);
+                            match accordcode_gateway::check_connection_detailed(&lease).await {
+                                Ok(fetch) => {
+                                    let headers =
+                                        accordcode_gateway::headers::last_effective_headers()
+                                            .into_iter()
+                                            .map(|(name, value)| format!("{name}: {value}"))
+                                            .collect::<Vec<_>>()
+                                            .join(" · ");
+                                    println!(
+                                        "Model availability: OK ({} models from {})",
+                                        fetch.models.len(),
+                                        fetch.url
+                                    );
+                                    println!("Effective headers: {headers}");
+                                }
+                                Err(error) => println!(
+                                    "Model availability: FAILED ({})",
+                                    clean_text(&error.message)
+                                ),
+                            }
+                        }
+                        Err(error) => println!("Key: FAILED ({})", clean_text(&error.message)),
+                    },
+                    Err(_) => println!("Selected connection: none"),
+                }
+                println!(
+                    "Config: context_window={} roles={} hooks={}",
+                    self.config.context_window,
+                    self.config.roles.len(),
+                    self.config.hooks.len()
+                );
+            }
+            _ => println!("not implemented yet: {name}"),
+        }
+        Ok(false)
+    }
+
+    async fn command_model(&mut self, args: &str) -> Result<()> {
+        let trimmed = args.trim();
+        if trimmed == "refresh" || trimmed == "models refresh" {
+            let profile = self.selected_profile()?;
+            let fetch =
+                models::refresh_connection(&self.store, &profile.id, Some(&self.config_store))
+                    .await?;
+            self.config = self.config_store.load().unwrap_or(self.config.clone());
+            println!("Refreshed {} models from {}", fetch.models.len(), fetch.url);
+            return Ok(());
+        }
+        if let Some(rest) = trimmed.strip_prefix("role ") {
+            let profile = self.selected_profile().ok();
+            let main = profile
+                .as_ref()
+                .and_then(|profile| self.main_model(profile).ok());
+            let output =
+                commands::handle_roles(&mut self.config, &format!("set {rest}"), main.as_ref())?;
+            self.config_store.save(&self.config)?;
+            println!("{output}");
+            return Ok(());
+        }
+        let profile = self.selected_profile()?;
+        let entries = models::cache_models(&profile);
+        if trimmed.is_empty() {
+            println!(
+                "Current model: {}",
+                profile.model_ids.first().map_or("(none)", String::as_str)
+            );
+            for (index, model) in entries.iter().enumerate() {
+                println!(
+                    "  {}. {}{}",
+                    index + 1,
+                    model.id,
+                    if model.free { " (free)" } else { "" }
+                );
+            }
+            return Ok(());
+        }
+        let chosen = if let Ok(index) = trimmed.parse::<usize>() {
+            entries
+                .get(index.saturating_sub(1))
+                .map(|model| model.id.clone())
+        } else {
+            entries
+                .iter()
+                .find(|model| model.id == trimmed)
+                .map(|model| model.id.clone())
+        }
+        .ok_or_else(|| AccordError::invalid(format!("Unknown model: {trimmed}")))?;
+        let mut updated = profile.clone();
+        updated.model_ids.retain(|model| model != &chosen);
+        updated.model_ids.insert(0, chosen.clone());
+        self.store.save(&updated, None)?;
+        println!("Main session model set to {chosen}");
+        Ok(())
+    }
+}
+
+fn parse_arena_args(args: &str) -> Result<(String, Option<String>, bool)> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in args.chars() {
+        match ch {
+            '"' | '\'' => {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                } else {
+                    current.push(ch);
+                }
+            }
+            ch if ch.is_whitespace() && quote.is_none() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            ch => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut budget = None;
+    let mut no_review = false;
+    let mut task_parts = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        match tokens[index].as_str() {
+            "--no-review" => no_review = true,
+            "--budget" => {
+                index += 1;
+                budget = Some(
+                    tokens
+                        .get(index)
+                        .ok_or_else(|| AccordError::invalid("--budget requires a value"))?
+                        .clone(),
+                );
+            }
+            token if token.starts_with("--budget=") => {
+                budget = Some(token["--budget=".len()..].to_owned());
+            }
+            token => task_parts.push(token.to_owned()),
+        }
+        index += 1;
+    }
+    Ok((task_parts.join(" "), budget, no_review))
 }
 
 async fn read_line() -> Result<Option<String>> {
@@ -103,111 +975,6 @@ async fn read_line() -> Result<Option<String>> {
     })
     .await
     .map_err(|_| AccordError::invalid("Terminal input stopped"))?
-}
-
-async fn chat(
-    store: &connections::Store,
-    transport: &HttpModelTransport<SecretToolStore>,
-    previous_profile: &mut Option<ConnectionProfile>,
-    history: &mut Vec<Message>,
-    input: &str,
-) -> Result<()> {
-    if input.len() > MAX_MESSAGE_BYTES {
-        return Err(AccordError::invalid("Chat message exceeds 32 KiB"));
-    }
-    let id = store.selected_connection()?.ok_or_else(|| {
-        AccordError::invalid("Select a connection with /connections activate <id>.")
-    })?;
-    let profile = store
-        .get(&id)?
-        .ok_or_else(|| AccordError::invalid("The selected connection no longer exists"))?;
-    if previous_profile.as_ref() != Some(&profile) {
-        history.clear();
-        println!("{} · {}", profile.name, clean_text(&profile.model_ids[0]));
-        *previous_profile = Some(profile.clone());
-    }
-    let result = exchange(
-        transport,
-        &profile,
-        history.clone(),
-        input,
-        Cancellation::default(),
-        None,
-        &mut |text| {
-            let mut output = io::stdout().lock();
-            write!(output, "{}", clean_text(text)).map_err(io_failure)?;
-            output.flush().map_err(io_failure)
-        },
-    )
-    .await;
-    println!();
-    *history = result?;
-    Ok(())
-}
-
-pub(crate) async fn exchange(
-    transport: &HttpModelTransport<SecretToolStore>,
-    profile: &ConnectionProfile,
-    history: Vec<Message>,
-    input: &str,
-    cancellation: Cancellation,
-    system: Option<String>,
-    emit: &mut (dyn FnMut(&str) -> Result<()> + Send),
-) -> Result<Vec<Message>> {
-    if input.len() > MAX_MESSAGE_BYTES {
-        return Err(AccordError::invalid("Chat message exceeds 32 KiB"));
-    }
-    let model_id = profile
-        .model_ids
-        .first()
-        .cloned()
-        .ok_or_else(|| AccordError::invalid("The selected connection has no models"))?;
-    let mut request = NormalizedRequest {
-        model: ModelRef {
-            connection_id: profile.id.clone(),
-            model_id,
-        },
-        system,
-        messages: history,
-        tools: Vec::new(),
-        limits: RequestLimits {
-            max_output_tokens: 2048,
-            timeout_ms: 120_000,
-        },
-    };
-    request
-        .messages
-        .push(message(MessageRole::User, input.to_owned()));
-
-    let mut answer = String::new();
-    transport
-        .stream(&request, cancellation, &mut |event| {
-            if let StreamEvent::TextDelta { text, .. } = event {
-                if answer.len() + text.len() > MAX_MESSAGE_BYTES {
-                    return Err(AccordError::invalid("Chat response exceeds 32 KiB"));
-                }
-                answer.push_str(&text);
-                emit(&text)?;
-            }
-            Ok(())
-        })
-        .await?;
-    if answer.is_empty() {
-        return Err(AccordError::invalid("The model returned no text"));
-    }
-    request
-        .messages
-        .push(message(MessageRole::Assistant, answer));
-    let remove = request.messages.len().saturating_sub(MAX_TURNS * 2);
-    request.messages.drain(..remove);
-    Ok(request.messages)
-}
-
-fn message(role: MessageRole, text: String) -> Message {
-    Message {
-        role,
-        content: vec![ContentBlock::Text { text }],
-    }
 }
 
 pub(crate) fn clean_text(text: &str) -> String {

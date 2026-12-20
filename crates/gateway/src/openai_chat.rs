@@ -43,6 +43,9 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools.iter().map(|tool| json!({"type": "function", "function": {"name": tool.name, "description": tool.description, "parameters": tool.input_schema, "strict": false}})).collect::<Vec<_>>());
     }
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = json!(temperature);
+    }
     Ok(body)
 }
 
@@ -52,14 +55,19 @@ pub(crate) struct Decoder {
     fragments: std::collections::BTreeMap<u32, Vec<String>>,
     reason: Option<FinishReason>,
     usage: Option<Usage>,
+    output_chars: u64,
 }
 
 impl Decoder {
     pub fn push(&mut self, frame: &Frame) -> Result<Vec<StreamEvent>> {
         if frame.data == "[DONE]" {
             let reason = self.reason.take().ok_or_else(invalid_stream)?;
+            let usage = self.usage.take().unwrap_or_else(|| Usage {
+                input_tokens: 0,
+                output_tokens: self.output_chars.div_ceil(4),
+            });
             return Ok(vec![
-                StreamEvent::Usage(self.usage.take().ok_or_else(invalid_stream)?),
+                StreamEvent::Usage(usage),
                 StreamEvent::Finished(reason),
             ]);
         }
@@ -103,11 +111,39 @@ impl Decoder {
             }
         }
         let mut events = Vec::new();
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(reasoning) = delta.get(key).filter(|value| !value.is_null()) {
+                let text = if let Some(text) = reasoning.as_str() {
+                    text.to_owned()
+                } else if let Some(text) = reasoning.get("text").and_then(Value::as_str) {
+                    text.to_owned()
+                } else if let Some(text) = reasoning.get("content").and_then(Value::as_str) {
+                    text.to_owned()
+                } else {
+                    return Err(unsupported());
+                };
+                if !text.is_empty() {
+                    self.output_chars = self
+                        .output_chars
+                        .saturating_add(text.chars().count() as u64);
+                    events.push(StreamEvent::ReasoningDelta {
+                        block_index: 0,
+                        text,
+                    });
+                }
+            }
+        }
         if let Some(content) = delta.get("content").filter(|value| !value.is_null()) {
-            events.push(StreamEvent::TextDelta {
-                block_index: 0,
-                text: content.as_str().ok_or_else(unsupported)?.to_owned(),
-            });
+            let text = content.as_str().ok_or_else(unsupported)?.to_owned();
+            self.output_chars = self
+                .output_chars
+                .saturating_add(text.chars().count() as u64);
+            if !text.is_empty() {
+                events.push(StreamEvent::TextDelta {
+                    block_index: 0,
+                    text,
+                });
+            }
         }
         if let Some(calls) = delta.get("tool_calls").filter(|value| !value.is_null()) {
             for call in calls.as_array().ok_or_else(invalid_stream)? {
@@ -127,6 +163,9 @@ impl Decoder {
                     }
                     if let Some(arguments) = function.get("arguments") {
                         let fragment = arguments.as_str().ok_or_else(invalid_stream)?;
+                        self.output_chars = self
+                            .output_chars
+                            .saturating_add(fragment.chars().count() as u64);
                         tool.delta(tool_index + 1, fragment)?;
                         if !fragment.is_empty() {
                             self.fragments

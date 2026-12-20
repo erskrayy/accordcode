@@ -48,6 +48,7 @@ pub(crate) fn request(
             max_output_tokens: tokens,
             timeout_ms: state.spec.limits.timeout_ms,
         },
+        temperature: None,
     }
 }
 
@@ -75,6 +76,7 @@ pub(crate) async fn collect(
                     text.push_str(&delta);
                     progress(block_index, delta)?;
                 }
+                StreamEvent::ReasoningDelta { .. } => {}
                 StreamEvent::Usage(counts) => usage = Some(counts),
                 StreamEvent::Finished(FinishReason::Stop) => finished = true,
                 StreamEvent::Error(_) | StreamEvent::Cancelled => invalid = true,

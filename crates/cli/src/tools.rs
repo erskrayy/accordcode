@@ -1,0 +1,1082 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use accordcode_domain::{Cancellation, ToolDefinition};
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+
+use crate::config::AppConfig;
+
+pub const TOOL_NAMES: [&str; 6] = [
+    "read_file",
+    "edit_file",
+    "glob",
+    "grep",
+    "bash",
+    "todo_write",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub content: String,
+    pub status: String,
+}
+
+pub struct ToolRuntime {
+    pub root: PathBuf,
+    pub todos: Arc<Mutex<Vec<TodoItem>>>,
+    pub read_only: bool,
+}
+
+pub struct ToolOutcome {
+    pub output: String,
+    pub is_error: bool,
+    pub diff: Option<String>,
+    pub files_changed: Vec<String>,
+}
+
+impl ToolOutcome {
+    fn ok(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            is_error: false,
+            diff: None,
+            files_changed: Vec::new(),
+        }
+    }
+
+    fn error(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            is_error: true,
+            diff: None,
+            files_changed: Vec::new(),
+        }
+    }
+}
+
+pub fn definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "read_file".to_owned(),
+            description: "Read a text file or a line range (1-based inclusive). Use start_line and end_line to page through large files.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"}
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "edit_file".to_owned(),
+            description: "Replace an exact text fragment in a file (search-replace, never a full rewrite). Whitespace differences are tolerated as a fallback. Returns a report when the search text is not found.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                    "search": {"type": "string"},
+                    "replace": {"type": "string"},
+                    "replace_all": {"type": "boolean"}
+                },
+                "required": ["path", "old_string", "new_string"]
+            }),
+        },
+        ToolDefinition {
+            name: "glob".to_owned(),
+            description: "List files matching a glob pattern relative to the working directory (supports *, ** and ?).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string"}
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolDefinition {
+            name: "grep".to_owned(),
+            description: "Search text files for a literal pattern and return path:line:match results.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string"},
+                    "glob": {"type": "string"},
+                    "case_sensitive": {"type": "boolean"},
+                    "max_results": {"type": "integer"}
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolDefinition {
+            name: "bash".to_owned(),
+            description: "Run a shell command in the working directory. Output is truncated and cancelled processes are killed as a process group.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_ms": {"type": "integer"}
+                },
+                "required": ["command"]
+            }),
+        },
+        ToolDefinition {
+            name: "todo_write".to_owned(),
+            description: "Replace the session todo list. Each item has content and status (pending, in_progress, completed).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string"},
+                                "status": {"type": "string"}
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }),
+        },
+    ]
+}
+
+pub fn description_for(name: &str, input: &Value) -> String {
+    match name {
+        "read_file" => format!(
+            "{} {}",
+            input["path"].as_str().unwrap_or("?"),
+            match (
+                input.get("start_line").and_then(Value::as_u64),
+                input.get("end_line").and_then(Value::as_u64)
+            ) {
+                (Some(start), Some(end)) => format!("lines {start}-{end}"),
+                (Some(start), None) => format!("from line {start}"),
+                _ => String::new(),
+            }
+        )
+        .trim()
+        .to_owned(),
+        "edit_file" => input["path"].as_str().unwrap_or("?").to_owned(),
+        "glob" => input["pattern"].as_str().unwrap_or("?").to_owned(),
+        "grep" => format!(
+            "{:?} in {}",
+            input["pattern"].as_str().unwrap_or(""),
+            input["path"].as_str().unwrap_or(".")
+        ),
+        "bash" => input["command"].as_str().unwrap_or("").to_owned(),
+        "todo_write" => {
+            let count = input["todos"].as_array().map_or(0, Vec::len);
+            format!("{count} items")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Pattern used when remembering a permission for this call.
+pub fn permission_pattern(name: &str, input: &Value) -> String {
+    match name {
+        "bash" => {
+            let command = input["command"].as_str().unwrap_or("").trim();
+            let first = command
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if first.is_empty() {
+                "bash".to_owned()
+            } else {
+                format!("bash:{first}*")
+            }
+        }
+        "read_file" | "edit_file" => format!("{name}:{}", input["path"].as_str().unwrap_or("*")),
+        "glob" | "grep" => format!("{name}:{}", input["path"].as_str().unwrap_or("*")),
+        "todo_write" => "todo_write".to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+pub fn rule_matches(rule: &str, tool: &str, input: &Value) -> bool {
+    if rule == "*" || rule == tool {
+        return true;
+    }
+    let Some((rule_tool, pattern)) = rule.split_once(':') else {
+        return false;
+    };
+    if rule_tool != tool {
+        return false;
+    }
+    let candidate = match tool {
+        "bash" => input["command"].as_str().unwrap_or("").to_owned(),
+        "read_file" | "edit_file" => input["path"].as_str().unwrap_or("").to_owned(),
+        "glob" | "grep" => input["path"].as_str().unwrap_or("").to_owned(),
+        _ => input.to_string(),
+    };
+    wildcard_match(pattern, &candidate)
+}
+
+fn wildcard_match(pattern: &str, value: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let v: Vec<char> = value.chars().collect();
+    fn go(p: &[char], v: &[char]) -> bool {
+        if p.is_empty() {
+            return v.is_empty();
+        }
+        match p[0] {
+            '*' => {
+                let rest = &p[1..];
+                (0..=v.len()).any(|skip| go(rest, &v[skip..]))
+            }
+            '?' => !v.is_empty() && go(&p[1..], &v[1..]),
+            ch => !v.is_empty() && v[0] == ch && go(&p[1..], &v[1..]),
+        }
+    }
+    go(&p, &v)
+}
+
+pub async fn execute(
+    runtime: &ToolRuntime,
+    name: &str,
+    input: &Value,
+    cancellation: &Cancellation,
+    config: &AppConfig,
+) -> ToolOutcome {
+    if runtime.read_only && matches!(name, "edit_file" | "bash") {
+        return ToolOutcome::error("Plan mode is read-only: this tool is disabled");
+    }
+    match name {
+        "read_file" => read_file(runtime, input),
+        "edit_file" => edit_file(runtime, input),
+        "glob" => glob(runtime, input),
+        "grep" => grep(runtime, input),
+        "bash" => bash(runtime, input, cancellation, config).await,
+        "todo_write" => todo_write(runtime, input),
+        _ => ToolOutcome::error(format!("Unknown tool: {name}")),
+    }
+}
+
+fn resolve_path(root: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    let raw = input["path"].as_str().unwrap_or("");
+    if raw.is_empty() {
+        return ToolOutcome::error("read_file requires path");
+    }
+    let path = resolve_path(&runtime.root, raw);
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) => return ToolOutcome::error(format!("read_file failed: {error}")),
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let start = input["start_line"].as_u64().unwrap_or(1).max(1) as usize;
+    let end = input["end_line"]
+        .as_u64()
+        .map(|value| value as usize)
+        .unwrap_or(lines.len())
+        .max(start)
+        .min(lines.len());
+    if start > lines.len() {
+        return ToolOutcome::ok(format!(
+            "{raw}: file has {} lines; requested start line {} is past the end",
+            lines.len(),
+            start
+        ));
+    }
+    let mut output = format!("{raw}: lines {start}-{} of {}\n", end, lines.len());
+    let mut bytes = 0usize;
+    const MAX: usize = 64 * 1024;
+    for (index, line) in lines[start - 1..end].iter().enumerate() {
+        let row = format!("{:>6} | {line}\n", start + index);
+        if bytes + row.len() > MAX {
+            output.push_str("… output truncated; request a smaller line range\n");
+            break;
+        }
+        bytes += row.len();
+        output.push_str(&row);
+    }
+    ToolOutcome::ok(output)
+}
+
+fn edit_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    let raw = input["path"].as_str().unwrap_or("");
+    if raw.is_empty() {
+        return ToolOutcome::error("edit_file requires path");
+    }
+    let old = input["old_string"]
+        .as_str()
+        .or_else(|| input["search"].as_str())
+        .unwrap_or("");
+    let new = input["new_string"]
+        .as_str()
+        .or_else(|| input["replace"].as_str())
+        .unwrap_or("");
+    if old.is_empty() {
+        return ToolOutcome::error("edit_file requires non-empty old_string");
+    }
+    let path = resolve_path(&runtime.root, raw);
+    let original = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) => return ToolOutcome::error(format!("edit_file failed: {error}")),
+    };
+    let replace_all = input["replace_all"].as_bool().unwrap_or(false);
+    let replaced = if let Some(position) = original.find(old) {
+        if replace_all {
+            Some((original.replace(old, new), false))
+        } else {
+            let mut updated = String::with_capacity(original.len() + new.len());
+            updated.push_str(&original[..position]);
+            updated.push_str(new);
+            updated.push_str(&original[position + old.len()..]);
+            Some((updated, false))
+        }
+    } else {
+        fuzzy_replace(&original, old, new, replace_all).map(|text| (text, true))
+    };
+    let Some((updated, fuzzy)) = replaced else {
+        let excerpt_end = original
+            .char_indices()
+            .nth(1200)
+            .map_or(original.len(), |(index, _)| index);
+        let searched_end = old
+            .char_indices()
+            .nth(600)
+            .map_or(old.len(), |(index, _)| index);
+        return ToolOutcome::error(format!(
+            "edit_file: search text was not found in {raw}.\nI searched for:\n---\n{}\n---\nCurrent file excerpt ({} bytes total):\n---\n{}\n---",
+            &old[..searched_end],
+            original.len(),
+            &original[..excerpt_end]
+        ));
+    };
+    if updated == original {
+        return ToolOutcome::ok(format!("edit_file: {raw} unchanged"));
+    }
+    if let Err(error) = fs::write(&path, &updated) {
+        return ToolOutcome::error(format!("edit_file write failed: {error}"));
+    }
+    let diff = simple_diff(&original, &updated, raw);
+    let mut outcome = ToolOutcome::ok(format!(
+        "edit_file: updated {raw}{}{}",
+        if fuzzy {
+            " (matched ignoring whitespace)"
+        } else {
+            ""
+        },
+        if replace_all {
+            " (all occurrences)"
+        } else {
+            ""
+        }
+    ));
+    outcome.diff = Some(diff);
+    outcome.files_changed.push(raw.to_owned());
+    outcome
+}
+
+/// Match a multiline search block ignoring leading/trailing whitespace and
+/// collapsing runs of whitespace on each line.
+fn fuzzy_replace(
+    original: &str,
+    needle: &str,
+    replacement: &str,
+    replace_all: bool,
+) -> Option<String> {
+    let needle_lines: Vec<String> = needle
+        .lines()
+        .map(normalize_space)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if needle_lines.is_empty() {
+        return None;
+    }
+    let original_lines: Vec<&str> = original.split_inclusive('\n').collect();
+    let normalized: Vec<String> = original_lines
+        .iter()
+        .map(|line| normalize_space(line.trim_end_matches(['\r', '\n'])))
+        .collect();
+    let mut matches = Vec::new();
+    if needle_lines.len() == 1 {
+        for (index, line) in normalized.iter().enumerate() {
+            if line == &needle_lines[0] {
+                matches.push((index, index));
+            }
+        }
+    } else {
+        for start in 0..=normalized.len().saturating_sub(needle_lines.len()) {
+            let mut found = true;
+            for (offset, expected) in needle_lines.iter().enumerate() {
+                let candidate = &normalized[start + offset];
+                if !expected.is_empty() && candidate != expected {
+                    found = false;
+                    break;
+                }
+            }
+            if found {
+                matches.push((start, start + needle_lines.len() - 1));
+            }
+        }
+    }
+    if matches.is_empty() {
+        return None;
+    }
+    let mut result = String::new();
+    let mut cursor_line = 0usize;
+    for (index, (start, end)) in matches.iter().enumerate() {
+        if index > 0 && !replace_all {
+            break;
+        }
+        result.extend(original_lines[cursor_line..*start].iter().copied());
+        let original_block = &original_lines[*start..=*end];
+        let has_trailing_newline = original_block
+            .last()
+            .is_some_and(|line| line.ends_with('\n'));
+        let indent: String = original_lines[*start]
+            .chars()
+            .take_while(|ch| ch.is_whitespace() && *ch != '\n')
+            .collect();
+        let mut replaced = replacement.to_owned();
+        if !indent.is_empty() && !replacement.starts_with(&indent) {
+            replaced = replacement
+                .lines()
+                .map(|line| format!("{indent}{line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if has_trailing_newline && !replaced.ends_with('\n') {
+            replaced.push('\n');
+        }
+        result.push_str(&replaced);
+        cursor_line = end + 1;
+    }
+    result.extend(original_lines[cursor_line..].iter().copied());
+    Some(result)
+}
+
+fn normalize_space(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn simple_diff(old: &str, new: &str, path: &str) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut diff = format!("--- a/{path}\n+++ b/{path}\n");
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    diff.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        prefix + 1,
+        old_lines.len().saturating_sub(prefix + suffix),
+        prefix + 1,
+        new_lines.len().saturating_sub(prefix + suffix)
+    ));
+    for line in &old_lines[prefix..old_lines.len() - suffix] {
+        diff.push_str(&format!("-{line}\n"));
+    }
+    for line in &new_lines[prefix..new_lines.len() - suffix] {
+        diff.push_str(&format!("+{line}\n"));
+    }
+    diff
+}
+
+const SKIP_DIRS: [&str; 7] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".idea",
+    ".DS_Store",
+];
+
+fn glob(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    let pattern = input["pattern"].as_str().unwrap_or("");
+    if pattern.is_empty() {
+        return ToolOutcome::error("glob requires pattern");
+    }
+    let base = input["path"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || runtime.root.clone(),
+            |value| resolve_path(&runtime.root, value),
+        );
+    let mut matches = Vec::new();
+    let mut stack = vec![base.clone()];
+    let mut visited = 0usize;
+    while let Some(directory) = stack.pop() {
+        visited += 1;
+        if visited > 20_000 || matches.len() >= 2000 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.') && name != ".github"
+                {
+                    continue;
+                }
+                stack.push(path);
+            } else if file_type.is_file() {
+                let relative = path
+                    .strip_prefix(&base)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let matched = if pattern.contains('/') {
+                    glob_match(pattern, &relative)
+                } else {
+                    glob_match(pattern, &name) || glob_match(pattern, &relative)
+                };
+                if matched {
+                    let display = path
+                        .strip_prefix(&runtime.root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .to_string();
+                    matches.push(display);
+                }
+            }
+        }
+    }
+    matches.sort();
+    if matches.is_empty() {
+        ToolOutcome::ok("No files matched.")
+    } else {
+        let total = matches.len();
+        let mut output = matches.into_iter().take(500).collect::<Vec<_>>().join("\n");
+        if total > 500 {
+            output.push_str(&format!("\n… {total} matches total; showing first 500"));
+        }
+        ToolOutcome::ok(output)
+    }
+}
+
+fn glob_match(pattern: &str, value: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let v: Vec<char> = value.chars().collect();
+    fn go(p: &[char], v: &[char]) -> bool {
+        if p.is_empty() {
+            return v.is_empty();
+        }
+        if p[0] == '*' {
+            if p.len() > 1 && p[1] == '*' {
+                let mut rest = &p[2..];
+                if rest.first() == Some(&'/') {
+                    rest = &rest[1..];
+                }
+                return (0..=v.len()).any(|skip| go(rest, &v[skip..]));
+            }
+            let rest = &p[1..];
+            for skip in 0..=v.len() {
+                if go(rest, &v[skip..]) {
+                    return true;
+                }
+                if skip < v.len() && v[skip] == '/' {
+                    break;
+                }
+            }
+            return false;
+        }
+        if p[0] == '?' {
+            return !v.is_empty() && v[0] != '/' && go(&p[1..], &v[1..]);
+        }
+        !v.is_empty() && v[0] == p[0] && go(&p[1..], &v[1..])
+    }
+    go(&p, &v)
+}
+
+fn grep(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    let pattern = input["pattern"].as_str().unwrap_or("");
+    if pattern.is_empty() {
+        return ToolOutcome::error("grep requires pattern");
+    }
+    let case_sensitive = input["case_sensitive"].as_bool().unwrap_or(true);
+    let filter = input["glob"].as_str().filter(|value| !value.is_empty());
+    let max_results = input["max_results"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
+    let base = input["path"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || runtime.root.clone(),
+            |value| resolve_path(&runtime.root, value),
+        );
+    let needle = if case_sensitive {
+        pattern.to_owned()
+    } else {
+        pattern.to_lowercase()
+    };
+    let mut files = Vec::new();
+    if base.is_file() {
+        files.push(base.clone());
+    } else {
+        let mut stack = vec![base.clone()];
+        while let Some(directory) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    if !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
+                        stack.push(path);
+                    }
+                } else if file_type.is_file() {
+                    if filter.is_some_and(|glob| !glob_match(glob, &name)) {
+                        continue;
+                    }
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+    }
+    let mut results = Vec::new();
+    for path in files {
+        if results.len() >= max_results {
+            break;
+        }
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.iter().take(1024).any(|byte| *byte == 0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let display = path
+            .strip_prefix(&runtime.root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .to_string();
+        for (index, line) in text.lines().enumerate() {
+            let haystack = if case_sensitive {
+                line.to_owned()
+            } else {
+                line.to_lowercase()
+            };
+            if haystack.contains(&needle) {
+                results.push(format!("{display}:{}:{line}", index + 1));
+                if results.len() >= max_results {
+                    break;
+                }
+            }
+        }
+    }
+    if results.is_empty() {
+        ToolOutcome::ok("No matches.")
+    } else {
+        ToolOutcome::ok(results.join("\n"))
+    }
+}
+
+async fn bash(
+    runtime: &ToolRuntime,
+    input: &Value,
+    cancellation: &Cancellation,
+    config: &AppConfig,
+) -> ToolOutcome {
+    let command = input["command"].as_str().unwrap_or("");
+    if command.trim().is_empty() {
+        return ToolOutcome::error("bash requires command");
+    }
+    let timeout_ms = input["timeout_ms"]
+        .as_u64()
+        .unwrap_or(30_000)
+        .clamp(100, 600_000);
+    let mut child = match tokio::process::Command::new("bash")
+        .arg("-lc")
+        .arg(command)
+        .current_dir(&runtime.root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return ToolOutcome::error(format!("bash spawn failed: {error}")),
+    };
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_stdout = tokio::spawn(read_capped(stdout, 64 * 1024));
+    let read_stderr = tokio::spawn(read_capped(stderr, 32 * 1024));
+    let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(deadline);
+    let mut interrupted = false;
+    let mut timed_out = false;
+    let status = tokio::select! {
+        biased;
+        _ = wait_cancel(cancellation) => {
+            interrupted = true;
+            kill_group(pid);
+            let _ = child.kill().await;
+            child.wait().await.ok()
+        }
+        _ = &mut deadline => {
+            timed_out = true;
+            kill_group(pid);
+            let _ = child.kill().await;
+            child.wait().await.ok()
+        }
+        status = child.wait() => status.ok(),
+    };
+    let out = read_stdout.await.unwrap_or_default();
+    let err = read_stderr.await.unwrap_or_default();
+    let _ = config;
+    let mut output = String::new();
+    if !out.trim().is_empty() {
+        output.push_str(&out);
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    if !err.trim().is_empty() {
+        output.push_str("[stderr]\n");
+        output.push_str(&err);
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    if interrupted {
+        output.push_str("[command cancelled and process group killed]\n");
+        let mut outcome = ToolOutcome::error(output);
+        outcome.files_changed.clear();
+        return outcome;
+    }
+    if timed_out {
+        output.push_str(&format!(
+            "[timed out after {timeout_ms} ms; process group killed]\n"
+        ));
+        return ToolOutcome::error(output);
+    }
+    let code = status.and_then(|status| status.code()).unwrap_or(-1);
+    output.push_str(&format!("[exit code {code}]\n"));
+    let mut outcome = ToolOutcome {
+        output,
+        is_error: code != 0,
+        diff: None,
+        files_changed: Vec::new(),
+    };
+    if code != 0 && outcome.output.is_empty() {
+        outcome.output.push_str("command failed with no output");
+    }
+    outcome
+}
+
+async fn wait_cancel(cancellation: &Cancellation) {
+    while !cancellation.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn kill_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+    }
+}
+
+async fn read_capped<R: AsyncReadExt + Unpin>(reader: Option<R>, limit: usize) -> String {
+    let Some(mut reader) = reader else {
+        return String::new();
+    };
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(size) => {
+                if kept.len() < limit {
+                    let take = size.min(limit - kept.len());
+                    kept.extend_from_slice(&buffer[..take]);
+                    if take < size {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if truncated {
+        text.push_str(&format!("\n… output truncated at {limit} bytes\n"));
+    }
+    text
+}
+
+fn todo_write(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    let Some(items) = input["todos"]
+        .as_array()
+        .or_else(|| input["items"].as_array())
+    else {
+        return ToolOutcome::error("todo_write requires todos array");
+    };
+    let mut todos = Vec::new();
+    for item in items {
+        let content = item["content"]
+            .as_str()
+            .or_else(|| item["task"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if content.is_empty() {
+            continue;
+        }
+        let status = match item["status"].as_str().unwrap_or("pending") {
+            "in_progress" | "in-progress" | "doing" => "in_progress",
+            "completed" | "done" => "completed",
+            _ => "pending",
+        };
+        todos.push(TodoItem {
+            content,
+            status: status.to_owned(),
+        });
+    }
+    let mut guard = runtime.todos.lock().unwrap();
+    *guard = todos;
+    let rendered = guard
+        .iter()
+        .map(|todo| {
+            format!(
+                "[{}{}] {}",
+                if todo.status == "completed" {
+                    "x"
+                } else if todo.status == "in_progress" {
+                    "~"
+                } else {
+                    " "
+                },
+                todo.status,
+                todo.content
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    ToolOutcome::ok(if rendered.is_empty() {
+        "Todo list cleared.".to_owned()
+    } else {
+        format!("Todo list updated:\n{rendered}")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "accordcode-tools-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        dir
+    }
+
+    fn runtime(root: &Path) -> ToolRuntime {
+        ToolRuntime {
+            root: root.to_path_buf(),
+            todos: Arc::new(Mutex::new(Vec::new())),
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn read_file_ranges_edit_exact_fuzzy_and_miss_report() {
+        let dir = temp_dir("edit");
+        fs::write(
+            dir.join("a.txt"),
+            "line1\nline2\nline3\nfn f() {\n    let value = 1;\n}\n",
+        )
+        .unwrap();
+        let rt = runtime(&dir);
+        let read = read_file(
+            &rt,
+            &json!({"path": "a.txt", "start_line": 2, "end_line": 3}),
+        );
+        assert!(!read.is_error);
+        assert!(read.output.contains("line2"));
+        assert!(read.output.contains("line3"));
+        assert!(!read.output.contains("line1"));
+
+        let exact = edit_file(
+            &rt,
+            &json!({"path": "a.txt", "old_string": "line2", "new_string": "LINE2"}),
+        );
+        assert!(!exact.is_error);
+        assert!(
+            fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .contains("LINE2")
+        );
+
+        let fuzzy = edit_file(
+            &rt,
+            &json!({
+                "path": "a.txt",
+                "old_string": "let   value = 1;",
+                "new_string": "let value = 2;\n    let other = 3;"
+            }),
+        );
+        assert!(!fuzzy.is_error, "{}", fuzzy.output);
+        let updated = fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert!(updated.contains("let value = 2;"));
+        assert!(updated.contains("let other = 3;"));
+
+        let miss = edit_file(
+            &rt,
+            &json!({"path": "a.txt", "old_string": "this text is absent", "new_string": "x"}),
+        );
+        assert!(miss.is_error);
+        assert!(miss.output.contains("I searched for"));
+        assert!(miss.output.contains("this text is absent"));
+        assert!(miss.output.contains("Current file excerpt"));
+        assert!(miss.output.contains("line1"));
+    }
+
+    #[tokio::test]
+    async fn glob_grep_todo_and_read_only_mode() {
+        let dir = temp_dir("glob");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n// needle here\n").unwrap();
+        fs::write(dir.join("README.md"), "Needle docs\n").unwrap();
+        let rt = runtime(&dir);
+        let listing = glob(&rt, &json!({"pattern": "**/*.rs"}));
+        assert!(!listing.is_error);
+        assert_eq!(listing.output.trim(), "src/main.rs");
+        let grep_result = grep(&rt, &json!({"pattern": "needle"}));
+        assert!(grep_result.output.contains("src/main.rs:2:"));
+        assert!(!grep_result.output.contains("README.md"));
+        let insensitive = grep(&rt, &json!({"pattern": "needle", "case_sensitive": false}));
+        assert!(insensitive.output.contains("README.md:1:"));
+
+        let rt = runtime(&dir);
+        let todo = todo_write(
+            &rt,
+            &json!({"todos": [{"content": "task", "status": "in_progress"}]}),
+        );
+        assert!(todo.output.contains("task"));
+        assert_eq!(rt.todos.lock().unwrap().len(), 1);
+
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::write(dir.join("nested/b.txt"), "untouched").unwrap();
+        let mut rt = runtime(&dir);
+        rt.read_only = true;
+        let outcome = execute(
+            &rt,
+            "edit_file",
+            &json!({"path": "nested/b.txt", "old_string": "untouched", "new_string": "changed"}),
+            &Cancellation::default(),
+            &AppConfig::default(),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("Plan mode"));
+        assert_eq!(
+            fs::read_to_string(dir.join("nested/b.txt")).unwrap(),
+            "untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_truncates_and_cancellation_kills_process_group() {
+        let dir = temp_dir("bash");
+        let rt = runtime(&dir);
+        let config = AppConfig::default();
+        let outcome = execute(
+            &rt,
+            "bash",
+            &json!({"command": "printf 'hello'; printf 'err' >&2; exit 0"}),
+            &Cancellation::default(),
+            &config,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert!(outcome.output.contains("hello"));
+        assert!(outcome.output.contains("err"));
+        assert!(outcome.output.contains("[exit code 0]"));
+
+        let cancellation = Cancellation::default();
+        let canceller = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            canceller.cancel();
+        });
+        let started = std::time::Instant::now();
+        let outcome = execute(
+            &rt,
+            "bash",
+            &json!({"command": "sleep 5; echo finished"}),
+            &cancellation,
+            &config,
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("cancelled"));
+    }
+}

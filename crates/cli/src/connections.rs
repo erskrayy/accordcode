@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 pub type Store = FileConnectionStore<SecretToolStore>;
 
 const FRAME_LIMIT: u64 = 65_536;
-const HELP: &str = "Usage: accordcode connections <storage-directory> [list | add | edit <id> | rekey <id> | delete <id> | activate <id> | model <id> <model-id> | check <id> | retry-cleanup]";
+const HELP: &str = "Usage: accordcode connections <storage-directory> [list | add | edit <id> | rekey <id> | delete <id> | activate <id> | model <id> <model-id> | check <id> | test <id> | retry-cleanup]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,9 +58,9 @@ fn saved(outcome: SaveOutcome) -> &'static str {
     }
 }
 
-async fn apply(store: &Store, request: Request) -> Result<&'static str> {
+async fn apply(store: &Store, request: Request) -> Result<String> {
     if request.op == "list" {
-        return Ok("Connections loaded");
+        return Ok("Connections loaded".to_owned());
     }
     let id = request
         .id
@@ -73,35 +73,58 @@ async fn apply(store: &Store, request: Request) -> Result<&'static str> {
             profile.protocol = request.protocol.unwrap_or(profile.protocol);
             profile.client_profile = request.client_profile.unwrap_or(profile.client_profile);
             profile.model_ids = request.model_ids.unwrap_or(profile.model_ids);
-            Ok(saved(store.save(&profile, None)?))
+            Ok(saved(store.save(&profile, None)?).to_owned())
         }
         "delete" => {
             store.delete(&id)?;
-            Ok("Connection deleted")
+            Ok("Connection deleted".to_owned())
         }
         "activate" => {
             store.select_connection(&id)?;
-            Ok("Selected for the next launch without an explicit connection ID")
+            Ok("Selected for the next launch without an explicit connection ID".to_owned())
         }
         "model" => {
             let model = request
                 .model_id
                 .ok_or_else(|| AccordError::invalid("Model ID required"))?;
-            let position = profile
-                .model_ids
-                .iter()
-                .position(|id| *id == model)
-                .ok_or_else(|| {
-                    AccordError::invalid("Model is not configured for this connection")
-                })?;
-            let model = profile.model_ids.remove(position);
-            profile.model_ids.insert(0, model);
-            Ok(saved(store.save(&profile, None)?))
+            if let Some(position) = profile.model_ids.iter().position(|id| *id == model) {
+                let model = profile.model_ids.remove(position);
+                profile.model_ids.insert(0, model);
+            } else if profile
+                .model_cache
+                .as_ref()
+                .is_some_and(|cache| cache.models.iter().any(|entry| entry.id == model))
+            {
+                profile.model_ids.insert(0, model);
+            } else {
+                return Err(AccordError::invalid(
+                    "Model is not configured for this connection",
+                ));
+            }
+            Ok(saved(store.save(&profile, None)?).to_owned())
         }
-        "check" => {
+        "check" | "test" => {
             let lease = store.acquire(&id)?;
-            accordcode_gateway::check_connection(&lease).await?;
-            Ok("Model-list endpoint accepted the credentials")
+            let fetch = accordcode_gateway::check_connection_detailed(&lease).await?;
+            drop(lease);
+            let mut updated = profile;
+            updated.model_cache = Some(accordcode_domain::ModelCache {
+                models: fetch.models.clone(),
+                fetched_at: crate::session::unix_seconds(),
+            });
+            let current = updated.model_ids.first().map(String::as_str);
+            updated.model_ids = crate::models::model_ids_with_preferred(&fetch.models, current);
+            store.save(&updated, None)?;
+            let headers = accordcode_gateway::headers::last_effective_headers()
+                .into_iter()
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Ok(format!(
+                "OK · {} models from {} · effective headers: {headers}",
+                fetch.models.len(),
+                fetch.url
+            ))
         }
         _ => Err(AccordError::invalid("Unknown connection operation")),
     }
@@ -154,7 +177,7 @@ async fn respond(
             ));
         }
         let message = apply(store, request).await?;
-        snapshot(store, message)
+        snapshot(store, &message)
     }
     .await;
     result.unwrap_or_else(|error| json!({"ok": false, "message": error.message}))
@@ -277,7 +300,7 @@ fn ask_choice<T: serde::de::DeserializeOwned>(label: &str, default: &str) -> Res
         .map_err(|_| AccordError::invalid("Invalid protocol or client profile"))
 }
 
-fn configure(store: &Store, existing: Option<ConnectionProfile>) -> Result<&'static str> {
+fn configure(store: &Store, existing: Option<ConnectionProfile>) -> Result<String> {
     let name = prompt("Name", existing.as_ref().map_or("", |p| &p.name))?;
     let url = prompt("Base URL", existing.as_ref().map_or("", |p| &p.base_url))?;
     let protocol = ask_choice(
@@ -310,15 +333,9 @@ fn configure(store: &Store, existing: Option<ConnectionProfile>) -> Result<&'sta
         profile.protocol = protocol;
         profile.model_ids = models;
         profile.client_profile = client_profile;
-        return Ok(saved(store.save(&profile, None)?));
+        return Ok(saved(store.save(&profile, None)?).to_owned());
     }
-    Ok(saved(store.create(
-        name,
-        url,
-        protocol,
-        models,
-        &read_key()?,
-    )?))
+    Ok(saved(store.create(name, url, protocol, models, &read_key()?)?).to_owned())
 }
 
 pub async fn command(storage: &Path, args: &[OsString]) -> Result<()> {
@@ -364,13 +381,13 @@ pub async fn operate(store: &Store, arguments: &[&str]) -> Result<()> {
         )?,
         ["rekey", id] => {
             let profile = load(store, &ConnectionId::try_from((*id).to_owned())?)?;
-            saved(store.save(&profile, Some(&read_key()?))?)
+            saved(store.save(&profile, Some(&read_key()?))?).to_owned()
         }
         ["retry-cleanup"] => {
             store.retry_cleanup()?;
-            "Secret cleanup complete"
+            "Secret cleanup complete".to_owned()
         }
-        [op @ ("delete" | "activate" | "check"), id] => {
+        [op @ ("delete" | "activate" | "check" | "test"), id] => {
             let request = serde_json::from_value(json!({"op": op, "id": id}))
                 .map_err(|_| AccordError::invalid("Invalid connection ID"))?;
             apply(store, request).await?

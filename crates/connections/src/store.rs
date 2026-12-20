@@ -86,6 +86,29 @@ pub fn validate_profile(profile: &ConnectionProfile) -> Result<()> {
     {
         return Err(invalid_url());
     }
+    for (name, value) in &profile.headers {
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            || value.len() > 4096
+            || value
+                .chars()
+                .any(|ch| ch.is_control() || ch == '\r' || ch == '\n')
+        {
+            return Err(AccordError::invalid(
+                "Header names and values must be valid single-line HTTP headers",
+            ));
+        }
+    }
+    if let Some(cache) = &profile.model_cache {
+        for model in &cache.models {
+            if model.id.trim().is_empty() || model.id.chars().any(char::is_control) {
+                return Err(AccordError::invalid("Cached model IDs must not be blank"));
+            }
+        }
+    }
     secret_ref(profile)?;
     Ok(())
 }
@@ -360,6 +383,8 @@ impl<S: SecretStore> FileConnectionStore<S> {
             model_ids,
             client_profile: ClientProfile::Default,
             auth: Auth::ApiKey(SecretRef::try_from(random_id()?)?),
+            headers: std::collections::BTreeMap::new(),
+            model_cache: None,
         };
         self.save(&profile, Some(key))
     }

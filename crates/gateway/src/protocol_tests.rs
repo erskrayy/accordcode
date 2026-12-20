@@ -180,7 +180,7 @@ fn unsupported_capabilities_and_provider_errors_are_explicit() {
     for (protocol, payload) in [
         (
             ApiProtocol::AnthropicMessages,
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\"}}\n\n",
         ),
         (
             ApiProtocol::OpenAiChatCompletions,
@@ -217,7 +217,43 @@ fn unsupported_capabilities_and_provider_errors_are_explicit() {
 }
 
 #[test]
-fn chat_stream_ignores_reasoning_and_accepts_repeated_identical_usage() {
+fn anthropic_stream_emits_thinking_and_ignores_signature_delta() {
+    let stream = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (events, result) = decode(ApiProtocol::AnthropicMessages, [stream.as_bytes()]);
+    result.unwrap();
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::ReasoningDelta {
+                block_index: 0,
+                text: "plan".to_owned()
+            },
+            StreamEvent::TextDelta {
+                block_index: 1,
+                text: "Hi".to_owned()
+            },
+            StreamEvent::Usage(Usage {
+                input_tokens: 1,
+                output_tokens: 2
+            }),
+            StreamEvent::Finished(FinishReason::Stop),
+        ]
+    );
+}
+
+#[test]
+fn chat_stream_emits_reasoning_and_accepts_repeated_identical_usage() {
     let stream = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"internal\"}}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
@@ -230,6 +266,10 @@ fn chat_stream_ignores_reasoning_and_accepts_repeated_identical_usage() {
     assert_eq!(
         events,
         vec![
+            StreamEvent::ReasoningDelta {
+                block_index: 0,
+                text: "internal".to_owned()
+            },
             StreamEvent::TextDelta {
                 block_index: 0,
                 text: "Hello".to_owned()
@@ -262,12 +302,17 @@ fn duplicate_tool_ids_bad_arguments_and_missing_usage_fail() {
             assert!(decode(protocol, [damaged.as_bytes()]).1.is_err());
         }
     }
-    let chat = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-    assert!(
-        decode(ApiProtocol::OpenAiChatCompletions, [chat.as_bytes()])
-            .1
-            .is_err()
-    );
+    let chat = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (events, result) = decode(ApiProtocol::OpenAiChatCompletions, [chat.as_bytes()]);
+    result.unwrap();
+    let estimated = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::Usage(usage) => Some(usage.output_tokens),
+            _ => None,
+        })
+        .unwrap();
+    assert!(estimated >= 1);
     let responses = FIXTURES[2]
         .1
         .replace("\"sequence_number\":3", "\"sequence_number\":2");

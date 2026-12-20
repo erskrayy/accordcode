@@ -1,4 +1,5 @@
 mod anthropic;
+pub mod headers;
 mod openai_chat;
 mod openai_responses;
 mod probe;
@@ -13,4 +14,6 @@ pub use profiles::{ClientAdapters, validate_native_claude};
 pub use session::LocalGateway;
 pub use transport::HttpModelTransport;
 
-pub use probe::check_connection;
+pub use probe::{
+    ModelFetch, check_connection, check_connection_detailed, fetch_models_with_key, parse_models,
+};

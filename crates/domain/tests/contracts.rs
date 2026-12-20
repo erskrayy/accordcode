@@ -111,6 +111,7 @@ fn cancellation_is_shared_and_a_bad_request_is_rejected() {
             max_output_tokens: 100,
             timeout_ms: 1000,
         },
+        temperature: None,
     };
     assert!(request.validate().is_err());
 }

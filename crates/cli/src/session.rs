@@ -1,0 +1,1043 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use accordcode_domain::{
+    AccordError, ContentBlock, ErrorKind, Message, MessageRole, Result, Usage,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::tools::TodoItem;
+
+const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
+const SNAPSHOT_MAX_FILES: usize = 500;
+const SNAPSHOT_MAX_FILE_BYTES: u64 = 256 * 1024;
+const SNAPSHOT_SKIP: [&str; 8] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".idea",
+    ".cache",
+    "dist",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ResponseMetrics {
+    pub ttft_ms: u64,
+    pub decode_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub tps: f64,
+    pub model: String,
+    pub role: String,
+    pub cost_usd: Option<f64>,
+    pub estimated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum SessionEvent {
+    SessionStart {
+        cwd: String,
+        connection_id: String,
+        model: String,
+        timestamp: u64,
+    },
+    UserMessage {
+        turn: u64,
+        text: String,
+        timestamp: u64,
+    },
+    AssistantMessage {
+        turn: u64,
+        message: Message,
+        reasoning: Option<String>,
+        interrupted: bool,
+    },
+    ToolCall {
+        turn: u64,
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        turn: u64,
+        id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+        diff: Option<String>,
+    },
+    Todo {
+        turn: u64,
+        todos: Vec<TodoItem>,
+    },
+    UsageRecord {
+        turn: u64,
+        metrics: ResponseMetrics,
+    },
+    CouncilPhase {
+        turn: u64,
+        role: String,
+        model: String,
+        phase: String,
+        status: String,
+        text: String,
+        budget_spent: u64,
+    },
+    Interrupted {
+        turn: u64,
+        partial: String,
+    },
+    Compaction {
+        turn: u64,
+        summary: String,
+        messages: Vec<Message>,
+        todos: Vec<TodoItem>,
+    },
+    Rewind {
+        turn: u64,
+        code: bool,
+        dialog: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct TranscriptEntry {
+    pub turn: u64,
+    pub kind: TranscriptKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum TranscriptKind {
+    User(String),
+    Assistant {
+        text: String,
+        reasoning: Option<String>,
+        tool_calls: Vec<(String, String, Value)>,
+        interrupted: bool,
+        metrics: Option<ResponseMetrics>,
+    },
+    ToolResult {
+        name: String,
+        output: String,
+        is_error: bool,
+        diff: Option<String>,
+    },
+    Council {
+        role: String,
+        phase: String,
+        status: String,
+        text: String,
+    },
+    Notice(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TurnCheckpoint {
+    pub turn: u64,
+    pub user_text: String,
+    pub timestamp: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionState {
+    pub id: String,
+    pub cwd: String,
+    pub created_at: u64,
+    pub connection_id: String,
+    pub model: String,
+    pub history: Vec<Message>,
+    pub transcript: Vec<TranscriptEntry>,
+    pub todos: Vec<TodoItem>,
+    pub metrics: Vec<ResponseMetrics>,
+    pub turn: u64,
+    pub checkpoints: Vec<TurnCheckpoint>,
+    pub events: Vec<SessionEvent>,
+    history_snapshots: BTreeMap<u64, Vec<Message>>,
+    transcript_snapshots: BTreeMap<u64, Vec<TranscriptEntry>>,
+    metric_snapshots: BTreeMap<u64, Vec<ResponseMetrics>>,
+    todo_snapshots: BTreeMap<u64, Vec<TodoItem>>,
+    turn_metrics: BTreeMap<u64, ResponseMetrics>,
+}
+
+impl SessionState {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn apply(&mut self, event: &SessionEvent) {
+        self.events.push(event.clone());
+        match event {
+            SessionEvent::SessionStart {
+                cwd,
+                connection_id,
+                model,
+                timestamp,
+            } => {
+                self.cwd = cwd.clone();
+                self.connection_id = connection_id.clone();
+                self.model = model.clone();
+                self.created_at = *timestamp;
+            }
+            SessionEvent::UserMessage {
+                turn,
+                text,
+                timestamp,
+            } => {
+                self.turn = self.turn.max(*turn);
+                self.history_snapshots.insert(*turn, self.history.clone());
+                self.transcript_snapshots
+                    .insert(*turn, self.transcript.clone());
+                self.metric_snapshots.insert(*turn, self.metrics.clone());
+                self.todo_snapshots.insert(*turn, self.todos.clone());
+                self.turn_metrics.remove(turn);
+                self.checkpoints.push(TurnCheckpoint {
+                    turn: *turn,
+                    user_text: text.clone(),
+                    timestamp: *timestamp,
+                });
+                self.history.push(Message {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::Text { text: text.clone() }],
+                });
+                self.transcript.push(TranscriptEntry {
+                    turn: *turn,
+                    kind: TranscriptKind::User(text.clone()),
+                });
+            }
+            SessionEvent::AssistantMessage {
+                turn,
+                message,
+                reasoning,
+                interrupted,
+            } => {
+                self.turn = self.turn.max(*turn);
+                let mut text = String::new();
+                let mut tools = Vec::new();
+                for block in &message.content {
+                    match block {
+                        ContentBlock::Text { text: part } => text.push_str(part),
+                        ContentBlock::ToolUse { id, name, input } => {
+                            tools.push((id.clone(), name.clone(), input.clone()))
+                        }
+                        _ => {}
+                    }
+                }
+                let metrics = self.turn_metrics.get(turn).cloned();
+                self.history.push(message.clone());
+                self.transcript.push(TranscriptEntry {
+                    turn: *turn,
+                    kind: TranscriptKind::Assistant {
+                        text,
+                        reasoning: reasoning.clone(),
+                        tool_calls: tools,
+                        interrupted: *interrupted,
+                        metrics,
+                    },
+                });
+            }
+            SessionEvent::ToolCall {
+                turn,
+                id,
+                name,
+                input,
+            } => {
+                self.turn = self.turn.max(*turn);
+                if let Some(entry) = self.transcript.iter_mut().rev().find(|entry| {
+                    entry.turn == *turn && matches!(&entry.kind, TranscriptKind::Assistant { .. })
+                }) {
+                    if let TranscriptKind::Assistant { tool_calls, .. } = &mut entry.kind
+                        && !tool_calls.iter().any(|(call_id, _, _)| call_id == id)
+                    {
+                        tool_calls.push((id.clone(), name.clone(), input.clone()));
+                    }
+                } else {
+                    self.transcript.push(TranscriptEntry {
+                        turn: *turn,
+                        kind: TranscriptKind::Assistant {
+                            text: String::new(),
+                            reasoning: None,
+                            tool_calls: vec![(id.clone(), name.clone(), input.clone())],
+                            interrupted: false,
+                            metrics: None,
+                        },
+                    });
+                }
+            }
+            SessionEvent::ToolResult {
+                turn,
+                id,
+                name,
+                output,
+                is_error,
+                diff,
+            } => {
+                self.turn = self.turn.max(*turn);
+                self.history.push(Message {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: id.clone(),
+                        content: output.clone(),
+                        is_error: *is_error,
+                    }],
+                });
+                self.transcript.push(TranscriptEntry {
+                    turn: *turn,
+                    kind: TranscriptKind::ToolResult {
+                        name: name.clone(),
+                        output: output.clone(),
+                        is_error: *is_error,
+                        diff: diff.clone(),
+                    },
+                });
+            }
+            SessionEvent::Todo { todos, .. } => self.todos = todos.clone(),
+            SessionEvent::UsageRecord { turn, metrics } => {
+                self.metrics.push(metrics.clone());
+                self.turn_metrics.insert(*turn, metrics.clone());
+            }
+            SessionEvent::CouncilPhase {
+                turn,
+                role,
+                phase,
+                status,
+                text,
+                ..
+            } => {
+                self.turn = self.turn.max(*turn);
+                if status != "running" || !text.is_empty() {
+                    self.transcript.push(TranscriptEntry {
+                        turn: *turn,
+                        kind: TranscriptKind::Council {
+                            role: role.clone(),
+                            phase: phase.clone(),
+                            status: status.clone(),
+                            text: text.clone(),
+                        },
+                    });
+                }
+            }
+            SessionEvent::Interrupted { turn, partial } => {
+                self.turn = self.turn.max(*turn);
+                self.transcript.push(TranscriptEntry {
+                    turn: *turn,
+                    kind: TranscriptKind::Notice(format!(
+                        "response interrupted after {} chars",
+                        partial.chars().count()
+                    )),
+                });
+            }
+            SessionEvent::Compaction {
+                turn,
+                summary,
+                messages,
+                todos,
+            } => {
+                self.turn = self.turn.max(*turn);
+                self.history = messages.clone();
+                self.todos = todos.clone();
+                self.transcript.push(TranscriptEntry {
+                    turn: *turn,
+                    kind: TranscriptKind::Notice(format!(
+                        "compacted history: {} chars summary",
+                        summary.chars().count()
+                    )),
+                });
+            }
+            SessionEvent::Rewind { turn, dialog, .. } => {
+                if *dialog {
+                    if let Some(history) = self.history_snapshots.get(turn).cloned() {
+                        self.history = history;
+                    }
+                    if let Some(transcript) = self.transcript_snapshots.get(turn).cloned() {
+                        self.transcript = transcript;
+                    }
+                    if let Some(metrics) = self.metric_snapshots.get(turn).cloned() {
+                        self.metrics = metrics;
+                    }
+                    if let Some(todos) = self.todo_snapshots.get(turn).cloned() {
+                        self.todos = todos;
+                    }
+                    self.checkpoints.retain(|point| point.turn < *turn);
+                    self.turn = self.checkpoints.last().map_or(0, |point| point.turn);
+                }
+            }
+        }
+    }
+}
+
+impl ResponseMetrics {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ttft_ms: u64,
+        decode_ms: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        tps: f64,
+        model: String,
+        role: String,
+        cost_usd: Option<f64>,
+        estimated: bool,
+    ) -> Self {
+        Self {
+            ttft_ms,
+            decode_ms,
+            input_tokens,
+            output_tokens,
+            tps,
+            model,
+            role,
+            cost_usd,
+            estimated,
+        }
+    }
+
+    pub fn tps_text(&self) -> String {
+        format!(
+            "{:.1} t/s · {} out · TTFT {:.1}s",
+            self.tps,
+            human_tokens(self.output_tokens),
+            self.ttft_ms as f64 / 1000.0
+        )
+    }
+}
+
+pub fn human_tokens(tokens: u64) -> String {
+    if tokens >= 1000 {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+pub fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+pub fn new_session_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("ses-{nanos:x}-{:x}", std::process::id())
+}
+
+fn storage_error(message: &'static str) -> AccordError {
+    AccordError {
+        kind: ErrorKind::Storage,
+        message: message.to_owned(),
+    }
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|_| storage_error("Cannot create private sessions directory"))?;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| storage_error("Cannot inspect sessions directory"))?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(storage_error("Sessions directory must be private (0700)"));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct SessionStore {
+    directory: PathBuf,
+}
+
+impl SessionStore {
+    pub fn open(storage: &Path) -> Result<Self> {
+        let directory = storage.join("sessions");
+        private_dir(&directory)?;
+        Ok(Self { directory })
+    }
+
+    fn path_for(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.jsonl"))
+    }
+
+    fn snapshot_dir(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.snaps"))
+    }
+
+    pub fn create(
+        &self,
+        id: &str,
+        cwd: &str,
+        connection_id: &str,
+        model: &str,
+    ) -> Result<SessionLog> {
+        let path = self.path_for(id);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| storage_error("Cannot create session file"))?;
+        let log = SessionLog {
+            id: id.to_owned(),
+            store: self.clone(),
+            file: Mutex::new(file),
+        };
+        log.append(&SessionEvent::SessionStart {
+            cwd: cwd.to_owned(),
+            connection_id: connection_id.to_owned(),
+            model: model.to_owned(),
+            timestamp: unix_seconds(),
+        })?;
+        Ok(log)
+    }
+
+    pub fn open_existing(&self, id: &str) -> Result<SessionLog> {
+        let path = self.path_for(id);
+        if !path.is_file() {
+            return Err(AccordError {
+                kind: ErrorKind::NotFound,
+                message: format!("Session not found: {id}"),
+            });
+        }
+        let file = OpenOptions::new()
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| storage_error("Cannot open session file"))?;
+        Ok(SessionLog {
+            id: id.to_owned(),
+            store: self.clone(),
+            file: Mutex::new(file),
+        })
+    }
+
+    pub fn latest_id(&self) -> Result<Option<String>> {
+        let mut sessions = self.list()?;
+        sessions.sort_by_key(|meta| meta.updated_at);
+        Ok(sessions.last().map(|meta| meta.id.clone()))
+    }
+
+    pub fn list(&self) -> Result<Vec<SessionMeta>> {
+        let entries = match fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(storage_error("Cannot list sessions")),
+        };
+        let mut sessions = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(id) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            let updated_at = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_secs());
+            let state = self.load(id).map(|(_, state)| state).unwrap_or_default();
+            let first = state
+                .checkpoints
+                .first()
+                .map_or_else(String::new, |point| point.user_text.clone());
+            sessions.push(SessionMeta {
+                id: id.to_owned(),
+                updated_at,
+                created_at: state.created_at,
+                cwd: state.cwd,
+                model: state.model,
+                turns: state.checkpoints.len(),
+                first_message: first,
+            });
+        }
+        sessions.sort_by_key(|meta| meta.updated_at);
+        Ok(sessions)
+    }
+
+    pub fn load(&self, id: &str) -> Result<(SessionLog, SessionState)> {
+        let path = self.path_for(id);
+        let file = File::open(&path).map_err(|_| AccordError {
+            kind: ErrorKind::NotFound,
+            message: format!("Session not found: {id}"),
+        })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SESSION_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| storage_error("Cannot read session file"))?;
+        if bytes.len() as u64 > MAX_SESSION_BYTES {
+            return Err(storage_error("Session exceeds storage limit"));
+        }
+        let mut state = SessionState {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            // A torn trailing line from a crash is ignored; committed events remain.
+            let Ok(event) = serde_json::from_str::<SessionEvent>(line) else {
+                continue;
+            };
+            state.apply(&event);
+        }
+        let log = self.open_existing(id)?;
+        Ok((log, state))
+    }
+
+    pub fn fork(&self, source_id: &str) -> Result<String> {
+        let source = self.path_for(source_id);
+        let bytes = fs::read(&source).map_err(|_| storage_error("Cannot read session to fork"))?;
+        let new_id = new_session_id();
+        let destination = self.path_for(&new_id);
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&destination)
+            .map_err(|_| storage_error("Cannot create forked session"))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| storage_error("Cannot write forked session"))?;
+        let source_snapshots = self.snapshot_dir(source_id);
+        if source_snapshots.is_dir() {
+            let destination_snapshots = self.snapshot_dir(&new_id);
+            fs::create_dir_all(&destination_snapshots)
+                .map_err(|_| storage_error("Cannot copy session snapshots"))?;
+            let _ = fs::set_permissions(&destination_snapshots, fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = fs::read_dir(&source_snapshots) {
+                for entry in entries.flatten() {
+                    if entry.path().is_file() {
+                        let _ =
+                            fs::copy(entry.path(), destination_snapshots.join(entry.file_name()));
+                    }
+                }
+            }
+        }
+        Ok(new_id)
+    }
+
+    pub fn snapshot_workspace(&self, id: &str, cwd: &Path, turn: u64) -> Result<bool> {
+        let directory = self.snapshot_dir(id);
+        private_dir(&directory)?;
+        let mut files = BTreeMap::new();
+        let mut truncated = false;
+        let mut stack = vec![cwd.to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    if !SNAPSHOT_SKIP.contains(&name.as_str()) {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if !file_type.is_file() {
+                    continue;
+                }
+                if files.len() >= SNAPSHOT_MAX_FILES {
+                    truncated = true;
+                    break;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if metadata.len() > SNAPSHOT_MAX_FILE_BYTES {
+                    truncated = true;
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                let relative = path
+                    .strip_prefix(cwd)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .to_string();
+                files.insert(relative, text);
+            }
+        }
+        let payload = serde_json::json!({
+            "cwd": cwd.to_string_lossy(),
+            "turn": turn,
+            "truncated": truncated,
+            "files": files,
+        });
+        let destination = directory.join(format!("{turn}.json"));
+        let temporary = directory.join(format!(".{turn}.tmp"));
+        let bytes =
+            serde_json::to_vec(&payload).map_err(|_| storage_error("Cannot serialize snapshot"))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|_| storage_error("Cannot write workspace snapshot"))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&temporary, &destination))
+            .map_err(|_| storage_error("Cannot commit workspace snapshot"))?;
+        Ok(truncated)
+    }
+
+    pub fn restore_workspace(&self, id: &str, turn: u64) -> Result<usize> {
+        let path = self.snapshot_dir(id).join(format!("{turn}.json"));
+        let text = fs::read_to_string(&path).map_err(|_| AccordError {
+            kind: ErrorKind::NotFound,
+            message: format!("No code snapshot for turn {turn}"),
+        })?;
+        let payload: Value =
+            serde_json::from_str(&text).map_err(|_| storage_error("Invalid workspace snapshot"))?;
+        let cwd = PathBuf::from(payload["cwd"].as_str().unwrap_or("."));
+        let files = payload["files"].as_object().cloned().unwrap_or_default();
+        let truncated = payload["truncated"].as_bool().unwrap_or(true);
+        let mut restored = 0usize;
+        if !truncated {
+            let mut current = BTreeSet::new();
+            let mut stack = vec![cwd.clone()];
+            while let Some(directory) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&directory) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let Ok(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    if file_type.is_dir() {
+                        if !SNAPSHOT_SKIP.contains(&name.as_str()) {
+                            stack.push(path);
+                        }
+                    } else if file_type.is_file()
+                        && let Ok(relative) = path.strip_prefix(&cwd)
+                    {
+                        current.insert(relative.to_string_lossy().to_string());
+                    }
+                }
+            }
+            for relative in current {
+                if !files.contains_key(&relative) {
+                    let _ = fs::remove_file(cwd.join(&relative));
+                }
+            }
+        }
+        for (relative, content) in files {
+            let path = cwd.join(&relative);
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Some(content) = content.as_str()
+                && fs::write(&path, content).is_ok()
+            {
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
+
+    pub fn export_markdown(&self, state: &SessionState) -> String {
+        let mut markdown = format!(
+            "# AccordCode session {}\n\n- Created: {}\n- Directory: `{}`\n- Model: `{}`\n\n",
+            state.id, state.created_at, state.cwd, state.model
+        );
+        for entry in &state.transcript {
+            match &entry.kind {
+                TranscriptKind::User(text) => {
+                    markdown.push_str(&format!("## User\n\n{text}\n\n"));
+                }
+                TranscriptKind::Assistant {
+                    text,
+                    reasoning,
+                    tool_calls,
+                    interrupted,
+                    metrics,
+                } => {
+                    markdown.push_str("## Assistant\n\n");
+                    if let Some(reasoning) =
+                        reasoning.as_ref().filter(|value| !value.trim().is_empty())
+                    {
+                        markdown.push_str(&format!(
+                            "<details><summary>thinking</summary>\n\n{reasoning}\n\n</details>\n\n"
+                        ));
+                    }
+                    markdown.push_str(text);
+                    if *interrupted {
+                        markdown.push_str("\n\n_(interrupted)_");
+                    }
+                    markdown.push('\n');
+                    for (_, name, input) in tool_calls {
+                        markdown.push_str(&format!("\nTool call `{name}`: `{}`\n", input));
+                    }
+                    if let Some(metrics) = metrics {
+                        markdown.push_str(&format!("\n_{}_\n", metrics.tps_text()));
+                    }
+                    markdown.push('\n');
+                }
+                TranscriptKind::ToolResult {
+                    name,
+                    output,
+                    is_error,
+                    diff,
+                } => {
+                    markdown.push_str(&format!(
+                        "### Tool `{name}` ({})\n\n```\n{}\n```\n\n",
+                        if *is_error { "error" } else { "ok" },
+                        output
+                    ));
+                    if let Some(diff) = diff {
+                        markdown.push_str(&format!("```diff\n{diff}```\n\n"));
+                    }
+                }
+                TranscriptKind::Council {
+                    role,
+                    phase,
+                    status,
+                    text,
+                } => {
+                    markdown.push_str(&format!(
+                        "### Council {role} · {phase} · {status}\n\n{text}\n\n"
+                    ));
+                }
+                TranscriptKind::Notice(text) => {
+                    markdown.push_str(&format!("> {text}\n\n"));
+                }
+            }
+        }
+        markdown
+    }
+}
+
+pub struct SessionLog {
+    pub id: String,
+    store: SessionStore,
+    file: Mutex<File>,
+}
+
+impl SessionLog {
+    pub fn append(&self, event: &SessionEvent) -> Result<()> {
+        let line = serde_json::to_string(event)
+            .map_err(|_| storage_error("Cannot serialize session event"))?;
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| storage_error("Session log lock failed"))?;
+        file.write_all(line.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .and_then(|()| file.sync_data())
+            .map_err(|_| storage_error("Cannot append session event"))
+    }
+
+    pub fn snapshot_workspace(&self, cwd: &Path, turn: u64) -> Result<bool> {
+        self.store.snapshot_workspace(&self.id, cwd, turn)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub id: String,
+    pub updated_at: u64,
+    pub created_at: u64,
+    pub cwd: String,
+    pub model: String,
+    pub turns: usize,
+    pub first_message: String,
+}
+
+pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option<f64> {
+    let price = price?;
+    Some(
+        usage.input_tokens as f64 / 1_000_000.0 * price.input_per_million
+            + usage.output_tokens as f64 / 1_000_000.0 * price.output_per_million,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn temp_storage(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "accordcode-session-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn append_only_events_reload_export_fork_and_torn_tail() {
+        let storage = temp_storage("events");
+        let store = SessionStore::open(&storage).unwrap();
+        let log = store
+            .create("ses-test", "/tmp/work", "conn", "model")
+            .unwrap();
+        log.append(&SessionEvent::UserMessage {
+            turn: 1,
+            text: "hello".to_owned(),
+            timestamp: 100,
+        })
+        .unwrap();
+        log.append(&SessionEvent::AssistantMessage {
+            turn: 1,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "world".to_owned(),
+                }],
+            },
+            reasoning: Some("thought".to_owned()),
+            interrupted: false,
+        })
+        .unwrap();
+        log.append(&SessionEvent::UsageRecord {
+            turn: 1,
+            metrics: ResponseMetrics::new(
+                100,
+                500,
+                10,
+                20,
+                40.0,
+                "model".to_owned(),
+                "assistant".to_owned(),
+                Some(0.001),
+                false,
+            ),
+        })
+        .unwrap();
+        // Simulate a crash leaving a torn final line.
+        let path = store.directory.join("ses-test.jsonl");
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"{\"type\":\"user_message\",\"data\":{\"trunc")
+                .unwrap();
+        }
+        let (_, state) = store.load("ses-test").unwrap();
+        assert_eq!(state.history.len(), 2);
+        assert_eq!(state.turn, 1);
+        assert_eq!(state.metrics.len(), 1);
+        assert!(state.transcript.iter().any(|entry| matches!(
+            &entry.kind,
+            TranscriptKind::Assistant { reasoning: Some(reasoning), .. } if reasoning == "thought"
+        )));
+        let markdown = store.export_markdown(&state);
+        assert!(markdown.contains("## User"));
+        assert!(markdown.contains("hello"));
+        assert!(markdown.contains("world"));
+        let sessions = store.list().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].first_message, "hello");
+        let fork_id = store.fork("ses-test").unwrap();
+        assert_ne!(fork_id, "ses-test");
+        assert!(store.directory.join(format!("{fork_id}.jsonl")).is_file());
+        let (_, fork_state) = store.load(&fork_id).unwrap();
+        assert_eq!(fork_state.history.len(), 2);
+    }
+
+    #[test]
+    fn workspace_snapshots_restore_code_and_dialog_rewind_truncates_history() {
+        let storage = temp_storage("rewind");
+        let workspace = storage.join("work");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "original").unwrap();
+        let store = SessionStore::open(&storage).unwrap();
+        let log = store
+            .create("ses-rewind", &workspace.to_string_lossy(), "conn", "model")
+            .unwrap();
+        log.snapshot_workspace(&workspace, 1).unwrap();
+        let user = SessionEvent::UserMessage {
+            turn: 1,
+            text: "change a".to_owned(),
+            timestamp: 1,
+        };
+        log.append(&user).unwrap();
+        fs::write(workspace.join("a.txt"), "changed").unwrap();
+        fs::write(workspace.join("new.txt"), "new file").unwrap();
+        log.append(&SessionEvent::AssistantMessage {
+            turn: 1,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "done".to_owned(),
+                }],
+            },
+            reasoning: None,
+            interrupted: false,
+        })
+        .unwrap();
+        let restored = store.restore_workspace("ses-rewind", 1).unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(
+            fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "original"
+        );
+        assert!(!workspace.join("new.txt").exists());
+        let rewind = SessionEvent::Rewind {
+            turn: 1,
+            code: true,
+            dialog: true,
+        };
+        log.append(&rewind).unwrap();
+        let (_, state) = store.load("ses-rewind").unwrap();
+        assert!(state.history.is_empty());
+        assert!(
+            !state
+                .transcript
+                .iter()
+                .any(|entry| matches!(&entry.kind, TranscriptKind::Assistant { .. }))
+        );
+    }
+
+    #[test]
+    fn usage_cost_computes_from_per_million_prices() {
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 500_000,
+        };
+        let price = crate::config::Price {
+            input_per_million: 2.0,
+            output_per_million: 4.0,
+        };
+        let cost = usage_cost(&usage, Some(&price)).unwrap();
+        assert!((cost - 4.0).abs() < 1e-9);
+    }
+}

@@ -26,24 +26,45 @@ accordcode
 
 Команды `/chat`, `/connections`, `/council` переключают экраны (они
 работают из палитры `/`; `Ctrl+Q` закрывает приложение).
-В чате `Enter` отправляет сообщение, `Ctrl+J` добавляет строку, `Shift+Tab`
-циклически переключает режим: `trust this directory`, `auto mode on`,
-`write mode on`, `plan mode on` и `council mode` (открывает Council).
-`/` открывает палитру команд (`/help`, `/chat`, `/connections`,
-`/council`, `/clear`, `/quit`), `↑`/`↓` листают историю ввода, `Esc`
-останавливает ответ, `Ctrl+L` очищает историю. Верхний левый блок
-показывает версию и текущий каталог, нижняя строка — режим, подключение
-и модель. Ответы подсвечивают inline-код и
-блоки кода, а во время ожидания показывают спиннер. Моделям не
-предоставляются инструменты доступа к файлам или оболочке. Прежний
-построчный режим: `accordcode --plain` (`/connections`, `/council`,
-`/reset`, `/exit`).
+В чате `Enter` отправляет сообщение, `Shift+Enter` добавляет строку
+(`Ctrl+J` — fallback), `Shift+Tab` циклически переключает режим:
+`trust this directory`, `auto mode on`, `write mode on`, `plan mode on`
+(только чтение и план) и `council mode` (открывает Council). `Esc`
+останавливает ответ и дочерние команды `bash`, `Ctrl+L` очищает
+историю. Мышь выделяет и копирует текст (OSC 52 + системный буфер;
+двойной клик — слово, тройной — строка, `Shift+драг` — нативное
+выделение, колесо — скролл), `Ctrl+C` копирует выделение или
+останавливает генерацию. Ответы стримятся, блок `thinking` сворачивается
+после завершения, а под ответом показываются `t/s`, output-токены и TTFT.
 
-В Council введите `help`, чтобы увидеть команды. Например:
-`start 1 <id>:<model> <id>:<model> -- <task>`. Итог ведущего остаётся
-черновиком; обсуждение можно остановить, возобновить после перезапуска
-и загрузить отдельно. Сессии сохраняются в
-`<storage>/council-sessions/`.
+Агентный цикл поддерживает инструменты `read_file`, `edit_file`, `glob`,
+`grep`, `bash`, `todo_write` с правами ask/allow/deny и запоминанием
+правил; `edit_file` делает search-replace с фаззи по пробелам и отчётом
+при промахе. История и события пишутся append-only JSONL в
+`<storage>/sessions/`. Команды (`/` — палитра из единого реестра):
+`/help`, `/init`, `/memory`, `/plan`, `/arena`, `/arena-view`, `/roles`,
+`/diff`, `/permissions`, `/model`, `/agents`, `/todo`, `/context`,
+`/compact`, `/cost`, `/sessions`, `/resume`, `/rewind`, `/fork`,
+`/export`, `/clear`, `/hooks`, `/config`, `/status`, `/doctor`, `/exit`.
+`/council` — алиас `/arena`; `/quit` и `/reset` оставлены скрытыми
+алиасами. Флаги запуска: `agent [prompt]`, `--print "<prompt>"`, `--arena`,
+`--plan`, `--resume <id>`, `--continue`, `--cwd`, `--model`, `--budget`.
+Прежний построчный режим: `accordcode --plain`.
+
+Модели подхватываются автоматически из `{base_url}/models` (fallback
+`/v1/models`), кэшируются в `connections.json` и обновляются в фоне;
+в форме подключения доступны пресеты, профиль клиента (`Default`,
+`Claude Code`, `Codex`, `OpenCode`) и произвольные HTTP-заголовки.
+`/connections test` (и `T` в TUI) показывает эффективные заголовки
+последнего запроса.
+
+Council выполняет фазы Planner (JSON-план) → Critic (APPROVE/REVISE) →
+один раунд правок → Implementer (реальные правки файлов через те же
+инструменты) → Reviewer (видит дифф, только blocking) → один раунд
+фиксов. `/arena "<task>" [--budget <tokens|$>] [--no-review]`;
+`/roles` настраивает модели и температуры, `/arena-view` открывает
+двухпанельный live-просмотр. `Esc` прерывает весь прогон, `Ctrl+Esc` —
+только текущую фазу; бюджет и отчёт по ролям сохраняются в сессии.
 
 По умолчанию хранилище находится в
 `${XDG_DATA_HOME:-$HOME/.local/share}/accordcode/connections`. Другой

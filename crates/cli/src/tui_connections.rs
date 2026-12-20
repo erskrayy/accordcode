@@ -13,7 +13,10 @@ use ratatui::{
 use zeroize::Zeroizing;
 
 use crate::{
+    config::{ConfigStore, format_headers, parse_headers_field},
     connections::Store,
+    models,
+    session::unix_seconds,
     terminal::clean_text,
     tui_theme::{self, Tone},
 };
@@ -87,6 +90,7 @@ enum FormField {
     Protocol,
     Models,
     Profile,
+    Headers,
     Key,
 }
 
@@ -130,6 +134,7 @@ struct Form {
     protocol: usize,
     models: String,
     profile: usize,
+    headers: String,
     key: Zeroizing<String>,
     field: usize,
 }
@@ -144,6 +149,7 @@ impl Form {
             protocol: 0,
             models: String::new(),
             profile: 0,
+            headers: String::new(),
             key: Zeroizing::new(String::with_capacity(8191)),
             field: 0,
         };
@@ -159,12 +165,13 @@ impl Form {
                 .iter()
                 .position(|(id, _)| *id == profile.client_profile)
                 .unwrap_or_default();
+            form.headers = format_headers(&profile.headers);
         }
         form
     }
 
     fn field_count(&self) -> usize {
-        if self.previous.is_some() { 6 } else { 7 }
+        if self.previous.is_some() { 7 } else { 8 }
     }
 
     fn field_at(&self, index: usize) -> Option<FormField> {
@@ -175,7 +182,8 @@ impl Form {
                 2 => Some(FormField::Protocol),
                 3 => Some(FormField::Models),
                 4 => Some(FormField::Profile),
-                5 => Some(FormField::Key),
+                5 => Some(FormField::Headers),
+                6 => Some(FormField::Key),
                 _ => None,
             }
         } else {
@@ -186,7 +194,8 @@ impl Form {
                 3 => Some(FormField::Protocol),
                 4 => Some(FormField::Models),
                 5 => Some(FormField::Profile),
-                6 => Some(FormField::Key),
+                6 => Some(FormField::Headers),
+                7 => Some(FormField::Key),
                 _ => None,
             }
         }
@@ -208,6 +217,7 @@ impl Form {
             Some(FormField::Protocol) => "Protocol",
             Some(FormField::Models) => "Models",
             Some(FormField::Profile) => "Client profile",
+            Some(FormField::Headers) => "Headers",
             Some(FormField::Key) => "API key",
             None => "",
         }
@@ -221,8 +231,9 @@ impl Form {
                 "Base URL · absolute HTTPS endpoint (HTTP is allowed for localhost only)"
             }
             FormField::Protocol => "Protocol · API format for this endpoint (use ←/→ to change)",
-            FormField::Models => "Models · comma-separated; the first model becomes the default",
-            FormField::Profile => "Client profile · compatibility rules (use ←/→ to change)",
+            FormField::Models => "Models · optional fallback; fetched from /models automatically",
+            FormField::Profile => "Client profile · client HTTP headers (use ←/→ to change)",
+            FormField::Headers => "Headers · optional Name: Value; Name2: Value2 overrides",
             FormField::Key if self.previous.is_some() => {
                 "API key · leave empty to keep the current key, or type to replace it"
             }
@@ -295,6 +306,7 @@ impl Form {
                     FormField::Name => &mut self.name,
                     FormField::Url => &mut self.url,
                     FormField::Models => &mut self.models,
+                    FormField::Headers => &mut self.headers,
                     FormField::Key => &mut self.key,
                     _ => return,
                 };
@@ -324,6 +336,7 @@ impl Form {
             FormField::Name => &mut self.name,
             FormField::Url => &mut self.url,
             FormField::Models => &mut self.models,
+            FormField::Headers => &mut self.headers,
             FormField::Key => &mut self.key,
             _ => return,
         };
@@ -335,43 +348,127 @@ impl Form {
         }
     }
 
-    fn save(&self, store: &Store) -> Result<(String, ConnectionId)> {
-        let models = self
+    async fn save(
+        &self,
+        store: &Store,
+        config_store: &ConfigStore,
+    ) -> Result<(String, ConnectionId)> {
+        let manual_models: Vec<String> = self
             .models
             .split(',')
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
             .collect();
+        let headers = parse_headers_field(&self.headers)?;
         let key = if self.key.is_empty() {
             None
         } else {
             Some(SecretValue::from_bytes(self.key.as_bytes().to_vec())?)
         };
-        let outcome = if let Some(mut profile) = self.previous.clone() {
+        let protocol = PROTOCOLS[self.protocol].0;
+        let client_profile = PROFILES[self.profile].0;
+        let mut config = config_store.load().unwrap_or_default();
+        if let Some(mut profile) = self.previous.clone() {
             profile.name = self.name.trim().to_owned();
             profile.base_url = self.url.trim().to_owned();
-            profile.protocol = PROTOCOLS[self.protocol].0;
-            profile.client_profile = PROFILES[self.profile].0;
-            profile.model_ids = models;
-            store.save(&profile, key.as_ref())?
-        } else {
-            let outcome = store.create(
-                self.name.trim().to_owned(),
-                self.url.trim().to_owned(),
-                PROTOCOLS[self.protocol].0,
-                models,
-                key.as_ref()
-                    .ok_or_else(|| AccordError::invalid("Enter the API key"))?,
-            )?;
-            if PROFILES[self.profile].0 == ClientProfile::Default {
-                outcome
+            profile.protocol = protocol;
+            profile.client_profile = client_profile;
+            profile.headers = headers.clone();
+            if let Some(key) = &key {
+                match accordcode_gateway::fetch_models_with_key(
+                    &profile.base_url,
+                    protocol,
+                    client_profile,
+                    &headers,
+                    key,
+                )
+                .await
+                {
+                    Ok(fetch) => {
+                        models::apply_prices(&mut config, &fetch.models);
+                        profile.model_ids = models::model_ids_with_preferred(
+                            &fetch.models,
+                            manual_models
+                                .first()
+                                .map(String::as_str)
+                                .or_else(|| profile.model_ids.first().map(String::as_str)),
+                        );
+                        profile.model_cache = Some(accordcode_domain::ModelCache {
+                            models: fetch.models,
+                            fetched_at: unix_seconds(),
+                        });
+                    }
+                    Err(error) => {
+                        if error.message.contains("rejected")
+                            || manual_models.is_empty() && profile.model_ids.is_empty()
+                        {
+                            return Err(error);
+                        }
+                        if !manual_models.is_empty() {
+                            profile.model_ids = manual_models;
+                        }
+                    }
+                }
+            } else if !manual_models.is_empty() {
+                profile.model_ids = manual_models;
+            }
+            let outcome = store.save(&profile, key.as_ref())?;
+            let _ = config_store.save(&config);
+            if store.selected_connection()?.is_none() {
+                store.select_connection(&outcome.profile.id)?;
+            }
+            let message = if outcome.cleanup_pending {
+                "Saved. Secret cleanup is pending.".to_owned()
             } else {
-                let mut profile = outcome.profile;
-                profile.client_profile = PROFILES[self.profile].0;
-                store.save(&profile, None)?
+                "Connection saved".to_owned()
+            };
+            return Ok((message, outcome.profile.id));
+        }
+        let key = key
+            .as_ref()
+            .ok_or_else(|| AccordError::invalid("Enter the API key"))?;
+        let mut cache = None;
+        let final_models = match accordcode_gateway::fetch_models_with_key(
+            self.url.trim(),
+            protocol,
+            client_profile,
+            &headers,
+            key,
+        )
+        .await
+        {
+            Ok(fetch) => {
+                models::apply_prices(&mut config, &fetch.models);
+                cache = Some(accordcode_domain::ModelCache {
+                    models: fetch.models.clone(),
+                    fetched_at: unix_seconds(),
+                });
+                models::model_ids_with_preferred(
+                    &fetch.models,
+                    manual_models.first().map(String::as_str),
+                )
+            }
+            Err(error) => {
+                if error.message.contains("rejected") || manual_models.is_empty() {
+                    return Err(error);
+                }
+                manual_models
             }
         };
+        let outcome = store.create(
+            self.name.trim().to_owned(),
+            self.url.trim().to_owned(),
+            protocol,
+            final_models,
+            key,
+        )?;
+        let mut profile = outcome.profile;
+        profile.client_profile = client_profile;
+        profile.headers = headers;
+        profile.model_cache = cache;
+        let outcome = store.save(&profile, None)?;
+        let _ = config_store.save(&config);
         if store.selected_connection()?.is_none() {
             store.select_connection(&outcome.profile.id)?;
         }
@@ -433,7 +530,8 @@ impl Form {
                 let placeholder = match kind {
                     FormField::Name => "e.g. Production",
                     FormField::Url => "https://api.example.com/v1",
-                    FormField::Models => "model-one, model-two",
+                    FormField::Models => "auto from /models (manual fallback optional)",
+                    FormField::Headers => "X-Custom: value; User-Agent: override",
                     FormField::Key if self.previous.is_some() => "(unchanged)",
                     FormField::Key => "(required)",
                     _ => "",
@@ -442,6 +540,7 @@ impl Form {
                     FormField::Name => self.name.as_str(),
                     FormField::Url => self.url.as_str(),
                     FormField::Models => self.models.as_str(),
+                    FormField::Headers => self.headers.as_str(),
                     FormField::Key => self.key.as_str(),
                     _ => "",
                 };
@@ -509,6 +608,17 @@ fn text_view(text: &str, masked: bool, max_width: usize) -> (String, u16) {
     (display, u16::try_from(1 + width).unwrap_or(u16::MAX))
 }
 
+fn model_entries(profile: &ConnectionProfile) -> Vec<accordcode_domain::ModelInfo> {
+    let mut list = models::cache_models(profile);
+    if let Some(default_id) = profile.model_ids.first()
+        && let Some(position) = list.iter().position(|model| &model.id == default_id)
+    {
+        let entry = list.remove(position);
+        list.insert(0, entry);
+    }
+    list
+}
+
 impl Settings {
     pub fn new() -> Self {
         Self {
@@ -540,6 +650,8 @@ impl Settings {
                 ("a", "add"),
                 ("e", "edit"),
                 ("m", "model"),
+                ("t", "test"),
+                ("ctrl+r", "refresh"),
                 ("enter", "use"),
                 ("d", "delete"),
                 ("esc", "chat"),
@@ -553,6 +665,7 @@ impl Settings {
             Screen::Models(_) => tui_theme::hint_bar(&[
                 ("↑/↓", "choose"),
                 ("enter", "set default"),
+                ("ctrl+r", "refresh"),
                 ("esc", "cancel"),
             ]),
             Screen::Delete => tui_theme::hint_bar(&[("y", "confirm delete"), ("esc", "cancel")]),
@@ -732,7 +845,6 @@ impl Settings {
                 },
             );
             if form.field == index
-                && !matches!(index, 2 | 4)
                 && let Some(column) = cursor
             {
                 let x = inner
@@ -799,24 +911,32 @@ impl Settings {
         let Some(profile) = profile else {
             return;
         };
-        if profile.model_ids.is_empty() {
+        let entries = model_entries(profile);
+        if entries.is_empty() {
             tui_theme::centered(
                 frame,
                 list_area,
                 vec![Line::styled(
-                    "This connection has no configured models.",
+                    "This connection has no models. Press Ctrl+R to refresh.",
                     tui_theme::muted(),
                 )],
             );
             return;
         }
-        let selected = selected.min(profile.model_ids.len() - 1);
+        let default_id = profile.model_ids.first().map(String::as_str);
+        let mut selected = selected.min(entries.len() - 1);
+        if selected == 0
+            && let Some(position) = entries
+                .iter()
+                .position(|model| Some(model.id.as_str()) == default_id)
+        {
+            selected = position;
+        }
         let slot_height = 2usize;
         let visible = usize::from(list_area.height).div_ceil(slot_height).max(1);
         let start = selected.saturating_sub(visible - 1);
         let mut lines = Vec::new();
-        for (offset, (index, model)) in profile
-            .model_ids
+        for (offset, (index, model)) in entries
             .iter()
             .enumerate()
             .skip(start)
@@ -827,6 +947,7 @@ impl Settings {
                 lines.push(Line::from(""));
             }
             let chosen = index == selected;
+            let is_default = Some(model.id.as_str()) == default_id;
             let base = if chosen {
                 tui_theme::selected_row()
             } else {
@@ -844,15 +965,15 @@ impl Settings {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    if index == 0 { "● " } else { "○ " },
-                    Style::default().fg(if index == 0 {
+                    if is_default { "● " } else { "○ " },
+                    Style::default().fg(if is_default {
                         tui_theme::ACTIVE
                     } else {
                         tui_theme::MUTED
                     }),
                 ),
                 Span::styled(
-                    clean_text(model),
+                    clean_text(&model.id),
                     Style::default()
                         .fg(tui_theme::TEXT)
                         .add_modifier(if chosen {
@@ -862,7 +983,17 @@ impl Settings {
                         }),
                 ),
             ];
-            if index == 0 {
+            if model.free {
+                spans.push(Span::styled(
+                    "  free",
+                    Style::default()
+                        .fg(tui_theme::ACTIVE)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else if let Some(price) = model.price_in {
+                spans.push(Span::styled(format!("  in ${price}"), tui_theme::muted()));
+            }
+            if is_default {
                 spans.push(Span::styled(
                     "  default",
                     Style::default().fg(tui_theme::ACTIVE),
@@ -935,7 +1066,12 @@ impl Settings {
         }
     }
 
-    pub fn key(&mut self, key: KeyEvent, store: &Store) -> Result<bool> {
+    pub async fn key(
+        &mut self,
+        key: KeyEvent,
+        store: &Store,
+        config_store: &ConfigStore,
+    ) -> Result<bool> {
         if key.code == KeyCode::Esc {
             if matches!(self.screen, Screen::List) {
                 return Ok(true);
@@ -946,8 +1082,25 @@ impl Settings {
         }
         let profiles = store.list()?;
         self.selected = self.selected.min(profiles.len().saturating_sub(1));
-        let current = profiles.get(self.selected);
+        let current = profiles.get(self.selected).cloned();
         self.message.clear();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Char('r') && ctrl {
+            let target = match &self.screen {
+                Screen::Models(_) => current.as_ref(),
+                _ => current.as_ref(),
+            };
+            if let Some(profile) = target {
+                let fetch =
+                    models::refresh_connection(store, &profile.id, Some(config_store)).await?;
+                self.message =
+                    format!("Refreshed {} models from {}", fetch.models.len(), fetch.url);
+                if matches!(self.screen, Screen::Models(_)) {
+                    self.screen = Screen::Models(0);
+                }
+            }
+            return Ok(false);
+        }
         match &mut self.screen {
             Screen::List => match key.code {
                 KeyCode::Up => self.selected = self.selected.saturating_sub(1),
@@ -965,22 +1118,35 @@ impl Settings {
                                 self.message = "Active connection changed".to_owned();
                             }
                             KeyCode::Char('e' | 'E') => {
-                                self.screen =
-                                    Screen::Form(Box::new(Form::new(Some(profile.clone()))));
+                                self.screen = Screen::Form(Box::new(Form::new(Some(profile))));
                             }
                             KeyCode::Char('m' | 'M') => self.screen = Screen::Models(0),
                             KeyCode::Char('d' | 'D') => self.screen = Screen::Delete,
+                            KeyCode::Char('t' | 'T') => {
+                                let lease = store.acquire(&profile.id)?;
+                                let fetch =
+                                    accordcode_gateway::check_connection_detailed(&lease).await?;
+                                let headers = accordcode_gateway::headers::last_effective_headers()
+                                    .into_iter()
+                                    .map(|(name, value)| format!("{name}: {value}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                self.message = format!(
+                                    "OK · {} models · {} · headers: {headers}",
+                                    fetch.models.len(),
+                                    fetch.url
+                                );
+                            }
                             _ => {}
                         }
                     }
                 }
             },
             Screen::Form(form) => {
-                if (matches!(key.code, KeyCode::Char('s' | 'S'))
-                    && key.modifiers.contains(KeyModifiers::CONTROL))
+                if (matches!(key.code, KeyCode::Char('s' | 'S')) && ctrl)
                     || (key.code == KeyCode::Enter && form.is_key_field())
                 {
-                    let (message, id) = form.save(store)?;
+                    let (message, id) = form.save(store, config_store).await?;
                     self.message = message;
                     self.screen = Screen::List;
                     self.selected = store
@@ -994,17 +1160,18 @@ impl Settings {
             }
             Screen::Models(selected) => {
                 if let Some(profile) = current {
+                    let entries = model_entries(&profile);
                     match key.code {
                         KeyCode::Up => *selected = selected.saturating_sub(1),
                         KeyCode::Down => {
-                            *selected =
-                                (*selected + 1).min(profile.model_ids.len().saturating_sub(1))
+                            *selected = (*selected + 1).min(entries.len().saturating_sub(1))
                         }
-                        KeyCode::Enter if !profile.model_ids.is_empty() => {
+                        KeyCode::Enter if !entries.is_empty() => {
                             let id = profile.id.clone();
+                            let chosen = entries[*selected].id.clone();
                             let mut profile = profile.clone();
-                            let selected_model = profile.model_ids.remove(*selected);
-                            profile.model_ids.insert(0, selected_model);
+                            profile.model_ids.retain(|model| model != &chosen);
+                            profile.model_ids.insert(0, chosen);
                             let outcome = store.save(&profile, None)?;
                             self.message = if outcome.cleanup_pending {
                                 "Model saved. Secret cleanup is pending."

@@ -167,6 +167,7 @@ impl Discussion {
                         }
                     }
                     StreamEvent::TextDelta { text, .. } => member.text = text,
+                    StreamEvent::ReasoningDelta { .. } => {}
                     StreamEvent::Finished(_) => member.status = "completed",
                     StreamEvent::Error(error) => {
                         member.status = "failed";

@@ -7,49 +7,6 @@ use crate::{anthropic, openai_chat, openai_responses, transport::validate};
 
 type Encoder = fn(&NormalizedRequest) -> Result<AdaptedRequest>;
 
-const ADAPTERS: &[(ClientProfile, ApiProtocol, Encoder)] = &[
-    (
-        ClientProfile::Default,
-        ApiProtocol::AnthropicMessages,
-        messages,
-    ),
-    (
-        ClientProfile::Default,
-        ApiProtocol::OpenAiChatCompletions,
-        chat,
-    ),
-    (
-        ClientProfile::Default,
-        ApiProtocol::OpenAiResponses,
-        responses,
-    ),
-    (
-        ClientProfile::ClaudeCode,
-        ApiProtocol::AnthropicMessages,
-        messages,
-    ),
-    (
-        ClientProfile::Codex,
-        ApiProtocol::OpenAiResponses,
-        responses,
-    ),
-    (
-        ClientProfile::OpenCode,
-        ApiProtocol::AnthropicMessages,
-        messages,
-    ),
-    (
-        ClientProfile::OpenCode,
-        ApiProtocol::OpenAiChatCompletions,
-        chat,
-    ),
-    (
-        ClientProfile::OpenCode,
-        ApiProtocol::OpenAiResponses,
-        responses,
-    ),
-];
-
 /// Registry for normalized API requests. Native Claude traffic uses LocalGateway.
 /// Verified client profiles reuse the encoder for their wire protocol; this
 /// records compatibility and does not emulate those clients.
@@ -76,17 +33,21 @@ impl ClientAdapter for ClientAdapters {
                 "Model is not configured for this connection",
             ));
         }
-        encode(request)
+        let mut adapted = encode(request)?;
+        crate::headers::merge_headers(
+            &mut adapted.headers,
+            &crate::headers::effective_headers(connection),
+        );
+        Ok(adapted)
     }
 }
 
-fn encoder(profile: ClientProfile, protocol: ApiProtocol) -> Option<Encoder> {
-    ADAPTERS
-        .iter()
-        .find(|(registered_profile, registered_protocol, _)| {
-            *registered_profile == profile && *registered_protocol == protocol
-        })
-        .map(|entry| entry.2)
+fn encoder(_profile: ClientProfile, protocol: ApiProtocol) -> Option<Encoder> {
+    match protocol {
+        ApiProtocol::AnthropicMessages => Some(messages),
+        ApiProtocol::OpenAiChatCompletions => Some(chat),
+        ApiProtocol::OpenAiResponses => Some(responses),
+    }
 }
 
 fn messages(request: &NormalizedRequest) -> Result<AdaptedRequest> {

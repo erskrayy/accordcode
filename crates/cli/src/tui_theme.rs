@@ -18,7 +18,7 @@ pub const USER_BG: Color = Color::Rgb(42, 45, 52);
 const CODE_BG: Color = Color::Rgb(30, 32, 38);
 const INLINE_CODE: Color = Color::Rgb(229, 192, 123);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Info,
     Success,

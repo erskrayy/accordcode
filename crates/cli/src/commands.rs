@@ -1,0 +1,643 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use accordcode_domain::{AccordError, ConnectionStore, ModelRef, Result};
+
+use crate::{
+    config::{AppConfig, HookConfig},
+    connections::Store,
+    tools::TodoItem,
+};
+
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Single command registry. The palette and help are generated from this array.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "/help",
+        description: "Show commands and key bindings",
+    },
+    CommandSpec {
+        name: "/init",
+        description: "Create project memory (.agent.md) from the codebase",
+    },
+    CommandSpec {
+        name: "/memory",
+        description: "View or edit project memory (.agent.md)",
+    },
+    CommandSpec {
+        name: "/plan",
+        description: "Toggle plan mode (read-only planning)",
+    },
+    CommandSpec {
+        name: "/arena",
+        description: "Run Council arena on a task (--budget, --no-review)",
+    },
+    CommandSpec {
+        name: "/council",
+        description: "Alias for /arena or open Council",
+    },
+    CommandSpec {
+        name: "/arena-view",
+        description: "Two-panel live arena viewer",
+    },
+    CommandSpec {
+        name: "/roles",
+        description: "Show or edit arena roles, models, temperatures",
+    },
+    CommandSpec {
+        name: "/diff",
+        description: "Show/hide uncommitted diff panel",
+    },
+    CommandSpec {
+        name: "/permissions",
+        description: "Tool permission allow/deny rules",
+    },
+    CommandSpec {
+        name: "/model",
+        description: "Change model for the main session or a role",
+    },
+    CommandSpec {
+        name: "/agents",
+        description: "List subagents and background sessions",
+    },
+    CommandSpec {
+        name: "/todo",
+        description: "Show or edit the task list",
+    },
+    CommandSpec {
+        name: "/context",
+        description: "Show context usage and remaining capacity",
+    },
+    CommandSpec {
+        name: "/compact",
+        description: "Compact conversation history",
+    },
+    CommandSpec {
+        name: "/cost",
+        description: "Session token and cost breakdown",
+    },
+    CommandSpec {
+        name: "/sessions",
+        description: "List past sessions",
+    },
+    CommandSpec {
+        name: "/resume",
+        description: "Resume a past session: /resume <id>",
+    },
+    CommandSpec {
+        name: "/rewind",
+        description: "Rewind code, dialog, or both to a checkpoint",
+    },
+    CommandSpec {
+        name: "/fork",
+        description: "Copy current session to a new session",
+    },
+    CommandSpec {
+        name: "/export",
+        description: "Export session to markdown",
+    },
+    CommandSpec {
+        name: "/clear",
+        description: "Clear context and start a new session",
+    },
+    CommandSpec {
+        name: "/hooks",
+        description: "Configure pre/post tool hooks",
+    },
+    CommandSpec {
+        name: "/config",
+        description: "Show providers, keys, models, prices",
+    },
+    CommandSpec {
+        name: "/status",
+        description: "Version, model, provider, warnings",
+    },
+    CommandSpec {
+        name: "/doctor",
+        description: "Check install, keys, config, model access",
+    },
+    CommandSpec {
+        name: "/chat",
+        description: "Return to chat",
+    },
+    CommandSpec {
+        name: "/connections",
+        description: "Manage API connections",
+    },
+    CommandSpec {
+        name: "/exit",
+        description: "Exit AccordCode",
+    },
+];
+
+pub fn palette_matches(prefix: &str) -> Vec<(&'static str, &'static str)> {
+    COMMANDS
+        .iter()
+        .filter(|spec| spec.name.starts_with(prefix))
+        .map(|spec| (spec.name, spec.description))
+        .collect()
+}
+
+pub fn canonical(raw: &str) -> Option<&'static str> {
+    let name = raw.trim();
+    if let Some(spec) = COMMANDS.iter().find(|spec| spec.name == name) {
+        return Some(spec.name);
+    }
+    match name {
+        "/quit" => Some("/exit"),
+        "/reset" => Some("/clear"),
+        _ => None,
+    }
+}
+
+pub fn help_text() -> String {
+    let mut lines = vec![
+        "Commands (palette: type /, ↑/↓ choose, Tab complete, Enter run)".to_owned(),
+        "Keys: Enter send · Shift+Enter newline (Ctrl+J fallback) · Esc stop · Ctrl+C copy/stop"
+            .to_owned(),
+        "      Shift+Tab cycle modes · Ctrl+Q exit · Ctrl+O mouse selection".to_owned(),
+        String::new(),
+    ];
+    for spec in COMMANDS {
+        lines.push(format!("  {:<14} {}", spec.name, spec.description));
+    }
+    lines.push(String::new());
+    lines.push(format!("Tools: {}", crate::tools::TOOL_NAMES.join(", ")));
+    lines.join("\n")
+}
+
+pub fn init_memory(cwd: &Path) -> Result<PathBuf> {
+    let mut entries = Vec::new();
+    if let Ok(read) = fs::read_dir(cwd) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".git") || name == "target" || name == "node_modules" {
+                continue;
+            }
+            let suffix = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                "/"
+            } else {
+                ""
+            };
+            entries.push(format!("{name}{suffix}"));
+        }
+    }
+    entries.sort();
+    let mut memory = String::from("# Project memory (AccordCode)\n\n");
+    memory.push_str("This file is loaded into the agent system prompt for this project.\n\n");
+    memory.push_str("## Files and directories\n\n");
+    for entry in entries.iter().take(80) {
+        memory.push_str(&format!("- `{entry}`\n"));
+    }
+    memory.push_str("\n## Build / test commands\n\n");
+    if cwd.join("Cargo.toml").exists() {
+        memory.push_str("- `cargo build` — build workspace\n- `cargo test` — run tests\n- `cargo fmt --all -- --check` — formatting\n- `cargo clippy --workspace --all-targets -- -D warnings` — lints\n");
+    }
+    if cwd.join("package.json").exists() {
+        memory.push_str("- `npm test` / `npm run build` — JavaScript project commands\n");
+    }
+    if cwd.join("go.mod").exists() {
+        memory.push_str("- `go test ./...` — Go tests\n");
+    }
+    if cwd.join("pyproject.toml").exists() || cwd.join("requirements.txt").exists() {
+        memory.push_str("- `pytest` — Python tests\n");
+    }
+    if cwd.join("Makefile").exists() {
+        memory.push_str("- `make` — Makefile targets\n");
+    }
+    memory.push_str("\n## Conventions\n\n- Keep changes focused and verify them with the project's build/tests.\n");
+    if let Ok(readme) = fs::read_to_string(cwd.join("README.md")) {
+        let excerpt: String = readme.chars().take(1500).collect();
+        if !excerpt.trim().is_empty() {
+            memory.push_str("\n## README excerpt\n\n");
+            memory.push_str(&excerpt);
+            memory.push('\n');
+        }
+    }
+    let path = cwd.join(".agent.md");
+    fs::write(&path, memory)
+        .map_err(|error| AccordError::invalid(format!("Cannot write .agent.md: {error}")))?;
+    Ok(path)
+}
+
+pub fn memory_path(cwd: &Path) -> PathBuf {
+    cwd.join(".agent.md")
+}
+
+pub fn handle_permissions(config: &mut AppConfig, args: &str) -> Result<String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    match tokens.as_slice() {
+        [] => {
+            let mut out = String::from("Permission rules:\n");
+            out.push_str(&format!(
+                "  allow: {}\n",
+                if config.permissions.allow.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    config.permissions.allow.join(", ")
+                }
+            ));
+            out.push_str(&format!(
+                "  deny:  {}",
+                if config.permissions.deny.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    config.permissions.deny.join(", ")
+                }
+            ));
+            Ok(out)
+        }
+        ["allow", rule] => {
+            if !config.permissions.allow.iter().any(|entry| entry == rule) {
+                config.permissions.allow.push((*rule).to_owned());
+            }
+            config.permissions.deny.retain(|entry| entry != rule);
+            Ok(format!("Allowed rule added: {rule}"))
+        }
+        ["deny", rule] => {
+            if !config.permissions.deny.iter().any(|entry| entry == rule) {
+                config.permissions.deny.push((*rule).to_owned());
+            }
+            config.permissions.allow.retain(|entry| entry != rule);
+            Ok(format!("Deny rule added: {rule}"))
+        }
+        ["remove", rule] => {
+            config.permissions.allow.retain(|entry| entry != rule);
+            config.permissions.deny.retain(|entry| entry != rule);
+            Ok(format!("Removed rule: {rule}"))
+        }
+        ["reset"] => {
+            config.permissions.allow.clear();
+            config.permissions.deny.clear();
+            Ok("Permission rules reset".to_owned())
+        }
+        _ => Err(AccordError::invalid(
+            "Usage: /permissions [allow <rule> | deny <rule> | remove <rule> | reset]",
+        )),
+    }
+}
+
+pub fn handle_hooks(config: &mut AppConfig, args: &str) -> Result<String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() || trimmed == "list" {
+        let mut out = String::from("Tool hooks:\n");
+        if config.hooks.is_empty() {
+            out.push_str("  (none)");
+        }
+        for (index, hook) in config.hooks.iter().enumerate() {
+            out.push_str(&format!(
+                "  [{}] {} {} -> {}\n",
+                index + 1,
+                hook.event,
+                hook.matcher,
+                hook.command
+            ));
+        }
+        return Ok(out.trim_end().to_owned());
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    match tokens.as_slice() {
+        ["add", event, matcher, command @ ..] if !command.is_empty() => {
+            if !matches!(*event, "pre_tool" | "post_tool") {
+                return Err(AccordError::invalid(
+                    "Hook event must be pre_tool or post_tool",
+                ));
+            }
+            config.hooks.push(HookConfig {
+                event: (*event).to_owned(),
+                matcher: (*matcher).to_owned(),
+                command: command.join(" "),
+                timeout_ms: 30_000,
+            });
+            Ok(format!("Hook added: {event} {matcher}"))
+        }
+        ["remove", index] => {
+            let index: usize = index
+                .parse()
+                .map_err(|_| AccordError::invalid("Hook index must be a number"))?;
+            if index == 0 || index > config.hooks.len() {
+                return Err(AccordError::invalid("Hook index out of range"));
+            }
+            config.hooks.remove(index - 1);
+            Ok(format!("Removed hook {index}"))
+        }
+        ["clear"] => {
+            config.hooks.clear();
+            Ok("Hooks cleared".to_owned())
+        }
+        _ => Err(AccordError::invalid(
+            "Usage: /hooks [add <pre_tool|post_tool> <matcher> <command> | remove <n> | clear]",
+        )),
+    }
+}
+
+pub fn handle_roles(
+    config: &mut AppConfig,
+    args: &str,
+    main_model: Option<&ModelRef>,
+) -> Result<String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() || trimmed == "list" {
+        let mut out = String::from("Arena roles (name · model · temperature):\n");
+        for role in &config.roles {
+            let model = role
+                .model
+                .as_ref()
+                .map(|model| format!("{}:{}", model.connection_id.as_str(), model.model_id))
+                .or_else(|| main_model.map(|model| format!("main:{}", model.model_id)))
+                .unwrap_or_else(|| "main".to_owned());
+            out.push_str(&format!(
+                "  {}  {}  temp {:.1}  {}\n",
+                role.name,
+                model,
+                role.temperature,
+                if role.enabled { "enabled" } else { "disabled" }
+            ));
+        }
+        return Ok(out.trim_end().to_owned());
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    match tokens.as_slice() {
+        ["set", role_name, model_spec] | ["set", role_name, model_spec, _]
+            if ["planner", "critic", "implementer", "reviewer", "fixer"].contains(role_name) =>
+        {
+            let temperature = tokens
+                .get(3)
+                .map(|value| {
+                    value
+                        .parse::<f32>()
+                        .map_err(|_| AccordError::invalid("Temperature must be a number"))
+                })
+                .transpose()?
+                .unwrap_or(0.2);
+            if !(0.0..=2.0).contains(&temperature) {
+                return Err(AccordError::invalid("Temperature must be between 0 and 2"));
+            }
+            let role = config
+                .roles
+                .iter_mut()
+                .find(|role| role.name == *role_name)
+                .ok_or_else(|| AccordError::invalid("Unknown role"))?;
+            role.temperature = temperature;
+            role.model = if *model_spec == "main" || *model_spec == "default" {
+                None
+            } else if let Some((connection, model)) = model_spec.split_once(':') {
+                let connection_id =
+                    accordcode_domain::ConnectionId::try_from((*connection).to_owned())?;
+                Some(ModelRef {
+                    connection_id,
+                    model_id: model.to_owned(),
+                })
+            } else {
+                main_model.map(|main| ModelRef {
+                    connection_id: main.connection_id.clone(),
+                    model_id: (*model_spec).to_owned(),
+                })
+            };
+            Ok(format!(
+                "Role {role_name} updated: model {} · temp {temperature:.1}",
+                role.model
+                    .as_ref()
+                    .map(|model| format!("{}:{}", model.connection_id.as_str(), model.model_id))
+                    .unwrap_or_else(|| "main".to_owned())
+            ))
+        }
+        ["reset"] => {
+            config.roles = crate::config::default_roles();
+            Ok("Roles reset to defaults".to_owned())
+        }
+        _ => Err(AccordError::invalid(
+            "Usage: /roles [set <planner|critic|implementer|reviewer|fixer> <conn:model|main|model> [temperature] | reset]",
+        )),
+    }
+}
+
+pub fn handle_todo(todos: &mut Vec<TodoItem>, args: &str) -> Result<String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        if todos.is_empty() {
+            return Ok("Todo list is empty. Use /todo add <text>.".to_owned());
+        }
+        let mut out = String::from("Todo list:\n");
+        for (index, todo) in todos.iter().enumerate() {
+            out.push_str(&format!(
+                "  {}. [{}] {}\n",
+                index + 1,
+                todo.status,
+                todo.content
+            ));
+        }
+        return Ok(out.trim_end().to_owned());
+    }
+    let (operation, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .unwrap_or((trimmed, ""));
+    match operation {
+        "add" if !rest.trim().is_empty() => {
+            todos.push(TodoItem {
+                content: rest.trim().to_owned(),
+                status: "pending".to_owned(),
+            });
+            Ok(format!("Added todo #{}: {}", todos.len(), rest.trim()))
+        }
+        "done" | "start" | "pending" | "remove" => {
+            let index: usize = rest
+                .trim()
+                .parse()
+                .map_err(|_| AccordError::invalid("Todo number must be a positive integer"))?;
+            if index == 0 || index > todos.len() {
+                return Err(AccordError::invalid("Todo number out of range"));
+            }
+            if operation == "remove" {
+                let removed = todos.remove(index - 1);
+                Ok(format!("Removed todo: {}", removed.content))
+            } else {
+                todos[index - 1].status = match operation {
+                    "done" => "completed",
+                    "start" => "in_progress",
+                    _ => "pending",
+                }
+                .to_owned();
+                Ok(format!("Todo #{index} is now {}", todos[index - 1].status))
+            }
+        }
+        "clear" => {
+            todos.clear();
+            Ok("Todo list cleared".to_owned())
+        }
+        "edit" => {
+            let (number, text) = rest
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| AccordError::invalid("Usage: /todo edit <n> <text>"))?;
+            let index: usize = number
+                .parse()
+                .map_err(|_| AccordError::invalid("Todo number must be a positive integer"))?;
+            if index == 0 || index > todos.len() {
+                return Err(AccordError::invalid("Todo number out of range"));
+            }
+            todos[index - 1].content = text.trim().to_owned();
+            Ok(format!("Updated todo #{index}"))
+        }
+        _ => Err(AccordError::invalid(
+            "Usage: /todo [add <text> | done <n> | start <n> | pending <n> | remove <n> | edit <n> <text> | clear]",
+        )),
+    }
+}
+
+pub fn git_diff(cwd: &Path) -> String {
+    let output = Command::new("git")
+        .args(["diff", "--no-color", "--stat", "-p"])
+        .current_dir(cwd)
+        .output();
+    let mut text = match output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+        Ok(output) => String::from_utf8_lossy(&output.stderr).into_owned(),
+        Err(error) => format!("git diff failed: {error}"),
+    };
+    if let Ok(status) = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(cwd)
+        .output()
+        && status.status.success()
+    {
+        let lines = String::from_utf8_lossy(&status.stdout);
+        if !lines.trim().is_empty() {
+            text.push_str("\nUntracked/changed files:\n");
+            text.push_str(&lines);
+        }
+    }
+    if text.trim().is_empty() {
+        text = "No uncommitted changes.".to_owned();
+    }
+    text
+}
+
+pub fn format_config(store: &Store, config: &AppConfig) -> String {
+    let mut out = String::from("Configuration:\nProviders:\n");
+    match store.list() {
+        Ok(profiles) if profiles.is_empty() => out.push_str("  (none)\n"),
+        Ok(profiles) => {
+            for profile in profiles {
+                let selected = store
+                    .selected_connection()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|id| id == profile.id);
+                let models = if profile.model_ids.is_empty() {
+                    "(none)".to_owned()
+                } else if profile.model_ids.len() > 16 {
+                    format!(
+                        "{} … (+{} more)",
+                        profile.model_ids[..16].join(", "),
+                        profile.model_ids.len() - 16
+                    )
+                } else {
+                    profile.model_ids.join(", ")
+                };
+                out.push_str(&format!(
+                    "  {} {} · {} · {} · {:?} · models: {}\n",
+                    if selected { "*" } else { " " },
+                    profile.name,
+                    profile.id.as_str(),
+                    profile.base_url,
+                    profile.protocol,
+                    models
+                ));
+                match &profile.auth {
+                    accordcode_domain::Auth::ApiKey(reference) => out.push_str(&format!(
+                        "      key: stored in OS keyring (ref {})\n",
+                        reference.as_str()
+                    )),
+                    _ => out.push_str("      key: stored in OS keyring\n"),
+                }
+                if !profile.headers.is_empty() {
+                    out.push_str(&format!(
+                        "      headers: {}\n",
+                        crate::config::format_headers(&profile.headers)
+                    ));
+                }
+            }
+        }
+        Err(error) => out.push_str(&format!("  error: {}\n", error.message)),
+    }
+    out.push_str("Models and prices:\n");
+    let mut known = std::collections::BTreeSet::new();
+    if let Ok(profiles) = store.list() {
+        for profile in profiles {
+            let cache = profile
+                .model_cache
+                .map(|cache| cache.models)
+                .unwrap_or_default();
+            if cache.is_empty() {
+                continue;
+            }
+            let mut shown = 0usize;
+            for model in &cache {
+                known.insert(model.id.clone());
+                let price = config.prices.get(&model.id);
+                if shown < 12 && (model.free || price.is_some()) {
+                    out.push_str(&format!(
+                        "  {} {} · {}\n",
+                        if model.free { "free" } else { "paid" },
+                        model.id,
+                        price.map_or_else(
+                            || "free".to_owned(),
+                            |price| format!(
+                                "${:.4}/M in, ${:.4}/M out",
+                                price.input_per_million, price.output_per_million
+                            )
+                        )
+                    ));
+                    shown += 1;
+                }
+            }
+            out.push_str(&format!(
+                "  {} cached models for {} ({} free, {} priced)\n",
+                cache.len(),
+                profile.name,
+                cache.iter().filter(|model| model.free).count(),
+                cache
+                    .iter()
+                    .filter(|model| config.prices.contains_key(&model.id))
+                    .count()
+            ));
+        }
+    }
+    for (model, price) in &config.prices {
+        if !known.contains(model) {
+            out.push_str(&format!(
+                "  price {} · ${:.4}/M in, ${:.4}/M out\n",
+                model, price.input_per_million, price.output_per_million
+            ));
+        }
+    }
+    if config.prices.is_empty() && known.is_empty() {
+        out.push_str("  (no cached models yet)\n");
+    }
+    out.push_str(&format!(
+        "Context window: {} tokens\nPermissions allow: {}\nPermissions deny: {}\nHooks: {}\n",
+        config.context_window,
+        if config.permissions.allow.is_empty() {
+            "(none)".to_owned()
+        } else {
+            config.permissions.allow.join(", ")
+        },
+        if config.permissions.deny.is_empty() {
+            "(none)".to_owned()
+        } else {
+            config.permissions.deny.join(", ")
+        },
+        config.hooks.len()
+    ));
+    out
+}

@@ -169,6 +169,7 @@ impl Setup {
                 max_output_tokens: 100,
                 timeout_ms: 2000,
             },
+            temperature: None,
         }
     }
 
@@ -416,20 +417,11 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
         ),
         (ApiProtocol::OpenAiResponses, RESPONSES, "/v1/responses"),
     ] {
-        let (verified, unsupported): (&[ClientProfile], &[ClientProfile]) = match protocol {
-            ApiProtocol::AnthropicMessages => (
-                &[ClientProfile::ClaudeCode, ClientProfile::OpenCode],
-                &[ClientProfile::Codex],
-            ),
-            ApiProtocol::OpenAiChatCompletions => (
-                &[ClientProfile::OpenCode],
-                &[ClientProfile::ClaudeCode, ClientProfile::Codex],
-            ),
-            ApiProtocol::OpenAiResponses => (
-                &[ClientProfile::Codex, ClientProfile::OpenCode],
-                &[ClientProfile::ClaudeCode],
-            ),
-        };
+        let verified: &[ClientProfile] = &[
+            ClientProfile::ClaudeCode,
+            ClientProfile::Codex,
+            ClientProfile::OpenCode,
+        ];
         let replies = (0..verified.len() + 2)
             .map(|_| Reply::sse(fixture))
             .collect();
@@ -454,7 +446,7 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
         assert_eq!(first.headers["accept"], "text/event-stream");
         assert_eq!(first.body["model"], "dummy-model");
         assert_eq!(first.body["stream"], true);
-        assert!(!first.headers.contains_key("user-agent"));
+        assert_eq!(first.headers["user-agent"], "AccordCode/0.1.0");
         match protocol {
             ApiProtocol::AnthropicMessages => {
                 assert_eq!(first.headers["x-api-key"].as_bytes(), KEY);
@@ -511,15 +503,24 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
             let captured = server.requests().last().cloned().unwrap();
             assert_eq!(captured.path, first.path);
             assert_eq!(captured.body, first.body);
-            assert_eq!(captured.headers, first.headers);
-        }
-        for profile in unsupported {
-            setup.profile.client_profile = *profile;
-            setup.store.save(&setup.profile, None).unwrap();
-            let before = server.requests().len();
-            let (_, result) = setup.run(&request, Cancellation::default()).await;
-            assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
-            assert_eq!(server.requests().len(), before);
+            let ua = &captured.headers["user-agent"];
+            match profile {
+                ClientProfile::ClaudeCode => {
+                    assert!(ua.starts_with("claude-cli/"));
+                    assert_eq!(captured.headers["x-app"], "cli");
+                    assert_eq!(captured.headers["anthropic-version"], "2023-06-01");
+                }
+                ClientProfile::Codex => {
+                    assert!(ua.starts_with("codex_cli_rs/"));
+                    assert_eq!(captured.headers["originator"], "codex_cli_rs");
+                    assert!(captured.headers.contains_key("version"));
+                }
+                ClientProfile::OpenCode => {
+                    assert!(ua.starts_with("opencode/latest/"));
+                    assert!(ua.ends_with("/cli"));
+                }
+                ClientProfile::Default => {}
+            }
         }
 
         let other = Setup::new(server.url.clone(), protocol, ClientProfile::Default);

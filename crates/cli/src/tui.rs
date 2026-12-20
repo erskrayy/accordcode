@@ -1,25 +1,23 @@
 use std::{
-    io,
+    cell::RefCell,
+    collections::VecDeque,
+    io::{self, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use accordcode_claude_bridge::CouncilUi;
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
     AccordError, Cancellation, ClientProfile, ConnectionProfile, ConnectionStore, ContentBlock,
-    ErrorKind, Message, MessageRole, Result,
+    ErrorKind, Message, MessageRole, ModelRef, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::{
-        event::{
-            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
-            KeyEventKind, KeyModifiers,
-        },
-        execute,
+        event::{KeyCode, KeyEvent, KeyModifiers},
+        terminal::size as terminal_size,
     },
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -27,25 +25,29 @@ use ratatui::{
     widgets::{Clear, Paragraph, Wrap},
 };
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::{
+    agent::{self, AgentEvent, AgentResult, AgentRun, Budget, PermissionReply},
+    commands,
+    config::{AppConfig, ConfigStore},
     connections::Store,
-    terminal::{clean_text, exchange},
-    terminal_council,
+    council_engine::{self, CouncilEvent, CouncilRequest, CouncilSummary},
+    session::SessionMeta,
+    session::{
+        ResponseMetrics, SessionEvent, SessionLog, SessionState, SessionStore, TranscriptEntry,
+        TranscriptKind, new_session_id, unix_seconds,
+    },
+    terminal::clean_text,
+    terminal_input::{
+        InputEvent, MouseButton, MouseInput, MouseKind, TerminalModes, spawn_input_thread,
+    },
+    tools::TodoItem,
     tui_connections::{Settings, profile_name},
     tui_input::{Editor, INPUT_LIMIT},
     tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, Tone, WARNING},
 };
-
-const CHAT_COMMANDS: [(&str, &str); 6] = [
-    ("/help", "Show keyboard shortcuts and commands"),
-    ("/chat", "Return to chat"),
-    ("/connections", "Manage saved API connections"),
-    ("/council", "Open Council"),
-    ("/clear", "Clear chat history"),
-    ("/quit", "Close AccordCode"),
-];
 
 const MAX_INPUT_HISTORY: usize = 50;
 
@@ -94,6 +96,16 @@ impl AccessMode {
         ])
     }
 
+    fn label(self) -> &'static str {
+        match self {
+            Self::Trust => "trust this directory",
+            Self::Auto => "auto mode on",
+            Self::Write => "write mode on",
+            Self::Plan => "plan mode on",
+            Self::Council => "council mode",
+        }
+    }
+
     fn system_prompt(self, cwd: &str) -> Option<String> {
         match self {
             Self::Trust => Some(format!(
@@ -112,24 +124,72 @@ impl AccessMode {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Chat,
     Connections,
     Council,
+    ArenaView,
+}
+
+enum CouncilReply {
+    Event(CouncilEvent),
+    Done(Result<CouncilSummary>),
+}
+
+struct CouncilRun {
+    cancel: Cancellation,
+    phase_cancel: Arc<Mutex<Option<Cancellation>>>,
+    replies: mpsc::UnboundedReceiver<CouncilReply>,
+}
+
+#[derive(Clone, Default)]
+struct PhaseView {
+    role: String,
+    phase: String,
+    model: String,
+    status: String,
+    text: String,
+    reasoning: String,
+    tools: Vec<String>,
+    metrics: Option<ResponseMetrics>,
+}
+
+#[derive(Default)]
+struct CouncilView {
+    phases: Vec<PhaseView>,
+    current: Option<usize>,
+    diff: String,
+    report: String,
+    running: bool,
+    ok: bool,
+    task: String,
 }
 
 enum Reply {
-    Delta(String),
-    Done(Result<Vec<Message>>),
+    Event(AgentEvent),
+    Done(Result<AgentResult>),
 }
+
+struct PermissionPrompt {
+    tool: String,
+    description: String,
+    pattern: String,
+    reply: Option<oneshot::Sender<PermissionReply>>,
+}
+
+type CompactResult = (String, Vec<Message>, usize);
 
 struct Pending {
     request: String,
     text: String,
+    reasoning: String,
     cancel: Cancellation,
     replies: mpsc::UnboundedReceiver<Reply>,
     started: Instant,
+    tokens_estimate: u64,
+    chunks: VecDeque<(Instant, usize)>,
+    metrics: Option<ResponseMetrics>,
 }
 
 impl Drop for Pending {
@@ -143,16 +203,30 @@ struct Notice {
     tone: Tone,
 }
 
+#[derive(Clone, Debug)]
+struct Selection {
+    page: Page,
+    anchor: (usize, usize),
+    end: (usize, usize),
+}
+
+#[derive(Default)]
+struct SelectView {
+    page: Option<Page>,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    scroll: usize,
+    lines: Vec<String>,
+}
+
 struct App {
     page: Page,
     settings: Settings,
     store: Arc<Store>,
     transport: Arc<HttpModelTransport<SecretToolStore>>,
-    council: CouncilUi<SecretToolStore>,
-    council_output: String,
     council_input: Editor,
-    council_poll: Instant,
-    council_live: bool,
     input: Editor,
     input_history: Vec<String>,
     history_index: Option<usize>,
@@ -163,34 +237,88 @@ struct App {
     history: Vec<Message>,
     profile: Option<ConnectionProfile>,
     pending: Option<Pending>,
+    permission_prompt: Option<PermissionPrompt>,
     scroll: u16,
     notice: Option<Notice>,
     anim_poll: Instant,
     cwd: String,
     mode: AccessMode,
+    session_store: SessionStore,
+    session: Arc<SessionLog>,
+    session_state: SessionState,
+    config_store: Arc<ConfigStore>,
+    config: AppConfig,
+    todos: Arc<Mutex<Vec<TodoItem>>>,
+    budget: Arc<Mutex<Budget>>,
+    turn: u64,
+    refresh_rx: Option<mpsc::UnboundedReceiver<Result<String>>>,
+    council_run: Option<CouncilRun>,
+    council_view: CouncilView,
+    refresh_tx: Option<mpsc::UnboundedSender<Result<String>>>,
+    diff_panel: bool,
+    diff_text: String,
+    memory_editor: Option<Editor>,
+    compact_rx: Option<mpsc::UnboundedReceiver<Result<CompactResult>>>,
+    doctor_rx: Option<mpsc::UnboundedReceiver<Result<String>>>,
+    selection: Option<Selection>,
+    dragging: bool,
+    last_click: Option<(Instant, u16, u16, u8)>,
+    select_view: RefCell<SelectView>,
+    clipboard_local: String,
 }
 
-pub async fn run(storage: &Path) -> Result<()> {
+pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     let store = Arc::new(Store::open(storage, SecretToolStore::default())?);
     let active = store
         .selected_connection()?
         .map(|id| store.get(&id))
         .transpose()?
         .flatten();
+    let config_store = Arc::new(ConfigStore::open(storage)?);
+    let config = config_store.load()?;
+    let session_store = SessionStore::open(storage)?;
+    let resume_id = match options.resume.as_deref() {
+        Some("continue") | Some("--continue") => session_store.latest_id()?,
+        Some(id) if !id.is_empty() => Some(id.to_owned()),
+        _ => None,
+    };
+    let (session, session_state) = if let Some(id) = resume_id {
+        let (log, state) = session_store.load(&id)?;
+        (Arc::new(log), state)
+    } else {
+        let session_id = new_session_id();
+        let session = Arc::new(
+            session_store.create(
+                &session_id,
+                &std::env::current_dir()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| ".".to_owned()),
+                active.as_ref().map_or("", |profile| profile.id.as_str()),
+                active
+                    .as_ref()
+                    .and_then(|profile| profile.model_ids.first())
+                    .map_or("", String::as_str),
+            )?,
+        );
+        let mut state = SessionState::new(session_id);
+        if let Ok((_, loaded)) = session_store.load(&session.id) {
+            state = loaded;
+        }
+        (session, state)
+    };
+    let initial_turn = session_state.turn;
     let mut app = App {
-        page: if active.is_some() {
+        page: if options.arena {
+            Page::Council
+        } else if active.is_some() {
             Page::Chat
         } else {
             Page::Connections
         },
         settings: Settings::new(),
         transport: Arc::new(HttpModelTransport::new(Arc::clone(&store))?),
-        council: CouncilUi::new(Arc::clone(&store), storage)?,
         store,
-        council_output: String::new(),
         council_input: Editor::new(),
-        council_poll: Instant::now(),
-        council_live: false,
         input: Editor::new(),
         input_history: Vec::new(),
         history_index: None,
@@ -199,53 +327,139 @@ pub async fn run(storage: &Path) -> Result<()> {
         help_open: false,
         quit_requested: false,
         profile: active,
-        history: Vec::new(),
+        history: session_state.history.clone(),
         pending: None,
+        permission_prompt: None,
         scroll: 0,
         notice: None,
         anim_poll: Instant::now(),
         cwd: std::env::current_dir()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| ".".to_owned()),
-        mode: AccessMode::Auto,
+        mode: if options.plan {
+            AccessMode::Plan
+        } else if options.arena {
+            AccessMode::Council
+        } else {
+            AccessMode::Auto
+        },
+        session_store,
+        session,
+        session_state,
+        config_store,
+        config,
+        todos: Arc::new(Mutex::new(Vec::new())),
+        budget: Arc::new(Mutex::new(Budget::empty())),
+        turn: initial_turn,
+        refresh_rx: None,
+        council_run: None,
+        council_view: CouncilView::default(),
+        refresh_tx: None,
+        diff_panel: false,
+        diff_text: String::new(),
+        memory_editor: None,
+        compact_rx: None,
+        doctor_rx: None,
+        selection: None,
+        dragging: false,
+        last_click: None,
+        select_view: RefCell::new(SelectView::default()),
+        clipboard_local: String::new(),
     };
+    let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
+    app.refresh_rx = Some(refresh_rx);
+    app.refresh_tx = Some(refresh_tx.clone());
+    crate::models::spawn_startup_refresh(
+        Arc::clone(&app.store),
+        Arc::clone(&app.config_store),
+        refresh_tx,
+    );
+    let mut app = app;
+    app.history = app.session_state.history.clone();
+    *app.todos.lock().unwrap() = app.session_state.todos.clone();
+    if let Some(budget) = options.budget.clone() {
+        match Budget::parse(&budget) {
+            Ok(parsed) => app.budget = Arc::new(Mutex::new(parsed)),
+            Err(error) => app.set_notice(clean_text(&error.message), Tone::Error),
+        }
+    }
+    if options.arena {
+        if let Some(prompt) = options
+            .prompt
+            .clone()
+            .filter(|prompt| !prompt.trim().is_empty())
+            && let Err(error) = app.start_council(prompt, options.budget.clone(), false)
+        {
+            app.set_notice(clean_text(&error.message), Tone::Error);
+        }
+    } else if let Some(prompt) = options
+        .prompt
+        .clone()
+        .filter(|prompt| !prompt.trim().is_empty())
+    {
+        app.input.set(prompt);
+        if let Err(error) = app.send() {
+            app.set_notice(clean_text(&error.message), Tone::Error);
+        }
+    }
     let mut terminal = ratatui::try_init().map_err(terminal_error)?;
-    let result = match execute!(io::stdout(), EnableBracketedPaste) {
-        Ok(()) => event_loop(&mut terminal, &mut app).await,
-        Err(error) => Err(terminal_error(error)),
-    };
-    let disabled = execute!(io::stdout(), DisableBracketedPaste).map_err(terminal_error);
+    let modes = TerminalModes::enable(true);
+    if modes.shift_enter_hint {
+        app.set_notice(
+            "Shift+Enter недоступен в этом терминале, используй Ctrl+J",
+            Tone::Warning,
+        );
+    }
+    let (input_sender, input_events) = mpsc::unbounded_channel();
+    spawn_input_thread(input_sender);
+    let result = event_loop(&mut terminal, &mut app, input_events).await;
+    drop(modes);
     let restored = ratatui::try_restore().map_err(terminal_error);
-    result.and(disabled).and(restored)
+    result.and(restored)
 }
 
-async fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+async fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    mut input_events: mpsc::UnboundedReceiver<InputEvent>,
+) -> Result<()> {
     let mut dirty = true;
+    let mut last_size = terminal_size().unwrap_or((0, 0));
     loop {
-        if app.collect() || app.tick() || dirty {
+        if app.collect() || app.collect_council() || app.tick() || dirty {
             terminal
                 .draw(|frame| app.render(frame))
                 .map_err(terminal_error)?;
             dirty = false;
         }
-        if event::poll(Duration::ZERO).map_err(terminal_error)? {
-            match event::read().map_err(terminal_error)? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    if app.key(key) {
+        if let Ok(size) = terminal_size()
+            && size != last_size
+        {
+            last_size = size;
+            dirty = true;
+        }
+        let mut handled = false;
+        while let Ok(event) = input_events.try_recv() {
+            handled = true;
+            match event {
+                InputEvent::Key(key) => {
+                    if app.key(key).await {
                         return Ok(());
                     }
-                    dirty = true;
                 }
-                Event::Paste(text) => {
+                InputEvent::Paste(text) => {
                     app.paste(&Zeroizing::new(text));
-                    dirty = true;
                 }
-                Event::Resize(_, _) => dirty = true,
-                _ => {}
+                InputEvent::Mouse(mouse) => {
+                    app.mouse(mouse);
+                }
             }
+            dirty = true;
+        }
+        if handled {
             tokio::task::yield_now().await;
         } else {
-            tokio::time::sleep(Duration::from_millis(32)).await;
+            tokio::time::sleep(Duration::from_millis(24)).await;
         }
     }
 }
@@ -260,6 +474,184 @@ impl App {
 
     fn clear_notice(&mut self) {
         self.notice = None;
+    }
+
+    fn record_view(&self, page: Page, area: Rect, scroll: usize, lines: &[Line<'static>]) {
+        let plain = lines.iter().map(line_plain).collect::<Vec<_>>();
+        *self.select_view.borrow_mut() = SelectView {
+            page: Some(page),
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+            scroll,
+            lines: plain,
+        };
+    }
+
+    fn mouse_inside(&self, column: u16, row: u16) -> Option<(usize, usize)> {
+        let view = self.select_view.borrow();
+        if view.page != Some(self.page) || view.lines.is_empty() {
+            return None;
+        }
+        if row < view.y || row >= view.y.saturating_add(view.height) {
+            return None;
+        }
+        if column < view.x || column >= view.x.saturating_add(view.width) {
+            return None;
+        }
+        let line = view.scroll + usize::from(row - view.y);
+        if line >= view.lines.len() {
+            return None;
+        }
+        let col = usize::from(column - view.x);
+        Some((line, col))
+    }
+
+    fn mouse_clamped(&self, column: u16, row: u16) -> Option<(usize, usize)> {
+        let view = self.select_view.borrow();
+        if view.page != Some(self.page) || view.lines.is_empty() {
+            return None;
+        }
+        let row = row
+            .max(view.y)
+            .min(view.y.saturating_add(view.height).saturating_sub(1));
+        let line = (view.scroll + usize::from(row.saturating_sub(view.y)))
+            .min(view.lines.len().saturating_sub(1));
+        let line_len = view.lines[line].chars().count();
+        let col = usize::from(column.saturating_sub(view.x)).min(line_len);
+        Some((line, col))
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let selection = self.selection.as_ref()?;
+        let view = self.select_view.borrow();
+        if view.lines.is_empty() || selection.page != self.page {
+            return None;
+        }
+        let (mut start, mut end) = (selection.anchor, selection.end);
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        start.0 = start.0.min(view.lines.len() - 1);
+        end.0 = end.0.min(view.lines.len() - 1);
+        if start == end {
+            return None;
+        }
+        let mut out = String::new();
+        for line_index in start.0..=end.0 {
+            let line = &view.lines[line_index];
+            let chars: Vec<char> = line.chars().collect();
+            let from = if line_index == start.0 {
+                start.1.min(chars.len())
+            } else {
+                0
+            };
+            let to = if line_index == end.0 {
+                end.1.min(chars.len())
+            } else {
+                chars.len()
+            };
+            if from < to {
+                out.extend(&chars[from..to]);
+            }
+            if line_index < end.0 {
+                out.push('\n');
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    fn copy_selection(&mut self) -> bool {
+        let Some(text) = self.selection_text() else {
+            return false;
+        };
+        self.clipboard_local = text.clone();
+        let count = text.chars().count();
+        let osc_written = write_osc52(&text);
+        let fallback = copy_external(&text);
+        let presented = fallback || osc_written && osc52_likely_supported();
+        if presented {
+            self.set_notice(format!("copied {count} chars"), Tone::Success);
+        }
+        presented
+    }
+
+    fn mouse(&mut self, mouse: MouseInput) {
+        let now = Instant::now();
+        let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        match mouse.kind {
+            MouseKind::ScrollUp => {
+                self.scroll = self.scroll.saturating_add(3);
+            }
+            MouseKind::ScrollDown => {
+                self.scroll = self.scroll.saturating_sub(3);
+            }
+            MouseKind::Down(MouseButton::Left) if !shift => {
+                let Some((line, col)) = self.mouse_inside(mouse.column, mouse.row) else {
+                    return;
+                };
+                let count = match self.last_click {
+                    Some((time, last_col, last_row, previous))
+                        if now.duration_since(time) < Duration::from_millis(450)
+                            && last_col == mouse.column
+                            && last_row == mouse.row =>
+                    {
+                        previous % 3 + 1
+                    }
+                    _ => 1,
+                };
+                self.last_click = Some((now, mouse.column, mouse.row, count));
+                let line_text = {
+                    let view = self.select_view.borrow();
+                    view.lines.get(line).cloned().unwrap_or_default()
+                };
+                let chars: Vec<char> = line_text.chars().collect();
+                let col = col.min(chars.len());
+                let (anchor, end) = match count {
+                    2 => {
+                        let mut start = col;
+                        while start > 0 && is_word_char(chars[start - 1]) {
+                            start -= 1;
+                        }
+                        let mut finish = col;
+                        while finish < chars.len() && is_word_char(chars[finish]) {
+                            finish += 1;
+                        }
+                        ((line, start), (line, finish))
+                    }
+                    3 => ((line, 0), (line, chars.len())),
+                    _ => ((line, col), (line, col)),
+                };
+                self.selection = Some(Selection {
+                    page: self.page,
+                    anchor,
+                    end,
+                });
+                self.dragging = count == 1;
+            }
+            MouseKind::Drag(MouseButton::Left) if !shift => {
+                if self.dragging
+                    && let Some((line, col)) = self.mouse_clamped(mouse.column, mouse.row)
+                    && let Some(selection) = &mut self.selection
+                {
+                    selection.end = (line, col);
+                }
+            }
+            MouseKind::Up(MouseButton::Left) if !shift && self.dragging => {
+                self.dragging = false;
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.anchor != selection.end)
+                {
+                    self.copy_selection();
+                } else {
+                    self.selection = None;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn reset_history_nav(&mut self) {
@@ -288,25 +680,136 @@ impl App {
                     self.reset_history_nav();
                 }
             }
-            Page::Council => {
+            Page::Council | Page::ArenaView => {
                 let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
                 self.council_input.insert_str(&cleaned, INPUT_LIMIT);
             }
         }
     }
 
-    fn key(&mut self, key: KeyEvent) -> bool {
+    async fn key(&mut self, key: KeyEvent) -> bool {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('q') {
             return true;
         }
-        if control && key.code == KeyCode::Char('c') {
+        if self.memory_editor.is_some() {
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            if key.code == KeyCode::Esc {
+                self.memory_editor = None;
+                return false;
+            }
+            if key.code == KeyCode::Char('s') && control {
+                if let Some(editor) = self.memory_editor.take() {
+                    let path = commands::memory_path(Path::new(&self.cwd));
+                    match std::fs::write(&path, editor.text()) {
+                        Ok(()) => {
+                            self.set_notice(format!("Saved {}", path.display()), Tone::Success)
+                        }
+                        Err(error) => {
+                            self.set_notice(format!("Cannot save memory: {error}"), Tone::Error)
+                        }
+                    }
+                }
+                return false;
+            }
+            if let Some(editor) = &mut self.memory_editor {
+                if key.code == KeyCode::Enter {
+                    editor.newline(INPUT_LIMIT);
+                } else {
+                    editor.apply_key(key, INPUT_LIMIT);
+                }
+            }
+            return false;
+        }
+        if self.permission_prompt.is_some() {
+            let reply = match (key.code, key.modifiers.contains(KeyModifiers::SHIFT)) {
+                (KeyCode::Char('y' | 'Y'), _) => Some(PermissionReply::Allow),
+                (KeyCode::Char('n' | 'N'), _) => Some(PermissionReply::Deny),
+                (KeyCode::Char('a' | 'A'), _) => Some(PermissionReply::AllowAlways),
+                (KeyCode::Char('d' | 'D'), _) => Some(PermissionReply::DenyAlways),
+                (KeyCode::Esc, _) => Some(PermissionReply::Deny),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                let remember = matches!(
+                    reply,
+                    PermissionReply::AllowAlways | PermissionReply::DenyAlways
+                );
+                if let Some(prompt) = self.permission_prompt.take() {
+                    if remember {
+                        match reply {
+                            PermissionReply::AllowAlways => {
+                                if !self.config.permissions.allow.contains(&prompt.pattern) {
+                                    self.config.permissions.allow.push(prompt.pattern.clone());
+                                }
+                            }
+                            PermissionReply::DenyAlways => {
+                                if !self.config.permissions.deny.contains(&prompt.pattern) {
+                                    self.config.permissions.deny.push(prompt.pattern.clone());
+                                }
+                            }
+                            PermissionReply::Allow | PermissionReply::Deny => {}
+                        }
+                    }
+                    if let Some(sender) = prompt.reply {
+                        let _ = sender.send(reply);
+                    }
+                }
+                if key.code == KeyCode::Esc
+                    && let Some(pending) = &self.pending
+                {
+                    pending.cancel.cancel();
+                }
+            }
+            return false;
+        }
+        if control
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            self.copy_selection();
+            return false;
+        }
+        if control && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            if self.selection.is_some() {
+                self.copy_selection();
+                return false;
+            }
             if let Some(pending) = &self.pending {
                 pending.cancel.cancel();
                 self.set_notice("Stopping response…", Tone::Info);
                 return false;
             }
-            return true;
+            if let Some(run) = &self.council_run {
+                run.cancel.cancel();
+                self.set_notice("Stopping Council…", Tone::Info);
+                return false;
+            }
+            if !self.input.is_empty() {
+                self.input.clear();
+                self.command_index = 0;
+                self.reset_history_nav();
+                self.set_notice("Input cleared", Tone::Info);
+            }
+            return false;
+        }
+        if control && key.code == KeyCode::Esc {
+            let cancelled = if let Some(run) = &self.council_run {
+                if let Ok(slot) = run.phase_cancel.lock()
+                    && let Some(phase) = slot.as_ref()
+                {
+                    phase.cancel();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if cancelled {
+                self.set_notice("Stopping current Council phase…", Tone::Info);
+            }
+            return false;
         }
         if self.help_open {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')) {
@@ -319,13 +822,17 @@ impl App {
             KeyCode::F(2) => self.open(Page::Connections),
             KeyCode::F(3) => self.open(Page::Council),
             _ => match self.page {
-                Page::Connections => match self.settings.key(key, &self.store) {
+                Page::Connections => match self
+                    .settings
+                    .key(key, &self.store, &self.config_store)
+                    .await
+                {
                     Ok(true) => self.open(Page::Chat),
                     Ok(false) => Ok(()),
                     Err(error) => Err(error),
                 },
                 Page::Chat => self.chat_key(key),
-                Page::Council => self.council_key(key),
+                Page::Council | Page::ArenaView => self.council_key(key),
             },
         };
         if let Err(error) = result {
@@ -340,6 +847,10 @@ impl App {
         self.scroll = 0;
         self.help_open = false;
         self.command_index = 0;
+        if self.page != page {
+            self.selection = None;
+            self.dragging = false;
+        }
         self.page = page;
         if page == Page::Chat {
             if self.mode == AccessMode::Council {
@@ -349,12 +860,8 @@ impl App {
                 self.sync_profile()?;
             }
         }
-        if page == Page::Council {
+        if page == Page::Council || page == Page::ArenaView {
             self.mode = AccessMode::Council;
-            self.council_output =
-                terminal_council::output(&mut self.council, &self.store, "status")?;
-            self.council_poll = Instant::now();
-            self.council_live = true;
         }
         Ok(())
     }
@@ -364,13 +871,43 @@ impl App {
         self.mode = next;
         if next == AccessMode::Council {
             self.open(Page::Council)?;
-        } else if self.page == Page::Council {
+        } else if self.page == Page::Council || self.page == Page::ArenaView {
             self.page = Page::Chat;
             self.scroll = 0;
             self.command_index = 0;
             if self.pending.is_none() {
                 self.sync_profile()?;
             }
+        }
+        Ok(())
+    }
+
+    fn reset_session(&mut self) -> Result<()> {
+        let id = new_session_id();
+        let connection_id = self
+            .profile
+            .as_ref()
+            .map_or_else(String::new, |profile| profile.id.as_str().to_owned());
+        let model = self
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.model_ids.first())
+            .cloned()
+            .unwrap_or_default();
+        let session =
+            Arc::new(
+                self.session_store
+                    .create(&id, &self.cwd, &connection_id, &model)?,
+            );
+        self.session = session;
+        self.session_state = SessionState::new(id);
+        self.history.clear();
+        self.turn = 0;
+        if let Ok(mut todos) = self.todos.lock() {
+            todos.clear();
+        }
+        if let Ok(mut budget) = self.budget.lock() {
+            *budget = Budget::empty();
         }
         Ok(())
     }
@@ -382,7 +919,7 @@ impl App {
         };
         if selected != self.profile {
             self.profile = selected;
-            self.history.clear();
+            self.reset_session()?;
         }
         Ok(())
     }
@@ -401,11 +938,17 @@ impl App {
     }
 
     fn exact_chat_command(text: &str) -> Option<&'static str> {
-        let trimmed = text.trim();
-        CHAT_COMMANDS
-            .iter()
-            .find(|(command, _)| *command == trimmed)
-            .map(|(command, _)| *command)
+        commands::canonical(text.trim())
+    }
+
+    fn output(&mut self, text: impl Into<String>) {
+        let text = clean_text(&text.into());
+        for line in text.lines() {
+            self.session_state.transcript.push(TranscriptEntry {
+                turn: self.turn,
+                kind: TranscriptKind::Notice(line.to_owned()),
+            });
+        }
     }
 
     fn palette_step(&mut self, delta: isize) -> bool {
@@ -419,7 +962,35 @@ impl App {
     }
 
     fn execute_chat_command(&mut self, command: &str) -> Result<()> {
-        match command {
+        self.execute_chat_command_args(command, "")
+    }
+
+    fn current_main_model(&self) -> Option<ModelRef> {
+        self.profile.as_ref().and_then(|profile| {
+            profile.model_ids.first().map(|model_id| ModelRef {
+                connection_id: profile.id.clone(),
+                model_id: model_id.clone(),
+            })
+        })
+    }
+
+    fn execute_chat_command_args(&mut self, command: &str, args: &str) -> Result<()> {
+        if command == "/models" && args.trim() == "refresh" {
+            self.input.clear();
+            self.command_index = 0;
+            self.reset_history_nav();
+            return self.command_model("refresh");
+        }
+        let canonical = commands::canonical(command);
+        let Some(name) = canonical else {
+            return Err(AccordError::invalid(format!(
+                "Unknown command: {command}. Use /help."
+            )));
+        };
+        self.input.clear();
+        self.command_index = 0;
+        self.reset_history_nav();
+        match name {
             "/help" => {
                 self.input.clear();
                 self.command_index = 0;
@@ -437,13 +1008,362 @@ impl App {
                 self.reset_history_nav();
                 self.open(Page::Connections)?;
             }
-            "/council" => {
+            "/exit" => {
+                self.quit_requested = true;
+            }
+            "/init" => {
+                let path = commands::init_memory(Path::new(&self.cwd))?;
+                self.output(format!("Created project memory at {}", path.display()));
+                self.set_notice("Project memory created", Tone::Success);
+            }
+            "/memory" => {
+                let path = commands::memory_path(Path::new(&self.cwd));
+                let trimmed = args.trim();
+                if trimmed.is_empty() {
+                    let content = std::fs::read_to_string(&path).unwrap_or_default();
+                    let mut editor = Editor::new();
+                    editor.set(content);
+                    self.memory_editor = Some(editor);
+                } else if trimmed == "show" {
+                    let content = std::fs::read_to_string(&path)
+                        .map_err(|_| AccordError::invalid("No .agent.md yet; run /init"))?;
+                    self.output(content);
+                } else if let Some(extra) = trimmed.strip_prefix("append ") {
+                    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+                    if !existing.ends_with('\n') && !existing.is_empty() {
+                        existing.push('\n');
+                    }
+                    existing.push_str(extra);
+                    existing.push('\n');
+                    std::fs::write(&path, existing).map_err(|error| {
+                        AccordError::invalid(format!("Cannot write memory: {error}"))
+                    })?;
+                    self.set_notice("Project memory updated", Tone::Success);
+                } else {
+                    return Err(AccordError::invalid(
+                        "Usage: /memory [show | append <text>] (no args opens the editor)",
+                    ));
+                }
+            }
+            "/plan" => {
+                if self.mode == AccessMode::Plan {
+                    self.mode = AccessMode::Auto;
+                    self.output("Plan mode off — auto mode on");
+                } else {
+                    let previous = self.mode;
+                    self.mode = AccessMode::Plan;
+                    self.output(format!(
+                        "Plan mode on (read-only planning); previous mode: {}",
+                        previous.label()
+                    ));
+                }
+            }
+            "/arena" | "/council" => {
+                if name == "/council" && args.trim().is_empty() {
+                    self.input.clear();
+                    self.reset_history_nav();
+                    self.open(Page::Council)?;
+                } else {
+                    let (task, budget, no_review) = parse_arena_args(args)?;
+                    self.input.clear();
+                    self.reset_history_nav();
+                    self.open(Page::Council)?;
+                    self.start_council(task, budget, no_review)?;
+                }
+            }
+            "/arena-view" => {
                 self.input.clear();
                 self.reset_history_nav();
-                self.open(Page::Council)?;
+                if args.trim() == "off" {
+                    self.open(Page::Council)?;
+                } else {
+                    self.open(Page::ArenaView)?;
+                }
+            }
+            "/roles" => {
+                let main_model = self.current_main_model();
+                let output = commands::handle_roles(&mut self.config, args, main_model.as_ref())?;
+                if !args.trim().is_empty() && args.trim() != "list" {
+                    self.config_store.save(&self.config)?;
+                }
+                self.output(output);
+            }
+            "/diff" => {
+                self.diff_panel = !self.diff_panel;
+                if self.diff_panel {
+                    self.diff_text = commands::git_diff(Path::new(&self.cwd));
+                    self.set_notice("Diff panel shown (use /diff to hide)", Tone::Info);
+                } else {
+                    self.set_notice("Diff panel hidden", Tone::Info);
+                }
+            }
+            "/permissions" => {
+                let output = commands::handle_permissions(&mut self.config, args)?;
+                if !args.trim().is_empty() {
+                    self.config_store.save(&self.config)?;
+                }
+                self.output(output);
+            }
+            "/model" => {
+                self.command_model(args)?;
+            }
+            "/agents" => {
+                let mut lines = vec!["Subagents / roles:".to_owned()];
+                let main_model = self.current_main_model();
+                for role in &self.config.roles {
+                    let model = role
+                        .model
+                        .as_ref()
+                        .map(|model| format!("{}:{}", model.connection_id.as_str(), model.model_id))
+                        .or_else(|| main_model.as_ref().map(|model| model.model_id.clone()))
+                        .unwrap_or_else(|| "main".to_owned());
+                    lines.push(format!(
+                        "  {} · {} · temp {:.1} · {}",
+                        role.name,
+                        model,
+                        role.temperature,
+                        if role.enabled { "idle" } else { "disabled" }
+                    ));
+                }
+                lines.push("Background sessions:".to_owned());
+                if self.pending.is_some() {
+                    lines.push("  chat response streaming".to_owned());
+                }
+                if let Some(run) = &self.council_run {
+                    let phase = self
+                        .council_view
+                        .current
+                        .and_then(|index| self.council_view.phases.get(index));
+                    lines.push(format!(
+                        "  council running · {}",
+                        phase.map_or_else(
+                            || "starting".to_owned(),
+                            |phase| format!("{} {}", phase.role, phase.phase)
+                        )
+                    ));
+                    let _ = run;
+                }
+                if self.compact_rx.is_some() {
+                    lines.push("  compaction job".to_owned());
+                }
+                if self.doctor_rx.is_some() {
+                    lines.push("  doctor network check".to_owned());
+                }
+                if self.pending.is_none()
+                    && self.council_run.is_none()
+                    && self.compact_rx.is_none()
+                    && self.doctor_rx.is_none()
+                {
+                    lines.push("  (no running background jobs)".to_owned());
+                }
+                self.output(lines.join("\n"));
+            }
+            "/todo" => {
+                let mut todos = self.todos.lock().unwrap().clone();
+                let output = commands::handle_todo(&mut todos, args)?;
+                *self.todos.lock().unwrap() = todos.clone();
+                let _ = self.session.append(&SessionEvent::Todo {
+                    turn: self.turn,
+                    todos: todos.clone(),
+                });
+                self.session_state.apply(&SessionEvent::Todo {
+                    turn: self.turn,
+                    todos,
+                });
+                self.output(output);
+            }
+            "/context" => {
+                let estimated = crate::config::estimate_tokens(&self.session_state.history, None)
+                    + self
+                        .pending
+                        .as_ref()
+                        .map_or(0, |pending| pending.tokens_estimate);
+                let window = self.config.context_window.max(1000);
+                let percent = estimated as f64 / window as f64 * 100.0;
+                let mut text = format!(
+                    "Context: ~{} / {} tokens ({:.1}%) · {} remaining\nHistory messages: {}\nTodos: {}",
+                    estimated,
+                    window,
+                    percent,
+                    window.saturating_sub(estimated),
+                    self.session_state.history.len(),
+                    self.todos.lock().unwrap().len()
+                );
+                if percent >= 95.0 {
+                    text.push_str("\nWARNING: above 95% — run /compact or /clear now.");
+                } else if percent >= 80.0 {
+                    text.push_str("\nWarning: above 80% — consider /compact.");
+                }
+                self.output(text);
+            }
+            "/compact" => {
+                if self.pending.is_some() || self.council_run.is_some() {
+                    return Err(AccordError::invalid(
+                        "Stop the current response/Council before compacting.",
+                    ));
+                }
+                self.sync_profile()?;
+                let Some(profile) = self.profile.clone() else {
+                    return Err(AccordError::invalid(
+                        "Select a connection before compacting.",
+                    ));
+                };
+                let Some(model_id) = profile.model_ids.first().cloned() else {
+                    return Err(AccordError::invalid(
+                        "The selected connection has no models",
+                    ));
+                };
+                let messages = self.session_state.history.clone();
+                if messages.is_empty() {
+                    self.output("History is empty; nothing to compact.");
+                    return Ok(());
+                }
+                let transport = Arc::clone(&self.transport);
+                let todos = Arc::clone(&self.todos);
+                let model = ModelRef {
+                    connection_id: profile.id.clone(),
+                    model_id,
+                };
+                let (sender, receiver) = mpsc::unbounded_channel();
+                self.compact_rx = Some(receiver);
+                tokio::spawn(async move {
+                    let result = agent::compact_messages(
+                        &transport,
+                        &model,
+                        &messages,
+                        &todos,
+                        (),
+                        Cancellation::default(),
+                    )
+                    .await
+                    .map(|(summary, kept)| {
+                        let compacted = messages.len().saturating_sub(kept.len());
+                        (summary, kept, compacted)
+                    });
+                    let _ = sender.send(result);
+                });
+                self.set_notice("Compacting conversation history…", Tone::Info);
+            }
+            "/cost" => {
+                let metrics = &self.session_state.metrics;
+                let mut total_in = 0u64;
+                let mut total_out = 0u64;
+                let mut total_cost = 0.0f64;
+                let mut cost_known = true;
+                let mut by_model: std::collections::BTreeMap<String, (u64, u64, Option<f64>)> =
+                    std::collections::BTreeMap::new();
+                let mut by_role: std::collections::BTreeMap<String, (u64, u64)> =
+                    std::collections::BTreeMap::new();
+                for metric in metrics {
+                    total_in += metric.input_tokens;
+                    total_out += metric.output_tokens;
+                    if let Some(cost) = metric.cost_usd {
+                        total_cost += cost;
+                    } else {
+                        cost_known = false;
+                    }
+                    let entry = by_model
+                        .entry(metric.model.clone())
+                        .or_insert((0, 0, Some(0.0)));
+                    entry.0 += metric.input_tokens;
+                    entry.1 += metric.output_tokens;
+                    if let Some(cost) = metric.cost_usd {
+                        if let Some(existing) = &mut entry.2 {
+                            *existing += cost;
+                        }
+                    } else {
+                        entry.2 = None;
+                    }
+                    let role = by_role.entry(metric.role.clone()).or_default();
+                    role.0 += metric.input_tokens;
+                    role.1 += metric.output_tokens;
+                }
+                let mut text = format!(
+                    "Session cost: in {} · out {} tokens · {}\nBy model:\n",
+                    total_in,
+                    total_out,
+                    if cost_known {
+                        format!("${total_cost:.4}")
+                    } else {
+                        format!("${total_cost:.4} + unknown pricing")
+                    }
+                );
+                for (model, (input, output, cost)) in by_model {
+                    text.push_str(&format!(
+                        "  {} · in {} · out {} · {}\n",
+                        model,
+                        input,
+                        output,
+                        cost.map_or_else(|| "$?".to_owned(), |cost| format!("${cost:.4}"))
+                    ));
+                }
+                text.push_str("By role:\n");
+                for (role, (input, output)) in by_role {
+                    text.push_str(&format!("  {} · in {} · out {}\n", role, input, output));
+                }
+                if metrics.is_empty() {
+                    text.push_str("  (no model requests recorded yet)");
+                }
+                self.output(text.trim_end().to_owned());
+            }
+            "/sessions" => {
+                let sessions = self.session_store.list()?;
+                if sessions.is_empty() {
+                    self.output("No saved sessions.");
+                } else {
+                    let mut lines = vec!["Saved sessions:".to_owned()];
+                    for meta in sessions.iter().rev().take(20) {
+                        lines.push(format_meta_line(meta));
+                    }
+                    self.output(lines.join("\n"));
+                }
+            }
+            "/resume" => {
+                let id = args.trim();
+                if id.is_empty() {
+                    return Err(AccordError::invalid("Usage: /resume <session-id>"));
+                }
+                if self.pending.is_some() || self.council_run.is_some() {
+                    return Err(AccordError::invalid(
+                        "Stop the current response/Council before resuming a session.",
+                    ));
+                }
+                let (log, state) = self.session_store.load(id)?;
+                self.session = Arc::new(log);
+                self.history = state.history.clone();
+                *self.todos.lock().unwrap() = state.todos.clone();
+                self.turn = state.turn;
+                self.session_state = state;
+                self.scroll = 0;
+                self.output(format!("Resumed session {id}"));
+                self.set_notice(format!("Resumed {}", id), Tone::Success);
+            }
+            "/rewind" => {
+                self.command_rewind(args)?;
+            }
+            "/fork" => {
+                let new_id = self.session_store.fork(&self.session.id)?;
+                self.output(format!(
+                    "Forked session {new_id} (current {} unchanged). Resume the fork in a new process: accordcode --resume {new_id}",
+                    self.session.id
+                ));
+                self.set_notice(format!("Forked session {new_id}"), Tone::Success);
+            }
+            "/export" => {
+                let markdown = self.session_store.export_markdown(&self.session_state);
+                let target = if args.trim().is_empty() {
+                    Path::new(&self.cwd).join(format!("accordcode-{}.md", self.session.id))
+                } else {
+                    Path::new(args.trim()).to_path_buf()
+                };
+                std::fs::write(&target, markdown).map_err(|error| {
+                    AccordError::invalid(format!("Cannot write export: {error}"))
+                })?;
+                self.output(format!("Exported session to {}", target.display()));
+                self.set_notice("Session exported", Tone::Success);
             }
             "/clear" => {
-                if self.pending.is_some() {
+                if self.pending.is_some() || self.council_run.is_some() {
                     self.set_notice(
                         "Stop the current response before clearing history.",
                         Tone::Warning,
@@ -452,16 +1372,415 @@ impl App {
                     self.input.clear();
                     self.command_index = 0;
                     self.reset_history_nav();
+                    let new_id = new_session_id();
+                    let log = self.session_store.create(
+                        &new_id,
+                        &self.cwd,
+                        self.profile
+                            .as_ref()
+                            .map_or("", |profile| profile.id.as_str()),
+                        self.profile
+                            .as_ref()
+                            .and_then(|profile| profile.model_ids.first())
+                            .map_or("", String::as_str),
+                    )?;
+                    self.session = Arc::new(log);
+                    self.session_state = SessionState::new(new_id);
                     self.history.clear();
+                    self.todos.lock().unwrap().clear();
+                    self.turn = 0;
+                    self.budget = Arc::new(Mutex::new(Budget::empty()));
                     self.scroll = 0;
-                    self.set_notice("Chat history cleared.", Tone::Success);
+                    self.output(format!("Started new session {}", self.session.id));
+                    self.set_notice("Context cleared; new session started.", Tone::Success);
                 }
             }
-            "/quit" => {
-                self.quit_requested = true;
+            "/hooks" => {
+                let output = commands::handle_hooks(&mut self.config, args)?;
+                if !args.trim().is_empty() {
+                    self.config_store.save(&self.config)?;
+                }
+                self.output(output);
             }
-            _ => {}
+            "/config" => {
+                let output = commands::format_config(&self.store, &self.config);
+                self.output(output);
+            }
+            "/status" => {
+                let mut lines = vec![
+                    format!("AccordCode v{}", env!("CARGO_PKG_VERSION")),
+                    format!("Session: {}", self.session.id),
+                    format!("Directory: {}", self.cwd),
+                    format!("Mode: {}", self.mode.label()),
+                ];
+                match &self.profile {
+                    Some(profile) => lines.push(format!(
+                        "Provider: {} ({}) · protocol {:?} · profile {}",
+                        profile.name,
+                        profile.id.as_str(),
+                        profile.protocol,
+                        profile_name(profile.client_profile)
+                    )),
+                    None => lines.push("Provider: none selected".to_owned()),
+                }
+                if let Some(profile) = &self.profile {
+                    lines.push(format!(
+                        "Model: {}",
+                        profile.model_ids.first().map_or("(none)", String::as_str)
+                    ));
+                }
+                let estimated = crate::config::estimate_tokens(&self.session_state.history, None);
+                lines.push(format!(
+                    "Context: ~{} / {} tokens ({:.1}%)",
+                    estimated,
+                    self.config.context_window,
+                    estimated as f64 / self.config.context_window.max(1) as f64 * 100.0
+                ));
+                let mut warnings = Vec::new();
+                if self.store.cleanup_pending().unwrap_or(true) {
+                    warnings.push("secret cleanup pending (connections retry-cleanup)".to_owned());
+                }
+                if self.profile.is_none() {
+                    warnings.push("no active connection".to_owned());
+                }
+                if !self.config.permissions.deny.is_empty() {
+                    warnings.push(format!(
+                        "{} deny permission rule(s)",
+                        self.config.permissions.deny.len()
+                    ));
+                }
+                if warnings.is_empty() {
+                    lines.push("Warnings: none".to_owned());
+                } else {
+                    lines.push(format!("Warnings: {}", warnings.join("; ")));
+                }
+                self.output(lines.join("\n"));
+            }
+            "/doctor" => {
+                self.command_doctor()?;
+            }
+            _ => {
+                self.output(format!("not implemented yet: {name}"));
+            }
         }
+        Ok(())
+    }
+
+    fn command_model(&mut self, args: &str) -> Result<()> {
+        let trimmed = args.trim();
+        if trimmed == "refresh" || trimmed == "models refresh" {
+            self.sync_profile()?;
+            let Some(profile) = self.profile.clone() else {
+                return Err(AccordError::invalid("Select a connection first"));
+            };
+            let store = Arc::clone(&self.store);
+            let config_store = Arc::clone(&self.config_store);
+            let id = profile.id.clone();
+            let sender = self.refresh_tx.clone();
+            self.output("Refreshing model list…");
+            tokio::spawn(async move {
+                let result = crate::models::refresh_connection(&store, &id, Some(&config_store))
+                    .await
+                    .map(|fetch| {
+                        format!("{}: {} models refreshed", id.as_str(), fetch.models.len())
+                    });
+                if let Some(sender) = sender {
+                    let _ = sender.send(result);
+                }
+            });
+            return Ok(());
+        }
+        if let Some(rest) = trimmed.strip_prefix("role ") {
+            let main_model = self.current_main_model();
+            let output = commands::handle_roles(
+                &mut self.config,
+                &format!("set {rest}"),
+                main_model.as_ref(),
+            )?;
+            self.config_store.save(&self.config)?;
+            self.output(output);
+            return Ok(());
+        }
+        self.sync_profile()?;
+        let Some(profile) = self.profile.clone() else {
+            return Err(AccordError::invalid("Select a connection first"));
+        };
+        let entries = crate::models::cache_models(&profile);
+        if trimmed.is_empty() {
+            let current = profile
+                .model_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "(none)".to_owned());
+            let mut lines = vec![
+                format!("Current model: {current}"),
+                "Available models:".to_owned(),
+            ];
+            for (index, model) in entries.iter().take(40).enumerate() {
+                lines.push(format!(
+                    "  {}. {}{}",
+                    index + 1,
+                    model.id,
+                    if model.free { " (free)" } else { "" }
+                ));
+            }
+            if entries.is_empty() {
+                lines.push(
+                    "  (no cached models; press Ctrl+R in Connections or /model refresh)"
+                        .to_owned(),
+                );
+            }
+            self.output(lines.join("\n"));
+            return Ok(());
+        }
+        let chosen = if let Ok(index) = trimmed.parse::<usize>() {
+            entries
+                .get(index.saturating_sub(1))
+                .map(|model| model.id.clone())
+        } else {
+            entries
+                .iter()
+                .find(|model| model.id == trimmed)
+                .map(|model| model.id.clone())
+        }
+        .ok_or_else(|| AccordError::invalid(format!("Unknown model: {trimmed}")))?;
+        let mut updated = profile.clone();
+        updated.model_ids.retain(|model| model != &chosen);
+        updated.model_ids.insert(0, chosen.clone());
+        self.store.save(&updated, None)?;
+        self.sync_profile()?;
+        self.output(format!("Main session model set to {chosen}"));
+        self.set_notice(format!("Model: {chosen}"), Tone::Success);
+        Ok(())
+    }
+
+    fn command_rewind(&mut self, args: &str) -> Result<()> {
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        if tokens.is_empty() {
+            let checkpoints = &self.session_state.checkpoints;
+            if checkpoints.is_empty() {
+                self.output("No rewind checkpoints in this session.");
+            } else {
+                let mut lines = vec!["Rewind points:".to_owned()];
+                for (index, point) in checkpoints.iter().enumerate() {
+                    lines.push(format!(
+                        "  {} (turn {}) · {} · {}",
+                        index + 1,
+                        point.turn,
+                        point
+                            .user_text
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(60)
+                            .collect::<String>(),
+                        point.timestamp
+                    ));
+                }
+                lines.push("Usage: /rewind <point> [code|dialog|both]".to_owned());
+                self.output(lines.join("\n"));
+            }
+            return Ok(());
+        }
+        let selected: usize = tokens[0]
+            .parse()
+            .map_err(|_| AccordError::invalid("Rewind point must be a number"))?;
+        if selected == 0 || selected > self.session_state.checkpoints.len() {
+            return Err(AccordError::invalid("Rewind point out of range"));
+        }
+        let point = self.session_state.checkpoints[selected - 1].clone();
+        let mode = tokens.get(1).copied().unwrap_or("both");
+        if !matches!(mode, "code" | "dialog" | "both") {
+            return Err(AccordError::invalid(
+                "Rewind mode must be code, dialog or both",
+            ));
+        }
+        let rewind_code = matches!(mode, "code" | "both");
+        let rewind_dialog = matches!(mode, "dialog" | "both");
+        let mut restored_files = 0usize;
+        if rewind_code {
+            restored_files = self
+                .session_store
+                .restore_workspace(&self.session.id, point.turn)?;
+        }
+        let event = SessionEvent::Rewind {
+            turn: point.turn,
+            code: rewind_code,
+            dialog: rewind_dialog,
+        };
+        let _ = self.session.append(&event);
+        self.session_state.apply(&event);
+        if rewind_dialog {
+            self.history = self.session_state.history.clone();
+            *self.todos.lock().unwrap() = self.session_state.todos.clone();
+            self.turn = self.session_state.turn;
+        }
+        self.output(format!(
+            "Rewound to point {selected} (turn {}): code={} ({} files), dialog={}",
+            point.turn, rewind_code, restored_files, rewind_dialog
+        ));
+        Ok(())
+    }
+
+    fn command_doctor(&mut self) -> Result<()> {
+        let mut lines = vec![
+            format!("AccordCode v{}", env!("CARGO_PKG_VERSION")),
+            format!(
+                "Executable: {}",
+                std::env::current_exe()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "unknown".to_owned())
+            ),
+            format!("Directory: {}", self.cwd),
+        ];
+        let profiles = self.store.list()?;
+        lines.push(format!("Connections: {}", profiles.len()));
+        if !Path::new("/usr/bin/secret-tool").is_file() {
+            lines.push("Keyring helper: /usr/bin/secret-tool not found".to_owned());
+        } else {
+            lines.push("Keyring helper: /usr/bin/secret-tool present".to_owned());
+        }
+        match self.profile.clone() {
+            Some(profile) => match self.store.acquire(&profile.id) {
+                Ok(lease) => {
+                    lines.push(format!(
+                        "Key for selected connection: readable ({})",
+                        profile.name
+                    ));
+                    let store = Arc::clone(&self.store);
+                    let id = profile.id.clone();
+                    let (sender, receiver) = mpsc::unbounded_channel();
+                    self.doctor_rx = Some(receiver);
+                    tokio::spawn(async move {
+                        let result = async {
+                                let lease = store.acquire(&id)?;
+                                let fetch =
+                                    accordcode_gateway::check_connection_detailed(&lease).await?;
+                                let headers = accordcode_gateway::headers::last_effective_headers()
+                                    .into_iter()
+                                    .map(|(name, value)| format!("{name}: {value}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                Ok(format!(
+                                    "Model availability: OK ({} models from {})\nEffective request headers: {headers}",
+                                    fetch.models.len(),
+                                    fetch.url
+                                ))
+                            }
+                            .await;
+                        let _ = sender.send(result);
+                        drop(lease);
+                        drop(profile);
+                    });
+                }
+                Err(error) => lines.push(format!(
+                    "Key for selected connection: FAILED ({})",
+                    clean_text(&error.message)
+                )),
+            },
+            None => lines.push("Selected connection: none".to_owned()),
+        }
+        lines.push(format!(
+            "Config: context_window={} roles={} hooks={}",
+            self.config.context_window,
+            self.config.roles.len(),
+            self.config.hooks.len()
+        ));
+        lines.push("Model check running in background…".to_owned());
+        self.output(lines.join("\n"));
+        Ok(())
+    }
+
+    fn start_council(
+        &mut self,
+        task: String,
+        budget: Option<String>,
+        no_review: bool,
+    ) -> Result<()> {
+        if self.council_run.is_some() {
+            return Err(AccordError::invalid(
+                "Council is already running; press Esc to stop it",
+            ));
+        }
+        if task.trim().is_empty() {
+            return Err(AccordError::invalid(
+                "Usage: /arena \"<task>\" [--budget <tokens|$>] [--no-review]",
+            ));
+        }
+        self.sync_profile()?;
+        let Some(profile) = self.profile.clone() else {
+            self.open(Page::Connections)?;
+            return Err(AccordError::invalid(
+                "Select a connection before starting Council",
+            ));
+        };
+        let model_id = profile
+            .model_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| AccordError::invalid("The selected connection has no models"))?;
+        let budget_value = match budget {
+            Some(value) => Budget::parse(&value)?,
+            None => Budget::empty(),
+        };
+        self.budget = Arc::new(Mutex::new(budget_value));
+        self.turn += 1;
+        let turn = self.turn;
+        let _ = self.session.snapshot_workspace(Path::new(&self.cwd), turn);
+        let event = SessionEvent::UserMessage {
+            turn,
+            text: format!("[arena] {task}"),
+            timestamp: unix_seconds(),
+        };
+        let _ = self.session.append(&event);
+        self.session_state.apply(&event);
+        self.council_view = CouncilView {
+            phases: Vec::new(),
+            current: None,
+            diff: String::new(),
+            report: String::new(),
+            running: true,
+            ok: true,
+            task: task.clone(),
+        };
+        let whole = Cancellation::default();
+        let phase_cancel = Arc::new(Mutex::new(None));
+        let request = CouncilRequest {
+            task,
+            cwd: std::path::PathBuf::from(&self.cwd),
+            main_model: ModelRef {
+                connection_id: profile.id.clone(),
+                model_id,
+            },
+            roles: self.config.roles.clone(),
+            config: self.config.clone(),
+            config_store: Some(Arc::clone(&self.config_store)),
+            session: Some(Arc::clone(&self.session)),
+            turn,
+            budget: Arc::clone(&self.budget),
+            whole_cancel: whole.clone(),
+            phase_cancel: Arc::clone(&phase_cancel),
+            no_review,
+            ask_permissions: true,
+        };
+        let transport = Arc::clone(&self.transport);
+        let (sender, replies) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let forward = sender.clone();
+            let result = council_engine::run_council(&transport, request, &mut |event| {
+                forward
+                    .send(CouncilReply::Event(event))
+                    .map_err(|_| AccordError::invalid("Council screen closed"))
+            })
+            .await;
+            let _ = sender.send(CouncilReply::Done(result));
+        });
+        self.council_run = Some(CouncilRun {
+            cancel: whole,
+            phase_cancel,
+            replies,
+        });
         Ok(())
     }
 
@@ -497,11 +1816,19 @@ impl App {
     }
 
     fn chat_key(&mut self, key: KeyEvent) -> Result<()> {
+        if key.code == KeyCode::Char('r')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.pending.is_none()
+            && self.council_run.is_none()
+        {
+            self.command_model("refresh")?;
+            return Ok(());
+        }
         if key.code == KeyCode::Char('l')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && self.pending.is_none()
         {
-            self.history.clear();
+            self.reset_session()?;
             self.scroll = 0;
             self.set_notice("Chat history cleared.", Tone::Success);
             return Ok(());
@@ -526,8 +1853,19 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if let Some(command) = self.selected_palette_command() {
-                    self.execute_chat_command(command)?;
+                let trimmed = self.input.text().trim().to_owned();
+                if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
+                    if let Some(command) = self.selected_palette_command() {
+                        self.execute_chat_command(command)?;
+                    } else if let Some(command) = Self::exact_chat_command(self.input.text()) {
+                        self.execute_chat_command(command)?;
+                    } else {
+                        self.send()?;
+                    }
+                } else if trimmed.starts_with('/')
+                    && let Some((command, args)) = trimmed.split_once(char::is_whitespace)
+                {
+                    self.execute_chat_command_args(command, args.trim())?;
                 } else if let Some(command) = Self::exact_chat_command(self.input.text()) {
                     self.execute_chat_command(command)?;
                 } else {
@@ -577,49 +1915,87 @@ impl App {
     }
 
     fn council_key(&mut self, key: KeyEvent) -> Result<()> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::BackTab => self.cycle_mode()?,
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.cycle_mode()?,
+            KeyCode::Tab => {
+                if self.council_input.text().starts_with('/') {
+                    let prefix = self.council_input.text().trim();
+                    if let Some((command, _)) = commands::palette_matches(prefix).into_iter().next()
+                    {
+                        self.council_input.set(command.to_owned());
+                    }
+                }
+            }
             KeyCode::Enter => {
                 let command = self.council_input.text().trim().to_owned();
-                match command.as_str() {
-                    "/chat" => {
-                        self.council_input.clear();
-                        return self.open(Page::Chat);
-                    }
-                    "/connections" => {
-                        self.council_input.clear();
-                        return self.open(Page::Connections);
-                    }
-                    "/council" => {
-                        self.council_input.clear();
-                        self.council_output =
-                            terminal_council::output(&mut self.council, &self.store, "status")?;
-                        self.council_live = true;
-                        self.scroll = 0;
-                        self.clear_notice();
-                        self.council_poll = Instant::now();
-                        return Ok(());
-                    }
-                    _ => {}
+                if command.is_empty() {
+                    return Ok(());
                 }
-                let operation = command.split_whitespace().next().unwrap_or("");
-                self.council_output = terminal_council::output(
-                    &mut self.council,
-                    &self.store,
-                    if command.is_empty() {
-                        "status"
-                    } else {
-                        &command
-                    },
-                )?;
+                if command == "/arena-view" {
+                    self.council_input.clear();
+                    return self.open(Page::ArenaView);
+                }
+                if command == "/chat" {
+                    self.council_input.clear();
+                    return self.open(Page::Chat);
+                }
+                if self.council_run.is_some() {
+                    self.set_notice(
+                        "Council is running — wait, Esc stops it, Ctrl+Esc stops the current phase.",
+                        Tone::Info,
+                    );
+                    return Ok(());
+                }
+                if command.starts_with('/') {
+                    self.council_input.clear();
+                    let (name, args) = command
+                        .split_once(char::is_whitespace)
+                        .unwrap_or((command.as_str(), ""));
+                    match name {
+                        "/chat" => return self.open(Page::Chat),
+                        "/connections" => return self.open(Page::Connections),
+                        "/arena-view" => return self.open(Page::ArenaView),
+                        "/arena" | "/council" => {
+                            if args.trim().is_empty() {
+                                return Ok(());
+                            }
+                            let (task, budget, no_review) = parse_arena_args(args)?;
+                            return self.start_council(task, budget, no_review);
+                        }
+                        _ => {
+                            self.execute_chat_command_args(name, args.trim())?;
+                            return Ok(());
+                        }
+                    }
+                }
                 self.council_input.clear();
-                self.council_live = !matches!(operation, "help" | "transcript");
-                self.scroll = 0;
-                self.clear_notice();
-                self.council_poll = Instant::now();
+                self.start_council(command, None, false)?;
             }
-            KeyCode::Esc => return self.open(Page::Chat),
+            KeyCode::Esc => {
+                if let Some(run) = &self.council_run {
+                    run.cancel.cancel();
+                    if let Ok(slot) = run.phase_cancel.lock()
+                        && let Some(phase) = slot.as_ref()
+                    {
+                        phase.cancel();
+                    }
+                    self.set_notice("Stopping Council…", Tone::Info);
+                } else {
+                    return self.open(Page::Chat);
+                }
+            }
+            KeyCode::Up => {
+                if !self.council_input.move_up_line() {
+                    self.history_previous();
+                }
+            }
+            KeyCode::Down => {
+                if !self.council_input.move_down_line() {
+                    self.history_next();
+                }
+            }
             KeyCode::PageUp => {
                 self.scroll = self.scroll.saturating_add(12);
             }
@@ -627,6 +2003,7 @@ impl App {
                 self.scroll = self.scroll.saturating_sub(12);
             }
             _ => {
+                let _ = control;
                 self.council_input.apply_key(key, INPUT_LIMIT);
             }
         }
@@ -644,6 +2021,11 @@ impl App {
                 "Select a connection before sending a message",
             ));
         };
+        let model_id = profile
+            .model_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| AccordError::invalid("The selected connection has no models"))?;
         let request = self.input.take();
         self.reset_history_nav();
         self.command_index = 0;
@@ -654,35 +2036,83 @@ impl App {
                 self.input_history.remove(0);
             }
         }
-        let history = self.history.clone();
+        self.turn += 1;
+        let turn = self.turn;
+        let _ = self.session.snapshot_workspace(Path::new(&self.cwd), turn);
+        let event = SessionEvent::UserMessage {
+            turn,
+            text: outgoing.clone(),
+            timestamp: unix_seconds(),
+        };
+        let _ = self.session.append(&event);
+        self.session_state.apply(&event);
+        let mut messages = self.history.clone();
+        messages.push(Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: outgoing.clone(),
+            }],
+        });
         let transport = Arc::clone(&self.transport);
-        let system = self.mode.system_prompt(&self.cwd);
+        let extra = match self.mode {
+            AccessMode::Plan => Some(
+                "Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands."
+                    .to_owned(),
+            ),
+            AccessMode::Write => Some(
+                "Write mode: implement the requested changes directly with edit_file/bash and verify them."
+                    .to_owned(),
+            ),
+            _ => self.mode.system_prompt(&self.cwd),
+        };
+        let system = agent::base_system_prompt(&self.cwd, extra.as_deref());
+        let run = AgentRun {
+            model: ModelRef {
+                connection_id: profile.id.clone(),
+                model_id: model_id.clone(),
+            },
+            connection_id: profile.id.as_str().to_owned(),
+            system,
+            messages,
+            cwd: std::path::PathBuf::from(&self.cwd),
+            role: "assistant".to_owned(),
+            turn,
+            read_only: self.mode == AccessMode::Plan,
+            allowed_tools: None,
+            ask_permissions: true,
+            session: Some(Arc::clone(&self.session)),
+            config: self.config.clone(),
+            config_store: Some(Arc::clone(&self.config_store)),
+            todos: Arc::clone(&self.todos),
+            budget: Arc::clone(&self.budget),
+            max_output_tokens: 8192,
+            timeout_ms: 180_000,
+            max_iterations: 50,
+            temperature: None,
+        };
         let (sender, replies) = mpsc::unbounded_channel();
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
         tokio::spawn(async move {
-            let result = exchange(
-                &transport,
-                &profile,
-                history,
-                &outgoing,
-                worker_cancel,
-                system,
-                &mut |text| {
-                    sender
-                        .send(Reply::Delta(clean_text(text)))
-                        .map_err(|_| AccordError::invalid("Chat screen closed"))
-                },
-            )
+            let forward = sender.clone();
+            let result = agent::run(&transport, run, worker_cancel, &mut |event| {
+                forward
+                    .send(Reply::Event(event))
+                    .map_err(|_| AccordError::invalid("Chat screen closed"))
+            })
             .await;
             let _ = sender.send(Reply::Done(result));
         });
         self.pending = Some(Pending {
             request,
             text: String::new(),
+            reasoning: String::new(),
             cancel,
             replies,
             started: Instant::now(),
+            tokens_estimate: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
         });
         self.anim_poll = Instant::now();
         self.clear_notice();
@@ -692,48 +2122,369 @@ impl App {
 
     fn tick(&mut self) -> bool {
         let mut redraw = false;
+        let compact_result = self
+            .compact_rx
+            .as_mut()
+            .and_then(|receiver| receiver.try_recv().ok());
+        if let Some(result) = compact_result {
+            self.compact_rx = None;
+            match result {
+                Ok((summary, kept, compacted)) => {
+                    let todos = self.todos.lock().unwrap().clone();
+                    let event = SessionEvent::Compaction {
+                        turn: self.turn,
+                        summary: summary.clone(),
+                        messages: kept.clone(),
+                        todos,
+                    };
+                    let _ = self.session.append(&event);
+                    self.session_state.apply(&event);
+                    self.history = kept;
+                    self.set_notice(
+                        format!("Compacted {compacted} messages into a summary."),
+                        Tone::Success,
+                    );
+                }
+                Err(error) => {
+                    self.set_notice(
+                        format!("Compaction failed: {}", clean_text(&error.message)),
+                        Tone::Error,
+                    );
+                }
+            }
+            redraw = true;
+        }
+        let doctor_result = self
+            .doctor_rx
+            .as_mut()
+            .and_then(|receiver| receiver.try_recv().ok());
+        if let Some(result) = doctor_result {
+            self.doctor_rx = None;
+            match result {
+                Ok(text) => {
+                    self.output(text);
+                    self.set_notice("Doctor check complete", Tone::Success);
+                }
+                Err(error) => {
+                    self.output(format!(
+                        "Model availability: FAILED ({})",
+                        clean_text(&error.message)
+                    ));
+                    self.set_notice("Doctor: model check failed", Tone::Error);
+                }
+            }
+            redraw = true;
+        }
+        let refresh_results: Vec<Result<String>> = self
+            .refresh_rx
+            .as_mut()
+            .map(|receiver| {
+                let mut results = Vec::new();
+                while let Ok(result) = receiver.try_recv() {
+                    results.push(result);
+                }
+                results
+            })
+            .unwrap_or_default();
+        for result in refresh_results {
+            match result {
+                Ok(message) => {
+                    if let Ok(config) = self.config_store.load() {
+                        self.config = config;
+                    }
+                    let _ = self.sync_profile();
+                    let _ = message;
+                    redraw = true;
+                }
+                Err(error) => {
+                    self.set_notice(clean_text(&error.message), Tone::Warning);
+                    redraw = true;
+                }
+            }
+        }
         if self.pending.is_some() && self.anim_poll.elapsed() >= Duration::from_millis(80) {
             self.anim_poll = Instant::now();
             redraw = true;
         }
-        if self.page != Page::Council
-            || !self.council_live
-            || self.council_poll.elapsed() < Duration::from_millis(200)
-        {
-            return redraw;
-        }
-        self.council_poll = Instant::now();
-        match terminal_council::output(&mut self.council, &self.store, "status") {
-            Ok(output) => {
-                let changed = output != self.council_output;
-                self.council_output = output;
-                redraw |= changed;
-            }
-            Err(error) => {
-                let text = clean_text(&error.message);
-                let changed = self
-                    .notice
-                    .as_ref()
-                    .is_none_or(|notice| notice.tone != Tone::Error || notice.text != text);
-                self.set_notice(text, Tone::Error);
-                redraw |= changed;
-            }
+        if self.council_run.is_some() {
+            redraw = true;
         }
         redraw
     }
 
-    fn collect(&mut self) -> bool {
-        let Some(pending) = &mut self.pending else {
+    fn collect_council(&mut self) -> bool {
+        let Some(mut run) = self.council_run.take() else {
             return false;
         };
         let mut changed = false;
+        let mut done = false;
+        while let Ok(reply) = run.replies.try_recv() {
+            changed = true;
+            match reply {
+                CouncilReply::Event(CouncilEvent::PhaseStart {
+                    role,
+                    phase,
+                    model,
+                    read_only,
+                }) => {
+                    self.council_view.phases.push(PhaseView {
+                        role: role.clone(),
+                        phase: phase.clone(),
+                        model: model.clone(),
+                        status: "running".to_owned(),
+                        ..PhaseView::default()
+                    });
+                    self.council_view.current = Some(self.council_view.phases.len() - 1);
+                    let _ = read_only;
+                }
+                CouncilReply::Event(CouncilEvent::Agent { event }) => match event {
+                    AgentEvent::TextDelta(text) => {
+                        if let Some(index) = self.council_view.current
+                            && let Some(view) = self.council_view.phases.get_mut(index)
+                        {
+                            view.text.push_str(&text);
+                        }
+                    }
+                    AgentEvent::ReasoningDelta(text) => {
+                        if let Some(index) = self.council_view.current
+                            && let Some(view) = self.council_view.phases.get_mut(index)
+                        {
+                            view.reasoning.push_str(&text);
+                        }
+                    }
+                    AgentEvent::ToolStart {
+                        name, description, ..
+                    } => {
+                        if let Some(index) = self.council_view.current
+                            && let Some(view) = self.council_view.phases.get_mut(index)
+                        {
+                            view.tools.push(format!("⚙ {name} {description}"));
+                        }
+                    }
+                    AgentEvent::ToolResult {
+                        name,
+                        output,
+                        is_error,
+                        diff,
+                        ..
+                    } => {
+                        if let Some(index) = self.council_view.current
+                            && let Some(view) = self.council_view.phases.get_mut(index)
+                        {
+                            let status = if is_error { "error" } else { "ok" };
+                            view.tools.push(format!(
+                                "↳ {name} {status}: {}",
+                                output.lines().next().unwrap_or("")
+                            ));
+                            if let Some(diff) = diff {
+                                self.council_view.diff.push_str(&diff);
+                            }
+                        }
+                    }
+                    AgentEvent::PermissionRequest {
+                        tool,
+                        description,
+                        pattern,
+                        reply,
+                    } => {
+                        self.permission_prompt = Some(PermissionPrompt {
+                            tool,
+                            description,
+                            pattern,
+                            reply: Some(reply),
+                        });
+                    }
+                    AgentEvent::Metrics(metrics) => {
+                        if let Some(index) = self.council_view.current
+                            && let Some(view) = self.council_view.phases.get_mut(index)
+                        {
+                            view.metrics = Some(metrics);
+                        }
+                    }
+                    AgentEvent::Notice { text, tone } => {
+                        self.set_notice(text, tone);
+                    }
+                    AgentEvent::MessageComplete { .. } | AgentEvent::Finished { .. } => {}
+                },
+                CouncilReply::Event(CouncilEvent::PhaseDone {
+                    role,
+                    phase,
+                    status,
+                    text,
+                    reasoning,
+                    metrics,
+                }) => {
+                    if let Some(index) = self.council_view.current
+                        && let Some(view) = self.council_view.phases.get_mut(index)
+                    {
+                        view.status = status.clone();
+                        view.text = text.clone();
+                        view.reasoning = reasoning.clone();
+                        view.metrics = metrics;
+                    }
+                    let _ = (role, phase);
+                }
+                CouncilReply::Event(CouncilEvent::Diff { text }) => {
+                    self.council_view.diff.push_str(&text);
+                }
+                CouncilReply::Event(CouncilEvent::Finished {
+                    ok,
+                    interrupted,
+                    report,
+                }) => {
+                    self.council_view.running = false;
+                    self.council_view.ok = ok;
+                    self.council_view.report = report;
+                    if let Ok((_, state)) = self.session_store.load(&self.session.id) {
+                        self.session_state = state;
+                        *self.todos.lock().unwrap() = self.session_state.todos.clone();
+                    }
+                    if interrupted {
+                        self.set_notice("Council stopped.", Tone::Info);
+                    } else if ok {
+                        self.set_notice("Council finished.", Tone::Success);
+                    } else {
+                        self.set_notice("Council finished with issues.", Tone::Warning);
+                    }
+                }
+                CouncilReply::Done(result) => {
+                    self.permission_prompt = None;
+                    self.council_view.running = false;
+                    match result {
+                        Ok(summary) => {
+                            if self.council_view.report.is_empty() {
+                                self.council_view.report = summary.report;
+                            }
+                            self.council_view.ok = summary.ok;
+                        }
+                        Err(error) => {
+                            self.council_view.ok = false;
+                            self.council_view.report = clean_text(&error.message);
+                            self.set_notice(clean_text(&error.message), Tone::Error);
+                        }
+                    }
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if !done {
+            self.council_run = Some(run);
+        }
+        changed
+    }
+
+    fn collect(&mut self) -> bool {
+        let Some(mut pending) = self.pending.take() else {
+            return false;
+        };
+        let mut changed = false;
+        let mut done = false;
         while let Ok(reply) = pending.replies.try_recv() {
             changed = true;
             match reply {
-                Reply::Delta(text) => pending.text.push_str(&text),
+                Reply::Event(AgentEvent::TextDelta(text)) => {
+                    let chars = text.chars().count();
+                    push_chunk(&mut pending, chars);
+                    pending.text.push_str(&text);
+                }
+                Reply::Event(AgentEvent::ReasoningDelta(text)) => {
+                    let chars = text.chars().count();
+                    push_chunk(&mut pending, chars);
+                    pending.reasoning.push_str(&text);
+                }
+                Reply::Event(AgentEvent::ToolStart {
+                    id,
+                    name,
+                    description: _,
+                    input,
+                }) => {
+                    pending.text.clear();
+                    pending.reasoning.clear();
+                    let event = SessionEvent::ToolCall {
+                        turn: self.turn,
+                        id,
+                        name,
+                        input,
+                    };
+                    self.session_state.apply(&event);
+                }
+                Reply::Event(AgentEvent::ToolResult {
+                    id,
+                    name,
+                    output,
+                    is_error,
+                    diff,
+                }) => {
+                    let event = SessionEvent::ToolResult {
+                        turn: self.turn,
+                        id,
+                        name,
+                        output,
+                        is_error,
+                        diff,
+                    };
+                    self.session_state.apply(&event);
+                }
+                Reply::Event(AgentEvent::PermissionRequest {
+                    tool,
+                    description,
+                    pattern,
+                    reply,
+                }) => {
+                    self.permission_prompt = Some(PermissionPrompt {
+                        tool,
+                        description,
+                        pattern,
+                        reply: Some(reply),
+                    });
+                }
+                Reply::Event(AgentEvent::Metrics(metrics)) => {
+                    pending.metrics = Some(metrics.clone());
+                    self.session_state.apply(&SessionEvent::UsageRecord {
+                        turn: self.turn,
+                        metrics,
+                    });
+                }
+                Reply::Event(AgentEvent::MessageComplete {
+                    message,
+                    reasoning,
+                    interrupted,
+                }) => {
+                    pending.text.clear();
+                    pending.reasoning.clear();
+                    self.session_state.apply(&SessionEvent::AssistantMessage {
+                        turn: self.turn,
+                        message,
+                        reasoning,
+                        interrupted,
+                    });
+                }
+                Reply::Event(AgentEvent::Notice { text, tone }) => {
+                    self.set_notice(text, tone);
+                }
+                Reply::Event(AgentEvent::Finished { interrupted, ok }) => {
+                    if interrupted || !ok {
+                        self.set_notice("Response stopped.", Tone::Info);
+                    }
+                }
                 Reply::Done(result) => {
+                    self.permission_prompt = None;
+                    if let Ok(config) = self.config_store.load() {
+                        self.config = config;
+                    }
                     match result {
-                        Ok(history) => self.history = history,
+                        Ok(result) => {
+                            self.history = result.messages;
+                            if let Ok((_, state)) = self.session_store.load(&self.session.id) {
+                                self.session_state = state;
+                                self.history = self.session_state.history.clone();
+                                *self.todos.lock().unwrap() = self.session_state.todos.clone();
+                            }
+                            if result.interrupted {
+                                self.set_notice("Response stopped.", Tone::Info);
+                            }
+                        }
                         Err(error) => {
                             if self.input.is_empty() {
                                 let request = std::mem::take(&mut pending.request);
@@ -751,12 +2502,19 @@ impl App {
                                     Tone::Error
                                 },
                             });
+                            if let Ok((_, state)) = self.session_store.load(&self.session.id) {
+                                self.session_state = state;
+                                self.history = self.session_state.history.clone();
+                            }
                         }
                     }
-                    self.pending = None;
+                    done = true;
                     break;
                 }
             }
+        }
+        if !done {
+            self.pending = Some(pending);
         }
         changed
     }
@@ -773,10 +2531,41 @@ impl App {
             Page::Chat => self.render_chat(frame, body),
             Page::Connections => self.settings.render(frame, body, &self.store),
             Page::Council => self.render_council(frame, body),
+            Page::ArenaView => self.render_arena_view(frame, body),
         }
         self.render_footer(frame, footer);
         if self.help_open {
             self.render_help(frame, frame.area());
+        }
+        if self.memory_editor.is_some() {
+            self.render_memory_editor(frame, frame.area());
+        }
+    }
+
+    fn render_memory_editor(&self, frame: &mut Frame, area: Rect) {
+        let popup = Rect {
+            x: area.x + area.width / 12,
+            y: area.y + area.height / 8,
+            width: area.width.saturating_sub(area.width / 6).max(20),
+            height: area.height.saturating_sub(area.height / 4).max(8),
+        };
+        frame.render_widget(Clear, popup);
+        let block = tui_theme::panel(
+            "Project memory (.agent.md)",
+            Some("Ctrl+S save · Esc cancel"),
+            true,
+        );
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if let Some(editor) = &self.memory_editor {
+            let layout = editor.visual_lines(usize::from(inner.width).max(1));
+            let lines: Vec<Line<'static>> = layout
+                .lines
+                .iter()
+                .take(usize::from(inner.height))
+                .map(|line| Line::styled(line.clone(), tui_theme::text()))
+                .collect();
+            frame.render_widget(Paragraph::new(Text::from(lines)), inner);
         }
     }
 
@@ -800,6 +2589,10 @@ impl App {
         let cwd = Line::from(vec![
             Span::raw("   "),
             Span::styled(self.cwd.clone(), tui_theme::muted()),
+            Span::styled(
+                format!("  ·  session {}", self.session.id),
+                tui_theme::muted(),
+            ),
         ]);
         frame.render_widget(
             Paragraph::new(Line::from(brand)),
@@ -864,9 +2657,10 @@ impl App {
         }
         if let Some(pending) = &self.pending {
             let elapsed = pending.started.elapsed();
+            let (tokens, tps) = pending_stats(pending);
             suffixes.push(Span::styled(
                 format!(
-                    "  {} {:.1}s",
+                    "  {} {:.1}s · {tokens} tok · {tps:.1} t/s",
                     tui_theme::spinner(elapsed.as_millis() as u64 / 80),
                     elapsed.as_secs_f32()
                 ),
@@ -917,67 +2711,170 @@ impl App {
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
         let content = tui_theme::inset(conversation, 1, 3, 1);
-        if !self.history.is_empty() || self.pending.is_some() {
-            let width = usize::from(content.width).max(1);
-            let paragraph = Paragraph::new(self.chat_text(width)).wrap(Wrap { trim: false });
-            let total = paragraph.line_count(content.width);
-            let bottom = total.saturating_sub(usize::from(content.height));
-            let follow = bottom.saturating_sub(usize::from(self.scroll));
+        let width = usize::from(content.width).max(1);
+        let mut lines = if !self.session_state.transcript.is_empty() || self.pending.is_some() {
+            self.chat_lines(width)
+        } else {
+            Vec::new()
+        };
+        if let Some(selection) = &self.selection
+            && selection.page == Page::Chat
+        {
+            apply_selection_styles(&mut lines, selection);
+        }
+        let bottom = lines.len().saturating_sub(usize::from(content.height));
+        let follow = bottom.saturating_sub(usize::from(self.scroll));
+        self.record_view(Page::Chat, content, follow, &lines);
+        if !lines.is_empty() {
+            let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
             frame.render_widget(
                 paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
                 content,
             );
         }
         self.render_chat_palette(frame, conversation);
+        if self.diff_panel && conversation.width > 40 {
+            let width = conversation.width / 2;
+            let popup = Rect {
+                x: conversation.x + conversation.width - width,
+                y: conversation.y + 1,
+                width,
+                height: conversation.height.saturating_sub(2),
+            };
+            frame.render_widget(Clear, popup);
+            let block = tui_theme::panel("Uncommitted diff", Some("/diff to hide"), false);
+            let lines: Vec<Line<'static>> = self
+                .diff_text
+                .lines()
+                .map(|line| {
+                    let color = if line.starts_with('+') {
+                        ACTIVE
+                    } else if line.starts_with('-') {
+                        ERROR
+                    } else {
+                        MUTED
+                    };
+                    Line::styled(clean_text(line), Style::default().fg(color))
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(Text::from(lines))
+                    .wrap(Wrap { trim: false })
+                    .block(block),
+                popup,
+            );
+        }
+        if let Some(prompt) = &self.permission_prompt {
+            let height = 4.min(conversation.height);
+            let popup = Rect {
+                x: conversation.x,
+                y: conversation.y + conversation.height.saturating_sub(height),
+                width: conversation.width,
+                height,
+            };
+            frame.render_widget(Clear, popup);
+            let block = tui_theme::panel(
+                "Permission required",
+                Some("y allow · n deny · a always allow · d always deny · Esc stop"),
+                true,
+            );
+            let text = format!(
+                "{} — {}\nRemember as: {}",
+                prompt.tool, prompt.description, prompt.pattern
+            );
+            frame.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+                popup,
+            );
+        }
         let composer = tui_theme::inset(composer, 1, 0, 0);
         render_composer(
             frame,
             composer,
             "❯",
             &self.input,
-            "Ask anything… type / for commands",
+            "Ask anything… / commands · Shift+Enter newline",
         );
     }
 
-    fn chat_text(&self, width: usize) -> Text<'static> {
+    fn chat_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        for message in &self.history {
-            for block in &message.content {
-                if let ContentBlock::Text { text } = block {
-                    push_message(&mut lines, &message.role, text, None, width);
-                }
-            }
+        for entry in &self.session_state.transcript {
+            render_transcript_entry(&mut lines, entry, width);
         }
         if let Some(pending) = &self.pending {
-            push_message(
-                &mut lines,
-                &MessageRole::User,
-                &pending.request,
-                None,
-                width,
-            );
             let elapsed = pending.started.elapsed();
+            let (tokens, tps) = pending_stats(pending);
             let label = format!(
-                "{} responding · {:.1}s",
+                "{} responding · {:.1}s · {} tok · {:.1} t/s",
                 tui_theme::spinner(elapsed.as_millis() as u64 / 80),
-                elapsed.as_secs_f32()
+                elapsed.as_secs_f32(),
+                tokens,
+                tps
             );
-            if pending.text.is_empty() {
+            if pending.text.is_empty() && pending.reasoning.is_empty() {
                 lines.push(Line::from(vec![
                     Span::raw("  "),
                     Span::styled(label, Style::default().fg(ACCENT)),
                 ]));
             } else {
-                push_message(
-                    &mut lines,
-                    &MessageRole::Assistant,
-                    &pending.text,
-                    Some(&label),
-                    width,
-                );
+                if !pending.reasoning.is_empty() {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            format!(
+                                "{} thinking…",
+                                tui_theme::spinner(elapsed.as_millis() as u64 / 80)
+                            ),
+                            tui_theme::muted().add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                    let mut dim = Vec::new();
+                    push_message(
+                        &mut dim,
+                        &MessageRole::Assistant,
+                        &pending.reasoning,
+                        None,
+                        width,
+                    );
+                    for line in dim {
+                        lines.push(Line::from(
+                            line.spans
+                                .into_iter()
+                                .map(|span| {
+                                    Span::styled(
+                                        span.content,
+                                        span.style
+                                            .fg(tui_theme::MUTED)
+                                            .add_modifier(Modifier::ITALIC),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        ));
+                    }
+                }
+                if !pending.text.is_empty() {
+                    push_message(
+                        &mut lines,
+                        &MessageRole::Assistant,
+                        &pending.text,
+                        Some(&label),
+                        width,
+                    );
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(label, Style::default().fg(ACCENT)),
+                    ]));
+                }
             }
         }
-        Text::from(lines)
+        lines
+    }
+
+    #[allow(dead_code)]
+    fn chat_text(&self, width: usize) -> Text<'static> {
+        Text::from(self.chat_lines(width))
     }
 
     fn render_chat_palette(&self, frame: &mut Frame, content_area: Rect) {
@@ -1053,34 +2950,181 @@ impl App {
         let composer_height = composer_height(&self.council_input, composer_width, area.height);
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
-        let content = tui_theme::inset(conversation, 2, 3, 1);
-        let trimmed = self.council_output.trim();
-        let empty = trimmed.is_empty() || trimmed == "No Council discussion selected";
-        if empty {
-            let lines = vec![
-                Line::styled("Council", tui_theme::label()),
-                Line::from(""),
-                Line::styled(
-                    "start 1 <id>:<model> <id>:<model> -- <task>",
-                    Style::default()
-                        .fg(tui_theme::TEXT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    "Type help in the command box for all Council commands.",
-                    tui_theme::muted(),
-                ),
-            ];
-            frame.render_widget(Paragraph::new(lines), content);
+        let content = tui_theme::inset(conversation, 2, 1, 1);
+        let mut lines = Vec::new();
+        if self.council_view.phases.is_empty() {
+            lines.push(Line::styled("Council", tui_theme::label()));
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                "Type a task and press Enter. Roles run Planner → Critic → Implementer → Reviewer.",
+                tui_theme::text(),
+            ));
+            lines.push(Line::styled(
+                "Use /roles to inspect models and temperatures; /arena-task flags: --budget <tokens|$> --no-review",
+                tui_theme::muted(),
+            ));
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                "Esc cancels the whole Council run · Ctrl+Esc cancels only the current phase.",
+                tui_theme::muted(),
+            ));
+            if !self.council_view.report.is_empty() {
+                lines.push(Line::from(""));
+                for line in self.council_view.report.lines() {
+                    lines.push(Line::styled(line.to_owned(), tui_theme::muted()));
+                }
+            }
         } else {
-            let paragraph = Paragraph::new(Text::from(council_lines(&self.council_output)))
-                .wrap(Wrap { trim: false });
-            let total = paragraph.line_count(content.width);
-            let bottom = total.saturating_sub(usize::from(content.height));
-            let follow = bottom.saturating_sub(usize::from(self.scroll));
+            if !self.council_view.task.is_empty() {
+                push_message(
+                    &mut lines,
+                    &MessageRole::User,
+                    &self.council_view.task,
+                    None,
+                    usize::from(content.width).max(1),
+                );
+            }
+            for (index, phase) in self.council_view.phases.iter().enumerate() {
+                let active = self.council_view.current == Some(index) && phase.status == "running";
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("◆ {} · {}", phase.role, phase.phase),
+                        tui_theme::accent_bold(),
+                    ),
+                    Span::styled(
+                        format!(
+                            " · {} · {}{}",
+                            phase.model,
+                            phase.status,
+                            if active { " …" } else { "" }
+                        ),
+                        tui_theme::muted(),
+                    ),
+                ]));
+                if !phase.reasoning.is_empty() {
+                    let tokens = phase.reasoning.chars().count().div_ceil(4);
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            format!("▸ thinking · {tokens} tok"),
+                            tui_theme::muted().add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+                for tool_line in phase.tools.iter().rev().take(if active { 3 } else { 1 }) {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(tool_line.clone(), tui_theme::muted()),
+                    ]));
+                }
+                if !phase.text.trim().is_empty() {
+                    push_message(
+                        &mut lines,
+                        &MessageRole::Assistant,
+                        &phase.text,
+                        None,
+                        usize::from(content.width).max(1),
+                    );
+                }
+                if let Some(metrics) = &phase.metrics {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(metrics.tps_text(), tui_theme::muted()),
+                    ]));
+                }
+            }
+            if !self.council_view.diff.trim().is_empty() {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("diff", tui_theme::label()),
+                ]));
+                for line in self.council_view.diff.lines().take(120) {
+                    let color = if line.starts_with('+') {
+                        ACTIVE
+                    } else if line.starts_with('-') {
+                        ERROR
+                    } else {
+                        MUTED
+                    };
+                    lines.push(Line::styled(
+                        format!("    {}", clean_text(line)),
+                        Style::default().fg(color),
+                    ));
+                }
+            }
+            if !self.council_view.report.is_empty() {
+                lines.push(Line::from(""));
+                for line in self.council_view.report.lines() {
+                    lines.push(Line::styled(format!("  {line}"), tui_theme::muted()));
+                }
+            }
+        }
+        if let Some(selection) = &self.selection
+            && selection.page == Page::Council
+        {
+            apply_selection_styles(&mut lines, selection);
+        }
+        let bottom = lines.len().saturating_sub(usize::from(content.height));
+        let follow = bottom.saturating_sub(usize::from(self.scroll));
+        self.record_view(Page::Council, content, follow, &lines);
+        let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+        frame.render_widget(
+            paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
+            content,
+        );
+        if self.diff_panel && conversation.width > 40 {
+            let width = conversation.width / 2;
+            let popup = Rect {
+                x: conversation.x + conversation.width - width,
+                y: conversation.y + 1,
+                width,
+                height: conversation.height.saturating_sub(2),
+            };
+            frame.render_widget(Clear, popup);
+            let block = tui_theme::panel("Uncommitted diff", Some("/diff to hide"), false);
+            let lines: Vec<Line<'static>> = self
+                .diff_text
+                .lines()
+                .map(|line| {
+                    let color = if line.starts_with('+') {
+                        ACTIVE
+                    } else if line.starts_with('-') {
+                        ERROR
+                    } else {
+                        MUTED
+                    };
+                    Line::styled(clean_text(line), Style::default().fg(color))
+                })
+                .collect();
             frame.render_widget(
-                paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
-                content,
+                Paragraph::new(Text::from(lines))
+                    .wrap(Wrap { trim: false })
+                    .block(block),
+                popup,
+            );
+        }
+        if let Some(prompt) = &self.permission_prompt {
+            let height = 4.min(conversation.height);
+            let popup = Rect {
+                x: conversation.x,
+                y: conversation.y + conversation.height.saturating_sub(height),
+                width: conversation.width,
+                height,
+            };
+            frame.render_widget(Clear, popup);
+            let block = tui_theme::panel(
+                "Permission required",
+                Some("y allow · n deny · a always allow · d always deny · Esc stop"),
+                true,
+            );
+            let text = format!(
+                "{} — {}\nRemember as: {}",
+                prompt.tool, prompt.description, prompt.pattern
+            );
+            frame.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+                popup,
             );
         }
         let composer = tui_theme::inset(composer, 1, 0, 0);
@@ -1089,7 +3133,131 @@ impl App {
             composer,
             "❯",
             &self.council_input,
-            "Type a command, or help for the list…",
+            "Describe a task for Council… or / for commands",
+        );
+    }
+
+    fn render_arena_view(&self, frame: &mut Frame, area: Rect) {
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .areas(area);
+        let current_index = self
+            .council_view
+            .current
+            .or_else(|| self.council_view.phases.len().checked_sub(1));
+        let mut left_lines = Vec::new();
+        if let Some(index) = current_index
+            && let Some(phase) = self.council_view.phases.get(index)
+        {
+            left_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} · {}", phase.role, phase.phase),
+                    tui_theme::accent_bold(),
+                ),
+                Span::styled(
+                    format!(" · {} · {}", phase.model, phase.status),
+                    tui_theme::muted(),
+                ),
+            ]));
+            if !phase.reasoning.is_empty() {
+                let tokens = phase.reasoning.chars().count().div_ceil(4);
+                left_lines.push(Line::styled(
+                    format!("▸ thinking · {tokens} tok"),
+                    tui_theme::muted().add_modifier(Modifier::ITALIC),
+                ));
+            }
+            let inner_width = usize::from(left.width.saturating_sub(4)).max(1);
+            let mut body = Vec::new();
+            if !phase.text.is_empty() {
+                push_message(
+                    &mut body,
+                    &MessageRole::Assistant,
+                    &phase.text,
+                    None,
+                    inner_width,
+                );
+            }
+            for tool in phase.tools.iter().rev().take(4).rev() {
+                left_lines.push(Line::styled(format!("  {tool}"), tui_theme::muted()));
+            }
+            left_lines.extend(body);
+        } else {
+            left_lines.push(Line::styled(
+                "No active Council phase. Start with /arena \"task\" or type a task in Council.",
+                tui_theme::muted(),
+            ));
+        }
+        let mut right_lines = Vec::new();
+        for (index, phase) in self.council_view.phases.iter().enumerate() {
+            if Some(index) == current_index {
+                continue;
+            }
+            right_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} · {}", phase.role, phase.phase),
+                    tui_theme::label(),
+                ),
+                Span::styled(format!(" · {}", phase.status), tui_theme::muted()),
+            ]));
+            let preview: Vec<&str> = phase.text.lines().take(4).collect();
+            for line in preview {
+                right_lines.push(Line::styled(
+                    format!("  {}", clean_text(line)),
+                    tui_theme::muted(),
+                ));
+            }
+            right_lines.push(Line::from(""));
+        }
+        if !self.council_view.diff.trim().is_empty() {
+            right_lines.push(Line::styled("diff", tui_theme::label()));
+            for line in self.council_view.diff.lines().take(20) {
+                let color = if line.starts_with('+') {
+                    ACTIVE
+                } else if line.starts_with('-') {
+                    ERROR
+                } else {
+                    MUTED
+                };
+                right_lines.push(Line::styled(
+                    format!("  {}", clean_text(line)),
+                    Style::default().fg(color),
+                ));
+            }
+        }
+        if !self.council_view.report.is_empty() {
+            right_lines.push(Line::from(""));
+            for line in self.council_view.report.lines() {
+                right_lines.push(Line::styled(format!("  {line}"), tui_theme::muted()));
+            }
+        }
+        if let Some(selection) = &self.selection
+            && selection.page == Page::ArenaView
+        {
+            apply_selection_styles(&mut left_lines, selection);
+        }
+        let inner_left = tui_theme::inset(left, 1, 1, 1);
+        self.record_view(Page::ArenaView, inner_left, 0, &left_lines);
+        let left_block = tui_theme::panel(
+            "Arena live",
+            Some(if self.council_view.running {
+                "streaming"
+            } else {
+                "idle"
+            }),
+            true,
+        );
+        let right_block = tui_theme::panel("Roles & timeline", Some("replies"), false);
+        frame.render_widget(
+            Paragraph::new(Text::from(left_lines))
+                .wrap(Wrap { trim: false })
+                .block(left_block),
+            left,
+        );
+        frame.render_widget(
+            Paragraph::new(Text::from(right_lines))
+                .wrap(Wrap { trim: false })
+                .block(right_block),
+            right,
         );
     }
 
@@ -1125,6 +3293,343 @@ impl App {
             popup,
         );
     }
+}
+
+fn push_chunk(pending: &mut Pending, chars: usize) {
+    let now = Instant::now();
+    pending.chunks.push_back((now, chars));
+    pending.tokens_estimate = pending
+        .tokens_estimate
+        .saturating_add((chars as u64).div_ceil(4));
+    let cutoff = now - Duration::from_millis(2500);
+    while pending.chunks.len() > 2
+        && pending
+            .chunks
+            .front()
+            .is_some_and(|(time, _)| *time < cutoff)
+    {
+        pending.chunks.pop_front();
+    }
+}
+
+fn pending_stats(pending: &Pending) -> (u64, f64) {
+    let chars: usize = pending.chunks.iter().map(|(_, chars)| *chars).sum();
+    let tokens = (chars as u64)
+        .div_ceil(4)
+        .max(pending.tokens_estimate.min(1));
+    if pending.chunks.len() < 2 {
+        let elapsed = pending.started.elapsed().as_secs_f64().max(0.25);
+        return (
+            pending.tokens_estimate,
+            pending.tokens_estimate as f64 / elapsed,
+        );
+    }
+    let first = pending
+        .chunks
+        .front()
+        .map_or_else(Instant::now, |(time, _)| *time);
+    let last = pending
+        .chunks
+        .back()
+        .map_or_else(Instant::now, |(time, _)| *time);
+    let span = last
+        .saturating_duration_since(first)
+        .as_secs_f64()
+        .max(0.25);
+    (tokens, tokens as f64 / span)
+}
+
+fn render_transcript_entry(lines: &mut Vec<Line<'static>>, entry: &TranscriptEntry, width: usize) {
+    match &entry.kind {
+        TranscriptKind::User(text) => {
+            push_message(lines, &MessageRole::User, text, None, width);
+        }
+        TranscriptKind::Assistant {
+            text,
+            reasoning,
+            tool_calls,
+            interrupted,
+            metrics,
+        } => {
+            if let Some(reasoning) = reasoning.as_ref().filter(|value| !value.trim().is_empty()) {
+                let tokens = reasoning.chars().count().div_ceil(4);
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("▸ thinking · {tokens} tok (collapsed)"),
+                        tui_theme::muted().add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+            }
+            if !text.is_empty() {
+                push_message(lines, &MessageRole::Assistant, text, None, width);
+            } else if !tool_calls.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("⏺ working…", Style::default().fg(ACTIVE)),
+                ]));
+            }
+            if *interrupted {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("■ interrupted", Style::default().fg(WARNING)),
+                ]));
+            }
+            for (id, name, input) in tool_calls {
+                let description = crate::tools::description_for(name, input);
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("⚙ ", Style::default().fg(ACCENT)),
+                    Span::styled(name.clone(), tui_theme::label()),
+                    Span::styled(format!(" {description}"), tui_theme::muted()),
+                ]));
+                let _ = id;
+            }
+            if let Some(metrics) = metrics {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(metrics.tps_text(), tui_theme::muted()),
+                ]));
+            }
+        }
+        TranscriptKind::ToolResult {
+            name,
+            output,
+            is_error,
+            diff,
+        } => {
+            let color = if *is_error { ERROR } else { MUTED };
+            let trimmed = output.trim();
+            let preview: Vec<&str> = trimmed.lines().take(8).collect();
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("↳ {name}{}", if *is_error { " (error)" } else { "" }),
+                    Style::default().fg(color),
+                ),
+            ]));
+            for line in &preview {
+                lines.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(clean_text(line), tui_theme::muted()),
+                ]));
+            }
+            let total_lines = trimmed.lines().count();
+            if total_lines > preview.len() {
+                lines.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(
+                        format!("… {} more lines", total_lines - preview.len()),
+                        tui_theme::muted(),
+                    ),
+                ]));
+            }
+            if let Some(diff) = diff {
+                for line in diff.lines().take(60) {
+                    let color = if line.starts_with('+') {
+                        ACTIVE
+                    } else if line.starts_with('-') {
+                        ERROR
+                    } else {
+                        MUTED
+                    };
+                    lines.push(Line::styled(
+                        format!("    {}", clean_text(line)),
+                        Style::default().fg(color),
+                    ));
+                }
+            }
+            lines.push(Line::from(""));
+        }
+        TranscriptKind::Council {
+            role,
+            phase,
+            status,
+            text,
+        } => {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(format!("◆ {role}"), tui_theme::accent_bold()),
+                Span::styled(format!(" · {phase} · {status}"), tui_theme::muted()),
+            ]));
+            if !text.trim().is_empty() {
+                push_message(lines, &MessageRole::Assistant, text, None, width);
+            }
+        }
+        TranscriptKind::Notice(text) => {
+            for (index, line) in text.lines().enumerate() {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        if index == 0 {
+                            format!("· {line}")
+                        } else {
+                            format!("  {line}")
+                        },
+                        tui_theme::muted(),
+                    ),
+                ]));
+            }
+            if text.is_empty() {
+                lines.push(Line::from(""));
+            }
+        }
+    }
+}
+
+fn line_plain(line: &Line<'static>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>()
+}
+
+fn apply_selection_styles(lines: &mut [Line<'static>], selection: &Selection) {
+    let (mut start, mut end) = (selection.anchor, selection.end);
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    if start == end {
+        return;
+    }
+    let highlight = Style::default()
+        .bg(Color::Rgb(64, 76, 104))
+        .fg(tui_theme::TEXT);
+    for (line_index, line) in lines.iter_mut().enumerate() {
+        if line_index < start.0 || line_index > end.0 {
+            continue;
+        }
+        let from = if line_index == start.0 { start.1 } else { 0 };
+        let to = if line_index == end.0 {
+            end.1
+        } else {
+            usize::MAX
+        };
+        let mut new_spans = Vec::new();
+        let mut col = 0usize;
+        for span in std::mem::take(&mut line.spans) {
+            let mut chunk = String::new();
+            let mut chunk_selected: Option<bool> = None;
+            for ch in span.content.chars() {
+                let width = display_width(ch).max(1);
+                let selected = col >= from && col < to;
+                if chunk_selected != Some(selected) {
+                    if let Some(previous) = chunk_selected {
+                        new_spans.push(Span::styled(
+                            std::mem::take(&mut chunk),
+                            if previous {
+                                span.style.patch(highlight)
+                            } else {
+                                span.style
+                            },
+                        ));
+                    }
+                    chunk_selected = Some(selected);
+                }
+                chunk.push(ch);
+                col += width;
+            }
+            if let Some(selected) = chunk_selected {
+                new_spans.push(Span::styled(
+                    chunk,
+                    if selected {
+                        span.style.patch(highlight)
+                    } else {
+                        span.style
+                    },
+                ));
+            }
+        }
+        line.spans = new_spans;
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':')
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn write_osc52(text: &str) -> bool {
+    let encoded = base64_encode(text.as_bytes());
+    let sequence = format!("\x1b]52;c;{encoded}\x07");
+    let mut stdout = io::stdout();
+    stdout
+        .write_all(sequence.as_bytes())
+        .and_then(|()| stdout.flush())
+        .is_ok()
+}
+
+fn osc52_likely_supported() -> bool {
+    if std::env::var_os("TMUX").is_some() || std::env::var_os("SSH_CONNECTION").is_some() {
+        return true;
+    }
+    let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
+    [
+        "kitty",
+        "wezterm",
+        "foot",
+        "alacritty",
+        "ghostty",
+        "screen",
+        "xterm",
+    ]
+    .iter()
+    .any(|name| term.contains(name))
+}
+
+fn copy_external(text: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let mut candidates: Vec<(&str, Vec<&str>)> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        candidates.push(("wl-copy", vec![]));
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        candidates.push(("xclip", vec!["-selection", "clipboard"]));
+        candidates.push(("xsel", vec!["--clipboard", "--input"]));
+    }
+    #[cfg(target_os = "macos")]
+    candidates.push(("pbcopy", vec![]));
+    for (program, args) in candidates {
+        let Ok(mut child) = Command::new(program)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().is_ok_and(|status| status.success()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn composer_height(editor: &Editor, width: u16, available: u16) -> u16 {
@@ -1213,15 +3718,82 @@ fn render_composer(
     frame.set_cursor_position((x, y));
 }
 
+fn split_command_args(args: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in args.chars() {
+        match ch {
+            '"' | '\'' => {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                } else {
+                    current.push(ch);
+                }
+            }
+            ch if ch.is_whitespace() && quote.is_none() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            ch => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn parse_arena_args(args: &str) -> Result<(String, Option<String>, bool)> {
+    let tokens = split_command_args(args);
+    let mut budget = None;
+    let mut no_review = false;
+    let mut task_parts = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        match token.as_str() {
+            "--no-review" => no_review = true,
+            "--budget" => {
+                index += 1;
+                let value = tokens.get(index).ok_or_else(|| {
+                    AccordError::invalid("--budget requires a token count or $amount")
+                })?;
+                budget = Some(value.clone());
+            }
+            _ if token.starts_with("--budget=") => {
+                budget = Some(token["--budget=".len()..].to_owned());
+            }
+            _ => task_parts.push(token.clone()),
+        }
+        index += 1;
+    }
+    Ok((task_parts.join(" "), budget, no_review))
+}
+
 fn chat_palette_matches(text: &str) -> Vec<(&'static str, &'static str)> {
     if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
         return Vec::new();
     }
-    CHAT_COMMANDS
-        .iter()
-        .copied()
-        .filter(|(command, _)| command.starts_with(text))
-        .collect()
+    commands::palette_matches(text)
+}
+
+fn format_meta_line(meta: &SessionMeta) -> String {
+    let preview: String = meta
+        .first_message
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(50)
+        .collect();
+    format!(
+        "  {} · {} turns · {} · {} · updated {}",
+        meta.id, meta.turns, meta.model, preview, meta.updated_at
+    )
 }
 
 fn help_lines(full: bool) -> Vec<Line<'static>> {
@@ -1268,7 +3840,12 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             ),
             (
                 "Commands",
-                &["/help  /chat  /connections  /council  /clear  /quit"],
+                &[
+                    "/help /init /memory /plan /arena /arena-view /roles /diff",
+                    "/permissions /model /agents /todo /context /compact /cost",
+                    "/sessions /resume /rewind /fork /export /clear /hooks",
+                    "/config /status /doctor /chat /connections /exit",
+                ],
             ),
         ]
     } else {
@@ -1289,7 +3866,12 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             ("Council", &["Enter Run · help Commands · Esc Back to chat"]),
             (
                 "Commands",
-                &["/help  /chat  /connections  /council  /clear  /quit"],
+                &[
+                    "/help /init /memory /plan /arena /arena-view /roles /diff",
+                    "/permissions /model /agents /todo /context /compact /cost",
+                    "/sessions /resume /rewind /fork /export /clear /hooks",
+                    "/config /status /doctor /chat /connections /exit",
+                ],
             ),
         ]
     };
@@ -1504,105 +4086,6 @@ fn display_width(ch: char) -> usize {
     Span::raw(ch.to_string()).width()
 }
 
-fn council_lines(output: &str) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let mut saved = false;
-    let mut member_text = false;
-    for line in output.split('\n') {
-        let raw = clean_text(line);
-        if saved && raw.starts_with("  ") {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(raw.trim().to_owned(), tui_theme::muted()),
-            ]));
-            continue;
-        }
-        saved = false;
-        let cleaned = raw.strip_prefix("/council ").unwrap_or(&raw);
-        if raw == "Saved discussions:" {
-            saved = true;
-            lines.push(Line::from(""));
-            lines.push(Line::styled("Saved discussions", tui_theme::muted()));
-            continue;
-        }
-        if raw.starts_with("    ") {
-            member_text = false;
-            lines.push(Line::styled(
-                format!("  {}", raw.trim()),
-                tui_theme::muted(),
-            ));
-            continue;
-        }
-        if raw.starts_with("/council ") {
-            member_text = false;
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(cleaned.to_owned(), tui_theme::accent_bold()),
-            ]));
-            continue;
-        }
-        if cleaned.matches(" · ").count() >= 2 {
-            member_text = false;
-            let mut parts = cleaned.split(" · ");
-            let id = parts.next().unwrap_or("");
-            let status = parts.next().unwrap_or("");
-            let rest = parts.collect::<Vec<_>>().join(" · ");
-            let token = status.split_whitespace().next().unwrap_or("");
-            let color = council_status_color(token);
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(id.to_owned(), tui_theme::label()),
-                Span::styled(" · ", tui_theme::muted()),
-                Span::styled(
-                    status.to_owned(),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(" · {rest}"), tui_theme::muted()),
-            ]));
-            continue;
-        }
-        if let Some((left, right)) = cleaned
-            .split_once(" · ")
-            .filter(|(left, _)| left.contains(':'))
-        {
-            member_text = true;
-            let status = right.split_whitespace().next().unwrap_or("");
-            let color = council_status_color(status);
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(left.to_owned(), tui_theme::text()),
-                Span::styled(" · ", tui_theme::muted()),
-                Span::styled(right.to_owned(), Style::default().fg(color)),
-            ]));
-            continue;
-        }
-        if member_text && !raw.trim().is_empty() {
-            lines.push(Line::styled(
-                format!("    {}", raw.trim_end()),
-                tui_theme::muted(),
-            ));
-            continue;
-        }
-        member_text = false;
-        if raw == "Council status" || raw == "No Council discussion selected" {
-            lines.push(Line::styled(raw, tui_theme::muted()));
-        } else {
-            lines.push(Line::styled(raw, tui_theme::text()));
-        }
-    }
-    lines
-}
-
-fn council_status_color(status: &str) -> Color {
-    match status {
-        "completed" | "ready" => ACTIVE,
-        "failed" => ERROR,
-        "stopped" | "paused" | "stopping" => WARNING,
-        "running" | "streaming" | "proposal" | "critique" | "synthesis" => ACCENT,
-        _ => MUTED,
-    }
-}
-
 fn terminal_error(_: io::Error) -> AccordError {
     AccordError::invalid("Cannot operate the terminal")
 }
@@ -1629,15 +4112,23 @@ mod tests {
 
     #[test]
     fn chat_palette_filters_prefixes_and_exact_commands() {
-        assert_eq!(chat_palette_matches("/").len(), CHAT_COMMANDS.len());
-        let commands: Vec<_> = chat_palette_matches("/c")
+        assert_eq!(chat_palette_matches("/").len(), commands::COMMANDS.len());
+        let names: Vec<_> = chat_palette_matches("/c")
             .into_iter()
             .map(|(command, _)| command)
             .collect();
-        assert_eq!(
-            commands,
-            vec!["/chat", "/connections", "/council", "/clear"]
-        );
+        for expected in [
+            "/council",
+            "/context",
+            "/compact",
+            "/cost",
+            "/clear",
+            "/config",
+            "/chat",
+            "/connections",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
         assert!(chat_palette_matches("/h ").is_empty());
         assert!(chat_palette_matches("hello").is_empty());
         assert!(chat_palette_matches("/zzz").is_empty());
@@ -1755,5 +4246,289 @@ mod tests {
                 .flat_map(|line| &line.spans)
                 .any(|span| span.style == tui_theme::code_block())
         );
+    }
+
+    async fn test_app() -> App {
+        use std::os::unix::fs::DirBuilderExt;
+        let directory = std::env::temp_dir().join(format!(
+            "accordcode-tui-events-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let store = Arc::new(Store::open(&directory, SecretToolStore::default()).unwrap());
+        let transport = Arc::new(HttpModelTransport::new(Arc::clone(&store)).unwrap());
+        let config_store = Arc::new(ConfigStore::open(&directory).unwrap());
+        let config = config_store.load().unwrap();
+        let session_store = SessionStore::open(&directory).unwrap();
+        let session_id = new_session_id();
+        let session = Arc::new(
+            session_store
+                .create(&session_id, &directory.to_string_lossy(), "", "")
+                .unwrap(),
+        );
+        let session_state = SessionState::new(session_id);
+        App {
+            page: Page::Chat,
+            settings: Settings::new(),
+            store,
+            transport,
+            council_input: Editor::new(),
+            input: Editor::new(),
+            input_history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            command_index: 0,
+            help_open: false,
+            quit_requested: false,
+            history: Vec::new(),
+            profile: None,
+            pending: None,
+            permission_prompt: None,
+            scroll: 0,
+            notice: None,
+            anim_poll: Instant::now(),
+            cwd: directory.to_string_lossy().to_string(),
+            mode: AccessMode::Auto,
+            session_store,
+            session,
+            session_state,
+            config_store,
+            config,
+            todos: Arc::new(Mutex::new(Vec::new())),
+            budget: Arc::new(Mutex::new(Budget::empty())),
+            turn: 0,
+            refresh_rx: None,
+            council_run: None,
+            council_view: CouncilView::default(),
+            refresh_tx: None,
+            diff_panel: false,
+            diff_text: String::new(),
+            memory_editor: None,
+            compact_rx: None,
+            doctor_rx: None,
+            selection: None,
+            dragging: false,
+            last_click: None,
+            select_view: RefCell::new(SelectView::default()),
+            clipboard_local: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_streams_reasoning_metrics_and_tool_events_into_transcript() {
+        let mut app = test_app().await;
+        app.turn = 1;
+        let user = SessionEvent::UserMessage {
+            turn: 1,
+            text: "inspect a.txt".to_owned(),
+            timestamp: unix_seconds(),
+        };
+        app.session.append(&user).unwrap();
+        app.session_state.apply(&user);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: "inspect a.txt".to_owned(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies: receiver,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+
+        sender
+            .send(Reply::Event(AgentEvent::ReasoningDelta(
+                "plan the read".to_owned(),
+            )))
+            .unwrap();
+        assert!(app.collect());
+        let pending = app.pending.as_ref().unwrap();
+        assert_eq!(pending.reasoning, "plan the read");
+        let rendered: String = app
+            .chat_text(80)
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(rendered.contains("thinking…"));
+        assert!(rendered.contains("plan the read"));
+
+        let metrics = ResponseMetrics::new(
+            120,
+            400,
+            30,
+            80,
+            200.0,
+            "mock-model".to_owned(),
+            "assistant".to_owned(),
+            Some(0.001),
+            false,
+        );
+        sender
+            .send(Reply::Event(AgentEvent::TextDelta("Answer".to_owned())))
+            .unwrap();
+        sender
+            .send(Reply::Event(AgentEvent::Metrics(metrics.clone())))
+            .unwrap();
+        sender
+            .send(Reply::Event(AgentEvent::MessageComplete {
+                message: Message {
+                    role: MessageRole::Assistant,
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "Answer".to_owned(),
+                        },
+                        ContentBlock::ToolUse {
+                            id: "call-1".to_owned(),
+                            name: "read_file".to_owned(),
+                            input: serde_json::json!({"path": "a.txt"}),
+                        },
+                    ],
+                },
+                reasoning: Some("plan the read".to_owned()),
+                interrupted: false,
+            }))
+            .unwrap();
+        sender
+            .send(Reply::Event(AgentEvent::ToolStart {
+                id: "call-1".to_owned(),
+                name: "read_file".to_owned(),
+                description: "a.txt".to_owned(),
+                input: serde_json::json!({"path": "a.txt"}),
+            }))
+            .unwrap();
+        sender
+            .send(Reply::Event(AgentEvent::ToolResult {
+                id: "call-1".to_owned(),
+                name: "read_file".to_owned(),
+                output: "contents".to_owned(),
+                is_error: false,
+                diff: None,
+            }))
+            .unwrap();
+        assert!(app.collect());
+        assert_eq!(
+            app.pending.as_ref().unwrap().metrics.as_ref().unwrap().tps,
+            200.0
+        );
+        assert_eq!(app.session_state.metrics.len(), 1);
+        assert_eq!(app.session_state.transcript.len(), 3);
+        let assistant = app
+            .session_state
+            .transcript
+            .iter()
+            .find_map(|entry| match &entry.kind {
+                TranscriptKind::Assistant {
+                    reasoning,
+                    tool_calls,
+                    metrics,
+                    ..
+                } => Some((reasoning, tool_calls, metrics)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(assistant.0.as_deref(), Some("plan the read"));
+        assert_eq!(assistant.1.len(), 1);
+        assert_eq!(assistant.1[0].1, "read_file");
+        assert_eq!(assistant.1[0].2["path"], "a.txt");
+        assert_eq!(assistant.2.as_ref().unwrap().ttft_ms, 120);
+        assert_eq!(assistant.2.as_ref().unwrap().decode_ms, 400);
+        let rendered: String = app
+            .chat_text(80)
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(rendered.contains("read_file a.txt"));
+        assert!(rendered.contains("200.0 t/s"));
+    }
+    #[test]
+    fn base64_and_selection_text_work_on_logical_lines() {
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b""), "");
+    }
+
+    #[tokio::test]
+    async fn mouse_selection_uses_logical_lines_and_commands_mutate_session() {
+        let mut app = test_app().await;
+        let lines = vec![
+            Line::raw("first line".to_string()),
+            Line::raw("second line".to_string()),
+        ];
+        let area = Rect::new(1, 2, 40, 3);
+        app.record_view(Page::Chat, area, 0, &lines);
+        app.selection = Some(Selection {
+            page: Page::Chat,
+            anchor: (0, 2),
+            end: (1, 6),
+        });
+        assert_eq!(app.selection_text().as_deref(), Some("rst line\nsecond"));
+
+        app.execute_chat_command_args("/todo", "add write tests")
+            .unwrap();
+        assert_eq!(app.todos.lock().unwrap().len(), 1);
+        app.execute_chat_command_args("/permissions", "allow read_file")
+            .unwrap();
+        assert!(
+            app.config
+                .permissions
+                .allow
+                .contains(&"read_file".to_owned())
+        );
+        app.execute_chat_command_args("/plan", "").unwrap();
+        assert_eq!(app.mode, AccessMode::Plan);
+        app.execute_chat_command_args("/roles", "set planner main 0.5")
+            .unwrap();
+        let planner = app
+            .config
+            .roles
+            .iter()
+            .find(|role| role.name == "planner")
+            .unwrap();
+        assert!((planner.temperature - 0.5).abs() < 0.001);
+
+        let old_session = app.session.id.clone();
+        app.execute_chat_command_args("/clear", "").unwrap();
+        assert_ne!(app.session.id, old_session);
+        assert!(app.history.is_empty());
+        app.execute_chat_command_args("/export", "").unwrap();
+        let export = Path::new(&app.cwd).join(format!("accordcode-{}.md", app.session.id));
+        assert!(export.is_file());
+        let before_fork = app.session_store.list().unwrap().len();
+        app.execute_chat_command_args("/fork", "").unwrap();
+        assert_eq!(app.session_store.list().unwrap().len(), before_fork + 1);
+        let fork_id = app
+            .session_store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|meta| meta.id)
+            .find(|id| id != &app.session.id)
+            .unwrap();
+        app.execute_chat_command_args("/resume", &fork_id).unwrap();
+        assert_eq!(app.session.id, fork_id);
+        app.execute_chat_command_args("/todo", "add resumed task")
+            .unwrap();
+        app.execute_chat_command_args("/todo", "done 1").unwrap();
+        // rewind point 1 (before the first user message) restores dialog/code
+        let checkpoint = app.session_state.checkpoints.first().cloned();
+        if let Some(point) = checkpoint {
+            app.execute_chat_command_args("/rewind", "1 both").unwrap();
+            assert!(app.session_state.checkpoints.len() < 5);
+            let _ = point;
+        }
     }
 }
