@@ -1459,10 +1459,11 @@ impl App {
                 return false;
             }
             if key.code == KeyCode::Char('s') && control {
-                if let Some(editor) = self.memory_editor.take() {
+                if let Some(editor) = &self.memory_editor {
                     let path = commands::memory_path(Path::new(&self.cwd));
                     match std::fs::write(&path, editor.text()) {
                         Ok(()) => {
+                            self.memory_editor = None;
                             self.set_notice(format!("Saved {}", path.display()), Tone::Success)
                         }
                         Err(error) => {
@@ -1830,7 +1831,7 @@ impl App {
                 let path = commands::memory_path(Path::new(&self.cwd));
                 let trimmed = args.trim();
                 if trimmed.is_empty() {
-                    let content = std::fs::read_to_string(&path).unwrap_or_default();
+                    let content = read_memory(&path)?;
                     let mut editor = Editor::new();
                     editor.set(content);
                     self.memory_editor = Some(editor);
@@ -1839,7 +1840,7 @@ impl App {
                         .map_err(|_| AccordError::invalid("No .agent.md yet; run /init"))?;
                     self.output(content);
                 } else if let Some(extra) = trimmed.strip_prefix("append ") {
-                    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+                    let mut existing = read_memory(&path)?;
                     if !existing.ends_with('\n') && !existing.is_empty() {
                         existing.push('\n');
                     }
@@ -4826,7 +4827,10 @@ impl App {
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
         let content = tui_theme::inset(conversation, 1, 2, 1);
         let width = usize::from(content.width).max(1);
-        let rendered = if !self.session_state.transcript.is_empty() || self.pending.is_some() {
+        let rendered = if !self.session_state.transcript.is_empty()
+            || self.pending.is_some()
+            || !self.queued_messages.is_empty()
+        {
             self.chat_lines(width)
         } else {
             Vec::new()
@@ -5128,6 +5132,23 @@ impl App {
                 )),
                 action: None,
             });
+            for (index, message) in self.queued_messages.iter().enumerate() {
+                let preview: String = attachment_tokens(message, &mut 0)
+                    .into_iter()
+                    .map(|(ch, _)| if ch.is_whitespace() { ' ' } else { ch })
+                    .collect();
+                let prefix = format!("    {}. ", index + 1);
+                lines.push(RenderLine {
+                    line: Line::from(Span::styled(
+                        format!(
+                            "{prefix}{}",
+                            truncate_to_width(&preview, width.saturating_sub(prefix.len()))
+                        ),
+                        tui_theme::muted(),
+                    )),
+                    action: None,
+                });
+            }
         }
         lines
     }
@@ -7560,6 +7581,14 @@ fn input_history_from_session(state: &SessionState) -> Vec<String> {
     history
 }
 
+fn read_memory(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(AccordError::invalid(format!("Cannot read memory: {error}"))),
+    }
+}
+
 fn chat_palette_matches(text: &str) -> Vec<(&'static str, &'static str)> {
     if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
         return Vec::new();
@@ -8215,6 +8244,32 @@ mod tests {
             pending_click: None,
             pending_connections_click: None,
         }
+    }
+
+    #[tokio::test]
+    async fn memory_errors_preserve_existing_content_and_editor() {
+        let mut app = test_app().await;
+        let path = commands::memory_path(Path::new(&app.cwd));
+        assert_eq!(read_memory(&path).unwrap(), "");
+        std::fs::create_dir(&path).unwrap();
+        assert!(app.execute_chat_command_args("/memory", "").is_err());
+        assert!(
+            app.execute_chat_command_args("/memory", "append text")
+                .is_err()
+        );
+        assert!(path.is_dir());
+
+        let mut editor = Editor::new();
+        editor.set("unsaved text".into());
+        app.memory_editor = Some(editor);
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.memory_editor.as_ref().unwrap().text(), "unsaved text");
+        std::fs::remove_dir(&path).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await;
+        assert!(app.memory_editor.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "unsaved text");
     }
 
     #[tokio::test]
@@ -9067,6 +9122,18 @@ mod tests {
         assert!(app.resume_session("missing").is_err());
         assert_eq!(app.session.id, id);
         assert!(app.pending.is_some());
+    }
+
+    #[tokio::test]
+    async fn queued_message_previews_hide_image_paths() {
+        let mut app = test_app().await;
+        app.queued_messages.push_back("First\nline".into());
+        app.queued_messages
+            .push_back("Look [image:/private/photo.png]".into());
+        let screen = rendered_screen(&app, 120, 40);
+        assert!(screen.contains("1. First line"));
+        assert!(screen.contains("2. Look @image1.png"));
+        assert!(!screen.contains("/private/photo.png"));
     }
 
     #[tokio::test]
