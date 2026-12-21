@@ -107,7 +107,7 @@ impl AccessMode {
         match self {
             Self::Auto => None,
             Self::Write => Some(
-                "Write mode: inspect files and modify them with edit_file. Shell commands (bash) are disabled in this mode."
+                "Write mode: inspect files and modify them with edit_file, write_file, delete_file and move_file. Shell commands (bash) are disabled in this mode."
                     .to_owned(),
             ),
             Self::Plan => Some(
@@ -120,10 +120,19 @@ impl AccessMode {
     fn allowed_tools(self) -> Option<Vec<String>> {
         match self {
             Self::Write => Some(
-                ["read_file", "edit_file", "glob", "grep", "todo_write"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
+                [
+                    "read_file",
+                    "edit_file",
+                    "write_file",
+                    "delete_file",
+                    "move_file",
+                    "glob",
+                    "grep",
+                    "todo_write",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             ),
             _ => None,
         }
@@ -3553,7 +3562,7 @@ impl App {
                     .to_owned(),
             ),
             AccessMode::Write => Some(
-                "Write mode: modify files directly with edit_file. Shell commands (bash) are disabled; do not call bash."
+                "Write mode: modify files directly with edit_file, write_file, delete_file and move_file. Shell commands (bash) are disabled; do not call bash."
                     .to_owned(),
             ),
             _ => self.mode.system_prompt(&self.cwd),
@@ -7217,7 +7226,10 @@ fn render_chat_transcript(
                         .is_some_and(|text| !text.trim().is_empty()),
                 );
                 for (_, name, _) in tool_calls {
-                    if matches!(name.as_str(), "edit_file" | "write_file" | "apply_patch") {
+                    if matches!(
+                        name.as_str(),
+                        "edit_file" | "write_file" | "delete_file" | "move_file" | "apply_patch"
+                    ) {
                         edits += 1;
                     } else {
                         commands += 1;

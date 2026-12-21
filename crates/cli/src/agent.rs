@@ -38,12 +38,12 @@ pub enum PermissionPolicy {
 
 impl PermissionPolicy {
     fn needs_prompt(self, name: &str, _input: &Value) -> bool {
-        if !matches!(name, "edit_file" | "bash") {
+        if !(tools::is_write_tool(name) || name == "bash") {
             return false;
         }
         match self {
             Self::AllowAll | Self::Auto => false,
-            Self::ConfirmWrites => matches!(name, "bash" | "edit_file"),
+            Self::ConfirmWrites => name == "bash" || tools::is_write_tool(name),
         }
     }
 }
@@ -189,7 +189,7 @@ pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
          Use the available tools to inspect and modify files. Prefer read_file with line ranges over dumping whole files.\n\
          Search before reading; limit command output, batch independent searches, and avoid redundant tool calls.\n\
          Run focused tests first and expand when needed. Preserve failures and complete the user's task.\n\
-         Use edit_file for targeted search-replace changes; do not rewrite whole files when a small edit suffices.\n\
+         Use edit_file for targeted search-replace changes; use write_file only for new files or intentional full rewrites, and delete_file/move_file for removing or renaming files.\n\
          Use todo_write to keep a concise task list.\n\
          Tool calls must follow the provided JSON schemas. Continue working until the task is complete, then answer clearly."
     );
@@ -891,11 +891,11 @@ fn tool_enabled(run: &AgentRun, name: &str) -> bool {
             .allowed_tools
             .as_ref()
             .is_none_or(|allowed| allowed.iter().any(|allowed| allowed == name))
-        && (!run.read_only || !matches!(name, "edit_file" | "bash"))
+        && (!run.read_only || !(tools::is_write_tool(name) || name == "bash"))
 }
 
 fn unavailable_tool_message(name: &str, read_only: bool) -> String {
-    if read_only && matches!(name, "edit_file" | "bash") {
+    if read_only && (tools::is_write_tool(name) || name == "bash") {
         format!(
             "Tool {name} is unavailable in read-only mode. Switch to Write or Auto mode to allow changes."
         )
@@ -935,13 +935,13 @@ async fn check_permission(
     if !run.permission_policy.needs_prompt(name, input) {
         return Ok(true);
     }
-    let description = if name == "edit_file" {
+    let description = if tools::is_write_tool(name) {
         let runtime = ToolRuntime {
             root: run.cwd.clone(),
             todos: Arc::clone(&run.todos),
             read_only: run.read_only,
         };
-        let preview = tools::preview_edit(&runtime, input);
+        let preview = tools::preview_change(&runtime, name, input);
         let detail = preview.diff.unwrap_or(preview.output);
         let lines: Vec<_> = detail.lines().take(12).collect();
         let suffix = if detail.lines().count() > lines.len() {

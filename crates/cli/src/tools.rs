@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -16,9 +16,12 @@ use tokio::io::AsyncReadExt;
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 8] = [
+pub const TOOL_NAMES: [&str; 11] = [
     "read_file",
     "edit_file",
+    "write_file",
+    "delete_file",
+    "move_file",
     "glob",
     "grep",
     "bash",
@@ -26,6 +29,14 @@ pub const TOOL_NAMES: [&str; 8] = [
     "web_search",
     "web_fetch",
 ];
+
+/// File-modifying tools that require normal (non read-only) permissions.
+pub fn is_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file" | "write_file" | "delete_file" | "move_file"
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
@@ -94,7 +105,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "edit_file".to_owned(),
-            description: "Replace an exact text fragment in a file (search-replace, never a full rewrite). Whitespace differences are tolerated as a fallback. Returns a report when the search text is not found.".to_owned(),
+            description: "Replace an exact text fragment in a file (search-replace, never a full rewrite). Whitespace differences are tolerated as a fallback. With an empty old_string, creates a new file containing new_string. Returns a report when the search text is not found.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -105,7 +116,44 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     "replace": {"type": "string"},
                     "replace_all": {"type": "boolean"}
                 },
-                "required": ["path", "old_string", "new_string"]
+                "required": ["path", "new_string"]
+            }),
+        },
+        ToolDefinition {
+            name: "write_file".to_owned(),
+            description: "Create a new text file, or overwrite an existing file when overwrite is true and full replacement is intended. Parent directories inside the workspace are created. For small changes prefer edit_file.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "overwrite": {"type": "boolean"}
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolDefinition {
+            name: "delete_file".to_owned(),
+            description: "Delete a regular file inside the workspace. Directories are not deleted.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"}
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "move_file".to_owned(),
+            description: "Move or rename a regular file inside the workspace. Parent directories of the destination are created. Existing destinations require overwrite=true.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "from": {"type": "string"},
+                    "to": {"type": "string"},
+                    "overwrite": {"type": "boolean"}
+                },
+                "required": ["from", "to"]
             }),
         },
         ToolDefinition {
@@ -187,7 +235,14 @@ pub fn description_for(name: &str, input: &Value) -> String {
         )
         .trim()
         .to_owned(),
-        "edit_file" => input["path"].as_str().unwrap_or("?").to_owned(),
+        "edit_file" | "write_file" | "delete_file" => {
+            input["path"].as_str().unwrap_or("?").to_owned()
+        }
+        "move_file" => format!(
+            "{} -> {}",
+            input["from"].as_str().unwrap_or("?"),
+            input["to"].as_str().unwrap_or("?")
+        ),
         "glob" => input["pattern"].as_str().unwrap_or("?").to_owned(),
         "grep" => format!(
             "{:?} in {}",
@@ -221,7 +276,10 @@ pub fn permission_pattern(name: &str, input: &Value) -> String {
                 format!("bash:{first}*")
             }
         }
-        "read_file" | "edit_file" => format!("{name}:{}", input["path"].as_str().unwrap_or("*")),
+        "read_file" | "edit_file" | "write_file" | "delete_file" => {
+            format!("{name}:{}", input["path"].as_str().unwrap_or("*"))
+        }
+        "move_file" => format!("move_file:{}", input["from"].as_str().unwrap_or("*")),
         "glob" | "grep" => format!("{name}:{}", input["path"].as_str().unwrap_or("*")),
         "todo_write" => "todo_write".to_owned(),
         _ => name.to_owned(),
@@ -240,7 +298,10 @@ pub fn rule_matches(rule: &str, tool: &str, input: &Value) -> bool {
     }
     let candidate = match tool {
         "bash" => input["command"].as_str().unwrap_or("").to_owned(),
-        "read_file" | "edit_file" => input["path"].as_str().unwrap_or("").to_owned(),
+        "read_file" | "edit_file" | "write_file" | "delete_file" => {
+            input["path"].as_str().unwrap_or("").to_owned()
+        }
+        "move_file" => input["from"].as_str().unwrap_or("").to_owned(),
         "glob" | "grep" => input["path"].as_str().unwrap_or("").to_owned(),
         _ => input.to_string(),
     };
@@ -509,11 +570,12 @@ pub async fn execute(
     cancellation: &Cancellation,
     config: &AppConfig,
 ) -> ToolOutcome {
-    if runtime.read_only && matches!(name, "edit_file" | "bash") {
+    if runtime.read_only && (is_write_tool(name) || name == "bash") {
         return ToolOutcome::error("Plan mode is read-only: this tool is disabled");
     }
     match name {
-        "read_file" | "edit_file" | "glob" | "grep" | "todo_write" => {
+        "read_file" | "edit_file" | "write_file" | "delete_file" | "move_file" | "glob"
+        | "grep" | "todo_write" => {
             let runtime = runtime.clone();
             let name = name.to_owned();
             let input = input.clone();
@@ -521,6 +583,9 @@ pub async fn execute(
             tokio::task::spawn_blocking(move || match name.as_str() {
                 "read_file" => read_file(&runtime, &input),
                 "edit_file" => edit_file(&runtime, &input),
+                "write_file" => write_file(&runtime, &input),
+                "delete_file" => delete_file(&runtime, &input),
+                "move_file" => move_file(&runtime, &input),
                 "glob" => glob(&runtime, &input, &cancellation),
                 "grep" => grep(&runtime, &input, &cancellation),
                 "todo_write" => todo_write(&runtime, &input),
@@ -733,12 +798,258 @@ fn safe_workspace(root: &Path) -> bool {
         .any(|path| root.starts_with(path))
 }
 
+const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
+
+fn writable_root(runtime: &ToolRuntime) -> std::result::Result<PathBuf, ToolOutcome> {
+    let root = fs::canonicalize(&runtime.root)
+        .map_err(|error| ToolOutcome::error(format!("Invalid workspace: {error}")))?;
+    if !safe_workspace(&root) {
+        return Err(ToolOutcome::error("Editing system workspaces is disabled"));
+    }
+    Ok(root)
+}
+
+/// Resolve a path for a write operation inside `root` without following
+/// symlinks and without letting `..` or absolute paths escape the workspace.
+fn writable_path(root: &Path, raw: &str, tool: &str) -> std::result::Result<PathBuf, String> {
+    let raw_path = Path::new(raw);
+    let relative = if raw_path.is_absolute() {
+        raw_path
+            .strip_prefix(root)
+            .map_err(|_| format!("{tool} path must resolve inside the workspace"))?
+    } else {
+        raw_path
+    };
+    let mut clean = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            _ => return Err(format!("{tool} path must resolve inside the workspace")),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("{tool} requires a file path"));
+    }
+    let components: Vec<_> = clean.components().collect();
+    let mut target = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        target.push(component);
+        let last = index + 1 == components.len();
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(format!("{tool} does not follow symlinks: {raw}"));
+                }
+                if metadata.is_dir() {
+                    if last {
+                        return Err(format!("{tool} requires a file path"));
+                    }
+                } else if !last {
+                    return Err(format!("{tool} parent is not a directory"));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(format!("{tool} cannot access path: {raw}")),
+        }
+    }
+    Ok(target)
+}
+
+fn create_parent(path: &Path, tool: &str) -> std::result::Result<(), ToolOutcome> {
+    if let Some(parent) = path.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        return Err(ToolOutcome::error(format!(
+            "{tool} create directory failed: {error}"
+        )));
+    }
+    Ok(())
+}
+
 fn edit_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     edit_file_impl(runtime, input, false)
 }
 
 pub(crate) fn preview_edit(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     edit_file_impl(runtime, input, true)
+}
+
+/// Preview the proposed change for any file-modifying tool.
+pub(crate) fn preview_change(runtime: &ToolRuntime, name: &str, input: &Value) -> ToolOutcome {
+    match name {
+        "write_file" => write_file_impl(runtime, input, true),
+        "delete_file" => delete_file_impl(runtime, input, true),
+        "move_file" => move_file_impl(runtime, input, true),
+        _ => preview_edit(runtime, input),
+    }
+}
+
+fn write_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    write_file_impl(runtime, input, false)
+}
+
+fn write_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutcome {
+    let raw = input["path"].as_str().unwrap_or("");
+    if raw.is_empty() {
+        return ToolOutcome::error("write_file requires path");
+    }
+    let Some(content) = input["content"].as_str() else {
+        return ToolOutcome::error("write_file requires content string");
+    };
+    if content.len() > MAX_WRITE_BYTES {
+        return ToolOutcome::error(format!(
+            "write_file content exceeds {MAX_WRITE_BYTES} bytes"
+        ));
+    }
+    let root = match writable_root(runtime) {
+        Ok(root) => root,
+        Err(outcome) => return outcome,
+    };
+    let target = match writable_path(&root, raw, "write_file") {
+        Ok(path) => path,
+        Err(message) => return ToolOutcome::error(message),
+    };
+    let exists = target.exists();
+    if exists {
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return ToolOutcome::error("write_file requires a regular file"),
+            Err(error) => return ToolOutcome::error(format!("write_file failed: {error}")),
+        }
+        if !input["overwrite"].as_bool().unwrap_or(false) {
+            return ToolOutcome::error(format!(
+                "write_file: {raw} already exists; use edit_file or pass overwrite=true"
+            ));
+        }
+    }
+    let original = if exists {
+        match fs::read_to_string(&target) {
+            Ok(content) => content,
+            Err(error) => return ToolOutcome::error(format!("write_file failed: {error}")),
+        }
+    } else {
+        String::new()
+    };
+    if exists && original == content {
+        return ToolOutcome::ok(format!("write_file: {raw} unchanged"));
+    }
+    if !preview {
+        if let Err(outcome) = create_parent(&target, "write_file") {
+            return outcome;
+        }
+        if let Err(error) = fs::write(&target, content) {
+            return ToolOutcome::error(format!("write_file failed: {error}"));
+        }
+    }
+    let verb = match (preview, exists) {
+        (true, true) => "would overwrite",
+        (true, false) => "would create",
+        (false, true) => "overwrote",
+        (false, false) => "created",
+    };
+    let mut outcome = ToolOutcome::ok(format!("write_file: {verb} {raw}"));
+    outcome.diff = Some(simple_diff(&original, content, raw));
+    if !preview {
+        outcome.files_changed.push(raw.to_owned());
+    }
+    outcome
+}
+
+fn delete_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    delete_file_impl(runtime, input, false)
+}
+
+fn delete_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutcome {
+    let raw = input["path"].as_str().unwrap_or("");
+    if raw.is_empty() {
+        return ToolOutcome::error("delete_file requires path");
+    }
+    let root = match writable_root(runtime) {
+        Ok(root) => root,
+        Err(outcome) => return outcome,
+    };
+    let path = match writable_path(&root, raw, "delete_file") {
+        Ok(path) => path,
+        Err(message) => return ToolOutcome::error(message),
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return ToolOutcome::error("delete_file requires a regular file"),
+        Err(_) => return ToolOutcome::error(format!("delete_file: {raw} does not exist")),
+    }
+    let original = fs::read_to_string(&path).unwrap_or_default();
+    if !preview && let Err(error) = fs::remove_file(&path) {
+        return ToolOutcome::error(format!("delete_file failed: {error}"));
+    }
+    let mut outcome = ToolOutcome::ok(format!(
+        "delete_file: {} {raw}",
+        if preview { "would delete" } else { "deleted" }
+    ));
+    outcome.diff = Some(simple_diff(&original, "", raw));
+    if !preview {
+        outcome.files_changed.push(raw.to_owned());
+    }
+    outcome
+}
+
+fn move_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    move_file_impl(runtime, input, false)
+}
+
+fn move_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutcome {
+    let from_raw = input["from"].as_str().unwrap_or("");
+    let to_raw = input["to"].as_str().unwrap_or("");
+    if from_raw.is_empty() || to_raw.is_empty() {
+        return ToolOutcome::error("move_file requires from and to");
+    }
+    let root = match writable_root(runtime) {
+        Ok(root) => root,
+        Err(outcome) => return outcome,
+    };
+    let from = match writable_path(&root, from_raw, "move_file") {
+        Ok(path) => path,
+        Err(message) => return ToolOutcome::error(message),
+    };
+    let to = match writable_path(&root, to_raw, "move_file") {
+        Ok(path) => path,
+        Err(message) => return ToolOutcome::error(message),
+    };
+    if from == to {
+        return ToolOutcome::ok(format!("move_file: {from_raw} unchanged"));
+    }
+    match fs::symlink_metadata(&from) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return ToolOutcome::error("move_file requires a regular file"),
+        Err(_) => return ToolOutcome::error(format!("move_file: {from_raw} does not exist")),
+    }
+    if let Ok(destination) = fs::symlink_metadata(&to) {
+        if destination.is_dir() {
+            return ToolOutcome::error("move_file destination is a directory");
+        }
+        if !input["overwrite"].as_bool().unwrap_or(false) {
+            return ToolOutcome::error(format!(
+                "move_file: {to_raw} already exists; pass overwrite=true"
+            ));
+        }
+    }
+    if !preview {
+        if let Err(outcome) = create_parent(&to, "move_file") {
+            return outcome;
+        }
+        if let Err(error) = fs::rename(&from, &to) {
+            return ToolOutcome::error(format!("move_file failed: {error}"));
+        }
+    }
+    let mut outcome = ToolOutcome::ok(format!(
+        "move_file: {} {from_raw} -> {to_raw}",
+        if preview { "would move" } else { "moved" }
+    ));
+    if !preview {
+        outcome.files_changed.push(from_raw.to_owned());
+        outcome.files_changed.push(to_raw.to_owned());
+    }
+    outcome
 }
 
 fn edit_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutcome {
@@ -754,20 +1065,46 @@ fn edit_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
         .as_str()
         .or_else(|| input["replace"].as_str())
         .unwrap_or("");
-    if old.is_empty() {
-        return ToolOutcome::error("edit_file requires non-empty old_string");
-    }
-    let root = match fs::canonicalize(&runtime.root) {
+    let root = match writable_root(runtime) {
         Ok(root) => root,
-        Err(error) => return ToolOutcome::error(format!("Invalid workspace: {error}")),
+        Err(outcome) => return outcome,
     };
-    if !safe_workspace(&root) {
-        return ToolOutcome::error("Editing system workspaces is disabled");
+    let path = match writable_path(&root, raw, "edit_file") {
+        Ok(path) => path,
+        Err(message) => return ToolOutcome::error(message),
+    };
+    if !path.exists() {
+        if !old.is_empty() {
+            return ToolOutcome::error(format!(
+                "edit_file: {raw} does not exist. Pass an empty old_string to create a new file."
+            ));
+        }
+        if new.len() > MAX_WRITE_BYTES {
+            return ToolOutcome::error(format!(
+                "edit_file content exceeds {MAX_WRITE_BYTES} bytes"
+            ));
+        }
+        if !preview {
+            if let Err(outcome) = create_parent(&path, "edit_file") {
+                return outcome;
+            }
+            if let Err(error) = fs::write(&path, new) {
+                return ToolOutcome::error(format!("edit_file write failed: {error}"));
+            }
+        }
+        let mut outcome = ToolOutcome::ok(format!(
+            "edit_file: {} {raw}",
+            if preview { "would create" } else { "created" }
+        ));
+        outcome.diff = Some(simple_diff("", new, raw));
+        if !preview {
+            outcome.files_changed.push(raw.to_owned());
+        }
+        return outcome;
     }
-    let path = match fs::canonicalize(resolve_path(&root, raw)) {
-        Ok(path) if path.starts_with(&root) => path,
-        _ => return ToolOutcome::error("edit_file path must resolve inside the workspace"),
-    };
+    if old.is_empty() {
+        return ToolOutcome::error("edit_file requires non-empty old_string for existing files");
+    }
     if fs::metadata(&path)
         .map(|metadata| !metadata.is_file())
         .unwrap_or(true)
@@ -1483,6 +1820,51 @@ mod tests {
     }
 
     #[test]
+    fn write_tool_permissions_and_descriptions() {
+        assert_eq!(
+            permission_pattern("write_file", &json!({"path": "src/a.rs"})),
+            "write_file:src/a.rs"
+        );
+        assert_eq!(
+            permission_pattern("delete_file", &json!({"path": "old.rs"})),
+            "delete_file:old.rs"
+        );
+        assert_eq!(
+            permission_pattern("move_file", &json!({"from": "a.rs", "to": "b.rs"})),
+            "move_file:a.rs"
+        );
+        assert!(rule_matches(
+            "write_file:src/*",
+            "write_file",
+            &json!({"path": "src/lib.rs"})
+        ));
+        assert!(!rule_matches(
+            "write_file:src/*",
+            "write_file",
+            &json!({"path": "tests/lib.rs"})
+        ));
+        assert!(rule_matches(
+            "delete_file:*",
+            "delete_file",
+            &json!({"path": "old.rs"})
+        ));
+        assert!(rule_matches(
+            "move_file:src/*",
+            "move_file",
+            &json!({"from": "src/old.rs", "to": "src/new.rs"})
+        ));
+        for name in ["write_file", "delete_file", "move_file"] {
+            assert!(TOOL_NAMES.contains(&name));
+            assert!(definitions().iter().any(|tool| tool.name == name));
+            assert!(is_write_tool(name));
+        }
+        assert_eq!(
+            description_for("move_file", &json!({"from": "a", "to": "b"})),
+            "a -> b"
+        );
+    }
+
+    #[test]
     fn read_file_ranges_edit_exact_fuzzy_and_miss_report() {
         let dir = temp_dir("edit");
         fs::write(
@@ -1541,6 +1923,134 @@ mod tests {
         assert!(miss.output.contains("this text is absent"));
         assert!(miss.output.contains("Current file excerpt"));
         assert!(miss.output.contains("line1"));
+    }
+
+    #[test]
+    fn edit_file_creates_new_file_and_requires_empty_old_string_for_creation() {
+        let dir = temp_dir("edit-create");
+        let rt = runtime(&dir);
+        let created = edit_file(
+            &rt,
+            &json!({"path": "nested/created.txt", "old_string": "", "new_string": "hello\n"}),
+        );
+        assert!(!created.is_error, "{}", created.output);
+        assert!(created.output.contains("created"));
+        assert_eq!(
+            fs::read_to_string(dir.join("nested/created.txt")).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(created.files_changed, vec!["nested/created.txt"]);
+        assert!(created.diff.unwrap().contains("+hello"));
+
+        let missing = edit_file(
+            &rt,
+            &json!({"path": "missing.txt", "old_string": "old", "new_string": "new"}),
+        );
+        assert!(missing.is_error);
+        assert!(missing.output.contains("does not exist"));
+
+        let empty_existing = edit_file(
+            &rt,
+            &json!({"path": "nested/created.txt", "old_string": "", "new_string": "x"}),
+        );
+        assert!(empty_existing.is_error);
+        assert!(empty_existing.output.contains("non-empty old_string"));
+    }
+
+    #[test]
+    fn write_delete_and_move_file_operations() {
+        let dir = temp_dir("file-ops");
+        let rt = runtime(&dir);
+
+        let created = write_file(&rt, &json!({"path": "src/a.txt", "content": "one\n"}));
+        assert!(!created.is_error, "{}", created.output);
+        assert!(created.output.contains("created"));
+        assert_eq!(fs::read_to_string(dir.join("src/a.txt")).unwrap(), "one\n");
+
+        let refused = write_file(&rt, &json!({"path": "src/a.txt", "content": "two\n"}));
+        assert!(refused.is_error);
+        assert!(refused.output.contains("already exists"));
+        assert_eq!(fs::read_to_string(dir.join("src/a.txt")).unwrap(), "one\n");
+
+        let preview = preview_change(
+            &rt,
+            "write_file",
+            &json!({"path": "src/a.txt", "content": "two\n", "overwrite": true}),
+        );
+        assert!(preview.diff.unwrap().contains("+two"));
+        assert_eq!(fs::read_to_string(dir.join("src/a.txt")).unwrap(), "one\n");
+
+        let overwritten = write_file(
+            &rt,
+            &json!({"path": "src/a.txt", "content": "two\n", "overwrite": true}),
+        );
+        assert!(!overwritten.is_error, "{}", overwritten.output);
+        assert!(overwritten.output.contains("overwrote"));
+        assert_eq!(fs::read_to_string(dir.join("src/a.txt")).unwrap(), "two\n");
+
+        let moved = move_file(&rt, &json!({"from": "src/a.txt", "to": "dst/b.txt"}));
+        assert!(!moved.is_error, "{}", moved.output);
+        assert!(!dir.join("src/a.txt").exists());
+        assert_eq!(fs::read_to_string(dir.join("dst/b.txt")).unwrap(), "two\n");
+
+        fs::write(dir.join("dst/c.txt"), "keep").unwrap();
+        let collision = move_file(&rt, &json!({"from": "src/none", "to": "dst/c.txt"}));
+        assert!(collision.is_error);
+        fs::write(dir.join("dst/d.txt"), "source").unwrap();
+        let collision = move_file(&rt, &json!({"from": "dst/d.txt", "to": "dst/c.txt"}));
+        assert!(collision.is_error);
+        assert!(collision.output.contains("already exists"));
+        assert_eq!(fs::read_to_string(dir.join("dst/c.txt")).unwrap(), "keep");
+        let replaced = move_file(
+            &rt,
+            &json!({"from": "dst/d.txt", "to": "dst/c.txt", "overwrite": true}),
+        );
+        assert!(!replaced.is_error, "{}", replaced.output);
+        assert_eq!(fs::read_to_string(dir.join("dst/c.txt")).unwrap(), "source");
+
+        let deleted = delete_file(&rt, &json!({"path": "dst/b.txt"}));
+        assert!(!deleted.is_error, "{}", deleted.output);
+        assert!(!dir.join("dst/b.txt").exists());
+        assert!(deleted.diff.unwrap().contains("-two"));
+
+        let directory = delete_file(&rt, &json!({"path": "dst"}));
+        assert!(directory.is_error);
+        assert!(dir.join("dst").is_dir());
+    }
+
+    #[test]
+    fn write_tools_reject_escapes_symlinks_and_traversal() {
+        let dir = temp_dir("write-boundary");
+        let outside = temp_dir("write-outside");
+        fs::write(outside.join("secret"), "original").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        let rt = runtime(&dir);
+
+        for outcome in [
+            write_file(
+                &rt,
+                &json!({"path": "link/new.txt", "content": "x", "overwrite": true}),
+            ),
+            write_file(&rt, &json!({"path": "../escape.txt", "content": "x"})),
+            write_file(
+                &rt,
+                &json!({"path": outside.join("secret"), "content": "x", "overwrite": true}),
+            ),
+            delete_file(&rt, &json!({"path": "../escape.txt"})),
+            move_file(&rt, &json!({"from": "a", "to": "../escape.txt"})),
+            edit_file(
+                &rt,
+                &json!({"path": "link/created.txt", "old_string": "", "new_string": "x"}),
+            ),
+        ] {
+            assert!(outcome.is_error, "{}", outcome.output);
+        }
+        assert_eq!(
+            fs::read_to_string(outside.join("secret")).unwrap(),
+            "original"
+        );
+        assert!(!outside.join("new.txt").exists());
+        assert!(!dir.join("escape.txt").exists());
     }
 
     #[tokio::test]
@@ -1618,6 +2128,28 @@ mod tests {
             fs::read_to_string(dir.join("nested/b.txt")).unwrap(),
             "untouched"
         );
+        for (tool, input) in [
+            ("write_file", json!({"path": "new.txt", "content": "x"})),
+            ("delete_file", json!({"path": "nested/b.txt"})),
+            (
+                "move_file",
+                json!({"from": "nested/b.txt", "to": "nested/c.txt"}),
+            ),
+        ] {
+            let outcome = execute(
+                &rt,
+                tool,
+                &input,
+                &Cancellation::default(),
+                &AppConfig::default(),
+            )
+            .await;
+            assert!(outcome.is_error, "{tool}");
+            assert!(outcome.output.contains("Plan mode"), "{tool}");
+        }
+        assert!(!dir.join("new.txt").exists());
+        assert!(dir.join("nested/b.txt").exists());
+        assert!(!dir.join("nested/c.txt").exists());
     }
 
     #[tokio::test]

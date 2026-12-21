@@ -78,10 +78,15 @@ shell, `plan` — read-only планирование без Implementer/Reviewer
 поддерживают markdown (заголовки, списки, цитаты, inline-код и
 code blocks).
 
-Агентный цикл поддерживает инструменты `read_file`, `edit_file`, `glob`,
-`grep`, `bash`, `todo_write` с правилами allow/deny и запоминанием
-правил (`/permissions`); в `auto mode` подтверждение не запрашивается,
-а в `write mode` требуется для правок, если нет разрешающего правила. `bash` использует bubblewrap:
+Агентный цикл поддерживает инструменты `read_file`, `edit_file`,
+`write_file`, `delete_file`, `move_file`, `glob`, `grep`, `bash`,
+`todo_write`, `web_search`, `web_fetch` с правилами allow/deny и
+запоминанием правил (`/permissions`); в `auto mode` подтверждение не
+запрашивается, а в `write mode` требуется для правок, если нет
+разрешающего правила. `edit_file` с пустым `old_string` создаёт новый
+файл; `write_file` перезаписывает существующий только с
+`overwrite=true`; `delete_file` и `move_file` работают только с файлами
+внутри рабочего каталога. `bash` использует bubblewrap:
 запись доступна в рабочем каталоге и отдельном временном `/tmp`, запуск без bubblewrap отклоняется.
 Файлы вне рабочего каталога остаются доступны для чтения, а открытые
 сокеты и сеть могут сохранять доступ к внешним ресурсам. `edit_file` делает
