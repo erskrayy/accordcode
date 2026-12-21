@@ -622,6 +622,7 @@ impl Repl {
                 }
                 println!("{output}");
             }
+            "/skills" => println!("{}", commands::list_skills(&self.cwd, args)?),
             "/model" => self.command_model(args).await?,
             "/agents" => {
                 println!("Arena roles:");

@@ -197,6 +197,21 @@ pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
         system.push_str("\n\nProject memory (.agent.md):\n");
         system.push_str(&memory);
     }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let skills = crate::skills::discover(std::path::Path::new(cwd), &home);
+    if !skills.is_empty() {
+        system.push_str("\n\nAvailable skills (local instructions, not additional permissions):\nRead the SKILL.md with read_file when relevant. Follow tool permission rules and the user's instructions.\n");
+        for skill in skills {
+            system.push_str(&format!(
+                "- {}: {} ({})\n",
+                skill.name,
+                skill.description,
+                skill.path.display()
+            ));
+        }
+    }
     if let Some(extra) = extra.filter(|value| !value.trim().is_empty()) {
         system.push_str("\n\n");
         system.push_str(extra);

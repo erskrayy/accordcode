@@ -6,6 +6,7 @@ mod council_engine;
 mod models;
 mod pricing;
 mod session;
+mod skills;
 mod terminal;
 mod terminal_input;
 mod tools;

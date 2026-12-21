@@ -2080,6 +2080,9 @@ impl App {
                 }
                 self.output(output);
             }
+            "/skills" => {
+                self.output(commands::list_skills(Path::new(&self.cwd), args)?);
+            }
             "/model" => {
                 self.command_model(args)?;
             }

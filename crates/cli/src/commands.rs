@@ -18,6 +18,30 @@ pub struct CommandSpec {
     pub description: &'static str,
 }
 
+pub fn list_skills(cwd: &Path, args: &str) -> Result<String> {
+    if !args.trim().is_empty() && args.trim() != "list" {
+        return Err(AccordError::invalid("Usage: /skills [list]"));
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let skills = crate::skills::discover(cwd, &home);
+    if skills.is_empty() {
+        return Ok("No skills found. Add a SKILL.md under .agents/skills/<name>/.".to_owned());
+    }
+    let mut output =
+        String::from("Available skills (instructions do not grant tool permissions):\n");
+    for skill in skills {
+        output.push_str(&format!(
+            "\n{} — {}\n  {}\n",
+            skill.name,
+            skill.description,
+            skill.path.display()
+        ));
+    }
+    Ok(output)
+}
+
 /// Commands displayed by the palette and help. Compatibility aliases are resolved separately.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -119,6 +143,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/clear",
         description: "Clear context and start a new session",
+    },
+    CommandSpec {
+        name: "/skills",
+        description: "List available local skills",
     },
     CommandSpec {
         name: "/hooks",
