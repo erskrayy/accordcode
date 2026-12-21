@@ -66,7 +66,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/diff",
-        description: "Show/hide uncommitted diff panel",
+        description: "Show changes: /diff [refresh|file path]",
     },
     CommandSpec {
         name: "/permissions",
@@ -604,6 +604,116 @@ pub fn search_project(cwd: &Path, query: &str) -> Result<String> {
     Ok(output)
 }
 
+pub fn git_changed_files(cwd: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for args in [
+        vec!["diff", "--name-only", "-z", "--"],
+        vec!["diff", "--cached", "--name-only", "-z", "--"],
+        vec!["ls-files", "--others", "--exclude-standard", "-z", "--"],
+    ] {
+        if let Ok(output) = Command::new("git").args(args).current_dir(cwd).output()
+            && output.status.success()
+        {
+            for path in output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+            {
+                if let Ok(path) = std::str::from_utf8(path)
+                    && !files.iter().any(|f| f == path)
+                {
+                    files.push(path.to_owned());
+                }
+            }
+        }
+    }
+    files
+}
+
+pub fn git_diff_file(cwd: &Path, path: &str) -> String {
+    let mut text = String::new();
+    for (heading, staged) in [("Unstaged", false), ("Staged", true)] {
+        let mut command = Command::new("git");
+        command.args(["diff", "--no-color"]);
+        if staged {
+            command.arg("--cached");
+        }
+        match command.args(["--", path]).current_dir(cwd).output() {
+            Ok(output) if output.status.success() => {
+                if !output.stdout.is_empty() {
+                    text.push_str(&format!(
+                        "{heading}:\n{}\n",
+                        String::from_utf8_lossy(&output.stdout)
+                    ));
+                }
+            }
+            Ok(output) => return String::from_utf8_lossy(&output.stderr).into_owned(),
+            Err(error) => return format!("git diff failed: {error}"),
+        }
+    }
+    if text.is_empty() {
+        let untracked = Command::new("git")
+            .args([
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                path,
+            ])
+            .current_dir(cwd)
+            .output()
+            .ok()
+            .is_some_and(|o| {
+                o.status.success() && o.stdout.split(|b| *b == 0).any(|p| p == path.as_bytes())
+            });
+        if !untracked {
+            return format!("No tracked changes for {path}.");
+        }
+        let root = match cwd.canonicalize() {
+            Ok(root) => root,
+            Err(_) => return "Cannot resolve workspace.".into(),
+        };
+        let file = match root.join(path).canonicalize() {
+            Ok(file) if file.starts_with(&root) && file.is_file() => file,
+            _ => return "Cannot preview file outside workspace or non-regular file.".into(),
+        };
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if let Err(error) = fs::File::open(file).and_then(|f| f.take(65537).read_to_end(&mut bytes))
+        {
+            return format!("Cannot read file: {error}");
+        }
+        if bytes.contains(&0) {
+            return format!("Untracked binary or non-UTF-8 file: {path}");
+        }
+        let truncated = bytes.len() > 65536;
+        if truncated {
+            bytes.truncate(65536);
+            if let Err(error) = std::str::from_utf8(&bytes) {
+                if error.error_len().is_some() {
+                    return format!("Untracked binary or non-UTF-8 file: {path}");
+                }
+                bytes.truncate(error.valid_up_to());
+            }
+        }
+        if std::str::from_utf8(&bytes).is_err() {
+            return format!("Untracked binary or non-UTF-8 file: {path}");
+        }
+        format!(
+            "Untracked: {path}\n{}{}",
+            String::from_utf8_lossy(&bytes),
+            if truncated {
+                "\n[preview truncated]"
+            } else {
+                ""
+            }
+        )
+    } else {
+        text
+    }
+}
+
 pub fn git_diff(cwd: &Path) -> String {
     let output = Command::new("git")
         .args(["diff", "--no-color", "--stat", "-p"])
@@ -795,6 +905,32 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
 #[cfg(test)]
 mod command_palette_tests {
     use super::*;
+
+    #[test]
+    fn untracked_preview_is_bounded_and_stays_in_workspace() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("accord-diff-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(dir.join("new.txt"), "hello").unwrap();
+        std::fs::write(dir.join("binary"), b"a\0b").unwrap();
+        let mut invalid = vec![b'x'; 65537];
+        invalid[0] = 0xff;
+        std::fs::write(dir.join("invalid"), invalid).unwrap();
+        symlink("/etc/passwd", dir.join("link")).unwrap();
+        assert!(git_diff_file(&dir, "new.txt").contains("hello"));
+        assert!(git_diff_file(&dir, "binary").contains("binary"));
+        assert!(git_diff_file(&dir, "invalid").contains("non-UTF-8"));
+        assert!(git_diff_file(&dir, "link").contains("outside workspace"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn project_search_returns_literal_matches_and_validates_query() {

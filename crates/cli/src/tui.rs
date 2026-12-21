@@ -270,6 +270,7 @@ enum ClickAction {
     SessionSelect(usize),
     QueueEdit(usize),
     ToggleSessions,
+    DiffFile(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -537,6 +538,9 @@ struct App {
     refresh_tx: Option<mpsc::UnboundedSender<Result<String>>>,
     diff_panel: bool,
     diff_text: String,
+    diff_files: Vec<String>,
+    diff_selected: usize,
+    diff_selected_path: Option<String>,
     memory_editor: Option<Editor>,
     compact_rx: Option<mpsc::UnboundedReceiver<Result<CompactResult>>>,
     doctor_rx: Option<mpsc::UnboundedReceiver<Result<String>>>,
@@ -652,6 +656,9 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         refresh_tx: None,
         diff_panel: false,
         diff_text: String::new(),
+        diff_files: Vec::new(),
+        diff_selected: 0,
+        diff_selected_path: None,
         memory_editor: None,
         compact_rx: None,
         doctor_rx: None,
@@ -1063,6 +1070,7 @@ impl App {
 
     fn handle_click(&mut self, action: ClickAction) {
         match action {
+            ClickAction::DiffFile(index) => self.select_diff_file(index),
             ClickAction::Toggle(key) => self.toggle_block(key),
             ClickAction::PaletteCommand(command) => {
                 let result = if self.page == Page::Council {
@@ -2032,10 +2040,29 @@ impl App {
                 self.output(output);
             }
             "/diff" => {
-                self.diff_panel = !self.diff_panel;
+                let arg = args.trim();
+                if arg.is_empty() {
+                    self.diff_panel = !self.diff_panel;
+                } else {
+                    self.diff_panel = true;
+                }
                 if self.diff_panel {
-                    self.diff_text = commands::git_diff(Path::new(&self.cwd));
-                    self.set_notice("Diff panel shown (use /diff to hide)", Tone::Info);
+                    self.diff_files = commands::git_changed_files(Path::new(&self.cwd));
+                    self.diff_selected = 0;
+                    self.diff_selected_path = if arg.is_empty() || arg == "refresh" {
+                        None
+                    } else {
+                        Some(arg.to_owned())
+                    };
+                    self.diff_text = if arg.is_empty() || arg == "refresh" {
+                        commands::git_diff(Path::new(&self.cwd))
+                    } else {
+                        commands::git_diff_file(Path::new(&self.cwd), arg)
+                    };
+                    self.set_notice(
+                        "Diff: /diff refresh · /diff <path> · /diff to close",
+                        Tone::Info,
+                    );
                 } else {
                     self.set_notice("Diff panel hidden", Tone::Info);
                 }
@@ -3101,7 +3128,49 @@ impl App {
         self.command_index = 0;
     }
 
+    fn refresh_open_diff(&mut self) {
+        if !self.diff_panel {
+            return;
+        }
+        self.diff_files = commands::git_changed_files(Path::new(&self.cwd));
+        if let Some(path) = self.diff_selected_path.as_deref() {
+            self.diff_selected = self
+                .diff_files
+                .iter()
+                .position(|file| file == path)
+                .unwrap_or(0);
+            self.diff_text = commands::git_diff_file(Path::new(&self.cwd), path);
+        } else {
+            self.diff_text = commands::git_diff(Path::new(&self.cwd));
+        }
+    }
+
+    fn select_diff_file(&mut self, index: usize) {
+        if let Some(path) = self.diff_files.get(index) {
+            self.diff_selected = index;
+            self.diff_selected_path = Some(path.clone());
+            self.diff_text = commands::git_diff_file(Path::new(&self.cwd), path);
+        }
+    }
+
     fn chat_key(&mut self, key: KeyEvent) -> Result<()> {
+        if self.diff_panel
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && !self.diff_files.is_empty()
+        {
+            match key.code {
+                KeyCode::Up => {
+                    self.select_diff_file(self.diff_selected.saturating_sub(1));
+                    return Ok(());
+                }
+                KeyCode::Down => {
+                    self.select_diff_file((self.diff_selected + 1).min(self.diff_files.len() - 1));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
             let latest = self
                 .chat_lines(80)
@@ -3689,7 +3758,7 @@ impl App {
                         name,
                         output,
                         is_error,
-                        diff: _,
+                        ..
                     } => {
                         if let Some(index) = self.council_view.current
                             && let Some(view) = self.council_view.phases.get_mut(index)
@@ -3710,6 +3779,7 @@ impl App {
                             }
                             view.reasoning_break = true;
                         }
+                        self.refresh_open_diff();
                     }
                     AgentEvent::PermissionRequest {
                         tool,
@@ -3864,6 +3934,7 @@ impl App {
                     output,
                     is_error,
                     diff,
+                    duration_ms,
                 }) => {
                     let event = SessionEvent::ToolResult {
                         turn: self.turn,
@@ -3872,8 +3943,10 @@ impl App {
                         output,
                         is_error,
                         diff,
+                        duration_ms,
                     };
                     self.session_state.apply(&event);
+                    self.refresh_open_diff();
                 }
                 Reply::Event(AgentEvent::PermissionRequest {
                     tool,
@@ -5138,20 +5211,66 @@ impl App {
             };
             frame.render_widget(Clear, popup);
             let block = tui_theme::panel("Uncommitted diff", Some("/diff to hide"), false);
-            let lines: Vec<Line<'static>> = self
-                .diff_text
-                .lines()
-                .map(|line| {
-                    let color = if line.starts_with('+') {
-                        ACTIVE
-                    } else if line.starts_with('-') {
-                        ERROR
-                    } else {
-                        MUTED
-                    };
-                    Line::styled(clean_text(line), Style::default().fg(color))
+            let list_height = (self.diff_files.len() as u16)
+                .min(popup.height.saturating_sub(5))
+                .min(6);
+            let start = self
+                .diff_selected
+                .saturating_sub(usize::from(list_height.saturating_sub(1)));
+            for (row, index) in (start..self.diff_files.len())
+                .take(usize::from(list_height))
+                .enumerate()
+            {
+                self.add_hit(
+                    Rect {
+                        x: popup.x + 1,
+                        y: popup.y + 1 + row as u16,
+                        width: popup.width.saturating_sub(2),
+                        height: 1,
+                    },
+                    ClickAction::DiffFile(index),
+                );
+            }
+            let mut lines: Vec<Line<'static>> = (start..self.diff_files.len())
+                .take(usize::from(list_height))
+                .map(|index| {
+                    Line::styled(
+                        format!(
+                            "{} {}",
+                            if index == self.diff_selected {
+                                "›"
+                            } else {
+                                " "
+                            },
+                            clean_text(&self.diff_files[index])
+                        ),
+                        if index == self.diff_selected {
+                            tui_theme::label()
+                        } else {
+                            tui_theme::muted()
+                        },
+                    )
                 })
                 .collect();
+            lines.push(Line::styled(
+                "Alt+↑/↓ select · /diff refresh",
+                tui_theme::muted(),
+            ));
+            lines.extend(
+                self.diff_text
+                    .lines()
+                    .map(|line| {
+                        let color = if line.starts_with('+') {
+                            ACTIVE
+                        } else if line.starts_with('-') {
+                            ERROR
+                        } else {
+                            MUTED
+                        };
+                        Line::styled(clean_text(line), Style::default().fg(color))
+                    })
+                    .collect::<Vec<_>>(),
+            );
             frame.render_widget(
                 Paragraph::new(Text::from(lines))
                     .wrap(Wrap { trim: false })
@@ -7265,12 +7384,25 @@ fn render_transcript_entry(
             output,
             is_error,
             diff,
+            duration_ms,
         } => {
             let key = CollapseKey::ToolResult(entry_index);
             let is_expanded = block_expanded_in(expanded, &key);
             let arrow = if is_expanded { "▾" } else { "▸" };
             let color = if *is_error { ERROR } else { MUTED };
             let status = if *is_error { "error" } else { "ok" };
+            let exit = output.lines().rev().find_map(|line| {
+                line.strip_prefix("[exit code ")
+                    .and_then(|code| code.strip_suffix(']'))
+                    .and_then(|code| code.parse::<i32>().ok())
+            });
+            let status = exit.map_or_else(
+                || status.to_owned(),
+                |code| format!("{status} · exit {code}"),
+            );
+            let status = duration_ms.map_or(status.clone(), |ms| {
+                format!("{status} · {:.1}s incl. approval", ms as f64 / 1000.0)
+            });
             push_render_line(
                 lines,
                 Line::from(vec![
@@ -7289,7 +7421,7 @@ fn render_transcript_entry(
             if is_expanded {
                 let trimmed = output.trim();
                 let all_lines: Vec<&str> = trimmed.lines().collect();
-                let preview_len = all_lines.len().min(40);
+                let preview_len = all_lines.len();
                 if all_lines.is_empty() {
                     push_indented_wrapped(lines, "    ", "(empty)", tui_theme::muted(), width);
                 }
@@ -8469,6 +8601,18 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn diff_panel_selects_files_with_keyboard() {
+        let mut app = test_app().await;
+        app.diff_panel = true;
+        app.diff_files = vec!["one.txt".into(), "two.txt".into()];
+        app.chat_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
+            .unwrap();
+        assert_eq!(app.diff_selected, 1);
+        app.handle_click(ClickAction::DiffFile(0));
+        assert_eq!(app.diff_selected, 0);
+    }
+
     async fn test_app() -> App {
         use std::os::unix::fs::DirBuilderExt;
         let directory = std::env::temp_dir().join(format!(
@@ -8537,6 +8681,9 @@ mod tests {
             refresh_tx: None,
             diff_panel: false,
             diff_text: String::new(),
+            diff_files: Vec::new(),
+            diff_selected: 0,
+            diff_selected_path: None,
             memory_editor: None,
             compact_rx: None,
             doctor_rx: None,
@@ -8694,6 +8841,7 @@ mod tests {
                 output: "contents".to_owned(),
                 is_error: false,
                 diff: None,
+                duration_ms: None,
             }))
             .unwrap();
         assert!(app.collect());
@@ -8914,6 +9062,7 @@ mod tests {
                     output: "tool output line".to_owned(),
                     is_error: false,
                     diff: None,
+                    duration_ms: None,
                 },
             },
         ];

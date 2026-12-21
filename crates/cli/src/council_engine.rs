@@ -278,6 +278,7 @@ pub async fn run_council(
                         output: format!("{} changed lines", diff.lines().count()),
                         is_error: false,
                         diff: Some(diff.clone()),
+                        duration_ms: None,
                     });
                 }
                 emit(CouncilEvent::Diff { text: diff.clone() })?;

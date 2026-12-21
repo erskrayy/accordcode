@@ -64,6 +64,7 @@ pub enum AgentEvent {
         output: String,
         is_error: bool,
         diff: Option<String>,
+        duration_ms: Option<u64>,
     },
     PermissionRequest {
         tool: String,
@@ -687,6 +688,7 @@ pub async fn run(
                 {
                     description.push_str(" · destructive command");
                 }
+                let tool_started = std::time::Instant::now();
                 events(AgentEvent::ToolStart {
                     id: id.clone(),
                     name: name.clone(),
@@ -793,6 +795,9 @@ pub async fn run(
                         output: outcome.output.clone(),
                         is_error: outcome.is_error,
                         diff: outcome.diff.clone(),
+                        duration_ms: Some(
+                            tool_started.elapsed().as_millis().min(u64::MAX as u128) as u64
+                        ),
                     });
                 }
                 let todos = run.todos.lock().unwrap().clone();
@@ -810,6 +815,9 @@ pub async fn run(
                     output: outcome.output.clone(),
                     is_error: outcome.is_error,
                     diff: outcome.diff.clone(),
+                    duration_ms: Some(
+                        tool_started.elapsed().as_millis().min(u64::MAX as u128) as u64
+                    ),
                 })?;
                 messages.push(Message {
                     role: MessageRole::User,

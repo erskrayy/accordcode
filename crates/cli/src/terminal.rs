@@ -579,7 +579,14 @@ impl Repl {
                 }
                 println!("{output}");
             }
-            "/diff" => println!("{}", commands::git_diff(&self.cwd)),
+            "/diff" => println!(
+                "{}",
+                if args.trim().is_empty() || args.trim() == "refresh" {
+                    commands::git_diff(&self.cwd)
+                } else {
+                    commands::git_diff_file(&self.cwd, args.trim())
+                }
+            ),
             "/permissions" => {
                 let output = commands::handle_permissions(&mut self.config, args)?;
                 if !args.is_empty() {

@@ -104,6 +104,8 @@ pub enum SessionEvent {
         output: String,
         is_error: bool,
         diff: Option<String>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
     },
     Todo {
         turn: u64,
@@ -166,6 +168,7 @@ pub enum TranscriptKind {
         output: String,
         is_error: bool,
         diff: Option<String>,
+        duration_ms: Option<u64>,
     },
     Council {
         role: String,
@@ -393,6 +396,7 @@ impl SessionState {
                 output,
                 is_error,
                 diff,
+                duration_ms,
             } => {
                 self.turn = self.turn.max(*turn);
                 self.context_metric = None;
@@ -424,6 +428,7 @@ impl SessionState {
                         output: output.clone(),
                         is_error: *is_error,
                         diff: diff.clone(),
+                        duration_ms: *duration_ms,
                     },
                 });
             }
@@ -1185,6 +1190,7 @@ impl SessionStore {
                     output,
                     is_error,
                     diff,
+                    ..
                 } => {
                     markdown.push_str(&format!(
                         "### Tool `{name}` ({})\n\n```\n{}\n```\n\n",
@@ -1306,6 +1312,18 @@ pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option
 #[cfg(test)]
 mod tests {
     #[test]
+    fn old_tool_results_default_to_unknown_duration() {
+        let event: SessionEvent = serde_json::from_value(serde_json::json!({
+            "type": "tool_result", "data": {"turn": 1, "id": "x", "name": "bash", "output": "ok", "is_error": false, "diff": null}
+        })).unwrap();
+        let mut state = SessionState::default();
+        state.apply(&event);
+        assert!(
+            matches!(&state.transcript[0].kind, TranscriptKind::ToolResult { duration_ms: None, output, .. } if output == "ok")
+        );
+    }
+
+    #[test]
     fn latest_assistant_text_skips_empty_and_user_messages() {
         let mut state = SessionState::default();
         let assistant = |text: &str| TranscriptEntry {
@@ -1392,6 +1410,7 @@ mod tests {
             output: "new context".into(),
             is_error: false,
             diff: None,
+            duration_ms: None,
         });
         assert_eq!(state.context_usage("connection", "m"), None);
         state.apply(&SessionEvent::UsageRecord {
@@ -1672,6 +1691,7 @@ mod tests {
             output: "file body".to_owned(),
             is_error: false,
             diff: None,
+            duration_ms: None,
         });
         state.apply(&SessionEvent::AssistantMessage {
             turn: 1,
