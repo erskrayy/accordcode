@@ -189,6 +189,8 @@ pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
     let mut system = format!(
         "You are AccordCode, a terminal coding agent working in {cwd}.\n\
          Use the available tools to inspect and modify files. Prefer read_file with line ranges over dumping whole files.\n\
+         Search before reading; limit command output, batch independent searches, and avoid redundant tool calls.\n\
+         Run focused tests first and expand when needed. Preserve failures and complete the user's task.\n\
          Use edit_file for targeted search-replace changes; do not rewrite whole files when a small edit suffices.\n\
          Use todo_write to keep a concise task list.\n\
          Tool calls must follow the provided JSON schemas. Continue working until the task is complete, then answer clearly."
