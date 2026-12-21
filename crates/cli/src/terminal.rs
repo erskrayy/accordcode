@@ -599,11 +599,25 @@ impl Repl {
             }
             "/search" => println!("{}", commands::search_project(&self.cwd, args)?),
             "/context" => {
-                let estimated = crate::config::estimate_tokens(&self.state.history, None);
+                let (estimated, approximate) = self
+                    .selected_profile()
+                    .ok()
+                    .and_then(|profile| profile.model_ids.first().cloned())
+                    .and_then(|model| self.state.context_usage(&model))
+                    .unwrap_or_else(|| {
+                        (
+                            crate::config::estimate_context(
+                                &self.state.history,
+                                &self.cwd.to_string_lossy(),
+                            ),
+                            true,
+                        )
+                    });
                 let window = self.config.context_window.max(1000);
                 let percent = estimated as f64 / window as f64 * 100.0;
                 println!(
-                    "Context: ~{} / {} tokens ({:.1}%) · {} remaining",
+                    "Context: {}{} / {} configured tokens ({:.1}%) · {} remaining",
+                    if approximate { "~" } else { "" },
                     human_tokens(estimated),
                     human_tokens(window),
                     percent,
@@ -862,9 +876,23 @@ impl Repl {
                     }
                     Err(_) => println!("Provider: none selected"),
                 }
-                let estimated = crate::config::estimate_tokens(&self.state.history, None);
+                let (estimated, approximate) = self
+                    .selected_profile()
+                    .ok()
+                    .and_then(|profile| profile.model_ids.first().cloned())
+                    .and_then(|model| self.state.context_usage(&model))
+                    .unwrap_or_else(|| {
+                        (
+                            crate::config::estimate_context(
+                                &self.state.history,
+                                &self.cwd.to_string_lossy(),
+                            ),
+                            true,
+                        )
+                    });
                 println!(
-                    "Context: ~{} / {} tokens ({:.1}%)",
+                    "Context: {}{} / {} configured tokens ({:.1}%)",
+                    if approximate { "~" } else { "" },
                     human_tokens(estimated),
                     human_tokens(self.config.context_window),
                     estimated as f64 / self.config.context_window.max(1) as f64 * 100.0

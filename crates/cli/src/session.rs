@@ -195,6 +195,8 @@ pub struct SessionState {
     pub transcript: Vec<TranscriptEntry>,
     pub todos: Vec<TodoItem>,
     pub metrics: Vec<ResponseMetrics>,
+    context_metric: Option<ResponseMetrics>,
+    context_snapshots: BTreeMap<u64, Option<ResponseMetrics>>,
     pub turn: u64,
     pub checkpoints: Vec<TurnCheckpoint>,
     pub events: Vec<SessionEvent>,
@@ -215,6 +217,18 @@ struct CouncilPhaseAccumulator {
 }
 
 impl SessionState {
+    /// Usage of the latest ordinary chat request, if it used the selected model.
+    pub fn context_usage(&self, model: &str) -> Option<(u64, bool)> {
+        self.context_metric
+            .as_ref()
+            .filter(|metric| metric.model == model)
+            .map(|metric| {
+                (
+                    metric.input_tokens.saturating_add(metric.output_tokens),
+                    metric.estimated,
+                )
+            })
+    }
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -246,6 +260,9 @@ impl SessionState {
                 self.transcript_snapshots
                     .insert(*turn, self.transcript.clone());
                 self.metric_snapshots.insert(*turn, self.metrics.clone());
+                self.context_snapshots
+                    .insert(*turn, self.context_metric.clone());
+                self.context_metric = None;
                 self.todo_snapshots.insert(*turn, self.todos.clone());
                 self.turn_metrics.remove(turn);
                 self.checkpoints.push(TurnCheckpoint {
@@ -396,6 +413,9 @@ impl SessionState {
             SessionEvent::Todo { todos, .. } => self.todos = todos.clone(),
             SessionEvent::UsageRecord { turn, metrics } => {
                 self.metrics.push(metrics.clone());
+                if metrics.role == "assistant" && !self.council_turns.contains(turn) {
+                    self.context_metric = Some(metrics.clone());
+                }
                 self.turn_metrics.insert(*turn, metrics.clone());
             }
             SessionEvent::CouncilPhase {
@@ -465,6 +485,7 @@ impl SessionState {
                 todos,
             } => {
                 self.turn = self.turn.max(*turn);
+                self.context_metric = None;
                 self.history = messages.clone();
                 self.todos = todos.clone();
                 self.transcript.push(TranscriptEntry {
@@ -485,6 +506,9 @@ impl SessionState {
                     }
                     if let Some(metrics) = self.metric_snapshots.get(turn).cloned() {
                         self.metrics = metrics;
+                    }
+                    if let Some(metric) = self.context_snapshots.get(turn).cloned() {
+                        self.context_metric = metric;
                     }
                     if let Some(todos) = self.todo_snapshots.get(turn).cloned() {
                         self.todos = todos;
@@ -1263,6 +1287,58 @@ pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_usage_tracks_latest_chat_and_rewind() {
+        use super::{ResponseMetrics, SessionEvent, SessionState};
+        let mut state = SessionState::new("test");
+        let metric = |role: &str, model: &str, input, output, estimated| {
+            ResponseMetrics::new(
+                0,
+                0,
+                input,
+                output,
+                0.0,
+                model.into(),
+                role.into(),
+                None,
+                estimated,
+            )
+        };
+        state.apply(&SessionEvent::UsageRecord {
+            turn: 1,
+            metrics: metric("assistant", "m", 1000, 100, false),
+        });
+        state.apply(&SessionEvent::UserMessage {
+            turn: 2,
+            text: "hi".into(),
+            timestamp: 0,
+        });
+        assert_eq!(state.context_usage("m"), None);
+        state.apply(&SessionEvent::UsageRecord {
+            turn: 2,
+            metrics: metric("planner", "m", 9999, 0, false),
+        });
+        assert_eq!(state.context_usage("m"), None);
+        state.apply(&SessionEvent::UsageRecord {
+            turn: 2,
+            metrics: metric("assistant", "m", 1200, 40, true),
+        });
+        assert_eq!(state.context_usage("m"), Some((1240, true)));
+        assert_eq!(state.context_usage("other"), None);
+        state.apply(&SessionEvent::Rewind {
+            turn: 2,
+            code: false,
+            dialog: true,
+        });
+        assert_eq!(state.context_usage("m"), Some((1100, false)));
+        state.apply(&SessionEvent::Compaction {
+            turn: 3,
+            summary: String::new(),
+            messages: vec![],
+            todos: vec![],
+        });
+        assert_eq!(state.context_usage("m"), None);
+    }
     #[test]
     fn speed_label_distinguishes_ttft_and_estimated_tokens() {
         let mut metric = super::ResponseMetrics::new(

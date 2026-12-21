@@ -310,6 +310,10 @@ pub async fn run(
         .filter(|tool| tool_enabled(&run, &tool.name))
         .collect();
 
+    let tool_tokens = (serde_json::to_string(&tools_for_model)
+        .unwrap_or_default()
+        .len() as u64)
+        .div_ceil(4);
     let mut messages = std::mem::take(&mut run.messages);
     let current_image = messages
         .last()
@@ -357,7 +361,8 @@ pub async fn run(
                 break;
             }
         }
-        let estimated_context = estimate_tokens(&messages, Some(&run.system));
+        let estimated_context =
+            estimate_tokens(&messages, Some(&run.system)).saturating_add(tool_tokens);
         let ratio = estimated_context as f64 / context_window as f64;
         if ratio >= 0.8 && !warned_80 {
             warned_80 = true;
@@ -552,7 +557,7 @@ pub async fn run(
 
         let estimated = usage_from_gateway.is_none();
         let usage = usage_from_gateway.unwrap_or_else(|| Usage {
-            input_tokens: estimate_tokens(&messages, Some(&run.system)),
+            input_tokens: estimate_tokens(&messages, Some(&run.system)).saturating_add(tool_tokens),
             output_tokens: output_chars.div_ceil(4),
             cached_input_tokens: 0,
             cache_write_tokens: 0,

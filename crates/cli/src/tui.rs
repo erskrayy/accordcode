@@ -2105,15 +2105,22 @@ impl App {
                 self.output(output);
             }
             "/context" => {
-                let estimated = self.estimated_context_tokens();
+                let (estimated, approximate) = self.context_tokens();
                 let window = self.config.context_window.max(1000);
                 let percent = estimated as f64 / window as f64 * 100.0;
                 let mut text = format!(
-                    "Context: ~{} / {} tokens ({:.1}%) · ~{} remaining\nEstimate excludes system prompt and tool definitions; image usage may differ.\nHistory messages: {}\nTodos: {}",
+                    "Context: {}{} / {} configured tokens ({:.1}%) · {}{} remaining\n{}\nHistory messages: {}\nTodos: {}",
+                    if approximate { "~" } else { "" },
                     human_tokens(estimated),
                     human_tokens(window),
                     percent,
+                    if approximate { "~" } else { "" },
                     human_tokens(window.saturating_sub(estimated)),
+                    if approximate {
+                        "Estimate includes system prompt and tool definitions; actual usage may differ."
+                    } else {
+                        "Latest provider usage (input + output; cached tokens included)."
+                    },
                     self.session_state.history.len(),
                     self.todos.lock().unwrap().len()
                 );
@@ -2364,9 +2371,10 @@ impl App {
                     if approximate { "~" } else { "" },
                     human_tokens(costs.input_tokens.saturating_add(costs.output_tokens))
                 ));
-                let estimated = self.estimated_context_tokens();
+                let (estimated, approximate) = self.context_tokens();
                 lines.push(format!(
-                    "Context: ~{} / {} tokens ({:.1}%)",
+                    "Context: {}{} / {} configured tokens ({:.1}%)",
+                    if approximate { "~" } else { "" },
                     human_tokens(estimated),
                     human_tokens(self.config.context_window),
                     estimated as f64 / self.config.context_window.max(1) as f64 * 100.0
@@ -4937,11 +4945,27 @@ impl App {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    fn estimated_context_tokens(&self) -> u64 {
-        crate::config::estimate_tokens(&self.session_state.history, None).saturating_add(
-            self.pending
-                .as_ref()
-                .map_or(0, |pending| pending.tokens_estimate),
+    fn context_tokens(&self) -> (u64, bool) {
+        let model = self
+            .store
+            .selected_connection()
+            .ok()
+            .flatten()
+            .and_then(|id| self.store.get(&id).ok().flatten())
+            .and_then(|profile| profile.model_ids.first().cloned());
+        if let Some(usage) = model
+            .as_deref()
+            .and_then(|model| self.session_state.context_usage(model))
+        {
+            return usage;
+        }
+        (
+            crate::config::estimate_context(&self.session_state.history, &self.cwd).saturating_add(
+                self.pending
+                    .as_ref()
+                    .map_or(0, |pending| pending.tokens_estimate),
+            ),
+            true,
         )
     }
 
@@ -4978,10 +5002,11 @@ impl App {
             };
             let mut full = head.clone();
             full.push(Span::styled(detail, tui_theme::muted()));
-            let context = self.estimated_context_tokens();
+            let (context, approximate) = self.context_tokens();
             let window = self.config.context_window.max(1000);
             let context_label = format!(
-                " · ctx ~{} ({:.0}%)",
+                " · ctx {}{} (~{:.0}%)",
+                if approximate { "~" } else { "" },
                 human_tokens(context),
                 context as f64 / window as f64 * 100.0
             );
@@ -9945,7 +9970,7 @@ mod tests {
         );
         app.execute_chat_command_args("/context", "").unwrap();
         let text = rendered_text(&app, 120);
-        assert!(text.contains("Estimate excludes system prompt"), "{text}");
+        assert!(text.contains("Estimate includes system prompt"), "{text}");
     }
 
     #[tokio::test]

@@ -247,6 +247,13 @@ pub fn estimate_tokens(messages: &[accordcode_domain::Message], system: Option<&
     ((chars as u64) / 4).max(1)
 }
 
+/// Approximate a request when the provider did not return token usage.
+pub fn estimate_context(messages: &[accordcode_domain::Message], cwd: &str) -> u64 {
+    let system = crate::agent::base_system_prompt(cwd, None);
+    let tools = serde_json::to_string(&crate::tools::definitions()).unwrap_or_default();
+    estimate_tokens(messages, Some(&system)).saturating_add((tools.len() as u64).div_ceil(4))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
