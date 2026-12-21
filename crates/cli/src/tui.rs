@@ -1801,6 +1801,42 @@ impl App {
         self.command_index = 0;
         self.reset_history_nav();
         match name {
+            "/queue" => {
+                let (action, rest) = args
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((args.trim(), ""));
+                let (number, text) = rest
+                    .trim_start()
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((rest.trim(), ""));
+                let index = number
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .filter(|&n| n < self.queued_messages.len())
+                    .ok_or_else(|| {
+                        AccordError::invalid("Use /queue remove N or /queue replace N text")
+                    })?;
+                match action {
+                    "remove" if text.trim().is_empty() => {
+                        self.queued_messages.remove(index);
+                    }
+                    "replace" => {
+                        let text = text.trim_start();
+                        if text.is_empty() {
+                            return Err(AccordError::invalid("Use /queue replace N text"));
+                        }
+                        self.queued_messages[index] = text.to_owned();
+                    }
+                    _ => {
+                        return Err(AccordError::invalid(
+                            "Use /queue remove N or /queue replace N text",
+                        ));
+                    }
+                }
+                self.set_notice("Queue updated", Tone::Success);
+            }
             "/help" => {
                 self.input.clear();
                 self.command_index = 0;
@@ -1987,15 +2023,11 @@ impl App {
                 self.output(output);
             }
             "/context" => {
-                let estimated = crate::config::estimate_tokens(&self.session_state.history, None)
-                    + self
-                        .pending
-                        .as_ref()
-                        .map_or(0, |pending| pending.tokens_estimate);
+                let estimated = self.estimated_context_tokens();
                 let window = self.config.context_window.max(1000);
                 let percent = estimated as f64 / window as f64 * 100.0;
                 let mut text = format!(
-                    "Context: ~{} / {} tokens ({:.1}%) · {} remaining\nHistory messages: {}\nTodos: {}",
+                    "Context: ~{} / {} tokens ({:.1}%) · ~{} remaining\nEstimate excludes system prompt and tool definitions; image usage may differ.\nHistory messages: {}\nTodos: {}",
                     human_tokens(estimated),
                     human_tokens(window),
                     percent,
@@ -2090,12 +2122,36 @@ impl App {
                     role.1 += metric.output_tokens;
                 }
                 let summary = summarize_costs_with(metrics, Some(&self.config.prices));
+                let reported: Vec<_> = metrics.iter().filter(|metric| !metric.estimated).collect();
+                let estimated: Vec<_> = metrics.iter().filter(|metric| metric.estimated).collect();
                 let mut text = format!(
-                    "Session cost: in {} · out {} tokens · {}\n",
+                    "Session cost: {}in {} · {}out {} tokens · {}{}\n",
+                    if estimated.is_empty() { "" } else { "~" },
                     human_tokens(total_in),
+                    if estimated.is_empty() { "" } else { "~" },
                     human_tokens(total_out),
+                    if estimated.is_empty() || !cost_known {
+                        ""
+                    } else {
+                        "~"
+                    },
                     crate::pricing::format_total_cost(summary.total_usd, cost_known)
                 );
+                for (label, group) in [("Provider reported", reported), ("Estimated", estimated)] {
+                    if !group.is_empty() {
+                        let input = group.iter().map(|metric| metric.input_tokens).sum::<u64>();
+                        let output = group.iter().map(|metric| metric.output_tokens).sum::<u64>();
+                        text.push_str(&format!(
+                            "{label}: {} requests · in {} · out {} tokens\n",
+                            group.len(),
+                            human_tokens(input),
+                            human_tokens(output)
+                        ));
+                    }
+                }
+                if metrics.iter().any(|metric| metric.estimated) {
+                    text.push_str("Model and role totals include estimated usage.\n");
+                }
                 if summary.cached_input_tokens > 0 || summary.cache_write_tokens > 0 {
                     text.push_str(&format!(
                         "Cache tokens: read {} · write {}\n",
@@ -2213,13 +2269,20 @@ impl App {
                 }
                 let costs =
                     summarize_costs_with(&self.session_state.metrics, Some(&self.config.prices));
+                let approximate = self
+                    .session_state
+                    .metrics
+                    .iter()
+                    .any(|metric| metric.estimated);
                 lines.push(format!(
-                    "Session spend: {} · {} requests · {} tokens",
+                    "Session spend: {}{} · {} requests · {}{} tokens",
+                    if approximate && costs.known { "~" } else { "" },
                     crate::pricing::format_total_cost(costs.total_usd, costs.known),
                     costs.requests,
+                    if approximate { "~" } else { "" },
                     human_tokens(costs.input_tokens.saturating_add(costs.output_tokens))
                 ));
-                let estimated = crate::config::estimate_tokens(&self.session_state.history, None);
+                let estimated = self.estimated_context_tokens();
                 lines.push(format!(
                     "Context: ~{} / {} tokens ({:.1}%)",
                     human_tokens(estimated),
@@ -4181,14 +4244,16 @@ impl App {
                 height: 1,
             },
         );
-        frame.set_cursor_position((
-            inner
-                .x
-                .saturating_add(3)
-                .saturating_add(u16::try_from(cursor_offset).unwrap_or(u16::MAX))
-                .min(inner.right().saturating_sub(1)),
-            inner.y,
-        ));
+        if self.page == Page::Sessions {
+            frame.set_cursor_position((
+                inner
+                    .x
+                    .saturating_add(3)
+                    .saturating_add(u16::try_from(cursor_offset).unwrap_or(u16::MAX))
+                    .min(inner.right().saturating_sub(1)),
+                inner.y,
+            ));
+        }
         if inner.height >= 2 {
             frame.render_widget(
                 Paragraph::new(tui_theme::rule(usize::from(inner.width))),
@@ -4768,6 +4833,14 @@ impl App {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
+    fn estimated_context_tokens(&self) -> u64 {
+        crate::config::estimate_tokens(&self.session_state.history, None).saturating_add(
+            self.pending
+                .as_ref()
+                .map_or(0, |pending| pending.tokens_estimate),
+        )
+    }
+
     fn footer_summaries(&self) -> Vec<Line<'static>> {
         let active = self
             .store
@@ -4801,6 +4874,18 @@ impl App {
             };
             let mut full = head.clone();
             full.push(Span::styled(detail, tui_theme::muted()));
+            let context = self.estimated_context_tokens();
+            let window = self.config.context_window.max(1000);
+            let context_label = format!(
+                " · ctx ~{} ({:.0}%)",
+                human_tokens(context),
+                context as f64 / window as f64 * 100.0
+            );
+            let mut with_context = full.clone();
+            with_context.push(Span::styled(context_label, tui_theme::muted()));
+            with_context.extend(suffixes.iter().cloned());
+            with_context.push(Span::raw(" "));
+            lines.push(Line::from(with_context));
             full.extend(suffixes.iter().cloned());
             full.push(Span::raw(" "));
             lines.push(Line::from(full));
@@ -5120,7 +5205,7 @@ impl App {
             lines.push(RenderLine {
                 line: Line::from(Span::styled(
                     format!(
-                        "  {} queued message(s){}",
+                        "  {} queued message(s) · /queue remove|replace{}",
                         self.queued_messages.len(),
                         if self.pending.is_none() {
                             " · Enter to continue · Esc to discard"
@@ -7403,9 +7488,14 @@ fn footer_cost(
         return None;
     }
     let costs = summarize_costs_with(metrics, Some(prices));
-    costs
-        .known
-        .then(|| crate::pricing::format_usd(costs.total_usd))
+    costs.known.then(|| {
+        let prefix = if metrics.iter().any(|metric| metric.estimated) {
+            "~"
+        } else {
+            ""
+        };
+        format!("{prefix}{}", crate::pricing::format_usd(costs.total_usd))
+    })
 }
 
 fn composer_height(editor: &Editor, width: u16, available: u16) -> u16 {
@@ -9064,6 +9154,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sidebar_keeps_cursor_in_chat_composer() {
+        let mut app = test_app().await;
+        app.sessions_sidebar = true;
+        app.input.set("draft".into());
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert!(cursor.x >= app.sidebar_area.get().right(), "{cursor:?}");
+        assert!(cursor.y > app.sidebar_area.get().y + 3, "{cursor:?}");
+    }
+
+    #[tokio::test]
     async fn sidebar_wheel_does_not_scroll_chat_and_active_reply_blocks_switch() {
         let mut app = test_app().await;
         app.sessions_sidebar = true;
@@ -9122,6 +9225,18 @@ mod tests {
         assert!(app.resume_session("missing").is_err());
         assert_eq!(app.session.id, id);
         assert!(app.pending.is_some());
+    }
+
+    #[tokio::test]
+    async fn queue_command_replaces_and_removes_individual_messages() {
+        let mut app = test_app().await;
+        app.queued_messages.extend(["one".into(), "two".into()]);
+        app.execute_chat_command_args("/queue", "replace 2 updated text")
+            .unwrap();
+        assert_eq!(app.queued_messages[1], "updated text");
+        assert!(app.execute_chat_command_args("/queue", "remove 0").is_err());
+        app.execute_chat_command_args("/queue", "remove 1").unwrap();
+        assert_eq!(app.queued_messages.front().unwrap(), "updated text");
     }
 
     #[tokio::test]
@@ -9561,6 +9676,37 @@ mod tests {
         app.council_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
             .unwrap();
         assert_eq!(app.council_output_scroll, 12);
+    }
+
+    #[tokio::test]
+    async fn usage_distinguishes_reported_and_estimated_tokens() {
+        let mut app = test_app().await;
+        app.session_state.metrics.push(ResponseMetrics {
+            input_tokens: 120,
+            output_tokens: 40,
+            model: "test".into(),
+            ..Default::default()
+        });
+        app.session_state.metrics.push(ResponseMetrics {
+            input_tokens: 50,
+            output_tokens: 10,
+            model: "test".into(),
+            estimated: true,
+            ..Default::default()
+        });
+        app.execute_chat_command_args("/cost", "").unwrap();
+        let text = rendered_text(&app, 120);
+        assert!(
+            text.contains("Provider reported: 1 requests · in 120 · out 40"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Estimated: 1 requests · in 50 · out 10"),
+            "{text}"
+        );
+        app.execute_chat_command_args("/context", "").unwrap();
+        let text = rendered_text(&app, 120);
+        assert!(text.contains("Estimate excludes system prompt"), "{text}");
     }
 
     #[tokio::test]

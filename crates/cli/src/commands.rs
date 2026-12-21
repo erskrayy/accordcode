@@ -20,6 +20,10 @@ pub struct CommandSpec {
 /// Commands displayed by the palette and help. Compatibility aliases are resolved separately.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "/queue",
+        description: "Manage queued messages: remove N or replace N text",
+    },
+    CommandSpec {
         name: "/help",
         description: "Show commands and key bindings",
     },
