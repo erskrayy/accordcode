@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -182,10 +182,8 @@ pub struct AgentResult {
 }
 
 pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
-    let memory = std::fs::read_to_string(PathBuf::from(cwd).join(".agent.md"))
-        .ok()
-        .map(|text| truncate_text(&text, 16 * 1024))
-        .unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let memory = crate::memory::discover(Path::new(cwd), home.as_deref());
     let mut system = format!(
         "You are AccordCode, a terminal coding agent working in {cwd}.\n\
          Use the available tools to inspect and modify files. Prefer read_file with line ranges over dumping whole files.\n\
@@ -195,9 +193,11 @@ pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
          Use todo_write to keep a concise task list.\n\
          Tool calls must follow the provided JSON schemas. Continue working until the task is complete, then answer clearly."
     );
-    if !memory.trim().is_empty() {
-        system.push_str("\n\nProject memory (.agent.md):\n");
-        system.push_str(&memory);
+    if !memory.is_empty() {
+        system.push_str(
+            "\n\nProject memory (AGENTS.md/CLAUDE.md; follow unless the user says otherwise):\n",
+        );
+        system.push_str(&crate::memory::render(&memory));
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)

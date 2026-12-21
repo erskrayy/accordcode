@@ -526,18 +526,23 @@ impl Repl {
             }
             "/memory" => {
                 let path = commands::memory_path(&self.cwd);
+                let name = path.file_name().map_or_else(
+                    || "AGENTS.md".to_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
                 if args.is_empty() {
                     let content = std::fs::read_to_string(&path).unwrap_or_default();
                     if content.is_empty() {
-                        println!("No .agent.md yet; run /init or /memory append <text>.");
+                        println!("No {name} yet; run /init or /memory append <text>.");
                     } else {
                         println!("{content}");
                     }
                 } else if args == "show" {
                     println!(
                         "{}",
-                        std::fs::read_to_string(&path)
-                            .map_err(|_| AccordError::invalid("No .agent.md yet; run /init"))?
+                        std::fs::read_to_string(&path).map_err(|_| AccordError::invalid(
+                            format!("No {name} yet; run /init")
+                        ))?
                     );
                 } else if let Some(extra) = args.strip_prefix("append ") {
                     let mut existing = std::fs::read_to_string(&path).unwrap_or_default();

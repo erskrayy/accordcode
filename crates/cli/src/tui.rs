@@ -1980,8 +1980,13 @@ impl App {
                     editor.set(content);
                     self.memory_editor = Some(editor);
                 } else if trimmed == "show" {
-                    let content = std::fs::read_to_string(&path)
-                        .map_err(|_| AccordError::invalid("No .agent.md yet; run /init"))?;
+                    let content = std::fs::read_to_string(&path).map_err(|_| {
+                        let name = path.file_name().map_or_else(
+                            || "AGENTS.md".to_owned(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        AccordError::invalid(format!("No {name} yet; run /init"))
+                    })?;
                     self.output(content);
                 } else if let Some(extra) = trimmed.strip_prefix("append ") {
                     let mut existing = read_memory(&path)?;
@@ -4907,7 +4912,7 @@ impl App {
         };
         frame.render_widget(Clear, popup);
         let block = tui_theme::panel(
-            "Project memory (.agent.md)",
+            "Project memory (AGENTS.md)",
             Some("Ctrl+S save · Esc cancel"),
             true,
         );

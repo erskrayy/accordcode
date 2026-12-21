@@ -62,11 +62,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/init",
-        description: "Create project memory (.agent.md) from the codebase",
+        description: "Create project memory (AGENTS.md) from the codebase",
     },
     CommandSpec {
         name: "/memory",
-        description: "View or edit project memory (.agent.md)",
+        description: "View or edit project memory (AGENTS.md)",
     },
     CommandSpec {
         name: "/plan",
@@ -287,14 +287,21 @@ pub fn init_memory(cwd: &Path) -> Result<PathBuf> {
             memory.push('\n');
         }
     }
-    let path = cwd.join(".agent.md");
+    let path = cwd.join("AGENTS.md");
     fs::write(&path, memory)
-        .map_err(|error| AccordError::invalid(format!("Cannot write .agent.md: {error}")))?;
+        .map_err(|error| AccordError::invalid(format!("Cannot write AGENTS.md: {error}")))?;
     Ok(path)
 }
 
+/// Editable project memory file. Prefer AccordCode's `AGENTS.md`; keep
+/// editing a legacy `.agent.md` when it is the only file present.
 pub fn memory_path(cwd: &Path) -> PathBuf {
-    cwd.join(".agent.md")
+    let agents = cwd.join("AGENTS.md");
+    if agents.is_file() || !cwd.join(".agent.md").is_file() {
+        agents
+    } else {
+        cwd.join(".agent.md")
+    }
 }
 
 pub fn handle_permissions(config: &mut AppConfig, args: &str) -> Result<String> {
