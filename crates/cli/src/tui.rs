@@ -268,6 +268,7 @@ enum ClickAction {
     TrustDecline,
     ModelChoice(usize),
     SessionSelect(usize),
+    QueueEdit(usize),
     ToggleSessions,
 }
 
@@ -1100,6 +1101,26 @@ impl App {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
+            ClickAction::QueueEdit(index) => {
+                if self.pending.is_some() {
+                    self.set_notice(
+                        "Wait for the response or stop it before editing the queue",
+                        Tone::Warning,
+                    );
+                } else if !self.input.is_empty() {
+                    self.set_notice(
+                        "Finish or clear your draft before editing the queue",
+                        Tone::Warning,
+                    );
+                } else if let Some(message) = self.queued_messages.get(index) {
+                    self.input
+                        .set(format!("/queue replace {} {message}", index + 1));
+                    self.set_notice(
+                        "Edit the queued message and press Enter to save",
+                        Tone::Info,
+                    );
+                }
+            }
             ClickAction::ToggleSessions => {
                 if self.sessions_sidebar {
                     self.sessions_sidebar = false;
@@ -1704,6 +1725,21 @@ impl App {
         });
     }
 
+    fn snapshot_for_turn(&mut self, turn: u64) {
+        let warning = match self.session.snapshot_workspace(Path::new(&self.cwd), turn) {
+            Ok(false) => return,
+            Ok(true) => {
+                "Workspace snapshot is incomplete; rewind may not restore every file".to_owned()
+            }
+            Err(error) => format!(
+                "Workspace snapshot failed; rewind cannot restore this turn: {}",
+                error.message
+            ),
+        };
+        self.output(&warning);
+        self.set_notice(warning, Tone::Warning);
+    }
+
     fn palette_step(&mut self, delta: isize) -> bool {
         let len = self.chat_palette().len();
         if len == 0 {
@@ -1801,6 +1837,48 @@ impl App {
         self.command_index = 0;
         self.reset_history_nav();
         match name {
+            "/session" => {
+                let args = args.trim();
+                if let Some(title) = args.strip_prefix("rename ") {
+                    let title = title.trim();
+                    if title.is_empty()
+                        || title.chars().count() > 120
+                        || title.chars().any(char::is_control)
+                    {
+                        return Err(AccordError::invalid(
+                            "Session name must contain 1–120 printable characters",
+                        ));
+                    }
+                    self.session_store.update_preferences(
+                        &self.session.id,
+                        Some(Some(title.to_owned())),
+                        None,
+                    )?;
+                    self.set_notice("Session renamed", Tone::Success);
+                } else if args == "pin" || args == "unpin" {
+                    self.session_store.update_preferences(
+                        &self.session.id,
+                        None,
+                        Some(args == "pin"),
+                    )?;
+                    self.set_notice(
+                        if args == "pin" {
+                            "Session pinned"
+                        } else {
+                            "Session unpinned"
+                        },
+                        Tone::Success,
+                    );
+                } else if args == "rename-reset" {
+                    self.session_store
+                        .update_preferences(&self.session.id, Some(None), None)?;
+                    self.set_notice("Session name reset", Tone::Success);
+                } else {
+                    return Err(AccordError::invalid(
+                        "Use /session rename <name>, /session rename-reset, /session pin or /session unpin",
+                    ));
+                }
+            }
             "/queue" => {
                 let (action, rest) = args
                     .trim()
@@ -2540,13 +2618,15 @@ impl App {
             .session_store
             .list()?
             .into_iter()
-            .filter(|meta| meta.turns > 0 || !meta.first_message.trim().is_empty())
+            .filter(|meta| meta.pinned || meta.turns > 0 || !meta.first_message.trim().is_empty())
             .collect();
         all.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| right.created_at.cmp(&left.created_at))
+            right.pinned.cmp(&left.pinned).then_with(|| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| right.created_at.cmp(&left.created_at))
+            })
         });
         let mut browser = SessionBrowser {
             all,
@@ -2888,7 +2968,7 @@ impl App {
         self.budget = Arc::new(Mutex::new(budget_value));
         self.turn += 1;
         let turn = self.turn;
-        let _ = self.session.snapshot_workspace(Path::new(&self.cwd), turn);
+        self.snapshot_for_turn(turn);
         let event = SessionEvent::UserMessage {
             turn,
             text: format!("[arena] {task}"),
@@ -2983,6 +3063,22 @@ impl App {
     }
 
     fn chat_key(&mut self, key: KeyEvent) -> Result<()> {
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let latest = self
+                .chat_lines(80)
+                .into_iter()
+                .rev()
+                .find_map(|line| match line.action {
+                    Some(ClickAction::Toggle(key @ CollapseKey::TurnActions(_))) => Some(key),
+                    _ => None,
+                });
+            if let Some(key) = latest {
+                self.toggle_block(key);
+            } else {
+                self.set_notice("No completed actions to expand", Tone::Info);
+            }
+            return Ok(());
+        }
         if key.code == KeyCode::Char('r')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && self.pending.is_none()
@@ -3287,7 +3383,7 @@ impl App {
         }
         self.turn += 1;
         let turn = self.turn;
-        let _ = self.session.snapshot_workspace(Path::new(&self.cwd), turn);
+        self.snapshot_for_turn(turn);
         let event = SessionEvent::UserMessage {
             turn,
             text: outgoing.clone(),
@@ -4330,7 +4426,11 @@ impl App {
                 .find(|line| !line.is_empty())
                 .unwrap_or("Untitled session");
             let title = truncate_to_width(
-                &clean_text(title),
+                &format!(
+                    "{}{}",
+                    if meta.pinned { "★ " } else { "" },
+                    clean_text(title)
+                ),
                 usize::from(list.width).saturating_sub(Span::raw(time.as_str()).width() + 4),
             );
             let marker = if selected {
@@ -5208,7 +5308,7 @@ impl App {
                         "  {} queued message(s) · /queue remove|replace{}",
                         self.queued_messages.len(),
                         if self.pending.is_none() {
-                            " · Enter to continue · Esc to discard"
+                            " · click to edit · Enter to continue · Esc to discard"
                         } else {
                             ""
                         }
@@ -5231,7 +5331,7 @@ impl App {
                         ),
                         tui_theme::muted(),
                     )),
-                    action: None,
+                    action: Some(ClickAction::QueueEdit(index)),
                 });
             }
         }
@@ -5481,6 +5581,36 @@ impl App {
                 &MessageRole::User,
                 &self.council_view.task,
                 None,
+                width,
+            );
+        }
+        if self.council_view.running {
+            let completed = self
+                .council_view
+                .phases
+                .iter()
+                .filter(|phase| {
+                    phase.status == "done" || phase.status == "completed" || phase.status == "ok"
+                })
+                .count();
+            let active = self
+                .council_view
+                .current
+                .and_then(|index| self.council_view.phases.get(index));
+            let label = active.map_or_else(
+                || "Starting Council".to_owned(),
+                |phase| {
+                    format!(
+                        "Working: {} · {} · {}",
+                        phase.role, phase.phase, phase.model
+                    )
+                },
+            );
+            push_indented_wrapped(
+                &mut rendered,
+                "  ",
+                &format!("{label} · {completed} phases completed"),
+                tui_theme::muted(),
                 width,
             );
         }
@@ -7704,6 +7834,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 "Chat",
                 &[
                     "Enter Send · Ctrl+J New line · Esc Stop · Ctrl+L Clear",
+                    "Ctrl+O Expand or collapse the latest actions",
                     "↑/↓ History · PgUp/PgDn Scroll · ←/→ Edit",
                     "Ctrl+Shift+V Paste text/image · Ctrl+G Choose image",
                 ],
@@ -8703,6 +8834,12 @@ mod tests {
         assert!(!text(&app).contains("secret thought"));
         assert!(!text(&app).contains("tool output line"));
         assert!(text(&app).contains("1 command, 1 thought"));
+        app.chat_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(text(&app).contains("▸ thinking"));
+        app.chat_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(!text(&app).contains("▸ thinking"));
         render_test_app(&app, 100, 30);
         click_action(&mut app, |action| {
             matches!(action, ClickAction::Toggle(CollapseKey::TurnActions(0)))
@@ -9034,6 +9171,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn council_progress_identifies_active_and_completed_phases() {
+        let mut app = test_app().await;
+        app.council_view.running = true;
+        app.council_view.current = Some(1);
+        app.council_view.phases = vec![
+            PhaseView {
+                role: "planner".into(),
+                phase: "plan".into(),
+                status: "completed".into(),
+                ..Default::default()
+            },
+            PhaseView {
+                role: "critic".into(),
+                phase: "review".into(),
+                model: "test-model".into(),
+                status: "running".into(),
+                ..Default::default()
+            },
+        ];
+        let text = app
+            .council_transcript_lines(120)
+            .iter()
+            .map(|line| line_plain(&line.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Working: critic · review · test-model · 1 phases completed"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn council_workspace_shows_four_agents_and_output() {
         let mut app = test_app().await;
         app.page = Page::Council;
@@ -9154,6 +9323,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_names_and_pins_survive_reload() {
+        let mut app = test_app().await;
+        app.execute_chat_command_args("/session", "rename Important work")
+            .unwrap();
+        app.execute_chat_command_args("/session", "pin").unwrap();
+        let sessions = app.session_store.list().unwrap();
+        let meta = sessions
+            .iter()
+            .find(|meta| meta.id == app.session.id)
+            .unwrap();
+        assert_eq!(meta.first_message, "Important work");
+        assert!(meta.pinned);
+        app.execute_chat_command_args("/session", "unpin").unwrap();
+        app.execute_chat_command_args("/session", "rename-reset")
+            .unwrap();
+        let sessions = app.session_store.list().unwrap();
+        let meta = sessions
+            .iter()
+            .find(|meta| meta.id == app.session.id)
+            .unwrap();
+        assert!(!meta.pinned);
+        assert_ne!(meta.first_message, "Important work");
+    }
+
+    #[tokio::test]
     async fn sidebar_keeps_cursor_in_chat_composer() {
         let mut app = test_app().await;
         app.sessions_sidebar = true;
@@ -9225,6 +9419,29 @@ mod tests {
         assert!(app.resume_session("missing").is_err());
         assert_eq!(app.session.id, id);
         assert!(app.pending.is_some());
+    }
+
+    #[tokio::test]
+    async fn queue_click_edits_without_overwriting_draft() {
+        let mut app = test_app().await;
+        app.queued_messages
+            .push_back("original [image:/tmp/test.png]".into());
+        app.input.set("draft".into());
+        app.handle_click(ClickAction::QueueEdit(0));
+        assert_eq!(app.input.text(), "draft");
+        assert_eq!(app.queued_messages[0], "original [image:/tmp/test.png]");
+        app.input.clear();
+        render_test_app(&app, 120, 40);
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::QueueEdit(0))
+        });
+        assert_eq!(
+            app.input.text(),
+            "/queue replace 1 original [image:/tmp/test.png]"
+        );
+        app.chat_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.queued_messages[0], "original [image:/tmp/test.png]");
     }
 
     #[tokio::test]
@@ -9676,6 +9893,19 @@ mod tests {
         app.council_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
             .unwrap();
         assert_eq!(app.council_output_scroll, 12);
+    }
+
+    #[tokio::test]
+    async fn incomplete_snapshot_warns_about_rewind() {
+        let mut app = test_app().await;
+        app.cwd = Path::new(&app.cwd)
+            .join("missing-workspace")
+            .to_string_lossy()
+            .into_owned();
+        app.snapshot_for_turn(1);
+        let text = rendered_text(&app, 120);
+        assert!(text.contains("snapshot is incomplete"), "{text}");
+        assert!(text.contains("rewind may not restore"), "{text}");
     }
 
     #[tokio::test]

@@ -657,7 +657,77 @@ pub struct SessionStore {
     directory: PathBuf,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct SessionPreferences {
+    title: Option<String>,
+    pinned: bool,
+}
+
 impl SessionStore {
+    fn preferences_path(&self, id: &str) -> Result<PathBuf> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !self.path_for(id).is_file()
+        {
+            return Err(storage_error("Invalid session ID"));
+        }
+        Ok(self.directory.join(format!("{id}.meta.json")))
+    }
+
+    fn preferences(&self, id: &str) -> Result<SessionPreferences> {
+        let path = self.preferences_path(id)?;
+        match fs::read(path) {
+            Ok(data) => {
+                serde_json::from_slice(&data).map_err(|_| storage_error("Invalid session metadata"))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(SessionPreferences::default())
+            }
+            Err(_) => Err(storage_error("Cannot read session metadata")),
+        }
+    }
+
+    pub fn update_preferences(
+        &self,
+        id: &str,
+        title: Option<Option<String>>,
+        pinned: Option<bool>,
+    ) -> Result<()> {
+        let path = self.preferences_path(id)?;
+        let mut prefs = self.preferences(id)?;
+        if let Some(title) = title {
+            prefs.title = title;
+        }
+        if let Some(pinned) = pinned {
+            prefs.pinned = pinned;
+        }
+        let bytes = serde_json::to_vec(&prefs)
+            .map_err(|_| storage_error("Cannot serialize session metadata"))?;
+        let temporary = self.directory.join(format!(
+            ".{id}.meta.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|_| storage_error("Cannot create session metadata"))?;
+        let result = file
+            .write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&temporary, &path));
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result.map_err(|_| storage_error("Cannot save session metadata"))
+    }
     pub fn open(storage: &Path) -> Result<Self> {
         let directory = storage.join("sessions");
         private_dir(&directory)?;
@@ -754,6 +824,7 @@ impl SessionStore {
                 .checkpoints
                 .first()
                 .map_or_else(String::new, |point| point.user_text.clone());
+            let preferences = self.preferences(id).unwrap_or_default();
             let costs = summarize_costs(&state.metrics);
             let has_council = state
                 .transcript
@@ -766,13 +837,14 @@ impl SessionStore {
                 cwd: state.cwd,
                 model: state.model,
                 turns: state.checkpoints.len(),
-                first_message: first,
+                first_message: preferences.title.unwrap_or(first),
                 input_tokens: costs.input_tokens,
                 output_tokens: costs.output_tokens,
                 cached_input_tokens: costs.cached_input_tokens,
                 cost_usd: costs.total_usd,
                 cost_known: costs.known,
                 has_council,
+                pinned: preferences.pinned,
             });
         }
         sessions.sort_by_key(|meta| meta.updated_at);
@@ -1161,6 +1233,8 @@ pub struct SessionMeta {
     pub cost_usd: f64,
     pub cost_known: bool,
     pub has_council: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option<f64> {

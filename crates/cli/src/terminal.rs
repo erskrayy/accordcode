@@ -189,12 +189,25 @@ impl Repl {
         })
     }
 
+    fn warn_snapshot(&self, turn: u64) {
+        match self.session.snapshot_workspace(&self.cwd, turn) {
+            Ok(false) => {}
+            Ok(true) => eprintln!(
+                "Warning: workspace snapshot is incomplete; rewind may not restore every file"
+            ),
+            Err(error) => eprintln!(
+                "Warning: workspace snapshot failed; rewind cannot restore this turn: {}",
+                clean_text(&error.message)
+            ),
+        }
+    }
+
     async fn run_once(&mut self, prompt: &str, plan: bool, stream: bool) -> Result<String> {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
         self.turn += 1;
         let turn = self.turn;
-        let _ = self.session.snapshot_workspace(&self.cwd, turn);
+        self.warn_snapshot(turn);
         let event = SessionEvent::UserMessage {
             turn,
             text: prompt.to_owned(),
@@ -323,7 +336,7 @@ impl Repl {
         let model = self.main_model(&profile)?;
         self.turn += 1;
         let turn = self.turn;
-        let _ = self.session.snapshot_workspace(&self.cwd, turn);
+        self.warn_snapshot(turn);
         let event = SessionEvent::UserMessage {
             turn,
             text: format!("[arena] {task}"),
@@ -417,6 +430,43 @@ impl Repl {
         };
         match name {
             "/help" => println!("{}", commands::help_text()),
+            "/session" => {
+                if let Some(title) = args.strip_prefix("rename ") {
+                    let title = title.trim();
+                    if title.is_empty()
+                        || title.chars().count() > 120
+                        || title.chars().any(char::is_control)
+                    {
+                        return Err(AccordError::invalid(
+                            "Session name must contain 1–120 printable characters",
+                        ));
+                    }
+                    self.session_store.update_preferences(
+                        &self.session.id,
+                        Some(Some(title.to_owned())),
+                        None,
+                    )?;
+                    println!("Session renamed");
+                } else if args == "rename-reset" {
+                    self.session_store
+                        .update_preferences(&self.session.id, Some(None), None)?;
+                    println!("Session name reset");
+                } else if args == "pin" || args == "unpin" {
+                    self.session_store.update_preferences(
+                        &self.session.id,
+                        None,
+                        Some(args == "pin"),
+                    )?;
+                    println!(
+                        "Session {}",
+                        if args == "pin" { "pinned" } else { "unpinned" }
+                    );
+                } else {
+                    return Err(AccordError::invalid(
+                        "Use /session rename <name>, /session rename-reset, /session pin or /session unpin",
+                    ));
+                }
+            }
             "/chat" | "/connections" => {
                 println!(
                     "Use accordcode TUI for the {} screen in interactive mode.",

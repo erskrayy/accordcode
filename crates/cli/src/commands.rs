@@ -20,6 +20,10 @@ pub struct CommandSpec {
 /// Commands displayed by the palette and help. Compatibility aliases are resolved separately.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "/session",
+        description: "Rename or pin the current session",
+    },
+    CommandSpec {
         name: "/queue",
         description: "Manage queued messages: remove N or replace N text",
     },
@@ -168,7 +172,11 @@ pub fn canonical(raw: &str) -> Option<&'static str> {
 }
 
 fn visible_in_context(name: &str, in_council: bool) -> bool {
-    in_council || !matches!(name, "/arena-view" | "/roles" | "/chat")
+    if in_council {
+        !matches!(name, "/queue" | "/session")
+    } else {
+        !matches!(name, "/arena-view" | "/roles" | "/chat")
+    }
 }
 
 pub fn help_text() -> String {
