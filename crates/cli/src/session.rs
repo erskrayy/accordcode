@@ -234,6 +234,24 @@ impl SessionState {
             })
     }
 
+    pub fn reported_context_metric(
+        &self,
+        connection_id: &str,
+        model: &str,
+    ) -> Option<&ResponseMetrics> {
+        self.context_metric.as_ref().filter(|metric| {
+            !metric.estimated
+                && metric.model == model
+                && metric.connection_id.as_deref() == Some(connection_id)
+        })
+    }
+
+    /// Provider-reported usage only; estimated metrics are not exact counts.
+    pub fn reported_context_usage(&self, connection_id: &str, model: &str) -> Option<u64> {
+        self.context_usage(connection_id, model)
+            .and_then(|(tokens, estimated)| (!estimated).then_some(tokens))
+    }
+
     /// Usage of the latest ordinary chat request, if it used the selected model.
     pub fn context_usage(&self, connection_id: &str, model: &str) -> Option<(u64, bool)> {
         self.context_metric
@@ -1401,6 +1419,7 @@ mod tests {
             metrics: metric("assistant", "m", 1200, 40, true),
         });
         assert_eq!(state.context_usage("connection", "m"), Some((1240, true)));
+        assert_eq!(state.reported_context_usage("connection", "m"), None);
         assert_eq!(state.context_usage("connection", "other"), None);
         assert_eq!(state.context_usage("other_connection", "m"), None);
         state.apply(&SessionEvent::ToolResult {
@@ -1423,6 +1442,7 @@ mod tests {
             dialog: true,
         });
         assert_eq!(state.context_usage("connection", "m"), Some((1100, false)));
+        assert_eq!(state.reported_context_usage("connection", "m"), Some(1100));
         state.apply(&SessionEvent::Compaction {
             turn: 3,
             summary: String::new(),

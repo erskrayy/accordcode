@@ -167,7 +167,35 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     Ok(())
 }
 
+fn format_context_status(usage: Option<u64>, limit: Option<u64>) -> String {
+    match (usage, limit) {
+        (Some(tokens), Some(window)) if window > 0 => format!(
+            "Context: {tokens} / {window} tokens ({:.1}%)",
+            tokens as f64 / window as f64 * 100.0
+        ),
+        (Some(tokens), _) => format!("Context: {tokens} tokens · model limit unavailable"),
+        _ => "Context: provider usage unavailable".to_owned(),
+    }
+}
+
 impl Repl {
+    fn context_status(&self) -> String {
+        let profile = self.selected_profile().ok();
+        let usage = profile.as_ref().and_then(|p| {
+            p.model_ids
+                .first()
+                .and_then(|m| self.state.reported_context_usage(p.id.as_str(), m))
+        });
+        let limit = profile.as_ref().and_then(|p| {
+            p.model_ids.first().and_then(|m| {
+                let (window, known) =
+                    crate::models::context_window(p, m, self.config.context_window);
+                known.then_some(window)
+            })
+        });
+        format_context_status(usage, limit)
+    }
+
     fn selected_profile(&self) -> Result<ConnectionProfile> {
         let id = self.store.selected_connection()?.ok_or_else(|| {
             AccordError::invalid("Select a connection with /connections activate <id>.")
@@ -624,55 +652,7 @@ impl Repl {
             }
             "/search" => println!("{}", commands::search_project(&self.cwd, args)?),
             "/context" => {
-                let (estimated, approximate) =
-                    self.selected_profile()
-                        .ok()
-                        .and_then(|profile| {
-                            profile.model_ids.first().and_then(|model| {
-                                self.state.context_usage(profile.id.as_str(), model)
-                            })
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                crate::config::estimate_context(
-                                    &self.state.history,
-                                    &self.cwd.to_string_lossy(),
-                                ),
-                                true,
-                            )
-                        });
-                let (window, provider_limit) = self
-                    .selected_profile()
-                    .ok()
-                    .and_then(|profile| {
-                        profile.model_ids.first().map(|model| {
-                            crate::models::context_window(
-                                &profile,
-                                model,
-                                self.config.context_window,
-                            )
-                        })
-                    })
-                    .unwrap_or((self.config.context_window.max(1000), false));
-                let percent = estimated as f64 / window as f64 * 100.0;
-                println!(
-                    "Context: {}{} / {} {} tokens ({:.1}%) · {} remaining",
-                    if approximate { "~" } else { "" },
-                    human_tokens(estimated),
-                    human_tokens(window),
-                    if provider_limit {
-                        "model"
-                    } else {
-                        "configured"
-                    },
-                    percent,
-                    human_tokens(window.saturating_sub(estimated))
-                );
-                if percent >= 95.0 {
-                    println!("WARNING: above 95% — run /compact or /clear now.");
-                } else if percent >= 80.0 {
-                    println!("Warning: above 80% — consider /compact.");
-                }
+                println!("{}", self.context_status());
             }
             "/compact" => {
                 let profile = self.selected_profile()?;
@@ -921,48 +901,7 @@ impl Repl {
                     }
                     Err(_) => println!("Provider: none selected"),
                 }
-                let (estimated, approximate) =
-                    self.selected_profile()
-                        .ok()
-                        .and_then(|profile| {
-                            profile.model_ids.first().and_then(|model| {
-                                self.state.context_usage(profile.id.as_str(), model)
-                            })
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                crate::config::estimate_context(
-                                    &self.state.history,
-                                    &self.cwd.to_string_lossy(),
-                                ),
-                                true,
-                            )
-                        });
-                let (window, provider_limit) = self
-                    .selected_profile()
-                    .ok()
-                    .and_then(|profile| {
-                        profile.model_ids.first().map(|model| {
-                            crate::models::context_window(
-                                &profile,
-                                model,
-                                self.config.context_window,
-                            )
-                        })
-                    })
-                    .unwrap_or((self.config.context_window.max(1000), false));
-                println!(
-                    "Context: {}{} / {} {} tokens ({:.1}%)",
-                    if approximate { "~" } else { "" },
-                    human_tokens(estimated),
-                    human_tokens(window),
-                    if provider_limit {
-                        "model"
-                    } else {
-                        "configured"
-                    },
-                    estimated as f64 / window as f64 * 100.0
-                );
+                println!("{}", self.context_status());
                 let mut warnings = Vec::new();
                 if self.store.cleanup_pending().unwrap_or(true) {
                     warnings.push("secret cleanup pending".to_owned());
@@ -1154,4 +1093,23 @@ pub(crate) fn clean_text(text: &str) -> String {
 
 fn io_failure(_: io::Error) -> AccordError {
     AccordError::invalid("Terminal I/O failed")
+}
+
+#[cfg(test)]
+mod context_status_tests {
+    #[test]
+    fn context_requires_provider_usage_and_limit() {
+        assert_eq!(
+            super::format_context_status(None, Some(100)),
+            "Context: provider usage unavailable"
+        );
+        assert_eq!(
+            super::format_context_status(Some(12), None),
+            "Context: 12 tokens · model limit unavailable"
+        );
+        assert_eq!(
+            super::format_context_status(Some(12), Some(100)),
+            "Context: 12 / 100 tokens (12.0%)"
+        );
+    }
 }

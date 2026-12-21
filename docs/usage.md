@@ -108,10 +108,11 @@ cargo test -p accordcode --locked --offline test_name
 
 `/search <text>` searches project files for literal text and displays file and line numbers. Lowercase queries match without regard to case; queries containing uppercase letters are case-sensitive. It respects ripgrep ignore rules, requires `rg`, and shows at most 100 results; refine the query to narrow the list.
 
-`ctx` показывает input + output последнего ответа провайдера, включая уже
-учтённый кэш. Если провайдер не прислал usage, значение с `~` — оценка
-истории, системного промпта и описаний инструментов. Размер окна берётся из метаданных выбранной модели при обновлении списка
-моделей, если провайдер его возвращает. Иначе используется `context_window`
-из настроек (по умолчанию 128 000), а процент помечается как приблизительный.
+`ctx` показывает точное число input + output последнего запроса по данным
+провайдера; при отсутствии usage отображается `—`. Процент показывается,
+только когда провайдер сообщил размер окна модели при обновлении списка моделей.
+Нажмите на `ctx` или введите `/context`, чтобы увидеть input, output и доступные
+данные кэша. Провайдер обычно не сообщает точную разбивку на системные
+инструкции, инструменты и историю; следующий запрос может отличаться.
 
 `/copy` копирует последний непустой ответ ассистента в буфер обмена.

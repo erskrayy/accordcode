@@ -263,6 +263,7 @@ enum ClickAction {
     CycleMode,
     CycleReasoning,
     OpenConnections,
+    OpenContext,
     CloseHelp,
     TrustAccept,
     TrustDecline,
@@ -1091,6 +1092,11 @@ impl App {
             }
             ClickAction::CycleReasoning => {
                 if let Err(error) = self.set_reasoning("") {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+            ClickAction::OpenContext => {
+                if let Err(error) = self.execute_chat_command_args("/context", "") {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
@@ -2148,35 +2154,54 @@ impl App {
                 self.output(output);
             }
             "/context" => {
-                let (estimated, approximate) = self.context_tokens();
-                let (window, provider_limit) = self.context_window();
-                let percent = estimated as f64 / window as f64 * 100.0;
-                let mut text = format!(
-                    "Context: {}{} / {} {} tokens ({:.1}%) · {}{} remaining\n{}\nHistory messages: {}\nTodos: {}",
-                    if approximate { "~" } else { "" },
-                    human_tokens(estimated),
-                    human_tokens(window),
-                    if provider_limit {
-                        "model"
-                    } else {
-                        "configured"
-                    },
-                    percent,
-                    if approximate { "~" } else { "" },
-                    human_tokens(window.saturating_sub(estimated)),
-                    if approximate {
-                        "Estimate includes system prompt and tool definitions; actual usage may differ."
-                    } else {
-                        "Latest provider usage (input + output; cached tokens included)."
-                    },
-                    self.session_state.history.len(),
-                    self.todos.lock().unwrap().len()
-                );
-                if percent >= 95.0 {
-                    text.push_str("\nWARNING: above 95% — run /compact or /clear now.");
-                } else if percent >= 80.0 {
-                    text.push_str("\nWarning: above 80% — consider /compact.");
-                }
+                let profile = self
+                    .store
+                    .selected_connection()
+                    .ok()
+                    .flatten()
+                    .and_then(|id| self.store.get(&id).ok().flatten());
+                let metric = profile.as_ref().and_then(|profile| {
+                    profile.model_ids.first().and_then(|model| {
+                        self.session_state
+                            .reported_context_metric(profile.id.as_str(), model)
+                    })
+                });
+                let (window, known) = self.context_window();
+                let mut text = match metric {
+                    Some(metric) => {
+                        let total = metric.input_tokens.saturating_add(metric.output_tokens);
+                        let limit = if known {
+                            format!(
+                                " / {} ({:.1}%)",
+                                window,
+                                total as f64 / window as f64 * 100.0
+                            )
+                        } else {
+                            " · model limit unavailable".to_owned()
+                        };
+                        let mut usage = format!(
+                            "Last provider request: {total}{limit} tokens\nUsage: input {} · output {}",
+                            metric.input_tokens, metric.output_tokens
+                        );
+                        if metric.cached_input_tokens > 0 {
+                            usage
+                                .push_str(&format!(" · cache read {}", metric.cached_input_tokens));
+                        }
+                        if metric.cache_write_tokens > 0 {
+                            usage
+                                .push_str(&format!(" · cache write {}", metric.cache_write_tokens));
+                        }
+                        if metric.cached_input_tokens == 0 && metric.cache_write_tokens == 0 {
+                            usage.push_str(" · cache breakdown unavailable or zero");
+                        } else {
+                            usage.push_str(" (cache included in input)");
+                        }
+                        usage
+                    }
+                    None => "Context: unavailable — provider usage not reported for this request."
+                        .to_owned(),
+                };
+                text.push_str("\nNext request may differ. Provider does not report exact per-category usage for system instructions, tools, images, or conversation.");
                 self.output(text);
             }
             "/compact" => {
@@ -2419,20 +2444,27 @@ impl App {
                     if approximate { "~" } else { "" },
                     human_tokens(costs.input_tokens.saturating_add(costs.output_tokens))
                 ));
-                let (estimated, approximate) = self.context_tokens();
-                let (window, provider_limit) = self.context_window();
-                lines.push(format!(
-                    "Context: {}{} / {} {} tokens ({:.1}%)",
-                    if approximate { "~" } else { "" },
-                    human_tokens(estimated),
-                    human_tokens(window),
-                    if provider_limit {
-                        "model"
-                    } else {
-                        "configured"
-                    },
-                    estimated as f64 / window as f64 * 100.0
-                ));
+                let profile = self
+                    .store
+                    .selected_connection()
+                    .ok()
+                    .flatten()
+                    .and_then(|id| self.store.get(&id).ok().flatten());
+                let usage = profile.as_ref().and_then(|profile| {
+                    profile.model_ids.first().and_then(|model| {
+                        self.session_state
+                            .reported_context_usage(profile.id.as_str(), model)
+                    })
+                });
+                let (window, known) = self.context_window();
+                lines.push(match usage {
+                    Some(tokens) if known => format!(
+                        "Context: {tokens} / {window} tokens ({:.1}%)",
+                        tokens as f64 / window as f64 * 100.0
+                    ),
+                    Some(tokens) => format!("Context: {tokens} tokens · model limit unavailable"),
+                    None => "Context: unavailable".to_owned(),
+                });
                 let mut warnings = Vec::new();
                 if self.store.cleanup_pending().unwrap_or(true) {
                     warnings.push("secret cleanup pending (connections retry-cleanup)".to_owned());
@@ -5027,17 +5059,28 @@ impl App {
                 let gap = available.saturating_sub(left_width + right_width);
                 if self.page != Page::Connections {
                     let offset = left_width.saturating_add(gap);
-                    if let (Ok(x), Ok(width)) = (u16::try_from(offset), u16::try_from(right_width))
-                    {
-                        self.add_hit(
-                            Rect {
-                                x: area.x.saturating_add(x),
-                                y: area.y,
-                                width: width.min(area.width.saturating_sub(x)),
-                                height: 1,
-                            },
-                            ClickAction::OpenConnections,
-                        );
+                    let mut position = offset;
+                    for span in &right.spans {
+                        let width = span.width();
+                        if width > 0 {
+                            let x = u16::try_from(position).unwrap_or(u16::MAX);
+                            self.add_hit(
+                                Rect {
+                                    x: area.x.saturating_add(x),
+                                    y: area.y,
+                                    width: u16::try_from(width)
+                                        .unwrap_or(u16::MAX)
+                                        .min(area.width.saturating_sub(x)),
+                                    height: 1,
+                                },
+                                if span.content.contains(" · ctx ") {
+                                    ClickAction::OpenContext
+                                } else {
+                                    ClickAction::OpenConnections
+                                },
+                            );
+                        }
+                        position += width;
                     }
                 }
                 spans.push(Span::raw(" ".repeat(gap)));
@@ -5060,31 +5103,6 @@ impl App {
                 })
             })
             .unwrap_or((self.config.context_window.max(1_000), false))
-    }
-
-    fn context_tokens(&self) -> (u64, bool) {
-        let usage =
-            self.store
-                .selected_connection()
-                .ok()
-                .flatten()
-                .and_then(|id| self.store.get(&id).ok().flatten())
-                .and_then(|profile| {
-                    profile.model_ids.first().and_then(|model| {
-                        self.session_state.context_usage(profile.id.as_str(), model)
-                    })
-                });
-        if let Some(usage) = usage {
-            return usage;
-        }
-        (
-            crate::config::estimate_context(&self.session_state.history, &self.cwd).saturating_add(
-                self.pending.as_ref().map_or(0, |pending| {
-                    ((pending.text.len() + pending.reasoning.len()) as u64).div_ceil(4)
-                }),
-            ),
-            true,
-        )
     }
 
     fn footer_summaries(&self) -> Vec<Line<'static>> {
@@ -5120,16 +5138,19 @@ impl App {
             };
             let mut full = head.clone();
             full.push(Span::styled(detail, tui_theme::muted()));
-            let (context, approximate) = self.context_tokens();
             let (window, provider_limit) =
                 crate::models::context_window(&profile, &model, self.config.context_window);
-            let context_label = format!(
-                " · ctx {}{} ({}{:.0}%)",
-                if approximate { "~" } else { "" },
-                human_tokens(context),
-                if provider_limit { "" } else { "~" },
-                context as f64 / window as f64 * 100.0
-            );
+            let context_label = match self
+                .session_state
+                .reported_context_usage(profile.id.as_str(), &model)
+            {
+                Some(context) if provider_limit => format!(
+                    " · ctx {context} ({:.1}%)",
+                    context as f64 / window as f64 * 100.0
+                ),
+                Some(context) => format!(" · ctx {context}"),
+                None => " · ctx —".to_owned(),
+            };
             let mut with_context = full.clone();
             with_context.push(Span::styled(context_label, tui_theme::muted()));
             with_context.extend(suffixes.iter().cloned());
@@ -5444,19 +5465,19 @@ impl App {
         render_chat_transcript(&mut lines, &self.session_state.transcript, width, &expanded);
         if let Some(pending) = &self.pending {
             let elapsed = pending.started.elapsed();
-            let (tokens, tps) = pending_stats(pending);
             let label = format!(
-                "{} responding · {:.1}s · ~{} tok · ~{:.1} t/s",
+                "{} responding · {:.1}s · token usage pending",
                 tui_theme::spinner(elapsed.as_millis() as u64 / 80),
-                elapsed.as_secs_f32(),
-                human_tokens(tokens),
-                tps
+                elapsed.as_secs_f32()
             );
             if pending.text.is_empty() && pending.reasoning.is_empty() {
                 lines.push(RenderLine {
                     line: Line::from(vec![
                         Span::raw("  "),
-                        Span::styled(label, Style::default().fg(ACCENT)),
+                        Span::styled(
+                            label,
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
                     ]),
                     action: None,
                 });
@@ -5467,7 +5488,7 @@ impl App {
                     let reasoning_tokens =
                         human_tokens(pending.reasoning.chars().count().div_ceil(4) as u64);
                     let header = format!(
-                        "{} thinking… · {} tok",
+                        "{} thinking… · ~{} tok",
                         if is_expanded { "▾" } else { "▸" },
                         reasoning_tokens
                     );
@@ -5494,7 +5515,10 @@ impl App {
                     lines.push(RenderLine {
                         line: Line::from(vec![
                             Span::raw("  "),
-                            Span::styled(label, Style::default().fg(ACCENT)),
+                            Span::styled(
+                                label,
+                                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                            ),
                         ]),
                         action: None,
                     });
@@ -6495,33 +6519,6 @@ fn push_chunk(pending: &mut Pending, chars: usize) {
     {
         pending.chunks.pop_front();
     }
-}
-
-fn pending_stats(pending: &Pending) -> (u64, f64) {
-    let chars: usize = pending.chunks.iter().map(|(_, chars)| *chars).sum();
-    let tokens = (chars as u64)
-        .div_ceil(4)
-        .max(pending.tokens_estimate.min(1));
-    if pending.chunks.len() < 2 {
-        let elapsed = pending.started.elapsed().as_secs_f64().max(0.25);
-        return (
-            pending.tokens_estimate,
-            pending.tokens_estimate as f64 / elapsed,
-        );
-    }
-    let first = pending
-        .chunks
-        .front()
-        .map_or_else(Instant::now, |(time, _)| *time);
-    let last = pending
-        .chunks
-        .back()
-        .map_or_else(Instant::now, |(time, _)| *time);
-    let span = last
-        .saturating_duration_since(first)
-        .as_secs_f64()
-        .max(0.25);
-    (pending.tokens_estimate, tokens as f64 / span)
 }
 
 fn block_expanded_in(expanded: &HashMap<CollapseKey, bool>, key: &CollapseKey) -> bool {
@@ -8200,7 +8197,10 @@ fn push_message(
     if let Some(pending_label) = pending_label {
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled(pending_label.to_owned(), Style::default().fg(ACCENT)),
+            Span::styled(
+                pending_label.to_owned(),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
         ]));
         lines.push(Line::from(""));
     }
@@ -9769,9 +9769,9 @@ mod tests {
         for _ in 0..40 {
             push_chunk(&mut pending, 1);
         }
-        assert_eq!(pending_stats(&pending).0, 10);
+        assert_eq!(pending.tokens_estimate, 10);
         pending.chunks.pop_front();
-        assert_eq!(pending_stats(&pending).0, 10);
+        assert_eq!(pending.tokens_estimate, 10);
     }
 
     #[tokio::test]
@@ -10178,7 +10178,51 @@ mod tests {
         );
         app.execute_chat_command_args("/context", "").unwrap();
         let text = rendered_text(&app, 120);
-        assert!(text.contains("Estimate includes system prompt"), "{text}");
+        assert!(text.contains("Context: unavailable"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn clicking_context_opens_reported_usage() {
+        let mut app = test_app().await;
+        let path = Path::new(&app.cwd).join("connections.json");
+        let mut document =
+            serde_json::json!({"version": 1, "connections": [], "pending_cleanup": []});
+        document["connections"] = serde_json::json!([{
+            "id": "test", "name": "Test", "base_url": "https://example.com",
+            "protocol": "open_ai_chat_completions", "auth": {"type": "api_key", "data": "fake"},
+            "model_ids": ["test-model"], "model_cache": {"models": [{"id": "test-model", "context_window": 10000}], "fetched_at": 0}
+        }]);
+        document["selected_connection"] = serde_json::json!("test");
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        app.session_state.apply(&SessionEvent::UsageRecord {
+            turn: 1,
+            metrics: ResponseMetrics {
+                connection_id: Some("test".into()),
+                model: "test-model".into(),
+                role: "assistant".into(),
+                input_tokens: 1234,
+                output_tokens: 56,
+                cached_input_tokens: 500,
+                ..Default::default()
+            },
+        });
+        render_test_app(&app, 160, 30);
+        assert!(
+            app.hit_regions
+                .borrow()
+                .iter()
+                .any(|region| matches!(region.action, ClickAction::OpenContext))
+        );
+        click_action(&mut app, |action| {
+            matches!(action, ClickAction::OpenContext)
+        });
+        let text = rendered_text(&app, 160);
+        assert!(text.contains("1290"), "{text}");
+        assert!(text.contains("input 1234"), "{text}");
+        assert!(text.contains("output 56"), "{text}");
+        assert!(text.contains("cache read 500"), "{text}");
     }
 
     #[tokio::test]
