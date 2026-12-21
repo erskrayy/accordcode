@@ -432,6 +432,21 @@ impl Repl {
             return Ok(false);
         };
         match name {
+            "/copy" => {
+                let text = self
+                    .state
+                    .latest_assistant_text()
+                    .ok_or_else(|| AccordError::invalid("No assistant reply to copy."))?;
+                let osc = crate::tui::write_osc52(text);
+                if crate::tui::copy_external(text) || (osc && crate::tui::osc52_likely_supported())
+                {
+                    println!("Copied assistant reply");
+                } else {
+                    return Err(AccordError::invalid(
+                        "Could not access clipboard; check terminal clipboard support or install wl-copy/xclip.",
+                    ));
+                }
+            }
             "/help" => println!("{}", commands::help_text()),
             "/session" => {
                 if let Some(title) = args.strip_prefix("rename ") {

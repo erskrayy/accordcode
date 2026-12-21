@@ -1837,6 +1837,22 @@ impl App {
         self.command_index = 0;
         self.reset_history_nav();
         match name {
+            "/copy" => {
+                let text = self
+                    .session_state
+                    .latest_assistant_text()
+                    .ok_or_else(|| AccordError::invalid("No assistant reply to copy."))?
+                    .to_owned();
+                self.clipboard_local = text.clone();
+                let osc = write_osc52(&text);
+                if copy_external(&text) || (osc && osc52_likely_supported()) {
+                    self.set_notice("Copied assistant reply", Tone::Success);
+                } else {
+                    return Err(AccordError::invalid(
+                        "Could not access clipboard; check terminal clipboard support or install wl-copy/xclip.",
+                    ));
+                }
+            }
             "/session" => {
                 let args = args.trim();
                 if let Some(title) = args.strip_prefix("rename ") {
@@ -7487,7 +7503,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn write_osc52(text: &str) -> bool {
+pub(crate) fn write_osc52(text: &str) -> bool {
     if cfg!(test) {
         return false;
     }
@@ -7500,7 +7516,7 @@ fn write_osc52(text: &str) -> bool {
         .is_ok()
 }
 
-fn osc52_likely_supported() -> bool {
+pub(crate) fn osc52_likely_supported() -> bool {
     if std::env::var_os("TMUX").is_some() || std::env::var_os("SSH_CONNECTION").is_some() {
         return true;
     }
@@ -7518,7 +7534,7 @@ fn osc52_likely_supported() -> bool {
     .any(|name| term.contains(name))
 }
 
-fn copy_external(text: &str) -> bool {
+pub(crate) fn copy_external(text: &str) -> bool {
     if cfg!(test) {
         return false;
     }
@@ -8438,6 +8454,18 @@ mod tests {
                 .iter()
                 .flat_map(|line| &line.spans)
                 .any(|span| span.style == tui_theme::code_block())
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_command_reports_absent_reply_and_appears_in_palette() {
+        let mut app = test_app().await;
+        let error = app.execute_chat_command_args("/copy", "").unwrap_err();
+        assert!(error.to_string().contains("No assistant reply"));
+        assert!(
+            commands::palette_matches("/copy")
+                .iter()
+                .any(|entry| entry.0 == "/copy")
         );
     }
 

@@ -1134,7 +1134,7 @@ fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
         if cancellation.is_cancelled() {
             return ToolOutcome::error("grep cancelled");
         }
-        if results.len() >= max_results {
+        if results.len() > max_results {
             break;
         }
         let Ok(metadata) = fs::metadata(&path) else {
@@ -1165,7 +1165,7 @@ fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
             };
             if haystack.contains(&needle) {
                 results.push(format!("{display}:{}:{line}", index + 1));
-                if results.len() >= max_results {
+                if results.len() > max_results {
                     break;
                 }
             }
@@ -1174,8 +1174,10 @@ fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
     if results.is_empty() {
         ToolOutcome::ok("No matches.")
     } else {
+        let truncated = results.len() > max_results;
+        results.truncate(max_results);
         let mut output = results.join("\n");
-        if results.len() >= max_results {
+        if truncated {
             output.push_str(&format!("\nResults limited to {max_results}; narrow the path or pattern, or increase max_results."));
         }
         ToolOutcome::ok(output)
@@ -1564,6 +1566,12 @@ mod tests {
             &Cancellation::default(),
         );
         assert!(limited.output.contains("Results limited to 1"));
+        let exact_limit = grep(
+            &rt,
+            &json!({"pattern": "needle", "max_results": 1}),
+            &Cancellation::default(),
+        );
+        assert!(!exact_limit.output.contains("Results limited"));
         let missing = grep(
             &rt,
             &json!({"pattern": "needle", "path": "missing"}),

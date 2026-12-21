@@ -241,8 +241,8 @@ pub fn parse_models(value: &Value) -> Result<Vec<ModelInfo>> {
                 value
                     .as_u64()
                     .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
-            })
-            .filter(|value| *value >= 1000 && *value <= 100_000_000);
+                    .filter(|value| (1000..=100_000_000).contains(value))
+            });
         models.push(ModelInfo {
             id,
             context_window,
@@ -329,7 +329,7 @@ mod tests {
     fn parses_model_context_limits_safely() {
         let models = parse_models(&serde_json::json!({"data": [
             {"id":"a", "context_length": 65536},
-            {"id":"b", "context_window": "32768"},
+            {"id":"b", "context_length": 0, "context_window": "32768"},
             {"id":"c", "max_model_len": 999},
             {"id":"d"}
         ]}))

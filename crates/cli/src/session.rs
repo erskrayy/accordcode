@@ -219,6 +219,18 @@ struct CouncilPhaseAccumulator {
 }
 
 impl SessionState {
+    pub fn latest_assistant_text(&self) -> Option<&str> {
+        self.transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                TranscriptKind::Assistant { text, .. } if !text.trim().is_empty() => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+    }
+
     /// Usage of the latest ordinary chat request, if it used the selected model.
     pub fn context_usage(&self, connection_id: &str, model: &str) -> Option<(u64, bool)> {
         self.context_metric
@@ -1293,6 +1305,29 @@ pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latest_assistant_text_skips_empty_and_user_messages() {
+        let mut state = SessionState::default();
+        let assistant = |text: &str| TranscriptEntry {
+            turn: 1,
+            kind: TranscriptKind::Assistant {
+                text: text.into(),
+                reasoning: None,
+                tool_calls: vec![],
+                interrupted: false,
+                metrics: None,
+            },
+        };
+        assert_eq!(state.latest_assistant_text(), None);
+        state.transcript.push(assistant("first"));
+        state.transcript.push(assistant("latest"));
+        state.transcript.push(assistant("  "));
+        state.transcript.push(TranscriptEntry {
+            turn: 2,
+            kind: TranscriptKind::User("question".into()),
+        });
+        assert_eq!(state.latest_assistant_text(), Some("latest"));
+    }
     #[test]
     fn old_metrics_without_connection_are_not_used_for_context() {
         let metric: ResponseMetrics = serde_json::from_value(serde_json::json!({

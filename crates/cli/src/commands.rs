@@ -29,6 +29,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Manage queued messages: remove N or replace N text",
     },
     CommandSpec {
+        name: "/copy",
+        description: "Copy the latest assistant reply",
+    },
+    CommandSpec {
         name: "/help",
         description: "Show commands and key bindings",
     },
@@ -178,7 +182,7 @@ pub fn canonical(raw: &str) -> Option<&'static str> {
 
 fn visible_in_context(name: &str, in_council: bool) -> bool {
     if in_council {
-        !matches!(name, "/queue" | "/session")
+        !matches!(name, "/queue" | "/session" | "/copy")
     } else {
         !matches!(name, "/arena-view" | "/roles" | "/chat")
     }
@@ -193,7 +197,7 @@ pub fn help_text_for_context(in_council: bool) -> String {
         "Commands (palette: type /, ↑/↓ choose, Tab complete, Enter run)".to_owned(),
         "Keys: Enter send · Shift+Enter newline (Ctrl+J fallback) · Esc stop · Ctrl+C quit"
             .to_owned(),
-        "      Shift+Tab cycle modes · Ctrl+Shift+C copy · Ctrl+O mouse selection".to_owned(),
+        "      Shift+Tab cycle modes · Ctrl+Shift+C copy · Ctrl+O expand actions".to_owned(),
         String::new(),
     ];
     for spec in COMMANDS
@@ -558,8 +562,21 @@ pub fn search_project(cwd: &Path, query: &str) -> Result<String> {
     let stdout = child.stdout.take().expect("piped stdout");
     let mut lines = Vec::new();
     let mut truncated = false;
-    for line in BufReader::new(stdout).lines() {
-        let line = line.map_err(|error| AccordError::invalid(format!("Search failed: {error}")))?;
+    let mut reader = BufReader::new(stdout);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        if reader
+            .read_until(b'\n', &mut bytes)
+            .map_err(|error| AccordError::invalid(format!("Search failed: {error}")))?
+            == 0
+        {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        let line = String::from_utf8_lossy(&bytes).into_owned();
         if lines.len() == 100 {
             truncated = true;
             break;
@@ -810,6 +827,9 @@ mod command_palette_tests {
                 .contains("case.txt:1")
         );
         assert_eq!(search_project(&dir, "MIXED").unwrap(), "No matches.");
+        std::fs::write(dir.join("invalid.txt"), b"needle \xff\n").unwrap();
+        let invalid = search_project(&dir, "needle").unwrap();
+        assert!(invalid.contains("invalid.txt:1:needle \u{fffd}"));
         assert!(search_project(&dir, " ").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
