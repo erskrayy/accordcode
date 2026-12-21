@@ -103,10 +103,10 @@ cargo test -p accordcode --locked --offline test_name
 Успех сборки сам по себе не проверяет буфер обмена, клавиши терминала
 или поддержку изображений конкретным провайдером.
 
-`/search <text>` searches project files for literal text and displays file and line numbers. It respects ripgrep ignore rules, requires `rg`, and shows at most 100 results; refine the query to narrow the list.
+`/search <text>` searches project files for literal text and displays file and line numbers. Lowercase queries match without regard to case; queries containing uppercase letters are case-sensitive. It respects ripgrep ignore rules, requires `rg`, and shows at most 100 results; refine the query to narrow the list.
 
 `ctx` показывает input + output последнего ответа провайдера, включая уже
 учтённый кэш. Если провайдер не прислал usage, значение с `~` — оценка
-истории, системного промпта и описаний инструментов. Процент рассчитывается
-по `context_window` в настройках (по умолчанию 128 000), поэтому при другом
-окне модели измените настройку; автоматически лимит модели не определяется.
+истории, системного промпта и описаний инструментов. Размер окна берётся из метаданных выбранной модели при обновлении списка
+моделей, если провайдер его возвращает. Иначе используется `context_window`
+из настроек (по умолчанию 128 000), а процент помечается как приблизительный.

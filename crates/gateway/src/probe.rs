@@ -234,8 +234,18 @@ pub fn parse_models(value: &Value) -> Result<Vec<ModelInfo>> {
             continue;
         }
         let free = price_in.is_some_and(|price| price <= 0.0);
+        let context_window = ["context_length", "context_window", "max_model_len"]
+            .iter()
+            .filter_map(|key| item.get(key))
+            .find_map(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+            })
+            .filter(|value| *value >= 1000 && *value <= 100_000_000);
         models.push(ModelInfo {
             id,
+            context_window,
             price_in,
             price_out,
             free,
@@ -314,6 +324,21 @@ pub async fn check_connection_detailed<S: SecretStore>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parses_model_context_limits_safely() {
+        let models = parse_models(&serde_json::json!({"data": [
+            {"id":"a", "context_length": 65536},
+            {"id":"b", "context_window": "32768"},
+            {"id":"c", "max_model_len": 999},
+            {"id":"d"}
+        ]}))
+        .unwrap();
+        assert_eq!(models[0].context_window, Some(65536));
+        assert_eq!(models[1].context_window, Some(32768));
+        assert_eq!(models[2].context_window, None);
+        assert_eq!(models[3].context_window, None);
+    }
 
     #[test]
     fn parses_data_and_models_formats_and_free_pricing() {

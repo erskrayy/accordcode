@@ -225,6 +225,9 @@ impl Repl {
                 text: prompt.to_owned(),
             }],
         });
+        let mut run_config = self.config.clone();
+        run_config.context_window =
+            crate::models::context_window(&profile, &model.model_id, run_config.context_window).0;
         let run = AgentRun {
             model,
             connection_id: profile.id.as_str().to_owned(),
@@ -237,7 +240,7 @@ impl Repl {
             allowed_tools: None,
             permission_policy: PermissionPolicy::AllowAll,
             session: Some(Arc::clone(&self.session)),
-            config: self.config.clone(),
+            config: run_config,
             config_store: Some(Arc::clone(&self.config_store)),
             todos: Arc::clone(&self.todos),
             budget: Arc::clone(&self.budget),
@@ -599,27 +602,47 @@ impl Repl {
             }
             "/search" => println!("{}", commands::search_project(&self.cwd, args)?),
             "/context" => {
-                let (estimated, approximate) = self
+                let (estimated, approximate) =
+                    self.selected_profile()
+                        .ok()
+                        .and_then(|profile| {
+                            profile.model_ids.first().and_then(|model| {
+                                self.state.context_usage(profile.id.as_str(), model)
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                crate::config::estimate_context(
+                                    &self.state.history,
+                                    &self.cwd.to_string_lossy(),
+                                ),
+                                true,
+                            )
+                        });
+                let (window, provider_limit) = self
                     .selected_profile()
                     .ok()
-                    .and_then(|profile| profile.model_ids.first().cloned())
-                    .and_then(|model| self.state.context_usage(&model))
-                    .unwrap_or_else(|| {
-                        (
-                            crate::config::estimate_context(
-                                &self.state.history,
-                                &self.cwd.to_string_lossy(),
-                            ),
-                            true,
-                        )
-                    });
-                let window = self.config.context_window.max(1000);
+                    .and_then(|profile| {
+                        profile.model_ids.first().map(|model| {
+                            crate::models::context_window(
+                                &profile,
+                                model,
+                                self.config.context_window,
+                            )
+                        })
+                    })
+                    .unwrap_or((self.config.context_window.max(1000), false));
                 let percent = estimated as f64 / window as f64 * 100.0;
                 println!(
-                    "Context: {}{} / {} configured tokens ({:.1}%) · {} remaining",
+                    "Context: {}{} / {} {} tokens ({:.1}%) · {} remaining",
                     if approximate { "~" } else { "" },
                     human_tokens(estimated),
                     human_tokens(window),
+                    if provider_limit {
+                        "model"
+                    } else {
+                        "configured"
+                    },
                     percent,
                     human_tokens(window.saturating_sub(estimated))
                 );
@@ -876,26 +899,47 @@ impl Repl {
                     }
                     Err(_) => println!("Provider: none selected"),
                 }
-                let (estimated, approximate) = self
+                let (estimated, approximate) =
+                    self.selected_profile()
+                        .ok()
+                        .and_then(|profile| {
+                            profile.model_ids.first().and_then(|model| {
+                                self.state.context_usage(profile.id.as_str(), model)
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                crate::config::estimate_context(
+                                    &self.state.history,
+                                    &self.cwd.to_string_lossy(),
+                                ),
+                                true,
+                            )
+                        });
+                let (window, provider_limit) = self
                     .selected_profile()
                     .ok()
-                    .and_then(|profile| profile.model_ids.first().cloned())
-                    .and_then(|model| self.state.context_usage(&model))
-                    .unwrap_or_else(|| {
-                        (
-                            crate::config::estimate_context(
-                                &self.state.history,
-                                &self.cwd.to_string_lossy(),
-                            ),
-                            true,
-                        )
-                    });
+                    .and_then(|profile| {
+                        profile.model_ids.first().map(|model| {
+                            crate::models::context_window(
+                                &profile,
+                                model,
+                                self.config.context_window,
+                            )
+                        })
+                    })
+                    .unwrap_or((self.config.context_window.max(1000), false));
                 println!(
-                    "Context: {}{} / {} configured tokens ({:.1}%)",
+                    "Context: {}{} / {} {} tokens ({:.1}%)",
                     if approximate { "~" } else { "" },
                     human_tokens(estimated),
-                    human_tokens(self.config.context_window),
-                    estimated as f64 / self.config.context_window.max(1) as f64 * 100.0
+                    human_tokens(window),
+                    if provider_limit {
+                        "model"
+                    } else {
+                        "configured"
+                    },
+                    estimated as f64 / window as f64 * 100.0
                 );
                 let mut warnings = Vec::new();
                 if self.store.cleanup_pending().unwrap_or(true) {

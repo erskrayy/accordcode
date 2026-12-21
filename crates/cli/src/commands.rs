@@ -58,7 +58,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/search",
-        description: "Search project text: /search <text>",
+        description: "Search project text (smart case): /search <text>",
     },
     CommandSpec {
         name: "/diff",
@@ -538,6 +538,7 @@ pub fn search_project(cwd: &Path, query: &str) -> Result<String> {
             "--line-number",
             "--color=never",
             "--fixed-strings",
+            "--smart-case",
             "--max-columns",
             "500",
             "--max-columns-preview",
@@ -787,6 +788,28 @@ mod command_palette_tests {
         let result = search_project(&dir, "a.b").unwrap();
         assert!(result.contains("sample.txt:2:a.b needle"));
         assert_eq!(search_project(&dir, "absent").unwrap(), "No matches.");
+        assert!(
+            search_project(&dir, "NEEDLE")
+                .unwrap()
+                .contains("No matches")
+        );
+        assert!(
+            search_project(&dir, "needle")
+                .unwrap()
+                .contains("sample.txt:2")
+        );
+        assert!(
+            search_project(&dir, "FIRST")
+                .unwrap()
+                .contains("No matches")
+        );
+        std::fs::write(dir.join("case.txt"), "MiXeD\n").unwrap();
+        assert!(
+            search_project(&dir, "mixed")
+                .unwrap()
+                .contains("case.txt:1")
+        );
+        assert_eq!(search_project(&dir, "MIXED").unwrap(), "No matches.");
         assert!(search_project(&dir, " ").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

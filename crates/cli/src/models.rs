@@ -11,6 +11,17 @@ use crate::{
     session::unix_seconds,
 };
 
+/// Use only metadata belonging to this connection and selected model.
+pub fn context_window(profile: &ConnectionProfile, model: &str, fallback: u64) -> (u64, bool) {
+    profile
+        .model_cache
+        .as_ref()
+        .and_then(|cache| cache.models.iter().find(|info| info.id == model))
+        .and_then(|info| info.context_window)
+        .filter(|window| (1_000..=100_000_000).contains(window))
+        .map_or((fallback.max(1_000), false), |window| (window, true))
+}
+
 pub fn apply_prices(config: &mut AppConfig, models: &[ModelInfo]) {
     for model in models {
         let Some(price_in) = model.price_in else {
@@ -104,6 +115,7 @@ pub fn cache_models(profile: &ConnectionProfile) -> Vec<ModelInfo> {
         .iter()
         .map(|id| ModelInfo {
             id: id.clone(),
+            context_window: None,
             price_in: None,
             price_out: None,
             free: false,
@@ -135,4 +147,38 @@ pub fn spawn_startup_refresh(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod context_window_tests {
+    use super::*;
+    use accordcode_domain::{ApiProtocol, Auth, ClientProfile};
+
+    #[test]
+    fn selected_model_limit_and_fallback_are_connection_scoped() {
+        let mut profile = ConnectionProfile {
+            id: "test".to_owned().try_into().unwrap(),
+            name: "test".into(),
+            base_url: "https://example.invalid/v1".into(),
+            protocol: ApiProtocol::OpenAiChatCompletions,
+            client_profile: ClientProfile::default(),
+            auth: Auth::ApiKey("fake".to_owned().try_into().unwrap()),
+            model_ids: vec!["m".into()],
+            headers: Default::default(),
+            model_cache: Some(ModelCache {
+                models: vec![ModelInfo {
+                    id: "m".into(),
+                    context_window: Some(32768),
+                    price_in: None,
+                    price_out: None,
+                    free: false,
+                }],
+                fetched_at: 0,
+            }),
+        };
+        assert_eq!(context_window(&profile, "m", 128000), (32768, true));
+        assert_eq!(context_window(&profile, "other", 128000), (128000, false));
+        profile.model_cache.as_mut().unwrap().models[0].context_window = Some(2);
+        assert_eq!(context_window(&profile, "m", 128000), (128000, false));
+    }
 }

@@ -2106,13 +2106,18 @@ impl App {
             }
             "/context" => {
                 let (estimated, approximate) = self.context_tokens();
-                let window = self.config.context_window.max(1000);
+                let (window, provider_limit) = self.context_window();
                 let percent = estimated as f64 / window as f64 * 100.0;
                 let mut text = format!(
-                    "Context: {}{} / {} configured tokens ({:.1}%) · {}{} remaining\n{}\nHistory messages: {}\nTodos: {}",
+                    "Context: {}{} / {} {} tokens ({:.1}%) · {}{} remaining\n{}\nHistory messages: {}\nTodos: {}",
                     if approximate { "~" } else { "" },
                     human_tokens(estimated),
                     human_tokens(window),
+                    if provider_limit {
+                        "model"
+                    } else {
+                        "configured"
+                    },
                     percent,
                     if approximate { "~" } else { "" },
                     human_tokens(window.saturating_sub(estimated)),
@@ -2372,12 +2377,18 @@ impl App {
                     human_tokens(costs.input_tokens.saturating_add(costs.output_tokens))
                 ));
                 let (estimated, approximate) = self.context_tokens();
+                let (window, provider_limit) = self.context_window();
                 lines.push(format!(
-                    "Context: {}{} / {} configured tokens ({:.1}%)",
+                    "Context: {}{} / {} {} tokens ({:.1}%)",
                     if approximate { "~" } else { "" },
                     human_tokens(estimated),
-                    human_tokens(self.config.context_window),
-                    estimated as f64 / self.config.context_window.max(1) as f64 * 100.0
+                    human_tokens(window),
+                    if provider_limit {
+                        "model"
+                    } else {
+                        "configured"
+                    },
+                    estimated as f64 / window as f64 * 100.0
                 ));
                 let mut warnings = Vec::new();
                 if self.store.cleanup_pending().unwrap_or(true) {
@@ -3423,6 +3434,9 @@ impl App {
             _ => self.mode.system_prompt(&self.cwd),
         };
         let system = agent::base_system_prompt(&self.cwd, extra.as_deref());
+        let mut run_config = self.config.clone();
+        run_config.context_window =
+            crate::models::context_window(&profile, &model_id, run_config.context_window).0;
         let run = AgentRun {
             model: ModelRef {
                 connection_id: profile.id.clone(),
@@ -3442,7 +3456,7 @@ impl App {
                 PermissionPolicy::Auto
             },
             session: Some(Arc::clone(&self.session)),
-            config: self.config.clone(),
+            config: run_config,
             config_store: Some(Arc::clone(&self.config_store)),
             todos: Arc::clone(&self.todos),
             budget: Arc::clone(&self.budget),
@@ -4945,25 +4959,40 @@ impl App {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    fn context_tokens(&self) -> (u64, bool) {
-        let model = self
-            .store
+    fn context_window(&self) -> (u64, bool) {
+        self.store
             .selected_connection()
             .ok()
             .flatten()
             .and_then(|id| self.store.get(&id).ok().flatten())
-            .and_then(|profile| profile.model_ids.first().cloned());
-        if let Some(usage) = model
-            .as_deref()
-            .and_then(|model| self.session_state.context_usage(model))
-        {
+            .and_then(|profile| {
+                profile.model_ids.first().map(|model| {
+                    crate::models::context_window(&profile, model, self.config.context_window)
+                })
+            })
+            .unwrap_or((self.config.context_window.max(1_000), false))
+    }
+
+    fn context_tokens(&self) -> (u64, bool) {
+        let usage =
+            self.store
+                .selected_connection()
+                .ok()
+                .flatten()
+                .and_then(|id| self.store.get(&id).ok().flatten())
+                .and_then(|profile| {
+                    profile.model_ids.first().and_then(|model| {
+                        self.session_state.context_usage(profile.id.as_str(), model)
+                    })
+                });
+        if let Some(usage) = usage {
             return usage;
         }
         (
             crate::config::estimate_context(&self.session_state.history, &self.cwd).saturating_add(
-                self.pending
-                    .as_ref()
-                    .map_or(0, |pending| pending.tokens_estimate),
+                self.pending.as_ref().map_or(0, |pending| {
+                    ((pending.text.len() + pending.reasoning.len()) as u64).div_ceil(4)
+                }),
             ),
             true,
         )
@@ -5003,11 +5032,13 @@ impl App {
             let mut full = head.clone();
             full.push(Span::styled(detail, tui_theme::muted()));
             let (context, approximate) = self.context_tokens();
-            let window = self.config.context_window.max(1000);
+            let (window, provider_limit) =
+                crate::models::context_window(&profile, &model, self.config.context_window);
             let context_label = format!(
-                " · ctx {}{} (~{:.0}%)",
+                " · ctx {}{} ({}{:.0}%)",
                 if approximate { "~" } else { "" },
                 human_tokens(context),
+                if provider_limit { "" } else { "~" },
                 context as f64 / window as f64 * 100.0
             );
             let mut with_context = full.clone();

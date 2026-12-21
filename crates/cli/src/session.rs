@@ -60,6 +60,8 @@ pub struct ResponseMetrics {
     pub output_tokens: u64,
     pub tps: f64,
     pub model: String,
+    #[serde(default)]
+    pub connection_id: Option<String>,
     pub role: String,
     pub cost_usd: Option<f64>,
     pub estimated: bool,
@@ -218,10 +220,12 @@ struct CouncilPhaseAccumulator {
 
 impl SessionState {
     /// Usage of the latest ordinary chat request, if it used the selected model.
-    pub fn context_usage(&self, model: &str) -> Option<(u64, bool)> {
+    pub fn context_usage(&self, connection_id: &str, model: &str) -> Option<(u64, bool)> {
         self.context_metric
             .as_ref()
-            .filter(|metric| metric.model == model)
+            .filter(|metric| {
+                metric.model == model && metric.connection_id.as_deref() == Some(connection_id)
+            })
             .map(|metric| {
                 (
                     metric.input_tokens.saturating_add(metric.output_tokens),
@@ -379,6 +383,7 @@ impl SessionState {
                 diff,
             } => {
                 self.turn = self.turn.max(*turn);
+                self.context_metric = None;
                 if self.council_turns.contains(turn) {
                     let accumulator = self.council_accum.entry(*turn).or_default();
                     if let Some(entry) = accumulator
@@ -544,6 +549,7 @@ impl ResponseMetrics {
             output_tokens,
             tps,
             model,
+            connection_id: None,
             role,
             cost_usd,
             estimated,
@@ -1288,11 +1294,27 @@ pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option
 #[cfg(test)]
 mod tests {
     #[test]
+    fn old_metrics_without_connection_are_not_used_for_context() {
+        let metric: ResponseMetrics = serde_json::from_value(serde_json::json!({
+            "ttft_ms": 0, "decode_ms": 0, "input_tokens": 100,
+            "output_tokens": 10, "tps": 0.0, "model": "m",
+            "role": "assistant", "cost_usd": null, "estimated": false
+        }))
+        .unwrap();
+        let mut state = SessionState::new("test");
+        state.apply(&SessionEvent::UsageRecord {
+            turn: 1,
+            metrics: metric,
+        });
+        assert_eq!(state.context_usage("connection", "m"), None);
+    }
+
+    #[test]
     fn context_usage_tracks_latest_chat_and_rewind() {
         use super::{ResponseMetrics, SessionEvent, SessionState};
         let mut state = SessionState::new("test");
         let metric = |role: &str, model: &str, input, output, estimated| {
-            ResponseMetrics::new(
+            let mut metric = ResponseMetrics::new(
                 0,
                 0,
                 input,
@@ -1302,7 +1324,9 @@ mod tests {
                 role.into(),
                 None,
                 estimated,
-            )
+            );
+            metric.connection_id = Some("connection".into());
+            metric
         };
         state.apply(&SessionEvent::UsageRecord {
             turn: 1,
@@ -1313,31 +1337,45 @@ mod tests {
             text: "hi".into(),
             timestamp: 0,
         });
-        assert_eq!(state.context_usage("m"), None);
+        assert_eq!(state.context_usage("connection", "m"), None);
         state.apply(&SessionEvent::UsageRecord {
             turn: 2,
             metrics: metric("planner", "m", 9999, 0, false),
         });
-        assert_eq!(state.context_usage("m"), None);
+        assert_eq!(state.context_usage("connection", "m"), None);
         state.apply(&SessionEvent::UsageRecord {
             turn: 2,
             metrics: metric("assistant", "m", 1200, 40, true),
         });
-        assert_eq!(state.context_usage("m"), Some((1240, true)));
-        assert_eq!(state.context_usage("other"), None);
+        assert_eq!(state.context_usage("connection", "m"), Some((1240, true)));
+        assert_eq!(state.context_usage("connection", "other"), None);
+        assert_eq!(state.context_usage("other_connection", "m"), None);
+        state.apply(&SessionEvent::ToolResult {
+            turn: 2,
+            id: "call".into(),
+            name: "read_file".into(),
+            output: "new context".into(),
+            is_error: false,
+            diff: None,
+        });
+        assert_eq!(state.context_usage("connection", "m"), None);
+        state.apply(&SessionEvent::UsageRecord {
+            turn: 2,
+            metrics: metric("assistant", "m", 1200, 40, true),
+        });
         state.apply(&SessionEvent::Rewind {
             turn: 2,
             code: false,
             dialog: true,
         });
-        assert_eq!(state.context_usage("m"), Some((1100, false)));
+        assert_eq!(state.context_usage("connection", "m"), Some((1100, false)));
         state.apply(&SessionEvent::Compaction {
             turn: 3,
             summary: String::new(),
             messages: vec![],
             todos: vec![],
         });
-        assert_eq!(state.context_usage("m"), None);
+        assert_eq!(state.context_usage("connection", "m"), None);
     }
     #[test]
     fn speed_label_distinguishes_ttft_and_estimated_tokens() {

@@ -108,6 +108,8 @@ pub enum Auth {
 pub struct ModelInfo {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_in: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_out: Option<f64>,
