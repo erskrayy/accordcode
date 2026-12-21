@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -54,6 +55,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/roles",
         description: "Show or edit arena roles, models, temperatures",
+    },
+    CommandSpec {
+        name: "/search",
+        description: "Search project text: /search <text>",
     },
     CommandSpec {
         name: "/diff",
@@ -521,6 +526,66 @@ pub fn handle_todo(todos: &mut Vec<TodoItem>, args: &str) -> Result<String> {
     }
 }
 
+/// Search project files without interpreting the query as a regular expression.
+pub fn search_project(cwd: &Path, query: &str) -> Result<String> {
+    let query = query.trim();
+    if query.is_empty() || query.contains('\n') || query.contains('\r') {
+        return Err(AccordError::invalid("Use /search <text> on one line"));
+    }
+    let mut child = Command::new("rg")
+        .args([
+            "--no-heading",
+            "--line-number",
+            "--color=never",
+            "--fixed-strings",
+            "--max-columns",
+            "500",
+            "--max-columns-preview",
+            "--",
+            query,
+            ".",
+        ])
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            AccordError::invalid(format!(
+                "Cannot run project search (install ripgrep): {error}"
+            ))
+        })?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    for line in BufReader::new(stdout).lines() {
+        let line = line.map_err(|error| AccordError::invalid(format!("Search failed: {error}")))?;
+        if lines.len() == 100 {
+            truncated = true;
+            break;
+        }
+        lines.push(line);
+    }
+    if truncated {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .map_err(|error| AccordError::invalid(format!("Search failed: {error}")))?;
+    if !truncated && !status.success() && status.code() != Some(1) {
+        return Err(AccordError::invalid(
+            "Search failed; check the project directory and ripgrep installation",
+        ));
+    }
+    if lines.is_empty() {
+        return Ok("No matches.".to_owned());
+    }
+    let mut output = lines.join("\n");
+    if truncated {
+        output.push_str("\nShowing first 100 matches; refine your search.");
+    }
+    Ok(output)
+}
+
 pub fn git_diff(cwd: &Path) -> String {
     let output = Command::new("git")
         .args(["diff", "--no-color", "--stat", "-p"])
@@ -533,6 +598,16 @@ pub fn git_diff(cwd: &Path) -> String {
         Ok(output) => String::from_utf8_lossy(&output.stderr).into_owned(),
         Err(error) => format!("git diff failed: {error}"),
     };
+    if let Ok(staged) = Command::new("git")
+        .args(["diff", "--cached", "--no-color", "--stat", "-p"])
+        .current_dir(cwd)
+        .output()
+        && staged.status.success()
+        && !staged.stdout.is_empty()
+    {
+        text.push_str("\nStaged changes:\n");
+        text.push_str(&String::from_utf8_lossy(&staged.stdout));
+    }
     if let Ok(status) = Command::new("git")
         .args(["status", "--short"])
         .current_dir(cwd)
@@ -702,6 +777,19 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
 #[cfg(test)]
 mod command_palette_tests {
     use super::*;
+
+    #[test]
+    fn project_search_returns_literal_matches_and_validates_query() {
+        let dir =
+            std::env::temp_dir().join(format!("accordcode-search-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sample.txt"), "first\na.b needle\n").unwrap();
+        let result = search_project(&dir, "a.b").unwrap();
+        assert!(result.contains("sample.txt:2:a.b needle"));
+        assert_eq!(search_project(&dir, "absent").unwrap(), "No matches.");
+        assert!(search_project(&dir, " ").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn chat_hides_council_controls_and_duplicate_commands() {

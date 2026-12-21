@@ -714,7 +714,7 @@ pub async fn run(
                     }
                 } else if !tool_enabled(&run, &name) {
                     tools::ToolOutcome {
-                        output: format!("Tool {name} is not available in the current mode"),
+                        output: unavailable_tool_message(&name, run.read_only),
                         is_error: true,
                         diff: None,
                         files_changed: Vec::new(),
@@ -863,6 +863,18 @@ fn tool_enabled(run: &AgentRun, name: &str) -> bool {
         && (!run.read_only || !matches!(name, "edit_file" | "bash"))
 }
 
+fn unavailable_tool_message(name: &str, read_only: bool) -> String {
+    if read_only && matches!(name, "edit_file" | "bash") {
+        format!(
+            "Tool {name} is unavailable in read-only mode. Switch to Write or Auto mode to allow changes."
+        )
+    } else {
+        format!(
+            "Tool {name} is unavailable because it is not in the allowed tools list. Check the agent's tool settings."
+        )
+    }
+}
+
 async fn check_permission(
     run: &mut AgentRun,
     name: &str,
@@ -892,11 +904,32 @@ async fn check_permission(
     if !run.permission_policy.needs_prompt(name, input) {
         return Ok(true);
     }
+    let description = if name == "edit_file" {
+        let runtime = ToolRuntime {
+            root: run.cwd.clone(),
+            todos: Arc::clone(&run.todos),
+            read_only: run.read_only,
+        };
+        let preview = tools::preview_edit(&runtime, input);
+        let detail = preview.diff.unwrap_or(preview.output);
+        let lines: Vec<_> = detail.lines().take(12).collect();
+        let suffix = if detail.lines().count() > lines.len() {
+            "\n… preview truncated"
+        } else {
+            ""
+        };
+        format!(
+            "{description}\nProposed change (file may change before execution):\n{}{suffix}",
+            lines.join("\n")
+        )
+    } else {
+        description.to_owned()
+    };
     let pattern = permission_pattern(name, input);
     let (sender, receiver) = oneshot::channel();
     events(AgentEvent::PermissionRequest {
         tool: name.to_owned(),
-        description: description.to_owned(),
+        description,
         pattern: pattern.clone(),
         reply: sender,
     })?;
@@ -1173,6 +1206,14 @@ fn parse_tool_arguments(arguments: &str) -> (Value, bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unavailable_tool_errors_explain_how_to_proceed() {
+        assert!(unavailable_tool_message("bash", true).contains("read-only mode"));
+        assert!(unavailable_tool_message("bash", true).contains("Write or Auto"));
+        assert!(unavailable_tool_message("read_file", true).contains("allowed tools list"));
+        assert!(unavailable_tool_message("bash", false).contains("allowed tools list"));
+    }
 
     #[test]
     fn dollar_budget_rejects_non_finite_values() {

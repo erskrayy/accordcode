@@ -734,6 +734,14 @@ fn safe_workspace(root: &Path) -> bool {
 }
 
 fn edit_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    edit_file_impl(runtime, input, false)
+}
+
+pub(crate) fn preview_edit(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
+    edit_file_impl(runtime, input, true)
+}
+
+fn edit_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutcome {
     let raw = input["path"].as_str().unwrap_or("");
     if raw.is_empty() {
         return ToolOutcome::error("edit_file requires path");
@@ -803,7 +811,7 @@ fn edit_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     if updated == original {
         return ToolOutcome::ok(format!("edit_file: {raw} unchanged"));
     }
-    if let Err(error) = fs::write(&path, &updated) {
+    if !preview && let Err(error) = fs::write(&path, &updated) {
         return ToolOutcome::error(format!("edit_file write failed: {error}"));
     }
     let diff = simple_diff(&original, &updated, raw);
@@ -1074,6 +1082,9 @@ fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
             || runtime.root.clone(),
             |value| resolve_path(&runtime.root, value),
         );
+    if !base.exists() {
+        return ToolOutcome::error(format!("Search path does not exist: {}", base.display()));
+    }
     let needle = if case_sensitive {
         pattern.to_owned()
     } else {
@@ -1163,7 +1174,11 @@ fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
     if results.is_empty() {
         ToolOutcome::ok("No matches.")
     } else {
-        ToolOutcome::ok(results.join("\n"))
+        let mut output = results.join("\n");
+        if results.len() >= max_results {
+            output.push_str(&format!("\nResults limited to {max_results}; narrow the path or pattern, or increase max_results."));
+        }
+        ToolOutcome::ok(output)
     }
 }
 
@@ -1483,6 +1498,14 @@ mod tests {
         assert!(read.output.contains("line3"));
         assert!(!read.output.contains("line1"));
 
+        let before = fs::read_to_string(dir.join("a.txt")).unwrap();
+        let preview = preview_edit(
+            &rt,
+            &json!({"path": "a.txt", "old_string": "line2", "new_string": "LINE2"}),
+        );
+        assert!(preview.diff.unwrap().contains("+LINE2"));
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), before);
+
         let exact = edit_file(
             &rt,
             &json!({"path": "a.txt", "old_string": "line2", "new_string": "LINE2"}),
@@ -1535,6 +1558,19 @@ mod tests {
         let grep_result = grep(&rt, &json!({"pattern": "needle"}), &Cancellation::default());
         assert!(grep_result.output.contains("src/main.rs:2:"));
         assert!(!grep_result.output.contains("README.md"));
+        let limited = grep(
+            &rt,
+            &json!({"pattern": "needle", "case_sensitive": false, "max_results": 1}),
+            &Cancellation::default(),
+        );
+        assert!(limited.output.contains("Results limited to 1"));
+        let missing = grep(
+            &rt,
+            &json!({"pattern": "needle", "path": "missing"}),
+            &Cancellation::default(),
+        );
+        assert!(missing.is_error);
+        assert!(missing.output.contains("Search path does not exist"));
         let filtered = grep(
             &rt,
             &json!({"pattern": "needle", "glob": "src/*.rs"}),

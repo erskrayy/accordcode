@@ -2100,6 +2100,10 @@ impl App {
                 });
                 self.output(output);
             }
+            "/search" => {
+                let output = commands::search_project(Path::new(&self.cwd), args)?;
+                self.output(output);
+            }
             "/context" => {
                 let estimated = self.estimated_context_tokens();
                 let window = self.config.context_window.max(1000);
@@ -5098,7 +5102,12 @@ impl App {
         let Some(prompt) = &self.permission_prompt else {
             return;
         };
-        let height = 7.min(conversation.height);
+        let height = if prompt.description.contains("Proposed change") {
+            20
+        } else {
+            7
+        }
+        .min(conversation.height);
         if height < 3 || conversation.width < 8 {
             return;
         }

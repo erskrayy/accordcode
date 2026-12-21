@@ -597,6 +597,7 @@ impl Repl {
                 self.state.apply(&event);
                 println!("{output}");
             }
+            "/search" => println!("{}", commands::search_project(&self.cwd, args)?),
             "/context" => {
                 let estimated = crate::config::estimate_tokens(&self.state.history, None);
                 let window = self.config.context_window.max(1000);
