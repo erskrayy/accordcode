@@ -42,6 +42,53 @@ pub fn list_skills(cwd: &Path, args: &str) -> Result<String> {
     Ok(output)
 }
 
+/// Discover local command names for completion; project entries shadow user entries.
+pub fn custom_command_names(cwd: &Path, home: &Path) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for root in [
+        cwd.join(".accordcode/commands"),
+        home.join(".accordcode/commands"),
+    ] {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut paths: Vec<_> = entries
+            .flatten()
+            .take(512)
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            if names.len() >= 256 {
+                break;
+            }
+            if !fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= 32 * 1024)
+            {
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            {
+                continue;
+            }
+            let name = format!("/{name}");
+            if canonical(&name).is_none() {
+                names.insert(name);
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// Expand a user-defined prompt command without executing shell code.
 pub fn custom_prompt(cwd: &Path, home: &Path, input: &str) -> Result<Option<String>> {
     let (raw, args) = input

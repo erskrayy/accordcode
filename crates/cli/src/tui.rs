@@ -266,7 +266,7 @@ enum CollapseKey {
 #[derive(Clone, Debug)]
 enum ClickAction {
     Toggle(CollapseKey),
-    PaletteCommand(&'static str),
+    PaletteCommand(String),
     Permission(PermissionReply),
     PermissionCancel,
     CycleMode,
@@ -1084,9 +1084,9 @@ impl App {
             ClickAction::Toggle(key) => self.toggle_block(key),
             ClickAction::PaletteCommand(command) => {
                 let result = if self.page == Page::Council {
-                    self.execute_council_command(command)
+                    self.execute_council_command(&command)
                 } else {
-                    self.execute_chat_command(command)
+                    self.run_palette_command(&command)
                 };
                 if let Err(error) = result {
                     self.set_notice(clean_text(&error.message), Tone::Error);
@@ -1702,17 +1702,46 @@ impl App {
         Ok(())
     }
 
-    fn chat_palette(&self) -> Vec<(&'static str, &'static str)> {
-        chat_palette_matches(self.input.text())
+    fn chat_palette(&self) -> Vec<(String, String)> {
+        let prefix = self.input.text();
+        if !prefix.starts_with('/') || prefix.chars().any(char::is_whitespace) {
+            return Vec::new();
+        }
+        let mut matches: Vec<_> = chat_palette_matches(prefix)
+            .into_iter()
+            .map(|(name, description)| (name.to_owned(), description.to_owned()))
+            .collect();
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        matches.extend(
+            commands::custom_command_names(Path::new(&self.cwd), &home)
+                .into_iter()
+                .filter(|name| name.starts_with(prefix))
+                .map(|name| (name, "Custom prompt".to_owned())),
+        );
+        matches
     }
 
-    fn selected_palette_command(&self) -> Option<&'static str> {
+    fn run_palette_command(&mut self, command: &str) -> Result<()> {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        if let Some(prompt) = commands::custom_prompt(Path::new(&self.cwd), &home, command)? {
+            self.input.set(prompt);
+            self.send()
+        } else {
+            self.execute_chat_command(command)
+        }
+    }
+
+    fn selected_palette_command(&self) -> Option<String> {
         let matches = self.chat_palette();
         if matches.is_empty() {
             return None;
         }
         let index = self.command_index.min(matches.len() - 1);
-        Some(matches[index].0)
+        Some(matches[index].0.clone())
     }
 
     fn council_palette(&self) -> Vec<(&'static str, &'static str)> {
@@ -3284,7 +3313,7 @@ impl App {
                     self.send()?;
                 } else if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
                     if let Some(command) = self.selected_palette_command() {
-                        self.execute_chat_command(command)?;
+                        self.run_palette_command(&command)?;
                     } else if let Some(command) = Self::exact_chat_command(self.input.text()) {
                         self.execute_chat_command(command)?;
                     } else {
@@ -5606,7 +5635,7 @@ impl App {
         &self,
         frame: &mut Frame,
         content_area: Rect,
-        matches: &[(&'static str, &'static str)],
+        matches: &[(String, String)],
         selected_index: usize,
     ) {
         if matches.is_empty() || content_area.height < 3 || content_area.width < 12 {
@@ -5653,7 +5682,7 @@ impl App {
                         width: inner.width,
                         height: 1,
                     },
-                    ClickAction::PaletteCommand(command),
+                    ClickAction::PaletteCommand(command.clone()),
                 );
             }
             let base = if is_selected {
@@ -5676,7 +5705,7 @@ impl App {
             let spans = vec![
                 marker,
                 Span::styled(format!("{command:<14}"), command_style),
-                Span::styled((*description).to_owned(), tui_theme::muted()),
+                Span::styled(description.to_owned(), tui_theme::muted()),
             ];
             lines.push(tui_theme::pad_line(
                 Line::from(spans).style(base),
@@ -5709,6 +5738,10 @@ impl App {
             }
         }
         let matches = self.council_palette();
+        let matches: Vec<_> = matches
+            .into_iter()
+            .map(|(name, description)| (name.to_owned(), description.to_owned()))
+            .collect();
         self.render_palette(frame, conversation, &matches, self.command_index);
         if self.diff_panel && conversation.width > 40 {
             let width = conversation.width / 2;
@@ -9154,6 +9187,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_command_palette_and_queue_use_expanded_prompt() {
+        let mut app = test_app().await;
+        let dir = Path::new(&app.cwd).join(".accordcode/commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("zzcustom.md"), "Inspect $ARGUMENTS").unwrap();
+        app.input.set("/zzc".to_owned());
+        render_test_app(&app, 100, 30);
+        assert!(app.hit_regions.borrow().iter().any(|region| matches!(&region.action, ClickAction::PaletteCommand(name) if name == "/zzcustom")));
+        app.chat_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.input.text(), "/zzcustom");
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: String::new(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies: receiver,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            generated_chars: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        app.input.set("/zzcustom file.rs".to_owned());
+        app.chat_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(
+            app.queued_messages.front().map(String::as_str),
+            Some("Inspect file.rs")
+        );
+        app.input.set("/zzc".to_owned());
+        render_test_app(&app, 100, 30);
+        click_action(
+            &mut app,
+            |action| matches!(action, ClickAction::PaletteCommand(name) if name == "/zzcustom"),
+        );
+        assert_eq!(
+            app.queued_messages.back().map(String::as_str),
+            Some("Inspect ")
+        );
+    }
+
+    #[tokio::test]
     async fn clicking_permission_palette_and_mode_buttons_works() {
         let mut app = test_app().await;
         let (sender, mut receiver) = oneshot::channel();
@@ -9176,11 +9253,12 @@ mod tests {
             app.hit_regions
                 .borrow()
                 .iter()
-                .any(|region| matches!(region.action, ClickAction::PaletteCommand("/context")))
+                .any(|region| matches!(&region.action, ClickAction::PaletteCommand(name) if name == "/context"))
         );
-        click_action(&mut app, |action| {
-            matches!(action, ClickAction::PaletteCommand("/context"))
-        });
+        click_action(
+            &mut app,
+            |action| matches!(action, ClickAction::PaletteCommand(name) if name == "/context"),
+        );
         assert!(app.input.is_empty());
         assert!(app.session_state.transcript.iter().any(|entry| {
             matches!(&entry.kind, TranscriptKind::Notice(text) if text.contains("Context:"))
@@ -9396,30 +9474,21 @@ mod tests {
         });
         app.council_input.set("/".to_owned());
         render_test_app(&app, 100, 32);
-        assert!(
-            app.hit_regions
-                .borrow()
-                .iter()
-                .any(|region| { matches!(region.action, ClickAction::PaletteCommand("/help")) })
-        );
-        assert!(
-            app.hit_regions
-                .borrow()
-                .iter()
-                .any(|region| { matches!(region.action, ClickAction::PaletteCommand("/clear")) })
-        );
+        assert!(app.hit_regions.borrow().iter().any(|region| {
+            matches!(&region.action, ClickAction::PaletteCommand(name) if name == "/help")
+        }));
+        assert!(app.hit_regions.borrow().iter().any(|region| {
+            matches!(&region.action, ClickAction::PaletteCommand(name) if name == "/clear")
+        }));
         let screen = rendered_screen(&app, 100, 32);
         assert!(screen.contains("Commands"));
         assert!(screen.contains("/clear"));
 
         app.council_input.set("/cl".to_owned());
         render_test_app(&app, 100, 30);
-        assert!(
-            app.hit_regions
-                .borrow()
-                .iter()
-                .any(|region| { matches!(region.action, ClickAction::PaletteCommand("/clear")) })
-        );
+        assert!(app.hit_regions.borrow().iter().any(|region| {
+            matches!(&region.action, ClickAction::PaletteCommand(name) if name == "/clear")
+        }));
         let old_session = app.session.id.clone();
         app.council_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
@@ -9976,7 +10045,7 @@ mod tests {
             .hit_regions
             .borrow()
             .iter()
-            .find(|region| matches!(region.action, ClickAction::PaletteCommand("/help")))
+            .find(|region| matches!(&region.action, ClickAction::PaletteCommand(name) if name == "/help"))
             .map(|region| (region.rect.x + 2, region.rect.y))
             .unwrap();
         app.mouse(MouseInput {
@@ -10002,9 +10071,10 @@ mod tests {
         assert!(!app.help_open);
         assert!(app.selection.is_some());
         render_test_app(&app, 100, 30);
-        click_action(&mut app, |action| {
-            matches!(action, ClickAction::PaletteCommand("/help"))
-        });
+        click_action(
+            &mut app,
+            |action| matches!(action, ClickAction::PaletteCommand(name) if name == "/help"),
+        );
         assert!(app.help_open);
     }
 

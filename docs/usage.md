@@ -162,5 +162,5 @@ in chat or plain mode. Names use letters, digits, `_` and `-`. Project commands
 override user commands; built-in commands and aliases always take precedence.
 Use `$ARGUMENTS` in the template to insert the supplied text; otherwise arguments
 are appended. Commands are prompts, not shell scripts, and normal tool permissions
-still apply. Files are limited to 32 KiB. Custom commands are not shown in the
-autocomplete palette yet.
+still apply. Files are limited to 32 KiB. Custom commands appear in the chat
+palette and can be selected with the keyboard or mouse.
