@@ -581,12 +581,14 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         .map(|id| store.get(&id))
         .transpose()?
         .flatten();
-    let config_store = Arc::new(ConfigStore::open(storage)?);
-    let config = config_store.load()?;
+    let mut config_store = ConfigStore::open(storage)?;
+    config_store.tool_limit = options.tools.clone();
+    let config_store = Arc::new(config_store);
     let session_store = SessionStore::open(storage)?;
     let cwd = std::env::current_dir()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| ".".to_owned());
+    let config = config_store.load_for(Path::new(&cwd))?;
     let trust_prompt = !config.is_directory_trusted(Path::new(&cwd));
     let resume_id = match options.resume.as_deref() {
         Some("continue") | Some("--continue") => session_store.latest_id()?,
@@ -597,7 +599,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         let (log, state) = session_store.load(&id)?;
         (Arc::new(log), state)
     } else {
-        let session_id = new_session_id();
+        let session_id = options.session_id.clone().unwrap_or_else(new_session_id);
         let session = Arc::new(
             session_store.create(
                 &session_id,
@@ -615,6 +617,9 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         }
         (session, state)
     };
+    if let Some(name) = options.session_name.clone() {
+        session_store.update_preferences(&session.id, Some(Some(name)), None)?;
+    }
     let initial_turn = session_state.turn;
     let mut app = App {
         page: if options.arena {
@@ -649,6 +654,8 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         cwd,
         mode: if options.plan {
             AccessMode::Plan
+        } else if options.write_mode {
+            AccessMode::Write
         } else {
             AccessMode::Auto
         },
@@ -1052,6 +1059,13 @@ impl App {
             && let Err(error) = self.config_store.save(&self.config)
         {
             self.set_notice(clean_text(&error.message), Tone::Error);
+        }
+        match self.config_store.load_for(Path::new(&self.cwd)) {
+            Ok(config) => self.config = config,
+            Err(error) => {
+                self.set_notice(clean_text(&error.message), Tone::Error);
+                return;
+            }
         }
         self.run_startup_action();
     }
@@ -2432,6 +2446,12 @@ impl App {
                 }
                 self.output(text.trim_end().to_owned());
             }
+            "/sessions" if !args.trim().is_empty() => {
+                let message =
+                    commands::session_archive(&self.session_store, &self.session.id, args)?;
+                self.sessions_sidebar = false;
+                self.output(message);
+            }
             "/sessions" => {
                 self.open_sessions()?;
             }
@@ -3796,9 +3816,7 @@ impl App {
         for result in refresh_results {
             match result {
                 Ok(message) => {
-                    if let Ok(config) = self.config_store.load() {
-                        self.config = config;
-                    }
+                    let _ = self.config_store.refresh(&mut self.config);
                     let _ = self.sync_profile();
                     let _ = message;
                     redraw = true;
@@ -4132,9 +4150,7 @@ impl App {
                 }
                 Reply::Done(result) => {
                     self.permission_prompt = None;
-                    if let Ok(config) = self.config_store.load() {
-                        self.config = config;
-                    }
+                    let _ = self.config_store.refresh(&mut self.config);
                     match result {
                         Ok(result) => {
                             run_queued = finished_ok && !result.interrupted;
@@ -8166,6 +8182,7 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 "Sessions",
                 &[
                     "/sessions opens the session picker",
+                    "/sessions archive [id] · archived · restore <id>",
                     "Type to search · ↑/↓ select · Enter resume · Esc cancel",
                 ],
             ),
@@ -9745,6 +9762,35 @@ mod tests {
         assert!(rendered.contains("  │   allow: none"));
         assert!(rendered.contains("  │   deny: file*"));
         assert_eq!(rendered.matches("  · ").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn archive_hides_sessions_without_losing_metadata_or_history() {
+        let mut app = test_app().await;
+        let id = app.session.id.clone();
+        app.execute_chat_command_args("/session", "rename Work")
+            .unwrap();
+        app.execute_chat_command_args("/session", "pin").unwrap();
+        app.execute_chat_command_args("/sessions", "archive")
+            .unwrap();
+        assert!(!app.session_store.list().unwrap().iter().any(|m| m.id == id));
+        assert_ne!(app.session_store.latest_id().unwrap(), Some(id.clone()));
+        assert!(app.session_store.load(&id).is_ok());
+        let list = commands::session_archive(&app.session_store, &id, "archived").unwrap();
+        assert!(list.contains(&format!("{id} · Work")));
+        assert!(
+            app.execute_chat_command_args("/sessions", "restore ../bad")
+                .is_err()
+        );
+        app.execute_chat_command_args("/sessions", &format!("restore {id}"))
+            .unwrap();
+        assert!(
+            app.session_store
+                .list()
+                .unwrap()
+                .iter()
+                .any(|m| m.id == id && m.pinned && m.first_message == "Work")
+        );
     }
 
     #[tokio::test]

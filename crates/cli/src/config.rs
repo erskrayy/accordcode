@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -57,6 +57,8 @@ pub struct Price {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(skip)]
+    project: Preferences,
     #[serde(default)]
     pub reasoning_effort: accordcode_domain::ReasoningEffort,
     #[serde(default)]
@@ -82,6 +84,7 @@ fn default_context_window() -> u64 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            project: Preferences::default(),
             reasoning_effort: Default::default(),
             permissions: Permissions::default(),
             hooks: Vec::new(),
@@ -133,7 +136,15 @@ pub fn default_roles() -> Vec<RoleConfig> {
     .collect()
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preferences {
+    reasoning_effort: Option<accordcode_domain::ReasoningEffort>,
+    context_window: Option<u64>,
+}
+
 pub struct ConfigStore {
+    pub tool_limit: Option<Vec<String>>,
     path: PathBuf,
 }
 
@@ -153,6 +164,7 @@ impl ConfigStore {
             .map_err(|_| storage_error("Cannot create settings directory"))?;
         Ok(Self {
             path: storage.join("config.json"),
+            tool_limit: None,
         })
     }
 
@@ -169,8 +181,78 @@ impl ConfigStore {
         }
     }
 
+    pub fn load_for(&self, cwd: &Path) -> Result<AppConfig> {
+        let mut config = self.load()?;
+        if !config.is_directory_trusted(cwd) {
+            return Ok(config);
+        }
+        let dir = cwd.join(".accordcode");
+        if dir.is_symlink() {
+            return Ok(config);
+        }
+        for name in ["config.json", "config.local.json"] {
+            let path = dir.join(name);
+            let invalid = || {
+                AccordError::invalid(format!(
+                    "Invalid .accordcode/{name}: expected reasoning_effort or context_window (1000..100000000)"
+                ))
+            };
+            let metadata = match path.symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(invalid()),
+            };
+            if !metadata.is_file() || metadata.len() > 65536 {
+                return Err(invalid());
+            }
+            let mut data = Vec::new();
+            fs::File::open(path)
+                .and_then(|f| f.take(65537).read_to_end(&mut data))
+                .map_err(|_| invalid())?;
+            if data.len() > 65536 {
+                return Err(invalid());
+            }
+            let prefs: Preferences = serde_json::from_slice(&data).map_err(|_| invalid())?;
+            if let Some(level) = prefs.reasoning_effort {
+                config.project.reasoning_effort = Some(level);
+                config.reasoning_effort = level;
+            }
+            if let Some(size) = prefs.context_window {
+                if !(1000..=100_000_000).contains(&size) {
+                    return Err(invalid());
+                }
+                config.project.context_window = Some(size);
+                config.context_window = size;
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn refresh(&self, current: &mut AppConfig) -> Result<()> {
+        let mut fresh = self.load()?;
+        if current.project.reasoning_effort.is_some() {
+            fresh.reasoning_effort = current.reasoning_effort;
+        }
+        if current.project.context_window.is_some() {
+            fresh.context_window = current.context_window;
+        }
+        fresh.project = current.project.clone();
+        *current = fresh;
+        Ok(())
+    }
+
     pub fn save(&self, config: &AppConfig) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(config)
+        let mut config = config.clone();
+        if config.project.reasoning_effort.is_some() || config.project.context_window.is_some() {
+            let global = self.load()?;
+            if config.project.reasoning_effort.is_some() {
+                config.reasoning_effort = global.reasoning_effort;
+            }
+            if config.project.context_window.is_some() {
+                config.context_window = global.context_window;
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&config)
             .map_err(|_| storage_error("Cannot serialize AccordCode config"))?;
         let temporary = self.path.with_extension("json.tmp");
         let mut file = OpenOptions::new()
@@ -250,6 +332,51 @@ pub fn estimate_tokens(messages: &[accordcode_domain::Message], system: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_preferences_require_trust_and_never_leak_to_user_settings() {
+        use accordcode_domain::ReasoningEffort;
+        let base = std::env::temp_dir().join(format!("accordcode-prefs-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let store = ConfigStore::open(&base).unwrap();
+        let dir = base.join(".accordcode");
+        fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("config.local.json");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"reasoning_effort":"low","context_window":5000}"#,
+        )
+        .unwrap();
+        fs::write(&local, r#"{"context_window":8000}"#).unwrap();
+        let mut global = store.load_for(&base).unwrap();
+        assert_eq!(global.context_window, default_context_window());
+        global.trust_directory(&base);
+        store.save(&global).unwrap();
+        let mut scoped = store.load_for(&base).unwrap();
+        assert_eq!(scoped.context_window, 8000);
+        assert_eq!(scoped.reasoning_effort, ReasoningEffort::Low);
+        scoped.reasoning_effort = ReasoningEffort::High;
+        store.save(&scoped).unwrap();
+        store.refresh(&mut scoped).unwrap();
+        assert_eq!(scoped.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(
+            store.load().unwrap().context_window,
+            default_context_window()
+        );
+        assert_eq!(
+            store.load().unwrap().reasoning_effort,
+            ReasoningEffort::Auto
+        );
+        for invalid in [
+            r#"{"hooks":[]}"#,
+            r#"{"permissions":{}}"#,
+            r#"{"context_window":1}"#,
+        ] {
+            fs::write(&local, invalid).unwrap();
+            assert!(store.load_for(&base).is_err());
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn directory_trust_matches_children_and_persists() {

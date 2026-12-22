@@ -1,3 +1,5 @@
+use crate::OutputFormat;
+use serde_json::json;
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -61,10 +63,12 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         storage,
         SecretToolStore::default(),
     )?);
-    let config_store = Arc::new(ConfigStore::open(storage)?);
-    let config = config_store.load()?;
+    let mut config_store = ConfigStore::open(storage)?;
+    config_store.tool_limit = options.tools.clone();
+    let config_store = Arc::new(config_store);
     let session_store = SessionStore::open(storage)?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let config = config_store.load_for(&cwd)?;
     if options.resume_picker && !options.print {
         return Err(AccordError::invalid(
             "Interactive session picker requires the full-screen TUI; pass --resume <id> or --continue",
@@ -75,11 +79,15 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         Some(id) if !id.is_empty() => Some(id.to_owned()),
         _ => None,
     };
-    let (session, state) = if let Some(id) = resume_id {
+    let (session, state) = if options.no_session_persistence {
+        let log = SessionLog::ephemeral(&session_store);
+        let state = SessionState::new(log.id.clone());
+        (Arc::new(log), state)
+    } else if let Some(id) = resume_id {
         let (log, state) = session_store.load(&id)?;
         (Arc::new(log), state)
     } else {
-        let id = new_session_id();
+        let id = options.session_id.clone().unwrap_or_else(new_session_id);
         let log = session_store.create(
             &id,
             &cwd.to_string_lossy(),
@@ -91,6 +99,9 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         )?;
         (Arc::new(log), SessionState::new(id))
     };
+    if let Some(name) = options.session_name.clone() {
+        session_store.update_preferences(&session.id, Some(Some(name)), None)?;
+    }
     let budget = match options.budget.clone() {
         Some(value) => Budget::parse(&value)?,
         None => Budget::empty(),
@@ -118,8 +129,12 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
             .prompt
             .clone()
             .ok_or_else(|| AccordError::invalid("--print requires a prompt"))?;
-        let text = repl.run_once(&prompt, options.plan, false).await?;
-        println!("{text}");
+        let format = options.output_format.unwrap_or(OutputFormat::Text);
+        let text = repl.run_once(&prompt, options.plan, Some(format)).await?;
+        match format {
+            OutputFormat::Text => writeln!(io::stdout(), "{text}").map_err(io_failure)?,
+            _ => write_json(json!({"type":"result","session_id":repl.session.id,"result":text}))?,
+        }
         return Ok(());
     }
 
@@ -244,7 +259,12 @@ impl Repl {
         }
     }
 
-    async fn run_once(&mut self, prompt: &str, plan: bool, stream: bool) -> Result<String> {
+    async fn run_once(
+        &mut self,
+        prompt: &str,
+        plan: bool,
+        format: Option<OutputFormat>,
+    ) -> Result<String> {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
         self.turn += 1;
@@ -296,18 +316,23 @@ impl Repl {
             run,
             Cancellation::default(),
             &mut |event| {
+                if format == Some(OutputFormat::StreamJson)
+                    && let Some(value) = stream_record(&event)
+                {
+                    write_json(value)?;
+                }
                 match event {
                     AgentEvent::Notice { text, .. } => eprintln!("{text}"),
                     AgentEvent::PermissionRequest { reply, .. } => {
                         let _ = reply.send(PermissionReply::Deny);
                     }
-                    AgentEvent::TextDelta(text) if stream => {
+                    AgentEvent::TextDelta(text) if format.is_none() => {
                         print!("{}", clean_text(&text));
                         let _ = io::stdout().flush();
                     }
                     AgentEvent::ToolStart {
                         name, description, ..
-                    } if stream => {
+                    } if format.is_none() => {
                         eprintln!("\n⚙ {name} {description}");
                     }
                     _ => {}
@@ -360,7 +385,7 @@ impl Repl {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
         println!("{} · {}", profile.name, model.model_id);
-        let _ = self.run_once(input, self.plan, true).await?;
+        let _ = self.run_once(input, self.plan, None).await?;
         println!();
         Ok(())
     }
@@ -761,6 +786,12 @@ impl Repl {
                     );
                 }
             }
+            "/sessions" if !args.trim().is_empty() => {
+                println!(
+                    "{}",
+                    commands::session_archive(&self.session_store, &self.session.id, args)?
+                );
+            }
             "/sessions" => {
                 for meta in self.session_store.list()? {
                     println!(
@@ -989,7 +1020,7 @@ impl Repl {
             let fetch =
                 models::refresh_connection(&self.store, &profile.id, Some(&self.config_store))
                     .await?;
-            self.config = self.config_store.load().unwrap_or(self.config.clone());
+            self.config_store.refresh(&mut self.config)?;
             println!("Refreshed {} models from {}", fetch.models.len(), fetch.url);
             return Ok(());
         }
@@ -1109,6 +1140,62 @@ pub(crate) fn clean_text(text: &str) -> String {
     text.chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
         .collect()
+}
+
+fn write_json(value: serde_json::Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{value}")
+        .and_then(|_| out.flush())
+        .map_err(io_failure)
+}
+
+fn stream_record(event: &AgentEvent) -> Option<serde_json::Value> {
+    Some(match event {
+        AgentEvent::TextDelta(text) => json!({"type":"text_delta","text":text}),
+        AgentEvent::ToolStart { id, name, .. } => json!({"type":"tool_start","id":id,"name":name}),
+        AgentEvent::ToolResult {
+            id,
+            name,
+            is_error,
+            duration_ms,
+            ..
+        } => {
+            json!({"type":"tool_result","id":id,"name":name,"is_error":is_error,"duration_ms":duration_ms})
+        }
+        _ => return None,
+    })
+}
+
+#[test]
+fn print_formats_and_stream_privacy() {
+    let parse = |args: &[&str]| {
+        crate::parse_options(
+            &args
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        parse(&["--print", "hi", "--output-format=json"])
+            .unwrap()
+            .unwrap()
+            .output_format,
+        Some(OutputFormat::Json)
+    );
+    assert_eq!(
+        parse(&["--output-format", "stream-json", "--print=hi"])
+            .unwrap()
+            .unwrap()
+            .output_format,
+        Some(OutputFormat::StreamJson)
+    );
+    assert!(parse(&["--output-format", "json"]).is_err());
+    assert!(parse(&["--print", "hi", "--output-format=bad"]).is_err());
+    assert!(stream_record(&AgentEvent::ReasoningDelta("private".into())).is_none());
+    let record = stream_record(&AgentEvent::TextDelta("a\nb".into())).unwrap();
+    assert_eq!(record.to_string().lines().count(), 1);
+    assert_eq!(record["text"], "a\nb");
 }
 
 fn io_failure(_: io::Error) -> AccordError {

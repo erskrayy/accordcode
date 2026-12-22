@@ -19,7 +19,7 @@ mod web_fetch;
 
 use std::{
     ffi::OsString,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -33,18 +33,32 @@ use accordcode_domain::{
 };
 use tokio::net::UnixListener;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Text,
+    Json,
+    StreamJson,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
     pub storage: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub model: Option<String>,
     pub plan: bool,
+    pub write_mode: bool,
+    pub tools: Option<Vec<String>>,
     pub arena: bool,
     pub budget: Option<String>,
     pub resume: Option<String>,
     pub resume_picker: bool,
+    pub session_id: Option<String>,
+    pub session_name: Option<String>,
+    pub no_session_persistence: bool,
     pub prompt: Option<String>,
     pub print: bool,
+    pub stream_input: bool,
+    pub output_format: Option<OutputFormat>,
     pub plain: bool,
 }
 
@@ -53,10 +67,16 @@ fn usage() -> &'static str {
 Usage:
   accordcode [agent] [prompt]                 interactive TUI (prompt sent on start)
   accordcode [agent] --print \"<prompt>\"       non-interactive, answer to stdout
+  accordcode --print - [--input-format text|stream-json]  read stdin until EOF
+  accordcode --print PROMPT --output-format text|json|stream-json
   accordcode [agent] --arena [\"<task>\"]       start Council arena immediately
+  accordcode --permission-mode auto|plan|write  initial mode (write requires TUI)
+  accordcode --tools read_file,glob,grep|none   restrict model tools for this process
   accordcode [agent] --plan                   start in read-only plan mode
   accordcode resume | [agent] --resume [<id>] | --continue
   accordcode [agent] --cwd <path> --model <name> --budget <tokens|$amount>
+  accordcode --session-id <id> --name <title>  create a new session (either flag optional)
+  accordcode --print <prompt> --no-session-persistence  skip chat log and snapshots
   accordcode --plain [options]                line-mode REPL without mouse capture
   accordcode --storage <directory> [options]
   accordcode --help | --version
@@ -82,6 +102,8 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
     } else if strings.first().is_some_and(|value| value == "agent") {
         index = 1;
     }
+    let mut input_format = None;
+    let mut mode = None;
     let mut prompt_parts = Vec::new();
     while index < strings.len() {
         let argument = strings[index].as_str();
@@ -97,9 +119,104 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                 );
                 return Ok(None);
             }
+            "--no-session-persistence" => options.no_session_persistence = true,
+            arg if matches!(
+                arg.split_once('=').map_or(arg, |(key, _)| key),
+                "--session-id" | "--name"
+            ) =>
+            {
+                let (key, value) = match arg.split_once('=') {
+                    Some(pair) => pair,
+                    None => {
+                        index += 1;
+                        let value = strings
+                            .get(index)
+                            .filter(|v| !v.starts_with('-'))
+                            .ok_or_else(|| {
+                                AccordError::invalid(format!("{arg} requires a value"))
+                            })?;
+                        (arg, value.as_str())
+                    }
+                };
+                if key == "--name" {
+                    if value.trim().is_empty()
+                        || value.chars().count() > 120
+                        || value.chars().any(char::is_control)
+                    {
+                        return Err(AccordError::invalid(
+                            "Session name must contain 1–120 printable characters",
+                        ));
+                    }
+                    options.session_name = Some(value.trim().to_owned());
+                } else {
+                    session::validate_id(value)?;
+                    if value == "continue" {
+                        return Err(AccordError::invalid("Reserved session ID: continue"));
+                    }
+                    options.session_id = Some(value.to_owned());
+                }
+            }
             "--plain" => options.plain = true,
             "--plan" => options.plan = true,
             "--arena" => options.arena = true,
+            flag if matches!(
+                flag.split('=').next(),
+                Some("--input-format" | "--output-format" | "--tools" | "--permission-mode")
+            ) =>
+            {
+                let value = if let Some((_, value)) = flag.split_once('=') {
+                    value
+                } else {
+                    index += 1;
+                    strings.get(index).map(String::as_str).unwrap_or_default()
+                };
+                if flag.split('=').next() == Some("--permission-mode") {
+                    if mode.is_some() || !matches!(value, "auto" | "plan" | "write") {
+                        return Err(AccordError::invalid(
+                            "Specify one --permission-mode auto, plan or write",
+                        ));
+                    }
+                    mode = Some(value);
+                } else if flag.split('=').next() == Some("--tools") {
+                    if options.tools.is_some() {
+                        return Err(AccordError::invalid("Specify --tools only once"));
+                    }
+                    let mut allowed = Vec::new();
+                    if value != "none" {
+                        for name in value.split(',').map(str::trim) {
+                            if !tools::TOOL_NAMES.contains(&name) {
+                                return Err(AccordError::invalid(format!(
+                                    "Expected --tools none or names from {}",
+                                    tools::TOOL_NAMES.join(", ")
+                                )));
+                            }
+                            allowed.push(name.to_owned());
+                        }
+                    }
+                    options.tools = Some(allowed);
+                } else if flag.starts_with("--input-format") {
+                    input_format = Some(match value {
+                        "text" => false,
+                        "stream-json" => true,
+                        _ => {
+                            return Err(AccordError::invalid(
+                                "--input-format expects text or stream-json",
+                            ));
+                        }
+                    });
+                } else {
+                    options.output_format = Some(match value {
+                        "text" => OutputFormat::Text,
+                        "json" => OutputFormat::Json,
+                        "stream-json" => OutputFormat::StreamJson,
+                        _ => {
+                            return Err(AccordError::invalid(
+                                "--output-format expects text, json or stream-json",
+                            ));
+                        }
+                    });
+                }
+            }
             "--print" => {
                 options.print = true;
                 index += 1;
@@ -176,6 +293,15 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
     if !prompt_parts.is_empty() {
         options.prompt = Some(prompt_parts.join(" "));
     }
+    if let Some(stream) = input_format {
+        if !options.print || options.prompt.as_deref() != Some("-") {
+            return Err(AccordError::invalid("--input-format requires --print -"));
+        }
+        options.stream_input = stream;
+    }
+    if options.output_format.is_some() && !options.print {
+        return Err(AccordError::invalid("--output-format requires --print"));
+    }
     if options.print
         && options
             .prompt
@@ -184,10 +310,101 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
     {
         return Err(AccordError::invalid("--print requires a non-empty prompt"));
     }
+    if options.plan && matches!(mode, Some("auto" | "write")) {
+        return Err(AccordError::invalid(
+            "--plan conflicts with the selected permission mode",
+        ));
+    }
+    options.plan |= mode == Some("plan");
+    options.write_mode = mode == Some("write");
+    if options.write_mode && (options.print || options.plain) {
+        return Err(AccordError::invalid(
+            "Write mode requires the full-screen TUI for confirmations",
+        ));
+    }
+    let resume = options.resume.is_some() || options.resume_picker;
+    let named = options.session_id.is_some() || options.session_name.is_some();
+    if named && resume {
+        return Err(AccordError::invalid(
+            "--name and --session-id require a new session",
+        ));
+    }
+    if options.no_session_persistence && (!options.print || resume || named) {
+        return Err(AccordError::invalid(
+            "--no-session-persistence requires --print without session or resume flags",
+        ));
+    }
     Ok(Some(options))
 }
 
+fn stdin_prompt(reader: impl Read, stream: bool) -> Result<String> {
+    let mut input = String::new();
+    reader
+        .take(tui_input::INPUT_LIMIT as u64 + 1)
+        .read_to_string(&mut input)
+        .map_err(|_| AccordError::invalid("Cannot read UTF-8 prompt from stdin"))?;
+    if input.len() > tui_input::INPUT_LIMIT {
+        return Err(AccordError::invalid("stdin exceeds the prompt size limit"));
+    }
+    if input.trim().is_empty() {
+        return Err(AccordError::invalid("Empty stdin prompt"));
+    }
+    if !stream {
+        return Ok(input);
+    }
+    let mut prompt = String::new();
+    for (index, line) in input.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let invalid =
+            || AccordError::invalid(format!("Expected user text on stdin line {}", index + 1));
+        let event: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid())?;
+        let message = event.get("message").unwrap_or(&event);
+        if event["type"] != "user" || message.get("role").is_some_and(|role| role != "user") {
+            return Err(invalid());
+        }
+        let text = message["content"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(invalid)?;
+        if !prompt.is_empty() {
+            prompt.push('\n');
+        }
+        prompt.push_str(text);
+    }
+    Ok(prompt)
+}
+
+#[test]
+fn stdin_print_input() {
+    let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(
+        parse(&["--print", "-", "--input-format=stream-json"])
+            .unwrap()
+            .unwrap()
+            .stream_input
+    );
+    assert!(parse(&["--input-format", "stream-json", "--print", "other"]).is_err());
+    let data = r#"{"type":"user","content":"hello"}
+{"type":"user","message":{"role":"user","content":"мир"}}"#;
+    assert_eq!(stdin_prompt(data.as_bytes(), true).unwrap(), "hello\nмир");
+    assert_eq!(stdin_prompt(data.as_bytes(), false).unwrap(), data);
+    for bad in [
+        " ",
+        "{}",
+        r#"{"type":"user","message":{"role":"system","content":"x"}}"#,
+        "oops",
+    ] {
+        assert!(stdin_prompt(bad.as_bytes(), true).is_err());
+    }
+    assert!(stdin_prompt(vec![b'x'; tui_input::INPUT_LIMIT + 1].as_slice(), false).is_err());
+}
+
 fn prepare_options(mut options: LaunchOptions) -> Result<LaunchOptions> {
+    if options.print && options.prompt.as_deref() == Some("-") {
+        options.prompt = Some(stdin_prompt(io::stdin().lock(), options.stream_input)?);
+    }
     if let Some(cwd) = &options.cwd {
         let canonical = std::fs::canonicalize(cwd)
             .map_err(|_| AccordError::invalid("--cwd directory does not exist"))?;
@@ -241,6 +458,11 @@ async fn launch_terminal(options: LaunchOptions) -> Result<()> {
         None => terminal::default_storage()?,
     };
     if options.print || options.plain || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        if options.write_mode {
+            return Err(AccordError::invalid(
+                "Write mode requires an interactive terminal for confirmations",
+            ));
+        }
         terminal::run(&storage, options.clone()).await
     } else {
         tui::run(&storage, options).await
@@ -354,4 +576,50 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn session_launch_flags() {
+    let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    let opts = parse(&["--session-id=work_1", "--name", "Тест CLI"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(opts.session_id.as_deref(), Some("work_1"));
+    assert_eq!(opts.session_name.as_deref(), Some("Тест CLI"));
+    assert!(parse(&["--session-id", "../bad"]).is_err());
+    assert!(parse(&["--name=x", "--continue"]).is_err());
+    assert!(parse(&["--no-session-persistence"]).is_err());
+    assert!(
+        parse(&["--print", "hello", "--no-session-persistence"])
+            .unwrap()
+            .unwrap()
+            .no_session_persistence
+    );
+}
+
+#[test]
+fn cli_tool_restrictions() {
+    let parse = |arg: &str| parse_options(&[OsString::from(arg)]).map(|opts| opts.unwrap().tools);
+    assert_eq!(parse("--tools=none").unwrap(), Some(vec![]));
+    assert_eq!(
+        parse("--tools=read_file,grep").unwrap(),
+        Some(vec!["read_file".into(), "grep".into()])
+    );
+    assert!(parse("--tools=bogus").is_err());
+    assert!(parse("--tools").is_err());
+}
+
+#[test]
+fn launch_permission_modes() {
+    let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(
+        parse(&["--permission-mode=write"])
+            .unwrap()
+            .unwrap()
+            .write_mode
+    );
+    assert!(parse(&["--permission-mode", "plan"]).unwrap().unwrap().plan);
+    assert!(parse(&["--permission-mode=write", "--plain"]).is_err());
+    assert!(parse(&["--permission-mode=auto", "--plan"]).is_err());
+    assert!(parse(&["--permission-mode=unknown"]).is_err());
 }

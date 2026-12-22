@@ -891,6 +891,11 @@ fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
 fn tool_enabled(run: &AgentRun, name: &str) -> bool {
     tools::TOOL_NAMES.contains(&name)
         && run
+            .config_store
+            .as_ref()
+            .and_then(|store| store.tool_limit.as_ref())
+            .is_none_or(|limit| limit.iter().any(|tool| tool == name))
+        && run
             .allowed_tools
             .as_ref()
             .is_none_or(|allowed| allowed.iter().any(|allowed| allowed == name))

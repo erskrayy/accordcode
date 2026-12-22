@@ -253,7 +253,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/sessions",
-        description: "Browse and resume sessions (/resume <id>)",
+        description: "Browse sessions · archive [id] · archived · restore <id>",
     },
     CommandSpec {
         name: "/rewind",
@@ -319,6 +319,50 @@ pub fn palette_matches_for_context(
         .filter(|spec| spec.name.starts_with(prefix))
         .map(|spec| (spec.name, spec.description))
         .collect()
+}
+
+pub fn session_archive(
+    store: &crate::session::SessionStore,
+    current: &str,
+    args: &str,
+) -> Result<String> {
+    let parts: Vec<_> = args.split_whitespace().collect();
+    let (id, archived) = match parts.as_slice() {
+        ["archive"] => (current, true),
+        ["archive", id] => (*id, true),
+        ["restore", id] => (*id, false),
+        ["archived"] => {
+            let mut text = String::from("Archived sessions · /sessions restore <id>");
+            let sessions = store.list_by_archive(true)?;
+            if sessions.is_empty() {
+                text.push_str("\n  (empty)");
+            }
+            for meta in sessions {
+                let title: String = meta
+                    .first_message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(60)
+                    .collect();
+                text.push_str(&format!("\n  {} · {}", meta.id, title));
+            }
+            return Ok(text);
+        }
+        _ => {
+            return Err(AccordError::invalid(
+                "Use /sessions archive [id], /sessions archived or /sessions restore <id>",
+            ));
+        }
+    };
+    store.set_archived(id, archived)?;
+    Ok(if archived {
+        format!("Archived {id} · /sessions restore {id}")
+    } else {
+        format!("Restored {id} · /resume {id}")
+    })
 }
 
 pub fn canonical(raw: &str) -> Option<&'static str> {

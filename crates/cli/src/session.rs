@@ -689,6 +689,21 @@ pub fn unix_seconds() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+pub fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || id.starts_with('-')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(AccordError::invalid(
+            "Invalid session ID (use 1–128 letters, digits, underscores or internal hyphens)",
+        ));
+    }
+    Ok(())
+}
+
 pub fn new_session_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -724,6 +739,8 @@ pub struct SessionStore {
 
 #[derive(Default, Serialize, Deserialize)]
 struct SessionPreferences {
+    #[serde(default)]
+    archived: bool,
     title: Option<String>,
     pinned: bool,
 }
@@ -760,7 +777,6 @@ impl SessionStore {
         title: Option<Option<String>>,
         pinned: Option<bool>,
     ) -> Result<()> {
-        let path = self.preferences_path(id)?;
         let mut prefs = self.preferences(id)?;
         if let Some(title) = title {
             prefs.title = title;
@@ -768,7 +784,12 @@ impl SessionStore {
         if let Some(pinned) = pinned {
             prefs.pinned = pinned;
         }
-        let bytes = serde_json::to_vec(&prefs)
+        self.save_preferences(id, &prefs)
+    }
+
+    fn save_preferences(&self, id: &str, prefs: &SessionPreferences) -> Result<()> {
+        let path = self.preferences_path(id)?;
+        let bytes = serde_json::to_vec(prefs)
             .map_err(|_| storage_error("Cannot serialize session metadata"))?;
         let temporary = self.directory.join(format!(
             ".{id}.meta.{}.{}",
@@ -814,17 +835,23 @@ impl SessionStore {
         connection_id: &str,
         model: &str,
     ) -> Result<SessionLog> {
+        validate_id(id)?;
         let path = self.path_for(id);
         let file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .append(true)
             .mode(0o600)
             .open(&path)
-            .map_err(|_| storage_error("Cannot create session file"))?;
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::AlreadyExists => AccordError::invalid(
+                    "Session ID already exists. Use --resume <id> to reopen it",
+                ),
+                _ => storage_error("Cannot create session file"),
+            })?;
         let log = SessionLog {
             id: id.to_owned(),
             store: self.clone(),
-            file: Mutex::new(file),
+            file: Some(Mutex::new(file)),
         };
         log.append(&SessionEvent::SessionStart {
             cwd: cwd.to_owned(),
@@ -836,6 +863,7 @@ impl SessionStore {
     }
 
     pub fn open_existing(&self, id: &str) -> Result<SessionLog> {
+        validate_id(id)?;
         let path = self.path_for(id);
         if !path.is_file() {
             return Err(AccordError {
@@ -851,7 +879,7 @@ impl SessionStore {
         Ok(SessionLog {
             id: id.to_owned(),
             store: self.clone(),
-            file: Mutex::new(file),
+            file: Some(Mutex::new(file)),
         })
     }
 
@@ -861,7 +889,17 @@ impl SessionStore {
         Ok(sessions.last().map(|meta| meta.id.clone()))
     }
 
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+        let mut prefs = self.preferences(id)?;
+        prefs.archived = archived;
+        self.save_preferences(id, &prefs)
+    }
+
     pub fn list(&self) -> Result<Vec<SessionMeta>> {
+        self.list_by_archive(false)
+    }
+
+    pub fn list_by_archive(&self, archived: bool) -> Result<Vec<SessionMeta>> {
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -884,12 +922,15 @@ impl SessionStore {
                 .ok()
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |duration| duration.as_secs());
+            let preferences = self.preferences(id).unwrap_or_default();
+            if preferences.archived != archived {
+                continue;
+            }
             let state = self.load(id).map(|(_, state)| state).unwrap_or_default();
             let first = state
                 .checkpoints
                 .first()
                 .map_or_else(String::new, |point| point.user_text.clone());
-            let preferences = self.preferences(id).unwrap_or_default();
             let costs = summarize_costs(&state.metrics);
             let has_council = state
                 .transcript
@@ -917,6 +958,7 @@ impl SessionStore {
     }
 
     pub fn load(&self, id: &str) -> Result<(SessionLog, SessionState)> {
+        validate_id(id)?;
         let path = self.path_for(id);
         let file = File::open(&path).map_err(|_| AccordError {
             kind: ErrorKind::NotFound,
@@ -948,6 +990,7 @@ impl SessionStore {
     }
 
     pub fn fork(&self, source_id: &str) -> Result<String> {
+        validate_id(source_id)?;
         let source = self.path_for(source_id);
         let bytes = fs::read(&source).map_err(|_| storage_error("Cannot read session to fork"))?;
         let new_id = new_session_id();
@@ -1262,15 +1305,24 @@ impl SessionStore {
 pub struct SessionLog {
     pub id: String,
     store: SessionStore,
-    file: Mutex<File>,
+    file: Option<Mutex<File>>,
 }
 
 impl SessionLog {
+    pub fn ephemeral(store: &SessionStore) -> Self {
+        Self {
+            id: new_session_id(),
+            store: store.clone(),
+            file: None,
+        }
+    }
     pub fn append(&self, event: &SessionEvent) -> Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
         let line = serde_json::to_string(event)
             .map_err(|_| storage_error("Cannot serialize session event"))?;
-        let mut file = self
-            .file
+        let mut file = file
             .lock()
             .map_err(|_| storage_error("Session log lock failed"))?;
         file.write_all(line.as_bytes())
@@ -1280,6 +1332,9 @@ impl SessionLog {
     }
 
     pub fn snapshot_workspace(&self, cwd: &Path, turn: u64) -> Result<bool> {
+        if self.file.is_none() {
+            return Ok(false);
+        }
         self.store.snapshot_workspace(&self.id, cwd, turn)
     }
 }
@@ -1491,6 +1546,28 @@ mod tests {
             .create(&dir)
             .unwrap();
         dir
+    }
+
+    #[test]
+    fn ephemeral_and_duplicate_sessions_do_not_write_history() {
+        let storage = temp_storage("privacy");
+        let store = SessionStore::open(&storage).unwrap();
+        let log = SessionLog::ephemeral(&store);
+        log.append(&SessionEvent::UserMessage {
+            turn: 1,
+            text: "private".into(),
+            timestamp: 100,
+        })
+        .unwrap();
+        assert!(!log.snapshot_workspace(&storage, 1).unwrap());
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), 0);
+        store.create("demo", "/project", "", "").unwrap();
+        let before = fs::read(store.path_for("demo")).unwrap();
+        assert!(store.create("demo", "/other", "", "").is_err());
+        assert_eq!(fs::read(store.path_for("demo")).unwrap(), before);
+        assert!(store.create("../bad", "/", "", "").is_err());
+        assert!(store.load("../bad").is_err());
+        fs::remove_dir_all(storage).unwrap();
     }
 
     #[test]

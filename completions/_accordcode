@@ -1,0 +1,24 @@
+#compdef accordcode
+
+case "$words[2]" in
+    connections|claude)
+        if (( CURRENT == 3 )); then
+            _directories
+        elif (( CURRENT == 4 )) && [[ "$words[2]" == connections ]]; then
+            compadd list add edit rekey delete activate model check test retry-cleanup
+        fi
+        return ;;
+esac
+_arguments \
+    '1:command:(agent resume connections claude)' \
+    '--help[Show help]' '--version[Show version]' \
+    '--plain[Use plain terminal]' '--plan[Read-only planning]' '--arena[Start Council]' \
+    '--print[Print answer]:prompt:' '--continue[Resume latest session]' '--resume[Resume session]::session ID:' \
+    '--cwd[Working directory]:directory:_directories' '--storage[Data directory]:directory:_directories' \
+    '--model[Select model]:model:' '--budget[Set budget]:budget:' \
+    '--session-id[Set session ID]:ID:' '--name[Name session]:title:' \
+    '--no-session-persistence[Do not persist session]' \
+    '--permission-mode[Initial permission mode]:mode:(auto plan write)' \
+    '--tools[Restrict model tools]:tools:(none read_file grep glob)' \
+    '--output-format[Answer format]:format:(text json stream-json)' \
+    '--input-format[Prompt format]:format:(text stream-json)'
