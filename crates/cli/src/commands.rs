@@ -42,6 +42,60 @@ pub fn list_skills(cwd: &Path, args: &str) -> Result<String> {
     Ok(output)
 }
 
+/// Expand a user-defined prompt command without executing shell code.
+pub fn custom_prompt(cwd: &Path, home: &Path, input: &str) -> Result<Option<String>> {
+    let (raw, args) = input
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((input.trim(), ""));
+    let Some(name) = raw.strip_prefix('/') else {
+        return Ok(None);
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        || canonical(raw).is_some()
+    {
+        return Ok(None);
+    }
+    for root in [
+        cwd.join(".accordcode/commands"),
+        home.join(".accordcode/commands"),
+    ] {
+        let path = root.join(format!("{name}.md"));
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(AccordError::invalid(format!(
+                    "Cannot read command: {error}"
+                )));
+            }
+        };
+        if !meta.is_file() || meta.len() > 32 * 1024 {
+            return Err(AccordError::invalid(
+                "Command must be a regular file no larger than 32 KiB",
+            ));
+        }
+        let template = fs::read_to_string(&path)
+            .map_err(|error| AccordError::invalid(format!("Cannot read command: {error}")))?;
+        if template.len() > 32 * 1024 || template.trim().is_empty() {
+            return Err(AccordError::invalid("Command is empty or too large"));
+        }
+        let args = args.trim();
+        let prompt = if template.contains("$ARGUMENTS") {
+            template.replace("$ARGUMENTS", args)
+        } else if args.is_empty() {
+            template
+        } else {
+            format!("{}\n\n{}", template.trim_end(), args)
+        };
+        return Ok(Some(prompt));
+    }
+    Ok(None)
+}
+
 /// Commands displayed by the palette and help. Compatibility aliases are resolved separately.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -940,6 +994,52 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
 #[cfg(test)]
 mod command_palette_tests {
     use super::*;
+
+    #[test]
+    fn custom_commands_prioritize_project_and_expand_arguments() {
+        let root =
+            std::env::temp_dir().join(format!("accord-custom-command-{}", std::process::id()));
+        let project = root.join("project");
+        let home = root.join("home");
+        fs::create_dir_all(project.join(".accordcode/commands")).unwrap();
+        fs::create_dir_all(home.join(".accordcode/commands")).unwrap();
+        fs::write(
+            home.join(".accordcode/commands/review.md"),
+            "User $ARGUMENTS",
+        )
+        .unwrap();
+        fs::write(
+            project.join(".accordcode/commands/review.md"),
+            "Review $ARGUMENTS",
+        )
+        .unwrap();
+        assert_eq!(
+            custom_prompt(&project, &home, "/review src/lib.rs")
+                .unwrap()
+                .unwrap(),
+            "Review src/lib.rs"
+        );
+        assert_eq!(custom_prompt(&project, &home, "/help").unwrap(), None);
+        assert_eq!(custom_prompt(&project, &home, "/../secret").unwrap(), None);
+        fs::write(
+            project.join(".accordcode/commands/review.md"),
+            "Review this",
+        )
+        .unwrap();
+        assert_eq!(
+            custom_prompt(&project, &home, "/review file")
+                .unwrap()
+                .unwrap(),
+            "Review this\n\nfile"
+        );
+        fs::write(
+            project.join(".accordcode/commands/review.md"),
+            "x".repeat(32769),
+        )
+        .unwrap();
+        assert!(custom_prompt(&project, &home, "/review").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn untracked_preview_is_bounded_and_stays_in_workspace() {

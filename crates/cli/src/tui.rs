@@ -3274,7 +3274,15 @@ impl App {
             }
             KeyCode::Enter => {
                 let trimmed = self.input.text().trim().to_owned();
-                if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
+                let home = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                if let Some(prompt) =
+                    commands::custom_prompt(Path::new(&self.cwd), &home, &trimmed)?
+                {
+                    self.input.set(prompt);
+                    self.send()?;
+                } else if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
                     if let Some(command) = self.selected_palette_command() {
                         self.execute_chat_command(command)?;
                     } else if let Some(command) = Self::exact_chat_command(self.input.text()) {

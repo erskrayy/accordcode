@@ -153,3 +153,14 @@ cargo test -p accordcode --locked --offline test_name
 инструкции, инструменты и историю; следующий запрос может отличаться.
 
 `/copy` копирует последний непустой ответ ассистента в буфер обмена.
+
+### Custom slash commands
+
+Save a UTF-8 prompt as `.accordcode/commands/<name>.md` in the project or
+`~/.accordcode/commands/<name>.md` for your user, then enter `/name arguments`
+in chat or plain mode. Names use letters, digits, `_` and `-`. Project commands
+override user commands; built-in commands and aliases always take precedence.
+Use `$ARGUMENTS` in the template to insert the supplied text; otherwise arguments
+are appended. Commands are prompts, not shell scripts, and normal tool permissions
+still apply. Files are limited to 32 KiB. Custom commands are not shown in the
+autocomplete palette yet.

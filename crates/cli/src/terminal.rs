@@ -154,7 +154,21 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         if input.is_empty() {
             continue;
         }
-        if input.starts_with('/') {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let custom = match commands::custom_prompt(&repl.cwd, &home, &input) {
+            Ok(custom) => custom,
+            Err(error) => {
+                eprintln!("{}", clean_text(&error.message));
+                continue;
+            }
+        };
+        if let Some(prompt) = custom {
+            if let Err(error) = repl.chat(&prompt).await {
+                eprintln!("{}", clean_text(&error.message));
+            }
+        } else if input.starts_with('/') {
             match repl.command(&input).await {
                 Ok(true) => break,
                 Ok(false) => {}
