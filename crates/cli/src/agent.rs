@@ -890,6 +890,7 @@ fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
 
 fn tool_enabled(run: &AgentRun, name: &str) -> bool {
     tools::TOOL_NAMES.contains(&name)
+        && !run.config.project_denies(name)
         && run
             .config_store
             .as_ref()

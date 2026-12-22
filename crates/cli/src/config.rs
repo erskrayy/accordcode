@@ -98,6 +98,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn project_denies(&self, name: &str) -> bool {
+        self.project.deny_tools.iter().any(|tool| tool == name)
+    }
+
     pub fn is_directory_trusted(&self, cwd: &Path) -> bool {
         let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         self.trusted_directories.iter().any(|entry| {
@@ -139,6 +143,8 @@ pub fn default_roles() -> Vec<RoleConfig> {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Preferences {
+    #[serde(default)]
+    deny_tools: Vec<String>,
     reasoning_effort: Option<accordcode_domain::ReasoningEffort>,
     context_window: Option<u64>,
 }
@@ -182,7 +188,20 @@ impl ConfigStore {
     }
 
     pub fn load_for(&self, cwd: &Path) -> Result<AppConfig> {
-        let mut config = self.load()?;
+        Self::apply_project(self.load()?, cwd)
+    }
+
+    pub fn trust_and_load(&self, cwd: &Path) -> Result<AppConfig> {
+        let mut global = self.load()?;
+        let changed = global.trust_directory(cwd);
+        let scoped = Self::apply_project(global.clone(), cwd)?;
+        if changed {
+            self.save(&global)?;
+        }
+        Ok(scoped)
+    }
+
+    fn apply_project(mut config: AppConfig, cwd: &Path) -> Result<AppConfig> {
         if !config.is_directory_trusted(cwd) {
             return Ok(config);
         }
@@ -194,7 +213,7 @@ impl ConfigStore {
             let path = dir.join(name);
             let invalid = || {
                 AccordError::invalid(format!(
-                    "Invalid .accordcode/{name}: expected reasoning_effort or context_window (1000..100000000)"
+                    "Invalid .accordcode/{name}: expected deny_tools (known tool names), reasoning_effort or context_window (1000..100000000)"
                 ))
             };
             let metadata = match path.symlink_metadata() {
@@ -213,6 +232,12 @@ impl ConfigStore {
                 return Err(invalid());
             }
             let prefs: Preferences = serde_json::from_slice(&data).map_err(|_| invalid())?;
+            for tool in prefs.deny_tools {
+                if !crate::tools::TOOL_NAMES.contains(&tool.as_str()) {
+                    return Err(invalid());
+                }
+                config.project.deny_tools.push(tool);
+            }
             if let Some(level) = prefs.reasoning_effort {
                 config.project.reasoning_effort = Some(level);
                 config.reasoning_effort = level;
@@ -344,20 +369,35 @@ mod tests {
         let local = dir.join("config.local.json");
         fs::write(
             dir.join("config.json"),
-            r#"{"reasoning_effort":"low","context_window":5000}"#,
+            r#"{"reasoning_effort":"low","context_window":5000,"deny_tools":["bash"]}"#,
         )
         .unwrap();
-        fs::write(&local, r#"{"context_window":8000}"#).unwrap();
-        let mut global = store.load_for(&base).unwrap();
+        fs::write(
+            &local,
+            r#"{"context_window":8000,"deny_tools":["write_file"]}"#,
+        )
+        .unwrap();
+        let global = store.load_for(&base).unwrap();
         assert_eq!(global.context_window, default_context_window());
-        global.trust_directory(&base);
-        store.save(&global).unwrap();
-        let mut scoped = store.load_for(&base).unwrap();
+        assert!(!global.project_denies("bash"));
+        fs::write(&local, r#"{"deny_tools":["typo"]}"#).unwrap();
+        assert!(store.trust_and_load(&base).is_err());
+        assert!(!store.load().unwrap().is_directory_trusted(&base));
+        fs::write(
+            &local,
+            r#"{"context_window":8000,"deny_tools":["write_file"]}"#,
+        )
+        .unwrap();
+        let mut scoped = store.trust_and_load(&base).unwrap();
         assert_eq!(scoped.context_window, 8000);
         assert_eq!(scoped.reasoning_effort, ReasoningEffort::Low);
         scoped.reasoning_effort = ReasoningEffort::High;
         store.save(&scoped).unwrap();
         store.refresh(&mut scoped).unwrap();
+        assert!(scoped.project_denies("bash"));
+        assert!(scoped.project_denies("write_file"));
+        assert!(!scoped.project_denies("read_file"));
+        assert!(!store.load().unwrap().project_denies("bash"));
         assert_eq!(scoped.reasoning_effort, ReasoningEffort::High);
         assert_eq!(
             store.load().unwrap().context_window,
@@ -368,6 +408,7 @@ mod tests {
             ReasoningEffort::Auto
         );
         for invalid in [
+            r#"{"deny_tools":["baash"]}"#,
             r#"{"hooks":[]}"#,
             r#"{"permissions":{}}"#,
             r#"{"context_window":1}"#,

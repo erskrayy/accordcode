@@ -1054,19 +1054,14 @@ impl App {
     }
 
     fn accept_trust(&mut self) {
-        self.trust_prompt = false;
-        if self.config.trust_directory(Path::new(&self.cwd))
-            && let Err(error) = self.config_store.save(&self.config)
-        {
-            self.set_notice(clean_text(&error.message), Tone::Error);
-        }
-        match self.config_store.load_for(Path::new(&self.cwd)) {
+        match self.config_store.trust_and_load(Path::new(&self.cwd)) {
             Ok(config) => self.config = config,
             Err(error) => {
                 self.set_notice(clean_text(&error.message), Tone::Error);
                 return;
             }
         }
+        self.trust_prompt = false;
         self.run_startup_action();
     }
 
