@@ -518,6 +518,7 @@ struct App {
     history_index: Option<usize>,
     history_draft: String,
     command_index: usize,
+    skill_choices: RefCell<Option<Vec<crate::skills::Skill>>>,
     help_open: bool,
     help_scroll: u16,
     help_max_scroll: Cell<u16>,
@@ -632,6 +633,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         history_index: None,
         history_draft: String::new(),
         command_index: 0,
+        skill_choices: RefCell::default(),
         help_open: false,
         help_scroll: 0,
         help_max_scroll: Cell::new(0),
@@ -1704,16 +1706,41 @@ impl App {
 
     fn chat_palette(&self) -> Vec<(String, String)> {
         let prefix = self.input.text();
-        if !prefix.starts_with('/') || prefix.chars().any(char::is_whitespace) {
-            return Vec::new();
+        let skill_prefix = prefix
+            .strip_prefix("/skill ")
+            .map(str::trim_start)
+            .filter(|name| !name.contains(char::is_whitespace));
+        if skill_prefix.is_none() {
+            self.skill_choices.borrow_mut().take();
+            if !prefix.starts_with('/') || prefix.contains(char::is_whitespace) {
+                return Vec::new();
+            }
+        }
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        if let Some(name) = skill_prefix {
+            // Discover once per open picker, not on every terminal redraw.
+            return self
+                .skill_choices
+                .borrow_mut()
+                .get_or_insert_with(|| crate::skills::discover(Path::new(&self.cwd), &home))
+                .iter()
+                .filter(|skill| skill.name.starts_with(name))
+                .map(|skill| (format!("/skill {}", skill.name), skill.description.clone()))
+                .collect();
         }
         let mut matches: Vec<_> = chat_palette_matches(prefix)
             .into_iter()
             .map(|(name, description)| (name.to_owned(), description.to_owned()))
             .collect();
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default();
+        if "/skill".starts_with(prefix) {
+            let index = matches
+                .iter()
+                .position(|(name, _)| name == "/skills")
+                .unwrap_or(matches.len());
+            matches.insert(index, ("/skill".into(), "Choose a skill".into()));
+        }
         matches.extend(
             commands::custom_command_names(Path::new(&self.cwd), &home)
                 .into_iter()
@@ -1723,7 +1750,21 @@ impl App {
         matches
     }
 
+    fn fill_palette_command(&mut self, command: String) {
+        let suffix = if command == "/skill" || command.starts_with("/skill ") {
+            " "
+        } else {
+            ""
+        };
+        self.input.set(command + suffix);
+        self.command_index = 0;
+    }
+
     fn run_palette_command(&mut self, command: &str) -> Result<()> {
+        if command == "/skill" || command.starts_with("/skill ") {
+            self.fill_palette_command(command.to_owned());
+            return Ok(());
+        }
         let home = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_default();
@@ -3303,6 +3344,18 @@ impl App {
             }
             KeyCode::Enter => {
                 let trimmed = self.input.text().trim().to_owned();
+                if self.input.text() == "/skill"
+                    && let Some(command) = self.selected_palette_command()
+                {
+                    return self.run_palette_command(&command);
+                }
+                if self.input.text().starts_with("/skill ")
+                    && let Some(command) = self.selected_palette_command()
+                    && command != trimmed
+                {
+                    self.fill_palette_command(command);
+                    return Ok(());
+                }
                 let home = std::env::var_os("HOME")
                     .map(std::path::PathBuf::from)
                     .unwrap_or_default();
@@ -3344,8 +3397,7 @@ impl App {
             }
             KeyCode::Tab if !self.chat_palette().is_empty() => {
                 if let Some(command) = self.selected_palette_command() {
-                    self.input.set(command.to_owned());
-                    self.command_index = 0;
+                    self.fill_palette_command(command);
                 }
             }
             KeyCode::Up => {
@@ -5704,7 +5756,7 @@ impl App {
             };
             let spans = vec![
                 marker,
-                Span::styled(format!("{command:<14}"), command_style),
+                Span::styled(format!("{command:<13} "), command_style),
                 Span::styled(description.to_owned(), tui_theme::muted()),
             ];
             lines.push(tui_theme::pad_line(
@@ -8712,6 +8764,7 @@ mod tests {
             history_index: None,
             history_draft: String::new(),
             command_index: 0,
+            skill_choices: RefCell::default(),
             help_open: false,
             help_scroll: 0,
             help_max_scroll: Cell::new(0),
@@ -9235,6 +9288,26 @@ mod tests {
             "---\nname: queue-skill\ndescription: test\ndisable-model-invocation: true\n---\n",
         )
         .unwrap();
+        app.input.set("/skill".into());
+        app.chat_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.input.text(), "/skill ");
+        assert!(
+            app.chat_palette()
+                .iter()
+                .any(|(name, desc)| name == "/skill queue-skill" && desc == "test")
+        );
+        app.input.set("/skills".into());
+        assert_eq!(app.selected_palette_command().as_deref(), Some("/skills"));
+        app.input.set("/skill queue-sk".into());
+        render_test_app(&app, 100, 30);
+        assert!(app.hit_regions.borrow().iter().any(|region| matches!(&region.action, ClickAction::PaletteCommand(name) if name == "/skill queue-skill")));
+        app.chat_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.input.text(), "/skill queue-skill ");
+        assert!(app.chat_palette().is_empty());
+        app.run_palette_command("/skill queue-skill").unwrap();
+        assert_eq!(app.input.text(), "/skill queue-skill ");
         app.input.set("/skill queue-skill check this".to_owned());
         app.chat_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
