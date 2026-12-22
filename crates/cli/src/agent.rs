@@ -236,6 +236,60 @@ fn truncate_text(text: &str, limit: usize) -> String {
     format!("{}…\n[truncated]", &text[..end])
 }
 
+pub(crate) fn load_image(path: &std::path::Path) -> Result<ContentBlock> {
+    if !path.is_file() {
+        return Err(AccordError::invalid("Image must be a regular file"));
+    }
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|_| AccordError::invalid("Cannot read attached image"))?;
+    let mut bytes = Vec::new();
+    file.take(10 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| AccordError::invalid("Cannot read attached image"))?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+        return Err(AccordError::invalid(
+            "Image must be between 1 byte and 10 MiB",
+        ));
+    }
+    let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return Err(AccordError::invalid(
+            "Unsupported image; use PNG, JPEG, GIF, or WebP",
+        ));
+    };
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut data = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        data.push(TABLE[((n >> 18) & 63) as usize] as char);
+        data.push(TABLE[((n >> 12) & 63) as usize] as char);
+        data.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        data.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    Ok(ContentBlock::Image {
+        media_type: media_type.to_owned(),
+        data,
+    })
+}
+
 // Image markers are expanded only for the current turn and only in the outgoing request.
 fn expand_images(text: &str) -> Result<Vec<ContentBlock>> {
     let mut blocks = Vec::new();
@@ -249,60 +303,12 @@ fn expand_images(text: &str) -> Result<Vec<ContentBlock>> {
         if !path.is_absolute() {
             return Err(AccordError::invalid("Image path must be absolute"));
         }
-        use std::io::Read;
-        let file = std::fs::File::open(path)
-            .map_err(|_| AccordError::invalid("Cannot read attached image"))?;
-        let mut bytes = Vec::new();
-        file.take(10 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| AccordError::invalid("Cannot read attached image"))?;
-        if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
-            return Err(AccordError::invalid(
-                "Image must be between 1 byte and 10 MiB",
-            ));
-        }
-        let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "image/png"
-        } else if bytes.starts_with(b"\xff\xd8\xff") {
-            "image/jpeg"
-        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            "image/gif"
-        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            "image/webp"
-        } else {
-            return Err(AccordError::invalid(
-                "Unsupported image; use PNG, JPEG, GIF, or WebP",
-            ));
-        };
         if start > 0 {
             blocks.push(ContentBlock::Text {
                 text: remaining[..start].to_owned(),
             });
         }
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut data = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let n = (u32::from(chunk[0]) << 16)
-                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-                | u32::from(*chunk.get(2).unwrap_or(&0));
-            data.push(TABLE[((n >> 18) & 63) as usize] as char);
-            data.push(TABLE[((n >> 12) & 63) as usize] as char);
-            data.push(if chunk.len() > 1 {
-                TABLE[((n >> 6) & 63) as usize] as char
-            } else {
-                '='
-            });
-            data.push(if chunk.len() > 2 {
-                TABLE[(n & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        blocks.push(ContentBlock::Image {
-            media_type: media_type.to_owned(),
-            data,
-        });
+        blocks.push(load_image(path)?);
         remaining = &after[end + 1..];
     }
     if !remaining.is_empty() {
@@ -383,6 +389,7 @@ pub async fn run(
     let mut warned_80 = false;
     let context_window = run.config.context_window.max(1000);
 
+    let mut pending_images = Vec::new();
     let mut iteration = 0;
     loop {
         iteration += 1;
@@ -491,6 +498,13 @@ pub async fn run(
                     "Current image was lost during context compaction; retry the request",
                 ));
             }
+        }
+        // Send tool images once, after every result in the batch. Keep bytes out of session history.
+        if !pending_images.is_empty() {
+            request_messages.push(Message {
+                role: MessageRole::User,
+                content: pending_images.drain(..).flatten().collect(),
+            });
         }
         let request = NormalizedRequest {
             model: run.model.clone(),
@@ -759,7 +773,7 @@ pub async fn run(
                         output: "Invalid tool arguments: expected a JSON object. Please retry with valid arguments.".to_owned(),
                         is_error: true,
                         diff: None,
-                        files_changed: Vec::new(),
+                        files_changed: Vec::new(), image: None,
                     }
                 } else if !tools::TOOL_NAMES.contains(&name.as_str()) {
                     tools::ToolOutcome {
@@ -770,13 +784,22 @@ pub async fn run(
                         is_error: true,
                         diff: None,
                         files_changed: Vec::new(),
+                        image: None,
                     }
+                } else if name == "read_file"
+                    && tools::is_image_path(&input)
+                    && pending_images.len() >= 2
+                {
+                    tools::ToolOutcome::error(
+                        "Read at most two images per batch. Retry in the next step.",
+                    )
                 } else if !tool_enabled(&run, &name) {
                     tools::ToolOutcome {
                         output: unavailable_tool_message(&name, run.read_only),
                         is_error: true,
                         diff: None,
                         files_changed: Vec::new(),
+                        image: None,
                     }
                 } else {
                     let permitted = check_permission(
@@ -794,6 +817,7 @@ pub async fn run(
                             is_error: true,
                             diff: None,
                             files_changed: Vec::new(),
+                            image: None,
                         }
                     } else {
                         let hook_block = run_hooks(
@@ -814,6 +838,7 @@ pub async fn run(
                                 is_error: true,
                                 diff: None,
                                 files_changed: Vec::new(),
+                                image: None,
                             },
                             Ok(()) => {
                                 let outcome = tools::execute(
@@ -870,6 +895,14 @@ pub async fn run(
                         tool_started.elapsed().as_millis().min(u64::MAX as u128) as u64
                     ),
                 })?;
+                if let Some(image) = outcome.image {
+                    pending_images.push([
+                        ContentBlock::Text {
+                            text: format!("Image for tool call {id}:"),
+                        },
+                        image,
+                    ]);
+                }
                 messages.push(Message {
                     role: MessageRole::User,
                     content: vec![ContentBlock::ToolResult {

@@ -56,6 +56,7 @@ pub struct ToolOutcome {
     pub is_error: bool,
     pub diff: Option<String>,
     pub files_changed: Vec<String>,
+    pub image: Option<accordcode_domain::ContentBlock>,
 }
 
 impl ToolOutcome {
@@ -65,15 +66,17 @@ impl ToolOutcome {
             is_error: false,
             diff: None,
             files_changed: Vec::new(),
+            image: None,
         }
     }
 
-    fn error(output: impl Into<String>) -> Self {
+    pub(crate) fn error(output: impl Into<String>) -> Self {
         Self {
             output: output.into(),
             is_error: true,
             diff: None,
             files_changed: Vec::new(),
+            image: None,
         }
     }
 }
@@ -92,7 +95,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "read_file".to_owned(),
-            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line. For .ipynb, lines refer to the cell source view without outputs. Use raw=true for original JSON. PDF: text of one page (page defaults to 1), lines within that page.".to_owned(),
+            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line. For .ipynb, lines refer to the cell source view without outputs. Use raw=true for original JSON. Workspace PNG/JPEG/GIF/WebP: sends image to vision models (10 MiB max, two per batch). PDF: text of one page (page defaults to 1), lines within that page.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -856,12 +859,38 @@ fn pdf_text(path: &Path, page: u32) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
+pub(crate) fn is_image_path(input: &Value) -> bool {
+    Path::new(input["path"].as_str().unwrap_or(""))
+        .extension()
+        .is_some_and(|ext| {
+            ["png", "jpg", "jpeg", "gif", "webp"]
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        })
+}
+
 fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     let raw = input["path"].as_str().unwrap_or("");
     if raw.is_empty() {
         return ToolOutcome::error("read_file requires path");
     }
     let path = resolve_path(&runtime.root, raw);
+    if is_image_path(input) {
+        let (Ok(root), Ok(target)) = (runtime.root.canonicalize(), path.canonicalize()) else {
+            return ToolOutcome::error("Cannot resolve image path");
+        };
+        if !target.starts_with(root) {
+            return ToolOutcome::error("Image must be inside the workspace");
+        }
+        return match crate::agent::load_image(&target) {
+            Ok(image) => {
+                let mut result = ToolOutcome::ok(format!("{raw}: image attached for this step"));
+                result.image = Some(image);
+                result
+            }
+            Err(error) => ToolOutcome::error(error.message),
+        };
+    }
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
@@ -1818,6 +1847,7 @@ async fn bash(
         is_error: code != 0,
         diff: None,
         files_changed: Vec::new(),
+        image: None,
     };
     if code != 0 && outcome.output.is_empty() {
         outcome.output.push_str("command failed with no output");
@@ -2045,6 +2075,29 @@ mod tests {
         );
         fs::write(&path, "{}").unwrap();
         assert!(read(json!({"path":"demo.ipynb"})).is_error);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_file_image_is_scoped_and_keeps_bytes_out_of_text() {
+        let dir = temp_dir("image-tool");
+        let project = dir.join("project");
+        fs::create_dir(&project).unwrap();
+        let rt = runtime(&project);
+        let path = project.join("a].PNG");
+        let read = || read_file(&rt, &json!({"path":"a].PNG"}));
+        fs::write(&path, b"invalid").unwrap();
+        assert!(read().is_error);
+        fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let result = read();
+        assert!(
+            matches!(result.image,Some(accordcode_domain::ContentBlock::Image{data,..}) if data=="iVBORw0KGgo=")
+        );
+        assert!(!result.output.contains("iVBOR"));
+        let outside = dir.join("outside.png");
+        fs::rename(&path, &outside).unwrap();
+        std::os::unix::fs::symlink(outside, path).unwrap();
+        assert!(read().is_error);
         fs::remove_dir_all(dir).unwrap();
     }
 
