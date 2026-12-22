@@ -314,6 +314,34 @@ fn expand_images(text: &str) -> Result<Vec<ContentBlock>> {
 }
 
 /// Runs the shared agent loop (streaming -> tool calls -> tool results -> repeat).
+// Keep the first copy stable for prefix caching. Never change the session or tool IDs.
+fn request_history(messages: &[Message]) -> Vec<Message> {
+    let mut history = messages.to_vec();
+    let mut seen = std::collections::HashMap::new();
+    for (index, (src, dst)) in messages.iter().zip(&mut history).enumerate() {
+        for (block, copy) in src.content.iter().zip(&mut dst.content) {
+            let ContentBlock::ToolResult {
+                content,
+                is_error: false,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            if content.len() < 1024 {
+                continue;
+            }
+            let first = *seen.entry(content.as_str()).or_insert(index + 1);
+            if first != index + 1
+                && let ContentBlock::ToolResult { content, .. } = copy
+            {
+                *content = format!("[Identical output to message #{first} above]");
+            }
+        }
+    }
+    history
+}
+
 pub async fn run(
     transport: &HttpModelTransport<SecretToolStore>,
     mut run: AgentRun,
@@ -382,8 +410,9 @@ pub async fn run(
                 break;
             }
         }
-        let estimated_context =
-            estimate_tokens(&messages, Some(&run.system)).saturating_add(tool_tokens);
+        let mut request_messages = request_history(&messages);
+        let mut estimated_context =
+            estimate_tokens(&request_messages, Some(&run.system)).saturating_add(tool_tokens);
         let ratio = estimated_context as f64 / context_window as f64;
         if ratio >= 0.8 && !warned_80 {
             warned_80 = true;
@@ -439,8 +468,10 @@ pub async fn run(
                     messages = keep;
                 }
             }
+            request_messages = request_history(&messages);
+            estimated_context =
+                estimate_tokens(&request_messages, Some(&run.system)).saturating_add(tool_tokens);
         }
-        let mut request_messages = messages.clone();
         if let Some((original, expanded)) = &current_image {
             if let Some(message) = request_messages.iter_mut().rev().find(|m| {
                 m.role == MessageRole::User
@@ -578,7 +609,7 @@ pub async fn run(
 
         let estimated = usage_from_gateway.is_none();
         let usage = usage_from_gateway.unwrap_or_else(|| Usage {
-            input_tokens: estimate_tokens(&messages, Some(&run.system)).saturating_add(tool_tokens),
+            input_tokens: estimated_context,
             output_tokens: output_chars.div_ceil(4),
             cached_input_tokens: 0,
             cache_write_tokens: 0,
@@ -1301,6 +1332,38 @@ fn parse_tool_arguments(arguments: &str) -> (Value, bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn repeated_outputs_only_shrink_in_request() {
+        let result = |id: &str, content: String, is_error| Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content,
+                is_error,
+            }],
+        };
+        let large = "abc".repeat(4096);
+        let history = vec![
+            result("a", large.clone(), false),
+            result("b", large.clone(), false),
+            result("c", large.clone(), true),
+            result("d", format!("{large}!"), false),
+        ];
+        let sent = request_history(&history);
+        assert!(
+            matches!(&sent[1].content[0], ContentBlock::ToolResult{tool_use_id,content,..} if tool_use_id=="b" && content.contains("#1"))
+        );
+        assert!(
+            matches!(&history[1].content[0], ContentBlock::ToolResult{content,..} if content==&large)
+        );
+        for n in [0, 2, 3] {
+            assert!(
+                matches!(&sent[n].content[0],ContentBlock::ToolResult{content,..} if content.starts_with(&large))
+            );
+        }
+        assert!(estimate_tokens(&sent, None) + 3000 < estimate_tokens(&history, None));
+    }
 
     #[test]
     fn model_prompt_omits_skills_disabled_for_model_invocation() {

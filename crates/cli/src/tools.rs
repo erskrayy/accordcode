@@ -92,7 +92,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "read_file".to_owned(),
-            description: "Read a text file or a line range (1-based inclusive). Use start_line and end_line to page through large files.".to_owned(),
+            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -757,10 +757,10 @@ fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     };
     let lines: Vec<&str> = content.lines().collect();
     let start = input["start_line"].as_u64().unwrap_or(1).max(1) as usize;
-    let end = input["end_line"]
-        .as_u64()
+    let explicit_end = input["end_line"].as_u64();
+    let end = explicit_end
         .map(|value| value as usize)
-        .unwrap_or(lines.len())
+        .unwrap_or_else(|| start.saturating_add(199))
         .max(start)
         .min(lines.len());
     if start > lines.len() {
@@ -770,17 +770,22 @@ fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
             start
         ));
     }
-    let mut output = format!("{raw}: lines {start}-{} of {}\n", end, lines.len());
-    let mut bytes = 0usize;
-    const MAX: usize = 64 * 1024;
+    let mut rows = String::new();
+    let mut last = start - 1;
     for (index, line) in lines[start - 1..end].iter().enumerate() {
         let row = format!("{:>6} | {line}\n", start + index);
-        if bytes + row.len() > MAX {
-            output.push_str("… output truncated; request a smaller line range\n");
+        if rows.len() + row.len() > 64 * 1024 {
+            if rows.is_empty() {
+                return ToolOutcome::error(format!("{raw}: line {start} exceeds 64 KiB"));
+            }
             break;
         }
-        bytes += row.len();
-        output.push_str(&row);
+        rows.push_str(&row);
+        last += 1;
+    }
+    let mut output = format!("{raw}: lines {start}-{last} of {}\n{rows}", lines.len());
+    if last < end || (explicit_end.is_none() && last < lines.len()) {
+        output.push_str(&format!("… continue with start_line={}\n", last + 1));
     }
     ToolOutcome::ok(output)
 }
@@ -1862,6 +1867,25 @@ mod tests {
             description_for("move_file", &json!({"from": "a", "to": "b"})),
             "a -> b"
         );
+    }
+
+    #[test]
+    fn read_file_pages_and_reports_actual_end() {
+        let dir = temp_dir("pages");
+        let rt = runtime(&dir);
+        let path = dir.join("a.txt");
+        fs::write(&path, "hello\n".repeat(205)).unwrap();
+        let read = |input| read_file(&rt, &input).output;
+        let page = read(json!({"path":"a.txt"}));
+        assert!(page.contains("lines 1-200 of 205"));
+        assert!(page.ends_with("start_line=201\n"));
+        assert!(read(json!({"path":"a.txt","start_line":201})).contains("lines 201-205"));
+        assert!(read(json!({"path":"a.txt","end_line":205})).contains("lines 1-205"));
+        fs::write(&path, format!("{}\n", "x".repeat(40000)).repeat(2)).unwrap();
+        let limited = read(json!({"path":"a.txt","end_line":2}));
+        assert!(limited.contains("lines 1-1 of 2"));
+        assert!(limited.ends_with("start_line=2\n"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
