@@ -92,13 +92,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "read_file".to_owned(),
-            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line.".to_owned(),
+            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line. For .ipynb, lines refer to the cell source view without outputs. Use raw=true for original JSON.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "start_line": {"type": "integer"},
-                    "end_line": {"type": "integer"}
+                    "end_line": {"type": "integer"},
+                    "raw": {"type":"boolean"}
                 },
                 "required": ["path"]
             }),
@@ -745,6 +746,42 @@ fn resolve_path(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+fn notebook_source(content: &str) -> serde_json::Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Notebook {
+        cells: Vec<Cell>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Cell {
+        cell_type: String,
+        source: Source,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Source {
+        Text(String),
+        Parts(Vec<String>),
+    }
+
+    let notebook: Notebook = serde_json::from_str(content)?;
+    let mut view = String::new();
+    for (index, cell) in notebook.cells.into_iter().enumerate() {
+        view.push_str(&format!(
+            "--- cell {} ({}) ---\n",
+            index + 1,
+            cell.cell_type
+        ));
+        match cell.source {
+            Source::Text(text) => view.push_str(&text),
+            Source::Parts(parts) => view.extend(parts),
+        }
+        if !view.ends_with('\n') {
+            view.push('\n');
+        }
+    }
+    Ok(view)
+}
+
 fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     let raw = input["path"].as_str().unwrap_or("");
     if raw.is_empty() {
@@ -755,6 +792,23 @@ fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
         Ok(content) => content,
         Err(error) => return ToolOutcome::error(format!("read_file failed: {error}")),
     };
+    let notebook = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+        && input["raw"] != true;
+    let content = if notebook {
+        match notebook_source(&content) {
+            Ok(view) => view,
+            Err(error) => {
+                return ToolOutcome::error(format!(
+                    "Cannot read notebook: {error}. Try raw=true for JSON."
+                ));
+            }
+        }
+    } else {
+        content
+    };
+    let label = if notebook { " (cell sources only)" } else { "" };
     let lines: Vec<&str> = content.lines().collect();
     let start = input["start_line"].as_u64().unwrap_or(1).max(1) as usize;
     let explicit_end = input["end_line"].as_u64();
@@ -783,7 +837,10 @@ fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
         rows.push_str(&row);
         last += 1;
     }
-    let mut output = format!("{raw}: lines {start}-{last} of {}\n{rows}", lines.len());
+    let mut output = format!(
+        "{raw}{label}: lines {start}-{last} of {}\n{rows}",
+        lines.len()
+    );
     if last < end || (explicit_end.is_none() && last < lines.len()) {
         output.push_str(&format!("… continue with start_line={}\n", last + 1));
     }
@@ -1867,6 +1924,31 @@ mod tests {
             description_for("move_file", &json!({"from": "a", "to": "b"})),
             "a -> b"
         );
+    }
+
+    #[test]
+    fn read_file_notebook_pages_sources_and_preserves_raw_access() {
+        let dir = temp_dir("notebook");
+        let rt = runtime(&dir);
+        let path = dir.join("demo.ipynb");
+        let data = json!({"cells":[
+            {"cell_type":"markdown","source":"Привет"},
+            {"cell_type":"code","source":["print(","1)\n"],"outputs":[{"text":"SECRET"}]}
+        ]});
+        fs::write(&path, data.to_string()).unwrap();
+        let read = |input| read_file(&rt, &input);
+        let page = read(json!({"path":"demo.ipynb","start_line":3})).output;
+        assert!(page.contains("cell 2 (code)"));
+        assert!(page.contains("4 | print(1)"));
+        assert!(!page.contains("SECRET") && !page.contains("Привет"));
+        assert!(
+            read(json!({"path":"demo.ipynb","raw":true}))
+                .output
+                .contains("SECRET")
+        );
+        fs::write(&path, "{}").unwrap();
+        assert!(read(json!({"path":"demo.ipynb"})).is_error);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
