@@ -2094,6 +2094,10 @@ impl App {
                     ));
                 }
             }
+            "/review" => {
+                self.input.set(format!("/review {args}"));
+                return self.send();
+            }
             "/plan" => {
                 if self.mode == AccessMode::Plan {
                     self.mode = AccessMode::Auto;
@@ -3643,6 +3647,12 @@ impl App {
                 self.input_history.remove(0);
             }
         }
+        let review = outgoing.split_whitespace().next() == Some("/review");
+        let prompt = if review {
+            commands::review_prompt(Path::new(&self.cwd), outgoing["/review".len()..].trim())?
+        } else {
+            outgoing.clone()
+        };
         self.turn += 1;
         let turn = self.turn;
         self.snapshot_for_turn(turn);
@@ -3660,19 +3670,14 @@ impl App {
         messages.push(Message {
             role: MessageRole::User,
             content: vec![ContentBlock::Text {
-                text: outgoing.clone(),
+                text: prompt.clone(),
             }],
         });
         let transport = Arc::clone(&self.transport);
         let extra = match self.mode {
-            AccessMode::Plan => Some(
-                "Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands."
-                    .to_owned(),
-            ),
-            AccessMode::Write => Some(
-                "Write mode: modify files directly with edit_file, write_file, delete_file and move_file. Shell commands (bash) are disabled; do not call bash."
-                    .to_owned(),
-            ),
+            _ if review => None,
+            AccessMode::Plan => Some("Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()),
+            AccessMode::Write => Some("Write mode: modify files directly with edit_file, write_file, delete_file and move_file. Shell commands (bash) are disabled; do not call bash.".to_owned()),
             _ => self.mode.system_prompt(&self.cwd),
         };
         let system = agent::base_system_prompt(&self.cwd, extra.as_deref());
@@ -3691,8 +3696,12 @@ impl App {
             cwd: std::path::PathBuf::from(&self.cwd),
             role: "assistant".to_owned(),
             turn,
-            read_only: self.mode == AccessMode::Plan,
-            allowed_tools: self.mode.allowed_tools(),
+            read_only: review || self.mode == AccessMode::Plan,
+            allowed_tools: if review {
+                Some(vec![])
+            } else {
+                self.mode.allowed_tools()
+            },
             permission_policy: if self.mode == AccessMode::Write {
                 PermissionPolicy::ConfirmWrites
             } else {
@@ -3713,14 +3722,9 @@ impl App {
         let worker_cancel = cancel.clone();
         tokio::spawn(async move {
             if deferred {
-                if let Err(error) = agent::check_prompt(
-                    &run.config,
-                    &run.cwd,
-                    turn,
-                    &outgoing,
-                    worker_cancel.clone(),
-                )
-                .await
+                if let Err(error) =
+                    agent::check_prompt(&run.config, &run.cwd, turn, &prompt, worker_cancel.clone())
+                        .await
                 {
                     let _ = sender.send(Reply::Done(Err(error)));
                     return;

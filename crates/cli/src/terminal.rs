@@ -131,7 +131,13 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
             .ok_or_else(|| AccordError::invalid("--print requires a prompt"))?;
         let format = options.output_format.unwrap_or(OutputFormat::Text);
         let text = repl
-            .run_once(&prompt, options.plan, Some(format), options.fallback_model)
+            .run_once(
+                &prompt,
+                options.plan,
+                Some(format),
+                options.fallback_model,
+                false,
+            )
             .await?;
         match format {
             OutputFormat::Text => writeln!(io::stdout(), "{text}").map_err(io_failure)?,
@@ -267,6 +273,7 @@ impl Repl {
         plan: bool,
         format: Option<OutputFormat>,
         fallback: Option<String>,
+        review: bool,
     ) -> Result<String> {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
@@ -287,6 +294,14 @@ impl Repl {
         } else {
             None
         };
+        let original = prompt;
+        let expanded;
+        let prompt = if review {
+            expanded = commands::review_prompt(&self.cwd, prompt["/review".len()..].trim())?;
+            expanded.as_str()
+        } else {
+            prompt
+        };
         if agent::has_prompt_hook(&self.config) {
             agent::check_prompt(
                 &self.config,
@@ -302,7 +317,7 @@ impl Repl {
         self.warn_snapshot(turn);
         let event = SessionEvent::UserMessage {
             turn,
-            text: prompt.to_owned(),
+            text: original.to_owned(),
             timestamp: unix_seconds(),
         };
         let _ = self.session.append(&event);
@@ -329,8 +344,8 @@ impl Repl {
             cwd: self.cwd.clone(),
             role: "assistant".to_owned(),
             turn,
-            read_only: plan,
-            allowed_tools: None,
+            read_only: plan || review,
+            allowed_tools: review.then(Vec::new),
             permission_policy: PermissionPolicy::AllowAll,
             session: Some(Arc::clone(&self.session)),
             config: run_config,
@@ -416,7 +431,7 @@ impl Repl {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
         println!("{} · {}", profile.name, model.model_id);
-        let _ = self.run_once(input, self.plan, None, None).await?;
+        let _ = self.run_once(input, self.plan, None, None, false).await?;
         println!();
         Ok(())
     }
@@ -630,6 +645,10 @@ impl Repl {
                         "Usage: /memory [show | append <text>]",
                     ));
                 }
+            }
+            "/review" => {
+                self.run_once(input, false, None, None, true).await?;
+                println!();
             }
             "/plan" => {
                 self.plan = !self.plan;
