@@ -45,6 +45,7 @@ pub struct LaunchOptions {
     pub storage: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub model: Option<String>,
+    pub fallback_model: Option<String>,
     pub plan: bool,
     pub write_mode: bool,
     pub tools: Option<Vec<String>>,
@@ -71,6 +72,7 @@ Usage:
   accordcode --print PROMPT --output-format text|json|stream-json
   accordcode [agent] --arena [\"<task>\"]       start Council arena immediately
   accordcode --permission-mode auto|plan|write  initial mode (write requires TUI)
+  accordcode --print <prompt> --fallback-model <id>   switch on HTTP 429 or 5xx
   accordcode --tools read_file,glob,grep|none   restrict model tools for this process
   accordcode [agent] --plan                   start in read-only plan mode
   accordcode resume | [agent] --resume [<id>] | --continue
@@ -161,7 +163,13 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
             "--arena" => options.arena = true,
             flag if matches!(
                 flag.split('=').next(),
-                Some("--input-format" | "--output-format" | "--tools" | "--permission-mode")
+                Some(
+                    "--fallback-model"
+                        | "--input-format"
+                        | "--output-format"
+                        | "--tools"
+                        | "--permission-mode"
+                )
             ) =>
             {
                 let value = if let Some((_, value)) = flag.split_once('=') {
@@ -170,7 +178,16 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                     index += 1;
                     strings.get(index).map(String::as_str).unwrap_or_default()
                 };
-                if flag.split('=').next() == Some("--permission-mode") {
+                if flag.split('=').next() == Some("--fallback-model") {
+                    if options.fallback_model.is_some()
+                        || value.trim().is_empty()
+                        || value.starts_with('-')
+                        || value.chars().any(char::is_control)
+                    {
+                        return Err(AccordError::invalid("Specify one --fallback-model <id>"));
+                    }
+                    options.fallback_model = Some(value.to_owned());
+                } else if flag.split('=').next() == Some("--permission-mode") {
                     if mode.is_some() || !matches!(value, "auto" | "plan" | "write") {
                         return Err(AccordError::invalid(
                             "Specify one --permission-mode auto, plan or write",
@@ -298,6 +315,9 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
             return Err(AccordError::invalid("--input-format requires --print -"));
         }
         options.stream_input = stream;
+    }
+    if options.fallback_model.is_some() && !options.print {
+        return Err(AccordError::invalid("--fallback-model requires --print"));
     }
     if options.output_format.is_some() && !options.print {
         return Err(AccordError::invalid("--output-format requires --print"));
@@ -622,4 +642,29 @@ fn launch_permission_modes() {
     assert!(parse(&["--permission-mode=write", "--plain"]).is_err());
     assert!(parse(&["--permission-mode=auto", "--plan"]).is_err());
     assert!(parse(&["--permission-mode=unknown"]).is_err());
+}
+
+#[test]
+fn fallback_requires_one_id_and_print() {
+    let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    assert_eq!(
+        parse(&["--print", "hi", "--fallback-model=backup"])
+            .unwrap()
+            .unwrap()
+            .fallback_model
+            .as_deref(),
+        Some("backup")
+    );
+    assert!(parse(&["--fallback-model", "backup"]).is_err());
+    assert!(parse(&["--print", "hi", "--fallback-model="]).is_err());
+    assert!(
+        parse(&[
+            "--print",
+            "hi",
+            "--fallback-model",
+            "b",
+            "--fallback-model=c"
+        ])
+        .is_err()
+    );
 }

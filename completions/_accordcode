@@ -15,7 +15,7 @@ _arguments \
     '--plain[Use plain terminal]' '--plan[Read-only planning]' '--arena[Start Council]' \
     '--print[Print answer]:prompt:' '--continue[Resume latest session]' '--resume[Resume session]::session ID:' \
     '--cwd[Working directory]:directory:_directories' '--storage[Data directory]:directory:_directories' \
-    '--model[Select model]:model:' '--budget[Set budget]:budget:' \
+    '--model[Select model]:model:' '--fallback-model[Backup model for print]:model:' '--budget[Set budget]:budget:' \
     '--session-id[Set session ID]:ID:' '--name[Name session]:title:' \
     '--no-session-persistence[Do not persist session]' \
     '--permission-mode[Initial permission mode]:mode:(auto plan write)' \

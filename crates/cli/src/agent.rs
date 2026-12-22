@@ -152,6 +152,7 @@ impl Budget {
 }
 
 pub struct AgentRun {
+    pub fallback_model: Option<(String, u64)>,
     pub model: ModelRef,
     pub connection_id: String,
     pub system: String,
@@ -387,7 +388,7 @@ pub async fn run(
     let mut total_metrics = Vec::new();
     let mut interrupted = false;
     let mut warned_80 = false;
-    let context_window = run.config.context_window.max(1000);
+    let mut context_window = run.config.context_window.max(1000);
 
     let mut pending_images = Vec::new();
     let mut iteration = 0;
@@ -506,7 +507,7 @@ pub async fn run(
                 content: pending_images.drain(..).flatten().collect(),
             });
         }
-        let request = NormalizedRequest {
+        let mut request = NormalizedRequest {
             model: run.model.clone(),
             system: Some(run.system.clone()),
             messages: request_messages,
@@ -530,79 +531,102 @@ pub async fn run(
             std::collections::BTreeMap::new();
         let mut stream_error: Option<AccordError> = None;
 
-        let stream_result = transport
-            .stream(&request, cancellation.clone(), &mut |event| {
-                match event {
-                    StreamEvent::TextDelta { text: delta, .. } => {
-                        let now = Instant::now();
-                        if first_token.is_none() {
-                            first_token = Some(now);
+        let stream_result = loop {
+            let (result, rejected) = transport
+                .stream_attempt(&request, &cancellation, &mut |event| {
+                    match event {
+                        StreamEvent::TextDelta { text: delta, .. } => {
+                            let now = Instant::now();
+                            if first_token.is_none() {
+                                first_token = Some(now);
+                            }
+                            last_token = Some(now);
+                            output_chars =
+                                output_chars.saturating_add(delta.chars().count() as u64);
+                            text.push_str(&delta);
+                            events(AgentEvent::TextDelta(delta))?;
                         }
-                        last_token = Some(now);
-                        output_chars = output_chars.saturating_add(delta.chars().count() as u64);
-                        text.push_str(&delta);
-                        events(AgentEvent::TextDelta(delta))?;
-                    }
-                    StreamEvent::ReasoningDelta { text: delta, .. } => {
-                        let now = Instant::now();
-                        if first_token.is_none() {
-                            first_token = Some(now);
+                        StreamEvent::ReasoningDelta { text: delta, .. } => {
+                            let now = Instant::now();
+                            if first_token.is_none() {
+                                first_token = Some(now);
+                            }
+                            last_token = Some(now);
+                            output_chars =
+                                output_chars.saturating_add(delta.chars().count() as u64);
+                            reasoning.push_str(&delta);
+                            events(AgentEvent::ReasoningDelta(delta))?;
                         }
-                        last_token = Some(now);
-                        output_chars = output_chars.saturating_add(delta.chars().count() as u64);
-                        reasoning.push_str(&delta);
-                        events(AgentEvent::ReasoningDelta(delta))?;
-                    }
-                    StreamEvent::ToolStart {
-                        block_index,
-                        id,
-                        name,
-                    } => {
-                        let now = Instant::now();
-                        if first_token.is_none() {
-                            first_token = Some(now);
+                        StreamEvent::ToolStart {
+                            block_index,
+                            id,
+                            name,
+                        } => {
+                            let now = Instant::now();
+                            if first_token.is_none() {
+                                first_token = Some(now);
+                            }
+                            last_token = Some(now);
+                            let entry = tool_calls
+                                .entry(block_index)
+                                .or_insert_with(|| (String::new(), String::new(), String::new()));
+                            entry.0 = id;
+                            entry.1 = name;
                         }
-                        last_token = Some(now);
-                        let entry = tool_calls
-                            .entry(block_index)
-                            .or_insert_with(|| (String::new(), String::new(), String::new()));
-                        entry.0 = id;
-                        entry.1 = name;
-                    }
-                    StreamEvent::ToolInputDelta {
-                        block_index,
-                        partial_json,
-                    } => {
-                        let now = Instant::now();
-                        if first_token.is_none() {
-                            first_token = Some(now);
+                        StreamEvent::ToolInputDelta {
+                            block_index,
+                            partial_json,
+                        } => {
+                            let now = Instant::now();
+                            if first_token.is_none() {
+                                first_token = Some(now);
+                            }
+                            last_token = Some(now);
+                            let entry = tool_calls
+                                .entry(block_index)
+                                .or_insert_with(|| (String::new(), String::new(), String::new()));
+                            output_chars =
+                                output_chars.saturating_add(partial_json.chars().count() as u64);
+                            entry.2.push_str(&partial_json);
                         }
-                        last_token = Some(now);
-                        let entry = tool_calls
-                            .entry(block_index)
-                            .or_insert_with(|| (String::new(), String::new(), String::new()));
-                        output_chars =
-                            output_chars.saturating_add(partial_json.chars().count() as u64);
-                        entry.2.push_str(&partial_json);
+                        StreamEvent::ToolEnd { .. } => {}
+                        StreamEvent::Usage(usage) => usage_from_gateway = Some(usage),
+                        StreamEvent::Finished(reason) => finish_reason = reason,
+                        StreamEvent::Error(error) => {
+                            stream_error = Some(error.clone());
+                            return Err(error);
+                        }
+                        StreamEvent::Cancelled => {
+                            return Err(AccordError {
+                                kind: ErrorKind::Cancelled,
+                                message: "Operation cancelled".to_owned(),
+                            });
+                        }
                     }
-                    StreamEvent::ToolEnd { .. } => {}
-                    StreamEvent::Usage(usage) => usage_from_gateway = Some(usage),
-                    StreamEvent::Finished(reason) => finish_reason = reason,
-                    StreamEvent::Error(error) => {
-                        stream_error = Some(error.clone());
-                        return Err(error);
-                    }
-                    StreamEvent::Cancelled => {
-                        return Err(AccordError {
-                            kind: ErrorKind::Cancelled,
-                            message: "Operation cancelled".to_owned(),
-                        });
-                    }
-                }
-                Ok(())
-            })
-            .await;
+                    Ok(())
+                })
+                .await;
 
+            if !rejected || cancellation.is_cancelled() {
+                break result;
+            }
+            let Some((id, window)) = run.fallback_model.take() else {
+                break result;
+            };
+            if estimated_context >= window {
+                break result;
+            }
+            events(AgentEvent::Notice {
+                text: format!(
+                    "Provider unavailable or rate limited. Switching to {}",
+                    clean_text(&id)
+                ),
+                tone: crate::tui_theme::Tone::Warning,
+            })?;
+            run.model.model_id = id;
+            request.model = run.model.clone();
+            context_window = window.max(1000);
+        };
         let cancelled = cancellation.is_cancelled()
             || stream_result
                 .as_ref()

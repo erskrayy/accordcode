@@ -3680,6 +3680,7 @@ impl App {
         run_config.context_window =
             crate::models::context_window(&profile, &model_id, run_config.context_window).0;
         let run = AgentRun {
+            fallback_model: None,
             model: ModelRef {
                 connection_id: profile.id.clone(),
                 model_id: model_id.clone(),

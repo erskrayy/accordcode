@@ -235,12 +235,27 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         })
     }
 
+    /// Only a rejected HTTP request can switch models. Stream and sink errors never replay.
+    pub async fn stream_attempt(
+        &self,
+        request: &NormalizedRequest,
+        cancellation: &Cancellation,
+        emit: EventSink<'_, StreamEvent>,
+    ) -> (Result<()>, bool) {
+        let mut rejected = false;
+        let result = self
+            .run(request, cancellation, emit, &mut false, &mut rejected)
+            .await;
+        (result, rejected)
+    }
+
     async fn run(
         &self,
         request: &NormalizedRequest,
         cancellation: &Cancellation,
         emit: EventSink<'_, StreamEvent>,
         sink_failed: &mut bool,
+        rejected: &mut bool,
     ) -> Result<()> {
         request.validate()?;
         cancellation.check()?;
@@ -353,14 +368,15 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 break response;
             }
             let status = response.status();
-            if attempt == 0 && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            {
+            let transient = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+            if attempt == 0 && transient {
                 let delay = response
                     .headers()
                     .get("retry-after")
                     .and_then(|header| header.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok());
                 if delay.is_some_and(|seconds| seconds > 2) {
+                    *rejected = transient;
                     return Err(http_error(status));
                 }
                 attempt += 1;
@@ -381,6 +397,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 .await?;
                 continue;
             }
+            *rejected = transient;
             return Err(http_error(status));
         };
         let content_type = response
@@ -449,7 +466,7 @@ impl<S: SecretStore + 'static> ModelTransport for HttpModelTransport<S> {
         Box::pin(async move {
             let mut sink_failed = false;
             let result = self
-                .run(request, &cancellation, emit, &mut sink_failed)
+                .run(request, &cancellation, emit, &mut sink_failed, &mut false)
                 .await;
             if let Err(error) = &result
                 && !sink_failed

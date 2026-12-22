@@ -465,6 +465,7 @@ async fn run_phase(
         }
     });
     let run = AgentRun {
+        fallback_model: None,
         model: model.clone(),
         connection_id: model.connection_id.as_str().to_owned(),
         system,

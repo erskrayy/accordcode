@@ -927,3 +927,23 @@ fn changing_provider_with_high_reasoning_falls_back_to_auto() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn fallback_only_after_transient_http_rejection() {
+    for status in [400, 401, 429, 503] {
+        let server = MockServer::new(vec![Reply::status(status), Reply::status(status)]).await;
+        let setup = Setup::new(
+            server.url.clone(),
+            ApiProtocol::OpenAiChatCompletions,
+            ClientProfile::Default,
+        );
+        let (result, rejected) = setup
+            .transport
+            .stream_attempt(&setup.request(), &Cancellation::default(), &mut |_| {
+                panic!("unexpected stream event")
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(rejected, matches!(status, 429 | 503));
+    }
+}

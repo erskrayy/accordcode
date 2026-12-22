@@ -15,8 +15,8 @@ _accordcode() {
         --cwd|--storage) compopt -o dirnames; return ;;
         --output-format) choices='text json stream-json' ;;
         --input-format) choices='text stream-json' ;;
-        --model|--budget|--print|--name|--session-id) return ;;
-        *) choices+='--help --version --plain --plan --arena --print --continue --resume --cwd --storage --model --budget --session-id --name --no-session-persistence --output-format --input-format --tools --permission-mode' ;;
+        --model|--fallback-model|--budget|--print|--name|--session-id) return ;;
+        *) choices+='--help --version --plain --plan --arena --print --continue --resume --cwd --storage --model --fallback-model --budget --session-id --name --no-session-persistence --output-format --input-format --tools --permission-mode' ;;
     esac
     COMPREPLY=( $(compgen -W "$choices" -- "$cur") )
 }

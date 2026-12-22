@@ -6,7 +6,7 @@ set -l normal 'set -l w (commandline -opc); not contains -- "$w[2]" connections 
 for flag in help version plain plan arena continue resume no-session-persistence
     complete -c accordcode -n "$normal" -l $flag
 end
-for flag in print model budget session-id name
+for flag in print model fallback-model budget session-id name
     complete -c accordcode -n "$normal" -l $flag -x
 end
 for flag in cwd storage

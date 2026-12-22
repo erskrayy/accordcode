@@ -130,7 +130,9 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
             .clone()
             .ok_or_else(|| AccordError::invalid("--print requires a prompt"))?;
         let format = options.output_format.unwrap_or(OutputFormat::Text);
-        let text = repl.run_once(&prompt, options.plan, Some(format)).await?;
+        let text = repl
+            .run_once(&prompt, options.plan, Some(format), options.fallback_model)
+            .await?;
         match format {
             OutputFormat::Text => writeln!(io::stdout(), "{text}").map_err(io_failure)?,
             _ => write_json(json!({"type":"result","session_id":repl.session.id,"result":text}))?,
@@ -264,9 +266,27 @@ impl Repl {
         prompt: &str,
         plan: bool,
         format: Option<OutputFormat>,
+        fallback: Option<String>,
     ) -> Result<String> {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
+        let fallback_model = if let Some(id) = fallback {
+            if id == model.model_id
+                || !(profile.model_ids.contains(&id)
+                    || profile
+                        .model_cache
+                        .as_ref()
+                        .is_some_and(|cache| cache.models.iter().any(|entry| entry.id == id)))
+            {
+                return Err(AccordError::invalid(
+                    "Choose a different --fallback-model ID from the selected connection",
+                ));
+            }
+            let window = crate::models::context_window(&profile, &id, self.config.context_window).0;
+            Some((id, window))
+        } else {
+            None
+        };
         if agent::has_prompt_hook(&self.config) {
             agent::check_prompt(
                 &self.config,
@@ -301,6 +321,7 @@ impl Repl {
         run_config.context_window =
             crate::models::context_window(&profile, &model.model_id, run_config.context_window).0;
         let run = AgentRun {
+            fallback_model,
             model,
             connection_id: profile.id.as_str().to_owned(),
             system: agent::base_system_prompt(&self.cwd.to_string_lossy(), extra.as_deref()),
@@ -395,7 +416,7 @@ impl Repl {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
         println!("{} · {}", profile.name, model.model_id);
-        let _ = self.run_once(input, self.plan, None).await?;
+        let _ = self.run_once(input, self.plan, None, None).await?;
         println!();
         Ok(())
     }
