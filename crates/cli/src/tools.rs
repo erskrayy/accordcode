@@ -92,13 +92,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "read_file".to_owned(),
-            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line. For .ipynb, lines refer to the cell source view without outputs. Use raw=true for original JSON.".to_owned(),
+            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line. For .ipynb, lines refer to the cell source view without outputs. Use raw=true for original JSON. PDF: text of one page (page defaults to 1), lines within that page.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "start_line": {"type": "integer"},
                     "end_line": {"type": "integer"},
+                    "page": {"type":"integer","minimum":1},
                     "raw": {"type":"boolean"}
                 },
                 "required": ["path"]
@@ -782,12 +783,104 @@ fn notebook_source(content: &str) -> serde_json::Result<String> {
     Ok(view)
 }
 
+fn pdf_text(path: &Path, page: u32) -> Result<String, String> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+    if !path.is_file() {
+        return Err("PDF must be a regular file".into());
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let page = page.to_string();
+    let mut child = Command::new("/usr/bin/timeout")
+        .env_clear()
+        .args([
+            "-k",
+            "1",
+            "8",
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--chdir",
+            "/",
+            "--",
+            "/usr/bin/prlimit",
+            "--as=536870912",
+            "--cpu=6",
+            "--",
+            "/usr/bin/pdftotext",
+            "-enc",
+            "UTF-8",
+            "-nopgbrk",
+            "-f",
+            &page,
+            "-l",
+            &page,
+            "-",
+            "-",
+        ])
+        .stdin(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Cannot launch PDF reader: {e}"))?;
+    let mut bytes = Vec::new();
+    let limit = 1024 * 1024;
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(limit + 1)
+        .read_to_end(&mut bytes);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    read.map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("PDF page text exceeds 1 MiB".into());
+    }
+    if !status.success() {
+        return Err(format!(
+            "Cannot extract PDF page {page}. Check page number, file, sandbox and pdftotext availability."
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
 fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     let raw = input["path"].as_str().unwrap_or("");
     if raw.is_empty() {
         return ToolOutcome::error("read_file requires path");
     }
     let path = resolve_path(&runtime.root, raw);
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+    {
+        let page = match input.get("page") {
+            None => 1,
+            Some(v) => match v.as_u64() {
+                Some(n @ 1..=2147483647) => n as u32,
+                _ => return ToolOutcome::error("PDF page must be a positive integer"),
+            },
+        };
+        return match pdf_text(&path, page) {
+            Ok(text) if text.trim().is_empty() => ToolOutcome::ok(format!(
+                "{raw}: page {page} has no extractable text (no OCR)"
+            )),
+            Ok(text) => line_range(input, raw, &format!(" (page {page})"), &text),
+            Err(error) => ToolOutcome::error(error),
+        };
+    }
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(error) => return ToolOutcome::error(format!("read_file failed: {error}")),
@@ -809,6 +902,10 @@ fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
         content
     };
     let label = if notebook { " (cell sources only)" } else { "" };
+    line_range(input, raw, label, &content)
+}
+
+fn line_range(input: &Value, raw: &str, label: &str, content: &str) -> ToolOutcome {
     let lines: Vec<&str> = content.lines().collect();
     let start = input["start_line"].as_u64().unwrap_or(1).max(1) as usize;
     let explicit_end = input["end_line"].as_u64();
@@ -1948,6 +2045,54 @@ mod tests {
         );
         fs::write(&path, "{}").unwrap();
         assert!(read(json!({"path":"demo.ipynb"})).is_error);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_file_pdf_page() {
+        let dir = temp_dir("pdf");
+        let rt = runtime(&dir);
+        let path = dir.join("demo.PDF");
+        fs::write(&path, "broken").unwrap();
+        let read = |input| read_file(&rt, &input);
+        assert!(
+            read(json!({"path":"demo.PDF","page":0}))
+                .output
+                .contains("positive")
+        );
+        assert!(read(json!({"path":"demo.PDF"})).is_error);
+        if Path::new("/usr/bin/pdftotext").exists() {
+            let mut pdf = String::from("%PDF-1.4\n");
+            let mut offsets = Vec::new();
+            for body in [
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300] /Resources << /Font << /F 5 0 R >> >> >>",
+                "<< /Type /Page /Parent 2 0 R >>",
+                "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                "<< /Length 35 >>\nstream\nBT /F 12 Tf 10 50 Td (hello) Tj ET\nendstream",
+            ] {
+                offsets.push(pdf.len());
+                pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", offsets.len()));
+            }
+            let xref = pdf.len();
+            pdf.push_str("xref\n0 7\n0000000000 65535 f \n");
+            for offset in offsets {
+                pdf.push_str(&format!("{offset:010} 00000 n \n"));
+            }
+            pdf.push_str(&format!(
+                "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            ));
+            fs::write(path, pdf).unwrap();
+            assert!(
+                read(json!({"path":"demo.PDF"}))
+                    .output
+                    .contains("no extractable")
+            );
+            let second = read(json!({"path":"demo.PDF","page":2}));
+            assert!(second.output.contains("1 | hello"), "{}", second.output);
+            assert!(read(json!({"path":"demo.PDF","page":3})).is_error);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
