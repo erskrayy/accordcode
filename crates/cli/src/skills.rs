@@ -14,6 +14,7 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
+    pub disable_model_invocation: bool,
 }
 
 /// Project-specific skills take precedence over user skills; AccordCode-specific
@@ -65,13 +66,14 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
             {
                 continue;
             }
-            if let Some((name, description)) = metadata(&text)
+            if let Some((name, description, disable_model_invocation)) = metadata(&text)
                 && names.insert(name.clone())
             {
                 result.push(Skill {
                     name,
                     description,
                     path: file,
+                    disable_model_invocation,
                 });
             }
         }
@@ -79,12 +81,13 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
     result
 }
 
-fn metadata(text: &str) -> Option<(String, String)> {
+fn metadata(text: &str) -> Option<(String, String, bool)> {
     let mut lines = text.lines().peekable();
     if lines.next()?.trim() != "---" {
         return None;
     }
     let (mut name, mut description, mut closed) = (None, None, false);
+    let mut disable_model_invocation = false;
     while let Some(line) = lines.next() {
         if line.trim() == "---" {
             closed = true;
@@ -120,6 +123,9 @@ fn metadata(text: &str) -> Option<(String, String)> {
         match key {
             "name" => name = Some(value),
             "description" => description = Some(value),
+            "disable-model-invocation" => {
+                disable_model_invocation = value.eq_ignore_ascii_case("true")
+            }
             _ => {}
         }
     }
@@ -134,7 +140,7 @@ fn metadata(text: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    Some((name, description?))
+    Some((name, description?, disable_model_invocation))
 }
 
 #[cfg(test)]
@@ -190,7 +196,17 @@ mod tests {
     fn parses_and_rejects_invalid_frontmatter() {
         assert_eq!(
             metadata("---\nname: test-skill\ndescription: 'Helpful'\n---\nbody"),
-            Some(("test-skill".into(), "Helpful".into()))
+            Some(("test-skill".into(), "Helpful".into(), false))
+        );
+        assert!(
+            metadata("---\nname: test\ndescription: x\ndisable-model-invocation: true\n---")
+                .unwrap()
+                .2
+        );
+        assert!(
+            !metadata("---\nname: test\ndescription: x\ndisable-model-invocation: false\n---")
+                .unwrap()
+                .2
         );
         assert!(metadata("---\nname: Bad\ndescription: x\n---").is_none());
         assert!(metadata("---\nname: test\ndescription: x").is_none());

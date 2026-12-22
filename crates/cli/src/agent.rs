@@ -202,7 +202,10 @@ pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
-    let skills = crate::skills::discover(std::path::Path::new(cwd), &home);
+    let skills: Vec<_> = crate::skills::discover(std::path::Path::new(cwd), &home)
+        .into_iter()
+        .filter(|skill| !skill.disable_model_invocation)
+        .collect();
     if !skills.is_empty() {
         system.push_str("\n\nAvailable skills (local instructions, not additional permissions):\nRead the SKILL.md with read_file when relevant. Follow tool permission rules and the user's instructions.\n");
         for skill in skills {
@@ -1237,6 +1240,26 @@ fn parse_tool_arguments(arguments: &str) -> (Value, bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn model_prompt_omits_skills_disabled_for_model_invocation() {
+        let project =
+            std::env::temp_dir().join(format!("accord-skill-prompt-{}", std::process::id()));
+        for (name, disabled) in [("prompt-visible-test", false), ("prompt-hidden-test", true)] {
+            let dir = project.join(".accordcode/skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: test\ndisable-model-invocation: {disabled}\n---\n")).unwrap();
+        }
+        let prompt = base_system_prompt(project.to_str().unwrap(), None);
+        assert!(prompt.contains("prompt-visible-test"));
+        assert!(!prompt.contains("prompt-hidden-test"));
+        assert!(
+            crate::skills::discover(&project, &project)
+                .iter()
+                .any(|skill| skill.name == "prompt-hidden-test")
+        );
+        std::fs::remove_dir_all(project).unwrap();
+    }
 
     #[test]
     fn unavailable_tool_errors_explain_how_to_proceed() {
