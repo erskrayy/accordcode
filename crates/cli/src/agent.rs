@@ -867,6 +867,17 @@ pub async fn run(
         }
     }
 
+    if run.session.is_some() && !interrupted && !run.config.hooks.is_empty() {
+        let _ = run_hooks(
+            &run.config.hooks,
+            "stop",
+            "",
+            &json!({"event":"stop","turn":run.turn}),
+            &run.cwd,
+            cancellation.clone(),
+        )
+        .await;
+    }
     events(AgentEvent::Finished {
         interrupted,
         ok: !interrupted,
@@ -1004,6 +1015,28 @@ async fn wait_cancel(cancellation: &Cancellation) {
     }
 }
 
+pub fn has_prompt_hook(config: &AppConfig) -> bool {
+    config.hooks.iter().any(|h| h.event == "user_prompt_submit")
+}
+
+pub async fn check_prompt(
+    config: &AppConfig,
+    cwd: &std::path::Path,
+    turn: u64,
+    prompt: &str,
+    cancellation: Cancellation,
+) -> Result<()> {
+    run_hooks(
+        &config.hooks,
+        "user_prompt_submit",
+        "",
+        &json!({"event":"user_prompt_submit","prompt":prompt,"turn":turn}),
+        cwd,
+        cancellation,
+    )
+    .await
+}
+
 async fn run_hooks(
     hooks: &[HookConfig],
     event: &str,
@@ -1017,14 +1050,26 @@ async fn run_hooks(
             continue;
         }
         let timeout = std::time::Duration::from_millis(hook.timeout_ms.clamp(100, 600_000));
+        let lifecycle = matches!(event, "user_prompt_submit" | "stop");
         let child = tokio::process::Command::new("bash")
             .arg("-lc")
             .arg(&hook.command)
             .current_dir(cwd)
             .env("ACCORDCODE_HOOK_EVENT", event)
             .env("ACCORDCODE_TOOL", tool)
-            .env("ACCORDCODE_TOOL_INPUT", input.to_string())
-            .stdin(std::process::Stdio::null())
+            .env(
+                "ACCORDCODE_TOOL_INPUT",
+                if lifecycle {
+                    String::new()
+                } else {
+                    input.to_string()
+                },
+            )
+            .stdin(if lifecycle {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .process_group(0)
@@ -1047,7 +1092,17 @@ async fn run_hooks(
                     message: "Hook cancelled".to_owned(),
                 });
             }
-            status = tokio::time::timeout(timeout, child.wait()) => {
+            status = tokio::time::timeout(timeout, async {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use tokio::io::AsyncWriteExt;
+                    if let Err(error) = stdin.write_all(format!("{input}\n").as_bytes()).await
+                        && error.kind() != std::io::ErrorKind::BrokenPipe {
+                        let _ = child.kill().await;
+                        return Err(error);
+                    }
+                }
+                child.wait().await
+            }) => {
                 match status {
                     Ok(Ok(status)) => status,
                     Ok(Err(_)) => return Err(AccordError::invalid("Hook wait failed")),
@@ -1064,9 +1119,9 @@ async fn run_hooks(
                 }
             }
         };
-        if event == "pre_tool" && !status.success() {
+        if matches!(event, "pre_tool" | "user_prompt_submit") && !status.success() {
             return Err(AccordError::invalid(format!(
-                "hook exited with status {}",
+                "{event} hook exited with status {}",
                 status.code().unwrap_or(-1)
             )));
         }
@@ -1326,6 +1381,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompt_hook_reads_json_and_can_block() {
+        let mut config = AppConfig::default();
+        crate::commands::handle_hooks(
+            &mut config,
+            "add user_prompt_submit * grep -q hello || exit 2",
+        )
+        .unwrap();
+        for prompt in ["hello", "blocked"] {
+            let result = check_prompt(
+                &config,
+                std::path::Path::new("."),
+                1,
+                prompt,
+                Cancellation::default(),
+            )
+            .await;
+            assert_eq!(result.is_ok(), prompt == "hello");
+        }
+    }
+
+    #[tokio::test]
     async fn hook_handles_large_stderr_and_kills_children_on_timeout() {
         let dir = std::env::temp_dir().join(format!(
             "accord-hook-{}-{}",
@@ -1352,6 +1428,19 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut stop = hook.clone();
+        stop.event = "stop".into();
+        stop.command = "cat > stop.json".into();
+        let payload = json!({"turn":1,"event":"stop"});
+        run_hooks(&[stop], "stop", "", &payload, &dir, Cancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("stop.json"))
+                .unwrap()
+                .trim(),
+            payload.to_string()
+        );
         hook.command = "(sleep 0.5; printf x > marker) & wait".into();
         hook.timeout_ms = 100;
         let result = run_hooks(

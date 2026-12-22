@@ -267,6 +267,16 @@ impl Repl {
     ) -> Result<String> {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
+        if agent::has_prompt_hook(&self.config) {
+            agent::check_prompt(
+                &self.config,
+                &self.cwd,
+                self.turn + 1,
+                prompt,
+                Cancellation::default(),
+            )
+            .await?;
+        }
         self.turn += 1;
         let turn = self.turn;
         self.warn_snapshot(turn);

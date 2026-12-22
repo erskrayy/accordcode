@@ -194,6 +194,7 @@ struct CouncilView {
 }
 
 enum Reply {
+    Accepted(SessionEvent),
     Event(AgentEvent),
     Done(Result<AgentResult>),
 }
@@ -3650,8 +3651,11 @@ impl App {
             text: outgoing.clone(),
             timestamp: unix_seconds(),
         };
-        let _ = self.session.append(&event);
-        self.session_state.apply(&event);
+        let deferred = agent::has_prompt_hook(&self.config);
+        if !deferred {
+            let _ = self.session.append(&event);
+            self.session_state.apply(&event);
+        }
         let mut messages = self.history.clone();
         messages.push(Message {
             role: MessageRole::User,
@@ -3707,6 +3711,26 @@ impl App {
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
         tokio::spawn(async move {
+            if deferred {
+                if let Err(error) = agent::check_prompt(
+                    &run.config,
+                    &run.cwd,
+                    turn,
+                    &outgoing,
+                    worker_cancel.clone(),
+                )
+                .await
+                {
+                    let _ = sender.send(Reply::Done(Err(error)));
+                    return;
+                }
+                if let Some(session) = &run.session {
+                    let _ = session.append(&event);
+                }
+                if sender.send(Reply::Accepted(event)).is_err() {
+                    return;
+                }
+            }
             let forward = sender.clone();
             let result = agent::run(&transport, run, worker_cancel, &mut |event| {
                 forward
@@ -4053,6 +4077,9 @@ impl App {
         while let Ok(reply) = pending.replies.try_recv() {
             changed = true;
             match reply {
+                Reply::Accepted(event) => {
+                    self.session_state.apply(&event);
+                }
                 Reply::Event(AgentEvent::TextDelta(text)) => {
                     let chars = text.chars().count();
                     push_chunk(&mut pending, chars);

@@ -531,7 +531,7 @@ pub fn handle_permissions(config: &mut AppConfig, args: &str) -> Result<String> 
 pub fn handle_hooks(config: &mut AppConfig, args: &str) -> Result<String> {
     let trimmed = args.trim();
     if trimmed.is_empty() || trimmed == "list" {
-        let mut out = String::from("Tool hooks:\n");
+        let mut out = String::from("Hooks:\n");
         if config.hooks.is_empty() {
             out.push_str("  (none)");
         }
@@ -549,9 +549,12 @@ pub fn handle_hooks(config: &mut AppConfig, args: &str) -> Result<String> {
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     match tokens.as_slice() {
         ["add", event, matcher, command @ ..] if !command.is_empty() => {
-            if !matches!(*event, "pre_tool" | "post_tool") {
+            if !matches!(
+                *event,
+                "pre_tool" | "post_tool" | "user_prompt_submit" | "stop"
+            ) {
                 return Err(AccordError::invalid(
-                    "Hook event must be pre_tool or post_tool",
+                    "Hook event must be pre_tool, post_tool, user_prompt_submit or stop",
                 ));
             }
             config.hooks.push(HookConfig {
@@ -577,7 +580,7 @@ pub fn handle_hooks(config: &mut AppConfig, args: &str) -> Result<String> {
             Ok("Hooks cleared".to_owned())
         }
         _ => Err(AccordError::invalid(
-            "Usage: /hooks [add <pre_tool|post_tool> <matcher> <command> | remove <n> | clear]",
+            "Usage: /hooks [add <pre_tool|post_tool|user_prompt_submit|stop> <matcher> <command> | remove <n> | clear]",
         )),
     }
 }
