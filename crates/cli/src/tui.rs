@@ -9228,6 +9228,19 @@ mod tests {
             app.queued_messages.back().map(String::as_str),
             Some("Inspect ")
         );
+        let skill = Path::new(&app.cwd).join(".accordcode/skills/queue-skill");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: queue-skill\ndescription: test\ndisable-model-invocation: true\n---\n",
+        )
+        .unwrap();
+        app.input.set("/skill queue-skill check this".to_owned());
+        app.chat_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        let queued = app.queued_messages.back().unwrap();
+        assert!(queued.contains("queue-skill/SKILL.md"));
+        assert!(queued.ends_with("check this"));
     }
 
     #[tokio::test]

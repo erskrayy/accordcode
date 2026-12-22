@@ -29,8 +29,9 @@ pub fn list_skills(cwd: &Path, args: &str) -> Result<String> {
     if skills.is_empty() {
         return Ok("No skills found. Add a SKILL.md under .agents/skills/<name>/.".to_owned());
     }
-    let mut output =
-        String::from("Available skills (instructions do not grant tool permissions):\n");
+    let mut output = String::from(
+        "Available skills (instructions do not grant tool permissions):\nUse /skill <name> [task] to invoke a skill.\n",
+    );
     for skill in skills {
         output.push_str(&format!(
             "\n{} — {}\n  {}\n",
@@ -81,7 +82,7 @@ pub fn custom_command_names(cwd: &Path, home: &Path) -> Vec<String> {
                 continue;
             }
             let name = format!("/{name}");
-            if canonical(&name).is_none() {
+            if name != "/skill" && canonical(&name).is_none() {
                 names.insert(name);
             }
         }
@@ -95,6 +96,31 @@ pub fn custom_prompt(cwd: &Path, home: &Path, input: &str) -> Result<Option<Stri
         .trim()
         .split_once(char::is_whitespace)
         .unwrap_or((input.trim(), ""));
+    if raw == "/skill" {
+        let (name, task) = args
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((args.trim(), ""));
+        if name.is_empty() {
+            return Err(AccordError::invalid(
+                "Usage: /skill <name> [task]. Use /skills to list skills.",
+            ));
+        }
+        let skill = crate::skills::discover(cwd, home)
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .ok_or_else(|| {
+                AccordError::invalid(format!(
+                    "Skill not found: {name}. Use /skills to list skills."
+                ))
+            })?;
+        let prompt = format!(
+            "Use the {name} skill. Read its instructions at {} and follow them for this request, subject to the existing permission rules.\n\n{}",
+            skill.path.display(),
+            task.trim()
+        );
+        return Ok(Some(prompt));
+    }
     let Some(name) = raw.strip_prefix('/') else {
         return Ok(None);
     };
@@ -1085,6 +1111,27 @@ mod command_palette_tests {
         )
         .unwrap();
         assert!(custom_prompt(&project, &home, "/review").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skill_command_resolves_explicitly_disabled_skills_and_arguments() {
+        let root =
+            std::env::temp_dir().join(format!("accord-skill-command-{}", std::process::id()));
+        let dir = root.join(".accordcode/skills/manual-skill");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: manual-skill\ndescription: test\ndisable-model-invocation: true\n---\n",
+        )
+        .unwrap();
+        let prompt = custom_prompt(&root, &root, "/skill manual-skill fix this")
+            .unwrap()
+            .unwrap();
+        assert!(prompt.contains("manual-skill/SKILL.md"));
+        assert!(prompt.ends_with("fix this"));
+        assert!(custom_prompt(&root, &root, "/skill missing").is_err());
+        assert!(custom_prompt(&root, &root, "/skill").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
