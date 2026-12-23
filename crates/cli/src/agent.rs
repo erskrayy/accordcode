@@ -359,6 +359,41 @@ fn request_history(messages: &[Message]) -> Vec<Message> {
     history
 }
 
+pub async fn run_chat(
+    transport: &HttpModelTransport<SecretToolStore>,
+    mut request: AgentRun,
+    agent_command: Option<&str>,
+    cancellation: Cancellation,
+    events: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
+) -> Result<AgentResult> {
+    let Some(command) = agent_command else {
+        return run(transport, request, cancellation, events).await;
+    };
+    request.read_only = true;
+    request.allowed_tools = Some(
+        ["read_file", "glob", "grep"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    let task = request
+        .messages
+        .pop()
+        .ok_or_else(|| AccordError::invalid("Missing agent task"))?;
+    let mut history = std::mem::replace(&mut request.messages, vec![task]);
+    let mut result = run(transport, request, cancellation, events).await?;
+    if let Some(first) = result.messages.first_mut()
+        && first.role == MessageRole::User
+    {
+        first.content = vec![ContentBlock::Text {
+            text: command.to_owned(),
+        }];
+    }
+    history.append(&mut result.messages);
+    result.messages = history;
+    Ok(result)
+}
+
 pub async fn run(
     transport: &HttpModelTransport<SecretToolStore>,
     mut run: AgentRun,

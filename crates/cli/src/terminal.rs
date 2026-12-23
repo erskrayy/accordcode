@@ -273,7 +273,7 @@ impl Repl {
         plan: bool,
         format: Option<OutputFormat>,
         fallback: Option<String>,
-        review: bool,
+        special: bool,
     ) -> Result<String> {
         let profile = self.selected_profile()?;
         let model = self.main_model(&profile)?;
@@ -294,9 +294,14 @@ impl Repl {
         } else {
             None
         };
+        let isolated = special && prompt.split_whitespace().next() == Some("/agent");
+        let review = special && !isolated;
         let original = prompt;
         let expanded;
-        let prompt = if review {
+        let prompt = if isolated {
+            expanded = commands::agent_prompt(prompt["/agent".len()..].trim())?;
+            expanded.as_str()
+        } else if review {
             expanded = commands::review_prompt(&self.cwd, prompt["/review".len()..].trim())?;
             expanded.as_str()
         } else {
@@ -357,9 +362,10 @@ impl Repl {
             max_iterations: 50,
             temperature: None,
         };
-        let result = agent::run(
+        let result = agent::run_chat(
             &self.transport,
             run,
+            isolated.then_some(original),
             Cancellation::default(),
             &mut |event| {
                 if format == Some(OutputFormat::StreamJson)
@@ -440,7 +446,7 @@ impl Repl {
         &mut self,
         args: &str,
         budget_arg: Option<String>,
-        _no_review: bool,
+        _no_special: bool,
     ) -> Result<()> {
         let (task, budget_opt, no_review) = parse_arena_args(args)?;
         let budget_value = match budget_arg.or(budget_opt) {
@@ -646,7 +652,7 @@ impl Repl {
                     ));
                 }
             }
-            "/review" => {
+            "/review" | "/agent" => {
                 self.run_once(input, false, None, None, true).await?;
                 println!();
             }

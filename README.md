@@ -128,10 +128,19 @@ search-replace с фаззи по пробелам и отчётом при пр
 Инструменты модели отключены на время проверки. Команда занимает имя
 `/review`, одноимённый пользовательский шаблон можно переименовать в `inspect.md`.
 
+В чате и `--plain` команда `/agent scout Найди места вызова run` запускает
+одну задачу на текущей модели без предыдущей переписки. Агент получает
+обычные инструкции проекта и только `read_file`, `glob`, `grep` с учётом
+запретов проекта и `--tools`. Команда, вызовы инструментов и ответ остаются
+в текущей сессии. Для своего агента запишите инструкции в
+`~/.accordcode/agents/audit.md` (UTF-8 до 32 КиБ) и вызовите
+`/agent audit Проверь обработку ошибок`. Имя допускает латинские буквы,
+цифры, дефис и подчёркивание. Имя `scout` зарезервировано.
+
 История и события пишутся append-only JSONL в
 `<storage>/sessions/`. Команды (`/` — палитра из единого реестра):
 `/help`, `/init`, `/memory`, `/plan`, `/arena`, `/arena-view`, `/roles`,
-`/diff`, `/review`, `/permissions`, `/model`, `/agents`, `/todo`, `/context`,
+`/diff`, `/review`, `/agent`, `/permissions`, `/model`, `/agents`, `/todo`, `/context`,
 `/compact`, `/cost`, `/sessions`, `/resume`, `/rewind`, `/fork`,
 `/export`, `/clear`, `/hooks`, `/config`, `/status`, `/doctor`, `/exit`.
 `/council` — алиас `/arena`; `/quit` и `/reset` оставлены скрытыми

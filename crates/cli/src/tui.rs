@@ -2095,8 +2095,8 @@ impl App {
                     ));
                 }
             }
-            "/review" => {
-                self.input.set(format!("/review {args}"));
+            "/review" | "/agent" => {
+                self.input.set(format!("{command} {args}"));
                 return self.send();
             }
             "/plan" => {
@@ -3649,7 +3649,10 @@ impl App {
             }
         }
         let review = outgoing.split_whitespace().next() == Some("/review");
-        let prompt = if review {
+        let isolated = outgoing.split_whitespace().next() == Some("/agent");
+        let prompt = if isolated {
+            commands::agent_prompt(outgoing["/agent".len()..].trim())?
+        } else if review {
             commands::review_prompt(Path::new(&self.cwd), outgoing["/review".len()..].trim())?
         } else {
             outgoing.clone()
@@ -3676,7 +3679,7 @@ impl App {
         });
         let transport = Arc::clone(&self.transport);
         let extra = match self.mode {
-            _ if review => None,
+            _ if review || isolated => None,
             AccessMode::Plan => Some("Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()),
             AccessMode::Write => Some("Write mode: modify files directly with edit_file, apply_patch, write_file, delete_file and move_file. Shell commands (bash) are disabled; do not call bash.".to_owned()),
             _ => self.mode.system_prompt(&self.cwd),
@@ -3738,11 +3741,17 @@ impl App {
                 }
             }
             let forward = sender.clone();
-            let result = agent::run(&transport, run, worker_cancel, &mut |event| {
-                forward
-                    .send(Reply::Event(event))
-                    .map_err(|_| AccordError::invalid("Chat screen closed"))
-            })
+            let result = agent::run_chat(
+                &transport,
+                run,
+                isolated.then_some(outgoing.as_str()),
+                worker_cancel,
+                &mut |event| {
+                    forward
+                        .send(Reply::Event(event))
+                        .map_err(|_| AccordError::invalid("Chat screen closed"))
+                },
+            )
             .await;
             let _ = sender.send(Reply::Done(result));
         });

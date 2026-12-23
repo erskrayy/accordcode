@@ -216,6 +216,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Search project text (smart case): /search <text>",
     },
     CommandSpec {
+        name: "/agent",
+        description: "Run a read-only agent: /agent <scout|name> <task>",
+    },
+    CommandSpec {
         name: "/review",
         description: "Review tracked Git changes without tools: /review [path]",
     },
@@ -385,7 +389,7 @@ pub fn canonical(raw: &str) -> Option<&'static str> {
 
 fn visible_in_context(name: &str, in_council: bool) -> bool {
     if in_council {
-        !matches!(name, "/queue" | "/session" | "/copy" | "/review")
+        !matches!(name, "/queue" | "/session" | "/copy" | "/review" | "/agent")
     } else {
         !matches!(name, "/arena-view" | "/roles" | "/chat")
     }
@@ -927,6 +931,55 @@ pub fn git_diff_file(cwd: &Path, path: &str) -> String {
     }
 }
 
+pub fn agent_prompt(args: &str) -> Result<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    profile_task(home.as_deref(), args)
+}
+
+fn profile_task(home: Option<&Path>, args: &str) -> Result<String> {
+    let usage = || {
+        AccordError::invalid(
+            "Usage: /agent <scout|name> <task> (profiles in ~/.accordcode/agents/<name>.md)",
+        )
+    };
+    let (name, task) = args
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or_else(usage)?;
+    if !name
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(usage());
+    }
+    let instructions = if name == "scout" {
+        "Find the relevant code with minimal reads. Report concise findings with file paths and line numbers.".to_owned()
+    } else {
+        let path = home
+            .filter(|p| p.is_absolute())
+            .ok_or_else(usage)?
+            .join(".accordcode/agents")
+            .join(format!("{name}.md"));
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 32768) {
+            return Err(AccordError::invalid(format!(
+                "Expected a regular agent profile up to 32 KiB at {}",
+                path.display()
+            )));
+        }
+        let text = fs::read_to_string(path)
+            .map_err(|e| AccordError::invalid(format!("Cannot read agent profile: {e}")))?;
+        if text.trim().is_empty() || text.len() > 32768 {
+            return Err(AccordError::invalid("Invalid agent profile size"));
+        }
+        text
+    };
+    Ok(format!(
+        "Read-only agent {name}. Only local file reads and searches are available.\n{}\n\nTask: {}",
+        instructions.trim(),
+        task.trim()
+    ))
+}
+
 pub fn review_prompt(cwd: &Path, path: &str) -> Result<String> {
     use std::{io::Read, path::Component, process::Stdio};
     let path = if path.is_empty() { "." } else { path };
@@ -1195,6 +1248,29 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
 #[cfg(test)]
 mod command_palette_tests {
     use super::*;
+
+    #[test]
+    fn agent_profiles_require_explicit_safe_names_and_tasks() {
+        assert!(
+            profile_task(None, "scout find callers")
+                .unwrap()
+                .ends_with("Task: find callers")
+        );
+        assert!(profile_task(None, "scout").is_err());
+        assert!(profile_task(Some(Path::new("/tmp")), "../secret task").is_err());
+        let root = std::env::temp_dir().join(format!("accord-profile-{}", std::process::id()));
+        let dir = root.join(".accordcode/agents");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("test.md"), "Check invariants").unwrap();
+        assert!(
+            profile_task(Some(&root), "test inspect")
+                .unwrap()
+                .contains("Check invariants")
+        );
+        fs::write(dir.join("test.md"), vec![65; 32769]).unwrap();
+        assert!(profile_task(Some(&root), "test inspect").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn custom_commands_prioritize_project_and_expand_arguments() {
