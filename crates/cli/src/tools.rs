@@ -1036,11 +1036,11 @@ fn safe_workspace(root: &Path) -> bool {
 
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 
-fn writable_root(runtime: &ToolRuntime) -> std::result::Result<PathBuf, ToolOutcome> {
-    let root = fs::canonicalize(&runtime.root)
-        .map_err(|error| ToolOutcome::error(format!("Invalid workspace: {error}")))?;
+fn writable_root(runtime: &ToolRuntime) -> std::result::Result<PathBuf, String> {
+    let root =
+        fs::canonicalize(&runtime.root).map_err(|error| format!("Invalid workspace: {error}"))?;
     if !safe_workspace(&root) {
-        return Err(ToolOutcome::error("Editing system workspaces is disabled"));
+        return Err("Editing system workspaces is disabled".to_owned());
     }
     Ok(root)
 }
@@ -1092,13 +1092,11 @@ fn writable_path(root: &Path, raw: &str, tool: &str) -> std::result::Result<Path
     Ok(target)
 }
 
-fn create_parent(path: &Path, tool: &str) -> std::result::Result<(), ToolOutcome> {
+fn create_parent(path: &Path, tool: &str) -> std::result::Result<(), String> {
     if let Some(parent) = path.parent()
         && let Err(error) = fs::create_dir_all(parent)
     {
-        return Err(ToolOutcome::error(format!(
-            "{tool} create directory failed: {error}"
-        )));
+        return Err(format!("{tool} create directory failed: {error}"));
     }
     Ok(())
 }
@@ -1146,7 +1144,7 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
     };
     let root = match writable_root(runtime) {
         Ok(r) => r,
-        Err(e) => return e,
+        Err(error) => return ToolOutcome::error(error),
     };
     let mut changes = std::collections::BTreeMap::<&str, Change>::new();
     for edit in edits {
@@ -1302,7 +1300,7 @@ fn write_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolO
     }
     let root = match writable_root(runtime) {
         Ok(root) => root,
-        Err(outcome) => return outcome,
+        Err(error) => return ToolOutcome::error(error),
     };
     let target = match writable_path(&root, raw, "write_file") {
         Ok(path) => path,
@@ -1333,8 +1331,8 @@ fn write_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolO
         return ToolOutcome::ok(format!("write_file: {raw} unchanged"));
     }
     if !preview {
-        if let Err(outcome) = create_parent(&target, "write_file") {
-            return outcome;
+        if let Err(error) = create_parent(&target, "write_file") {
+            return ToolOutcome::error(error);
         }
         if let Err(error) = fs::write(&target, content) {
             return ToolOutcome::error(format!("write_file failed: {error}"));
@@ -1365,7 +1363,7 @@ fn delete_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> Tool
     }
     let root = match writable_root(runtime) {
         Ok(root) => root,
-        Err(outcome) => return outcome,
+        Err(error) => return ToolOutcome::error(error),
     };
     let path = match writable_path(&root, raw, "delete_file") {
         Ok(path) => path,
@@ -1403,7 +1401,7 @@ fn move_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
     }
     let root = match writable_root(runtime) {
         Ok(root) => root,
-        Err(outcome) => return outcome,
+        Err(error) => return ToolOutcome::error(error),
     };
     let from = match writable_path(&root, from_raw, "move_file") {
         Ok(path) => path,
@@ -1432,8 +1430,8 @@ fn move_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
         }
     }
     if !preview {
-        if let Err(outcome) = create_parent(&to, "move_file") {
-            return outcome;
+        if let Err(error) = create_parent(&to, "move_file") {
+            return ToolOutcome::error(error);
         }
         if let Err(error) = fs::rename(&from, &to) {
             return ToolOutcome::error(format!("move_file failed: {error}"));
@@ -1465,7 +1463,7 @@ fn edit_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
         .unwrap_or("");
     let root = match writable_root(runtime) {
         Ok(root) => root,
-        Err(outcome) => return outcome,
+        Err(error) => return ToolOutcome::error(error),
     };
     let path = match writable_path(&root, raw, "edit_file") {
         Ok(path) => path,
@@ -1483,8 +1481,8 @@ fn edit_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
             ));
         }
         if !preview {
-            if let Err(outcome) = create_parent(&path, "edit_file") {
-                return outcome;
+            if let Err(error) = create_parent(&path, "edit_file") {
+                return ToolOutcome::error(error);
             }
             if let Err(error) = fs::write(&path, new) {
                 return ToolOutcome::error(format!("edit_file write failed: {error}"));
