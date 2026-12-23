@@ -81,6 +81,7 @@ fn component_dirs(base: &Path, kind: &str) -> Vec<PathBuf> {
     add(&format!(".opencode/{kind}"));
     if kind == "skills" {
         add(".agents/skills");
+        add("dist/skills");
     }
     for format in [".claude-plugin", ".codex-plugin"] {
         let Some(dir) = plugin_subdir(base, format) else {
@@ -409,7 +410,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/plugins",
-        description: "Browse, install or toggle local plugins",
+        description: "Manage plugins from GitHub, npm or local folders",
     },
     CommandSpec {
         name: "/hooks",

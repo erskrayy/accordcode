@@ -120,14 +120,18 @@ pub(crate) fn metadata(text: &str) -> Option<(String, String, bool)> {
                 .trim()
                 .to_owned()
         };
-        if value.is_empty()
-            || value.len() > 1024
-            || value.chars().any(|c| c.is_control() && c != '\n')
-        {
+        if value.is_empty() || value.chars().any(|c| c.is_control() && c != '\n') {
             continue;
         }
         match key {
             "name" => name = Some(value),
+            "description" if value.len() > 1024 => {
+                let mut end = 1024 - '…'.len_utf8();
+                while !value.is_char_boundary(end) {
+                    end -= 1;
+                }
+                description = Some(format!("{}…", &value[..end]));
+            }
             "description" => description = Some(value),
             "disable-model-invocation" => {
                 disable_model_invocation = value.eq_ignore_ascii_case("true")
@@ -167,6 +171,12 @@ mod tests {
             "first\nsecond"
         );
         assert!(metadata("---\nname: test\ndescription: bad\x1b[31m\n---").is_none());
+        let text = format!(
+            "---\nname: test\ndescription: |-\n  {}\ndisable-model-invocation: true\n---",
+            "я".repeat(600)
+        );
+        let (_, description, disabled) = metadata(&text).unwrap();
+        assert!(description.len() <= 1024 && description.ends_with('…') && disabled);
     }
     #[test]
     fn discovery_precedence_and_symlinks() {

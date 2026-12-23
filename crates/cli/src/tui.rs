@@ -557,6 +557,7 @@ struct App {
     memory_editor: Option<Editor>,
     compact_rx: Option<mpsc::UnboundedReceiver<Result<CompactResult>>>,
     doctor_rx: Option<mpsc::UnboundedReceiver<Result<String>>>,
+    plugins_rx: Option<oneshot::Receiver<Result<String>>>,
     selection: Option<Selection>,
     dragging: bool,
     last_click: Option<(Instant, u16, u16, u8)>,
@@ -683,6 +684,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         memory_editor: None,
         compact_rx: None,
         doctor_rx: None,
+        plugins_rx: None,
         selection: None,
         dragging: false,
         last_click: None,
@@ -2183,7 +2185,19 @@ impl App {
                 self.output(commands::list_skills(Path::new(&self.cwd), args)?);
             }
             "/plugins" => {
-                self.output(commands::handle_plugins(Path::new(&self.cwd), args)?);
+                if self.plugins_rx.is_some() {
+                    return Err(AccordError::invalid(
+                        "A plugin operation is already in progress",
+                    ));
+                }
+                let (tx, rx) = oneshot::channel();
+                let cwd = Path::new(&self.cwd).to_owned();
+                let args = args.to_owned();
+                self.plugins_rx = Some(rx);
+                tokio::spawn(async move {
+                    let _ = tx.send(commands::handle_plugins(&cwd, &args).await);
+                });
+                self.set_notice("Checking plugins…", Tone::Info);
             }
             "/model" => {
                 self.command_model(args)?;
@@ -2231,10 +2245,14 @@ impl App {
                 if self.doctor_rx.is_some() {
                     lines.push("  doctor network check".to_owned());
                 }
+                if self.plugins_rx.is_some() {
+                    lines.push("  plugin operation".to_owned());
+                }
                 if self.pending.is_none()
                     && self.council_run.is_none()
                     && self.compact_rx.is_none()
                     && self.doctor_rx.is_none()
+                    && self.plugins_rx.is_none()
                 {
                     lines.push("  (no running background jobs)".to_owned());
                 }
@@ -3817,6 +3835,25 @@ impl App {
                 }
             }
             redraw = true;
+        }
+        if let Some(rx) = &mut self.plugins_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(oneshot::error::TryRecvError::Empty) => None,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    Some(Err(AccordError::invalid("Plugin operation interrupted")))
+                }
+            };
+            if let Some(result) = result {
+                self.plugins_rx = None;
+                self.notice = None;
+                self.skill_choices.borrow_mut().take();
+                match result {
+                    Ok(text) => self.output(text),
+                    Err(error) => self.output(clean_text(&error.message)),
+                }
+                redraw = true;
+            }
         }
         let doctor_result = self
             .doctor_rx
@@ -8858,6 +8895,7 @@ mod tests {
             memory_editor: None,
             compact_rx: None,
             doctor_rx: None,
+            plugins_rx: None,
             selection: None,
             dragging: false,
             last_click: None,

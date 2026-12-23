@@ -723,7 +723,7 @@ impl Repl {
                 println!("{output}");
             }
             "/skills" => println!("{}", commands::list_skills(&self.cwd, args)?),
-            "/plugins" => println!("{}", commands::handle_plugins(&self.cwd, args)?),
+            "/plugins" => println!("{}", commands::handle_plugins(&self.cwd, args).await?),
             "/model" => self.command_model(args).await?,
             "/agents" => {
                 println!("Arena roles:");

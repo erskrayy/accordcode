@@ -9,15 +9,19 @@ use super::{component_dirs, installed_plugins, plugin_body, plugin_subdir, valid
 use accordcode_domain::{AccordError, Result};
 use serde_json::Value;
 
-const HELP: &str = "/plugins browse <folder> · /plugins install <name> <folder>\n/plugins enable <name> · /plugins disable <name>";
+mod remote;
+
+const HELP: &str = "/plugins browse <source> · /plugins install <name> <source>\n/plugins enable <name> · /plugins disable <name>\nSources: folder · github:owner/repo[@ref] · npm:package[@version]";
 const DISABLED: &str = ".accordcode-disabled";
 
-pub fn handle_plugins(cwd: &Path, args: &str) -> Result<String> {
+pub async fn handle_plugins(cwd: &Path, args: &str) -> Result<String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| AccordError::invalid("Plugins require an absolute HOME"))?;
-    run(&home, cwd, args).map_err(|e| AccordError::invalid(format!("Plugins: {e}")))
+    run(&home, cwd, args)
+        .await
+        .map_err(|e| AccordError::invalid(format!("Plugins: {e}")))
 }
 
 pub(super) fn enabled(package: &Path) -> bool {
@@ -30,7 +34,7 @@ fn split(text: &str) -> (&str, &str) {
         .map_or((text.trim(), ""), |(a, b)| (a, b.trim()))
 }
 
-fn run(home: &Path, cwd: &Path, args: &str) -> io::Result<String> {
+async fn run(home: &Path, cwd: &Path, args: &str) -> io::Result<String> {
     let (action, rest) = split(args);
     match action {
         "" | "list" if rest.is_empty() => {
@@ -68,47 +72,110 @@ fn run(home: &Path, cwd: &Path, args: &str) -> io::Result<String> {
             } else {
                 split(rest)
             };
+            let (folder, filter) = if action == "browse" {
+                folder.rsplit_once(" --filter ").unwrap_or((folder, ""))
+            } else {
+                (folder, "")
+            };
             if folder.is_empty() || (action == "install" && !valid_component(name)) {
                 return Err(Error::other(HELP));
+            }
+            if !name.is_empty() && installed_plugins(home).iter().any(|(id, _)| id == name) {
+                return Err(Error::other(
+                    "Plugin already exists. Choose a different name.",
+                ));
+            }
+            if let Some(remote) = remote::parse(folder)? {
+                let (stage, pinned) = remote.download().await?;
+                let result = from_folder(home, name, stage.path().to_owned(), filter).await?;
+                return Ok(format!("{pinned}\n{result}"));
             }
             let root = folder
                 .strip_prefix("~/")
                 .map_or_else(|| cwd.join(folder), |v| home.join(v));
-            if !fs::symlink_metadata(&root)?.is_dir() {
-                return Err(Error::other(
-                    "Expected a local plugin or marketplace directory",
-                ));
-            }
-            let catalog = catalog(&root)?;
-            if action == "browse" {
-                let mut rows = vec!["Local sources · Markdown only".to_owned()];
-                if let Some(entries) = catalog {
-                    for (id, source) in entries {
-                        let status = match source {
-                            Some(path) => summary(&path).unwrap_or_else(|e| e.to_string()),
-                            None => {
-                                "unavailable (external, restricted or invalid source)".to_owned()
-                            }
-                        };
-                        rows.push(format!("{id} · {status}"));
-                    }
-                } else {
-                    rows.push(summary(&Source::package(root))?);
-                }
-                rows.push("Review instructions before /plugins install <name> <folder>".into());
-                return Ok(rows.join("\n"));
-            }
-            let source = match catalog {
-                None => Source::package(root),
-                Some(mut entries) => entries
-                    .remove(name)
-                    .flatten()
-                    .ok_or_else(|| Error::other("No installable local entry with that name"))?,
-            };
-            install(home, name, &source)
+            from_folder(home, name, root, filter).await
         }
         _ => Err(Error::other(HELP)),
     }
+}
+
+#[derive(Clone, PartialEq)]
+enum Entry {
+    Local(Source),
+    External {
+        spec: String,
+        selection: Option<Value>,
+    },
+}
+type Catalog = BTreeMap<String, Option<Entry>>;
+
+async fn from_folder(home: &Path, name: &str, root: PathBuf, filter: &str) -> io::Result<String> {
+    if !fs::symlink_metadata(&root)?.is_dir() {
+        return Err(Error::other(
+            "Expected a local plugin or marketplace directory",
+        ));
+    }
+    let mut catalog = catalog(&root)?;
+    if name.is_empty() {
+        if !filter.is_empty() {
+            let filter = filter.trim().to_ascii_lowercase();
+            let entries = catalog
+                .as_mut()
+                .ok_or_else(|| Error::other("Filters require a marketplace"))?;
+            entries.retain(|id, _| id.to_ascii_lowercase().contains(&filter));
+            if entries.is_empty() {
+                return Ok("No matching plugins.".into());
+            }
+        }
+        return tokio::task::spawn_blocking(move || browse(root, catalog))
+            .await
+            .map_err(|_| Error::other("Plugin browsing interrupted"))?;
+    }
+    let entry = match catalog {
+        None => Entry::Local(Source::package(root)),
+        Some(mut entries) => entries
+            .remove(name)
+            .flatten()
+            .ok_or_else(|| Error::other("No installable entry with that name"))?,
+    };
+    match entry {
+        Entry::Local(source) => install(home, name, &source),
+        Entry::External { spec, selection } => {
+            // Resolve just this entry. Nested catalogs cannot trigger more downloads.
+            let remote = remote::parse(&spec)?.ok_or_else(|| Error::other("Invalid source"))?;
+            let (stage, pinned) = remote.download().await?;
+            let source = Source {
+                root: stage.path().to_owned(),
+                selection,
+            };
+            let result = install(home, name, &source)?;
+            Ok(format!("{pinned}\n{result}"))
+        }
+    }
+}
+
+fn browse(root: PathBuf, catalog: Option<Catalog>) -> io::Result<String> {
+    let mut rows = vec!["Compatible Markdown".to_owned()];
+    if let Some(entries) = catalog {
+        if entries.len() > 20 {
+            rows.push(format!(
+                "{} packages · narrow the list with --filter <name>",
+                entries.len()
+            ));
+        }
+        for (id, source) in entries {
+            let status = match source {
+                Some(Entry::Local(path)) => summary(&path).unwrap_or_else(|e| e.to_string()),
+                Some(Entry::External { spec, .. }) => format!("external · /plugins browse {spec}"),
+                None => "unavailable (restricted or unsupported source)".to_owned(),
+            };
+            rows.push(format!("{id} · {status}"));
+        }
+    } else {
+        rows.push(summary(&Source::package(root))?);
+    }
+    rows.push("Review instructions before /plugins install <name> <source>".into());
+    Ok(rows.join("\n"))
 }
 
 fn installed_summary(name: &str, path: PathBuf) -> io::Result<String> {
@@ -188,7 +255,7 @@ impl Source {
 }
 
 // Keep unavailable entries distinct from a standalone package, including empty catalogs.
-fn catalog(root: &Path) -> io::Result<Option<BTreeMap<String, Option<Source>>>> {
+fn catalog(root: &Path) -> io::Result<Option<Catalog>> {
     let mut result = None;
     for dir in [".claude-plugin", ".agents/plugins"] {
         let Some(dir) = plugin_subdir(root, dir) else {
@@ -213,34 +280,7 @@ fn catalog(root: &Path) -> io::Result<Option<BTreeMap<String, Option<Source>>>> 
             else {
                 continue;
             };
-            let source = &entry["source"];
-            let relative = match source {
-                Value::String(path) => Some(path.as_str()),
-                Value::Object(_) if source["source"] == "local" => source["path"].as_str(),
-                _ => None,
-            };
-            let path = relative
-                .filter(|p| p.starts_with("./") && p.len() <= 512)
-                .filter(|_| entry["policy"]["installation"] != "NOT_AVAILABLE")
-                .filter(|_| {
-                    KINDS
-                        .iter()
-                        .all(|k| entry[k].as_array().is_none_or(|paths| paths.len() <= 256))
-                })
-                .and_then(|p| {
-                    if p == "./" {
-                        Some(root.to_owned())
-                    } else {
-                        plugin_subdir(root, p)
-                    }
-                })
-                .map(|root| Source {
-                    root,
-                    selection: KINDS
-                        .iter()
-                        .any(|k| entry.get(k).is_some())
-                        .then(|| entry.clone()),
-                });
+            let path = catalog_entry(root, entry);
             // A dual-layout repo may list the same package in both catalogs.
             let previous = out.entry(name.to_owned()).or_insert_with(|| path.clone());
             if *previous != path {
@@ -249,6 +289,40 @@ fn catalog(root: &Path) -> io::Result<Option<BTreeMap<String, Option<Source>>>> 
         }
     }
     Ok(result)
+}
+
+fn catalog_entry(root: &Path, entry: &Value) -> Option<Entry> {
+    if entry["policy"]["installation"] == "NOT_AVAILABLE"
+        || KINDS
+            .iter()
+            .any(|k| entry[k].as_array().is_some_and(|paths| paths.len() > 256))
+    {
+        return None;
+    }
+    let selection = KINDS
+        .iter()
+        .any(|k| entry.get(k).is_some())
+        .then(|| entry.clone());
+    let source = &entry["source"];
+    let relative = match source {
+        Value::String(path) => path.as_str(),
+        Value::Object(_) if source["source"] == "local" => source["path"].as_str()?,
+        _ => {
+            return Some(Entry::External {
+                spec: remote::catalog_source(source)?,
+                selection,
+            });
+        }
+    };
+    if !relative.starts_with("./") || relative.len() > 512 {
+        return None;
+    }
+    let root = if relative == "./" {
+        root.to_owned()
+    } else {
+        plugin_subdir(root, relative)?
+    };
+    Some(Entry::Local(Source { root, selection }))
 }
 
 fn read_text(path: &Path, limit: u64) -> io::Result<Option<String>> {
@@ -350,7 +424,7 @@ fn summary(source: &Source) -> io::Result<String> {
     if files.is_empty() {
         return Ok("no compatible Markdown components".into());
     }
-    Ok(["command", "agent", "skill"]
+    let counts = ["command", "agent", "skill"]
         .into_iter()
         .filter_map(|kind| {
             let dir = format!("{kind}s");
@@ -358,7 +432,17 @@ fn summary(source: &Source) -> io::Result<String> {
             (n > 0).then(|| format!("{n} {kind}{}", if n == 1 { "" } else { "s" }))
         })
         .collect::<Vec<_>>()
-        .join(" · "))
+        .join(" · ");
+    let mut preview = files
+        .keys()
+        .take(6)
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > 6 {
+        preview.push_str(&format!(", +{} more", files.len() - 6));
+    }
+    Ok(format!("{counts}\n  {preview}"))
 }
 
 fn install(home: &Path, name: &str, source: &Source) -> io::Result<String> {
@@ -400,8 +484,8 @@ mod tests {
     use super::*;
     use crate::commands::{canonical, custom_command_names, custom_prompt, profile_task};
 
-    #[test]
-    fn marketplace_install_and_toggle_are_shared_by_all_consumers() {
+    #[tokio::test]
+    async fn marketplace_install_and_toggle_are_shared_by_all_consumers() {
         let home = std::env::temp_dir().join(format!("accord-market-{}", std::process::id()));
         let root = home.join("test market");
         let pkg = root.join("plugins/demo");
@@ -439,28 +523,37 @@ mod tests {
         )
         .unwrap();
         fs::write(pkg.join("hooks/ignored.js"), "ignored").unwrap();
-        let cmd = |args| run(&home, &home, args).unwrap();
+        let cmd = |args| run(&home, &home, args);
         assert_eq!(canonical("/plugins"), Some("/plugins"));
-        let listing = cmd("browse test market");
+        let listing = cmd("browse test market").await.unwrap();
         assert!(listing.contains("demo · 1 command · 1 agent · 1 skill"));
-        assert!(listing.contains("remote · unavailable"));
+        let filtered = cmd("browse test market --filter DEM").await.unwrap();
+        assert!(filtered.contains("demo ·") && !filtered.contains("remote ·"));
+        assert!(filtered.contains("commands/check.md"));
+        assert_eq!(
+            cmd("browse test market --filter missing").await.unwrap(),
+            "No matching plugins."
+        );
+        assert!(
+            listing.contains("remote · external · /plugins browse github:someone/example@HEAD")
+        );
         assert!(!home.join(".accordcode").exists());
-        cmd("install demo test market");
-        cmd("install codex ~/test market");
+        cmd("install demo test market").await.unwrap();
+        cmd("install codex ~/test market").await.unwrap();
         fs::write(command, "Changed upstream").unwrap();
-        assert!(run(&home, &home, "install demo test market").is_err());
+        assert!(run(&home, &home, "install demo test market").await.is_err());
         assert!(!home.join(".accordcode/plugins/demo/hooks").exists());
         let prompt = |s| custom_prompt(&home, &home, s).unwrap();
         assert_eq!(prompt("/demo:check src").as_deref(), Some("Check src"));
         assert!(profile_task(Some(&home), "demo:help src").is_ok());
         assert!(prompt("/skill demo:read").is_some());
-        cmd("disable demo");
-        assert!(cmd("").contains("demo · disabled"));
+        cmd("disable demo").await.unwrap();
+        assert!(cmd("").await.unwrap().contains("demo · disabled"));
         assert_eq!(custom_command_names(&home, &home), ["/codex:check"]);
         assert!(prompt("/demo:check").is_none());
         assert!(profile_task(Some(&home), "demo:help src").is_err());
         assert!(custom_prompt(&home, &home, "/skill demo:read").is_err());
-        cmd("enable demo");
+        cmd("enable demo").await.unwrap();
         assert_eq!(prompt("/demo:check again").as_deref(), Some("Check again"));
         assert!(profile_task(Some(&home), "demo:help src").is_ok());
         assert!(prompt("/skill demo:read").is_some());
@@ -468,8 +561,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn plugin_import_rejects_escapes_ambiguous_names_and_executable_only_packages() {
+    #[tokio::test]
+    async fn plugin_import_rejects_escapes_ambiguous_names_and_executable_only_packages() {
         use std::os::unix::fs::symlink;
         let home = std::env::temp_dir().join(format!("accord-bad-market-{}", std::process::id()));
         let root = home.join("market");
@@ -510,17 +603,17 @@ mod tests {
             "install ../escape outside",
             "disable ../outside",
         ] {
-            assert!(run(&home, &home, args).is_err(), "{args}");
+            assert!(run(&home, &home, args).await.is_err(), "{args}");
         }
         assert!(!home.join(".accordcode").exists());
         symlink(home.join("outside"), home.join(".accordcode")).unwrap();
-        assert!(run(&home, &home, "install safe outside").is_err());
+        assert!(run(&home, &home, "install safe outside").await.is_err());
         assert!(!home.join("outside/plugins").exists());
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[test]
-    fn shared_marketplace_root_only_imports_selected_components() {
+    #[tokio::test]
+    async fn shared_marketplace_root_only_imports_selected_components() {
         let home = std::env::temp_dir().join(format!("accord-scoped-{}", std::process::id()));
         let market = home.join("repo");
         for dir in [".claude-plugin", "commands", "skills/read", "skills/other"] {
@@ -539,14 +632,16 @@ mod tests {
             {"name":"escape","source":"./","skills":["./../repo/skills/other"]},
             {"name":"empty","source":"./","skills":[]}
         ]}"#).unwrap();
-        run(&home, &home, "install group repo").unwrap();
+        run(&home, &home, "install group repo").await.unwrap();
         assert_eq!(custom_command_names(&home, &home), ["/group:read"]);
         let skills = crate::skills::discover(&home, &home);
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "group:read");
-        assert!(run(&home, &home, "install escape repo").is_err());
-        assert!(run(&home, &home, "install empty repo").is_err());
-        run(&home, &home, "install single repo/skills/other").unwrap();
+        assert!(run(&home, &home, "install escape repo").await.is_err());
+        assert!(run(&home, &home, "install empty repo").await.is_err());
+        run(&home, &home, "install single repo/skills/other")
+            .await
+            .unwrap();
         assert!(custom_prompt(&home, &home, "/skill single:other").is_ok());
         fs::remove_dir_all(home).unwrap();
     }
