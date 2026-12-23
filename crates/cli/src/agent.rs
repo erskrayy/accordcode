@@ -323,28 +323,38 @@ fn expand_images(text: &str) -> Result<Vec<ContentBlock>> {
 /// Runs the shared agent loop (streaming -> tool calls -> tool results -> repeat).
 // Keep the first copy stable for prefix caching. Never change the session or tool IDs.
 fn request_history(messages: &[Message]) -> Vec<Message> {
-    let mut history = messages.to_vec();
     let mut seen = std::collections::HashMap::new();
-    for (index, (src, dst)) in messages.iter().zip(&mut history).enumerate() {
-        for (block, copy) in src.content.iter().zip(&mut dst.content) {
-            let ContentBlock::ToolResult {
+    let mut history = Vec::with_capacity(messages.len());
+    for (index, message) in messages.iter().enumerate() {
+        let mut blocks = Vec::with_capacity(message.content.len());
+        for (position, block) in message.content.iter().enumerate() {
+            if let ContentBlock::ToolResult {
                 content,
-                is_error: false,
-                ..
+                is_error,
+                tool_use_id,
             } = block
-            else {
-                continue;
-            };
-            if content.len() < 1024 {
-                continue;
-            }
-            let first = *seen.entry(content.as_str()).or_insert(index + 1);
-            if first != index + 1
-                && let ContentBlock::ToolResult { content, .. } = copy
+                && content.len() >= 1024
             {
-                *content = format!("[Identical output to message #{first} above]");
+                let here = (index + 1, position + 1);
+                let first = *seen.entry((content.as_str(), *is_error)).or_insert(here);
+                if first != here {
+                    blocks.push(ContentBlock::ToolResult {
+                        tool_use_id: tool_use_id.clone(),
+                        is_error: *is_error,
+                        content: format!(
+                            "[Identical output to message #{}, block #{}]",
+                            first.0, first.1
+                        ),
+                    });
+                    continue;
+                }
             }
+            blocks.push(block.clone());
         }
+        history.push(Message {
+            role: message.role.clone(),
+            content: blocks,
+        });
     }
     history
 }
@@ -1219,6 +1229,20 @@ fn hooks_match(matcher: &str, tool: &str) -> bool {
     matcher == "*" || matcher == tool || matcher.split(',').any(|part| part.trim() == tool)
 }
 
+fn compact_split(messages: &[Message]) -> usize {
+    let mut split = messages.len().saturating_sub(6);
+    // Keep tool calls with all their results, including parallel batches.
+    while split > 0
+        && messages[split]
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+    {
+        split -= 1;
+    }
+    split
+}
+
 pub async fn compact_messages(
     transport: &HttpModelTransport<SecretToolStore>,
     model: &ModelRef,
@@ -1227,8 +1251,7 @@ pub async fn compact_messages(
     _context: (),
     cancellation: Cancellation,
 ) -> Result<(String, Vec<Message>)> {
-    let keep_count = messages.len().min(6);
-    let split = messages.len().saturating_sub(keep_count);
+    let split = compact_split(messages);
     if split == 0 {
         return Ok((
             "History is already short; nothing to compact.".to_owned(),
@@ -1350,8 +1373,7 @@ fn deterministic_summary(messages: &[Message], todos: &Arc<Mutex<Vec<TodoItem>>>
 }
 
 fn deterministic_compact(messages: &[Message]) -> Vec<Message> {
-    let keep = messages.len().min(6);
-    let split = messages.len().saturating_sub(keep);
+    let split = compact_split(messages);
     let mut result = Vec::new();
     let mut note = String::from("[Earlier conversation truncated due to context limit]\n");
     for message in &messages[..split] {
@@ -1389,6 +1411,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn compact_keeps_tool_results_with_their_call() {
+        let mut messages = vec![
+            Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "task".into()
+                }]
+            };
+            8
+        ];
+        assert_eq!(compact_split(&messages), 2);
+        messages[1] = Message {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "a".into(),
+                name: "bash".into(),
+                input: serde_json::json!({}),
+            }],
+        };
+        messages[2].content = vec![ContentBlock::ToolResult {
+            tool_use_id: "a".into(),
+            content: "ok".into(),
+            is_error: false,
+        }];
+        assert_eq!(compact_split(&messages), 1);
+        assert_eq!(compact_split(&messages[1..]), 0);
+    }
+
+    #[test]
     fn repeated_outputs_only_shrink_in_request() {
         let result = |id: &str, content: String, is_error| Message {
             role: MessageRole::User,
@@ -1405,6 +1456,14 @@ mod tests {
             result("c", large.clone(), true),
             result("d", format!("{large}!"), false),
         ];
+        let mut batch = history[2].clone();
+        batch
+            .content
+            .extend(result("e", large.clone(), true).content);
+        let reduced = request_history(&[batch]);
+        assert!(
+            matches!(&reduced[0].content[1], ContentBlock::ToolResult {tool_use_id, content, is_error: true} if tool_use_id == "e" && content.contains("block #1"))
+        );
         let sent = request_history(&history);
         assert!(
             matches!(&sent[1].content[0], ContentBlock::ToolResult{tool_use_id,content,..} if tool_use_id=="b" && content.contains("#1"))
