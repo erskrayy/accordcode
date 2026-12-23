@@ -107,7 +107,7 @@ impl AccessMode {
         match self {
             Self::Auto => None,
             Self::Write => Some(
-                "Write mode: inspect files and modify them with edit_file, write_file, delete_file and move_file. Shell commands (bash) are disabled in this mode."
+                "Write mode: inspect files and modify them with edit_file, apply_patch, write_file, delete_file and move_file. Shell commands (bash) are disabled in this mode."
                     .to_owned(),
             ),
             Self::Plan => Some(
@@ -123,6 +123,7 @@ impl AccessMode {
                 [
                     "read_file",
                     "edit_file",
+                    "apply_patch",
                     "write_file",
                     "delete_file",
                     "move_file",
@@ -3677,7 +3678,7 @@ impl App {
         let extra = match self.mode {
             _ if review => None,
             AccessMode::Plan => Some("Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()),
-            AccessMode::Write => Some("Write mode: modify files directly with edit_file, write_file, delete_file and move_file. Shell commands (bash) are disabled; do not call bash.".to_owned()),
+            AccessMode::Write => Some("Write mode: modify files directly with edit_file, apply_patch, write_file, delete_file and move_file. Shell commands (bash) are disabled; do not call bash.".to_owned()),
             _ => self.mode.system_prompt(&self.cwd),
         };
         let system = agent::base_system_prompt(&self.cwd, extra.as_deref());

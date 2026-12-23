@@ -16,9 +16,10 @@ use tokio::io::AsyncReadExt;
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 11] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "read_file",
     "edit_file",
+    "apply_patch",
     "write_file",
     "delete_file",
     "move_file",
@@ -34,7 +35,7 @@ pub const TOOL_NAMES: [&str; 11] = [
 pub fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
-        "edit_file" | "write_file" | "delete_file" | "move_file"
+        "apply_patch" | "edit_file" | "write_file" | "delete_file" | "move_file"
     )
 }
 
@@ -107,6 +108,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path"]
             }),
+        },
+        ToolDefinition {
+            name: "apply_patch".to_owned(),
+            description: "Batch 1-32 exact replacements in existing workspace text files. Use relative paths. Each old_string must be nonempty and unique after preceding edits. All edits are checked before writing.".to_owned(),
+            input_schema: json!({"type":"object","required":["edits"],"properties":{"edits":{
+                "type":"array","minItems":1,"maxItems":32,"items":{"type":"object",
+                "properties":{"path":{"type":"string"},"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"}},
+                "required":["path","old_string","new_string"]}}}}),
         },
         ToolDefinition {
             name: "edit_file".to_owned(),
@@ -240,6 +249,14 @@ pub fn description_for(name: &str, input: &Value) -> String {
         )
         .trim()
         .to_owned(),
+        "apply_patch" => input["edits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(32)
+            .filter_map(|e| e["path"].as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
         "edit_file" | "write_file" | "delete_file" => {
             input["path"].as_str().unwrap_or("?").to_owned()
         }
@@ -302,6 +319,16 @@ pub fn rule_matches(rule: &str, tool: &str, input: &Value) -> bool {
         return false;
     }
     let candidate = match tool {
+        "apply_patch" => {
+            return input["edits"].as_array().is_some_and(|edits| {
+                !edits.is_empty()
+                    && edits.iter().all(|edit| {
+                        edit["path"]
+                            .as_str()
+                            .is_some_and(|path| wildcard_match(pattern, path))
+                    })
+            });
+        }
         "bash" => input["command"].as_str().unwrap_or("").to_owned(),
         "read_file" | "edit_file" | "write_file" | "delete_file" => {
             input["path"].as_str().unwrap_or("").to_owned()
@@ -579,14 +606,15 @@ pub async fn execute(
         return ToolOutcome::error("Plan mode is read-only: this tool is disabled");
     }
     match name {
-        "read_file" | "edit_file" | "write_file" | "delete_file" | "move_file" | "glob"
-        | "grep" | "todo_write" => {
+        "apply_patch" | "read_file" | "edit_file" | "write_file" | "delete_file" | "move_file"
+        | "glob" | "grep" | "todo_write" => {
             let runtime = runtime.clone();
             let name = name.to_owned();
             let input = input.clone();
             let cancellation = cancellation.clone();
             tokio::task::spawn_blocking(move || match name.as_str() {
                 "read_file" => read_file(&runtime, &input),
+                "apply_patch" => apply_patch(&runtime, &input, false),
                 "edit_file" => edit_file(&runtime, &input),
                 "write_file" => write_file(&runtime, &input),
                 "delete_file" => delete_file(&runtime, &input),
@@ -1055,6 +1083,167 @@ fn create_parent(path: &Path, tool: &str) -> std::result::Result<(), ToolOutcome
     Ok(())
 }
 
+pub fn patch_denied(rule: &str, input: &Value, root: &Path) -> bool {
+    input["edits"].as_array().is_some_and(|edits| {
+        edits.iter().any(|edit| {
+            let Some(path) = edit["path"].as_str() else {
+                return true;
+            };
+            [PathBuf::from(path), root.join(path)]
+                .iter()
+                .any(|candidate| {
+                    let item = json!({"path":candidate});
+                    rule_matches(rule, "edit_file", &item)
+                        || rule.strip_prefix("apply_patch:").is_some_and(|pattern| {
+                            wildcard_match(pattern, &candidate.to_string_lossy())
+                        })
+                })
+        })
+    })
+}
+
+fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutcome {
+    use std::{
+        io::{Read, Seek, Write},
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    struct Change {
+        file: fs::File,
+        before: String,
+        after: String,
+    }
+    fn save(file: &mut fs::File, text: &str) -> std::io::Result<()> {
+        file.rewind()?;
+        file.write_all(text.as_bytes())?;
+        file.set_len(text.len() as u64)?;
+        file.sync_data()
+    }
+    let Some(edits) = input["edits"]
+        .as_array()
+        .filter(|v| (1..=32).contains(&v.len()))
+    else {
+        return ToolOutcome::error("apply_patch requires 1-32 edits");
+    };
+    let root = match writable_root(runtime) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let mut changes = std::collections::BTreeMap::<&str, Change>::new();
+    for edit in edits {
+        let (Some(raw), Some(old), Some(new)) = (
+            edit["path"].as_str(),
+            edit["old_string"].as_str(),
+            edit["new_string"].as_str(),
+        ) else {
+            return ToolOutcome::error("Each edit requires path, old_string and new_string");
+        };
+        if raw.len() > 4096
+            || raw.chars().any(char::is_control)
+            || raw
+                .split('/')
+                .any(|p| matches!(p, "" | "." | ".." | ".git"))
+            || old.is_empty()
+            || new.contains('\0')
+        {
+            return ToolOutcome::error(
+                "Use a clean relative path, unique nonempty old_string and text replacement",
+            );
+        }
+        let change = match changes.entry(raw) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let path = match writable_path(&root, raw, "apply_patch") {
+                    Ok(p) => p,
+                    Err(e) => return ToolOutcome::error(e),
+                };
+                let load = || -> std::io::Result<Change> {
+                    let mut file = fs::OpenOptions::new()
+                        .read(true)
+                        .write(!preview)
+                        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                        .open(path)?;
+                    let meta = file.metadata()?;
+                    if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_WRITE_BYTES as u64 {
+                        return Err(std::io::Error::other(
+                            "expected a regular, single-link text file up to 2 MiB",
+                        ));
+                    }
+                    let mut before = String::new();
+                    (&mut file)
+                        .take(MAX_WRITE_BYTES as u64 + 1)
+                        .read_to_string(&mut before)?;
+                    if before.len() > MAX_WRITE_BYTES || before.contains('\0') {
+                        return Err(std::io::Error::other("invalid text file"));
+                    }
+                    Ok(Change {
+                        file,
+                        after: before.clone(),
+                        before,
+                    })
+                };
+                match load() {
+                    Ok(c) => e.insert(c),
+                    Err(err) => return ToolOutcome::error(format!("{raw}: {err}")),
+                }
+            }
+        };
+        let Some(pos) = change.after.find(old) else {
+            return ToolOutcome::error(format!("{raw}: old_string not found"));
+        };
+        if change.after[pos + old.chars().next().unwrap().len_utf8()..].contains(old) {
+            return ToolOutcome::error(format!("{raw}: ambiguous match; include more context"));
+        }
+        if change.after.len() - old.len() + new.len() > MAX_WRITE_BYTES {
+            return ToolOutcome::error(format!("{raw}: result exceeds 2 MiB"));
+        }
+        change.after.replace_range(pos..pos + old.len(), new);
+    }
+    changes.retain(|_, c| c.before != c.after);
+    let mut diff = String::new();
+    for (&path, c) in &changes {
+        diff.push_str(&simple_diff(&c.before, &c.after, path));
+        if diff.len() > 256 * 1024 {
+            return ToolOutcome::error("Patch preview exceeds 256 KiB. Split the changes.");
+        }
+    }
+    if !preview {
+        // Keep the original descriptors open so rollback never follows a replaced path.
+        let mut applied = Vec::new();
+        for (&path, c) in &mut changes {
+            let mut current = Vec::new();
+            let check = c.file.rewind().and_then(|_| {
+                (&mut c.file)
+                    .take(c.before.len() as u64 + 1)
+                    .read_to_end(&mut current)
+            });
+            let write = if check.is_err() || current != c.before.as_bytes() {
+                Err(std::io::Error::other(
+                    "File changed during patch or could not be re-read",
+                ))
+            } else {
+                let result = save(&mut c.file, &c.after);
+                applied.push((path, &mut c.file, &c.before));
+                result
+            };
+            if let Err(err) = write {
+                let mut failed = Vec::new();
+                for (name, file, text) in applied.into_iter().rev() {
+                    if save(file, text).is_err() {
+                        failed.push(name);
+                    }
+                }
+                return ToolOutcome::error(format!(
+                    "Write failed for {path}: {err}. Rollback failures: {failed:?}"
+                ));
+            }
+        }
+    }
+    let mut result = ToolOutcome::ok(format!("apply_patch: {} files changed", changes.len()));
+    result.files_changed = changes.keys().map(|p| p.to_string()).collect();
+    result.diff = Some(diff);
+    result
+}
+
 fn edit_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     edit_file_impl(runtime, input, false)
 }
@@ -1066,6 +1255,7 @@ pub(crate) fn preview_edit(runtime: &ToolRuntime, input: &Value) -> ToolOutcome 
 /// Preview the proposed change for any file-modifying tool.
 pub(crate) fn preview_change(runtime: &ToolRuntime, name: &str, input: &Value) -> ToolOutcome {
     match name {
+        "apply_patch" => apply_patch(runtime, input, true),
         "write_file" => write_file_impl(runtime, input, true),
         "delete_file" => delete_file_impl(runtime, input, true),
         "move_file" => move_file_impl(runtime, input, true),
@@ -2075,6 +2265,50 @@ mod tests {
         );
         fs::write(&path, "{}").unwrap();
         assert!(read(json!({"path":"demo.ipynb"})).is_error);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn apply_patch_checks_entire_batch_before_writing() {
+        let dir = temp_dir("multi-patch");
+        let rt = runtime(&dir);
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::write(&a, "alpha").unwrap();
+        fs::write(&b, "яяя").unwrap();
+        let patch = |path: &str, old: &str| {
+            json!({"edits":[
+                {"path":"a","old_string":"alpha","new_string":"beta"},
+                {"path":"a","old_string":"bet","new_string":"delt"},
+                {"path":path,"old_string":old,"new_string":"B"}
+            ]})
+        };
+        std::os::unix::fs::symlink(&b, dir.join("link")).unwrap();
+        for bad in [
+            patch("b", "яя"),
+            patch("b", ""),
+            patch("b", "missing"),
+            patch("link", "яяя"),
+            patch("../b", "яяя"),
+            patch("./b", "яяя"),
+        ] {
+            assert!(apply_patch(&rt, &bad, false).is_error);
+            assert_eq!(fs::read_to_string(&a).unwrap(), "alpha");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "яяя");
+        }
+        let good = patch("b", "яяя");
+        assert!(is_write_tool("apply_patch"));
+        assert!(patch_denied("edit_file:b", &good, &dir));
+        assert!(patch_denied("apply_patch:b", &good, &dir));
+        assert!(!rule_matches("apply_patch:a", "apply_patch", &good));
+        let preview = preview_change(&rt, "apply_patch", &good);
+        assert!(preview.diff.as_ref().unwrap().contains("+++ b/b"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "alpha");
+        let done = apply_patch(&rt, &good, false);
+        assert_eq!(done.files_changed, ["a", "b"]);
+        assert_eq!(done.diff, preview.diff);
+        assert_eq!(fs::read_to_string(a).unwrap(), "delta");
+        assert_eq!(fs::read_to_string(b).unwrap(), "B");
         fs::remove_dir_all(dir).unwrap();
     }
 

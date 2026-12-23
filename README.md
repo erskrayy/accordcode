@@ -100,7 +100,7 @@ code blocks).
 Результаты выполнения, вложения и метаданные пропускаются. Диапазон строк относится
 к этому представлению. Для исходного JSON передайте `raw: true`.
 
-Агентный цикл поддерживает инструменты `read_file`, `edit_file`,
+Агентный цикл поддерживает инструменты `read_file`, `edit_file`, `apply_patch`,
 `write_file`, `delete_file`, `move_file`, `glob`, `grep`, `bash`,
 `todo_write`, `web_search`, `web_fetch` с правилами allow/deny и
 запоминанием правил (`/permissions`); в `auto mode` подтверждение не

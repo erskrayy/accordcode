@@ -238,7 +238,7 @@ pub async fn run_council(
             request.cwd.display()
         );
         let implementer_system = match request.mode {
-            CouncilMode::Write => "You are the Implementer in an AccordCode Council. Write mode is active: modify files with edit_file or write_file, and use delete_file or move_file when needed (read_file, glob, grep and todo_write are also available). Shell commands (bash) are disabled; never call bash. Make targeted edits, verify what you can statically, and summarize what changed in the language of the Task.".to_owned(),
+            CouncilMode::Write => "You are the Implementer in an AccordCode Council. Write mode is active: modify files with edit_file, apply_patch or write_file, and use delete_file or move_file when needed (read_file, glob, grep and todo_write are also available). Shell commands (bash) are disabled; never call bash. Make targeted edits, verify what you can statically, and summarize what changed in the language of the Task.".to_owned(),
             _ => "You are the Implementer in an AccordCode Council. You have tools and must really edit files to complete the task. Make targeted edits, run verification commands, and summarize what changed in the language of the Task.".to_owned(),
         };
         let implementer_tools = if request.mode == CouncilMode::Write {
@@ -328,7 +328,7 @@ pub async fn run_council(
                 request.task, reviewer.text, diff
             );
             let fix_system = match request.mode {
-                CouncilMode::Write => "You are the Fixer in an AccordCode Council. Write mode is active: address only the blocking review findings with edit_file, write_file, delete_file or move_file (read_file, glob, grep and todo_write are also available); shell commands (bash) are disabled. Do not change unrelated behavior. Summarize in the language of the Task.".to_owned(),
+                CouncilMode::Write => "You are the Fixer in an AccordCode Council. Write mode is active: address only the blocking review findings with edit_file, apply_patch, write_file, delete_file or move_file (read_file, glob, grep and todo_write are also available); shell commands (bash) are disabled. Do not change unrelated behavior. Summarize in the language of the Task.".to_owned(),
                 _ => "You are the Fixer in an AccordCode Council. Address only the blocking review findings by editing files with tools. Do not change unrelated behavior. Summarize in the language of the Task.".to_owned(),
             };
             let fixer_tools = if request.mode == CouncilMode::Write {
@@ -392,6 +392,7 @@ fn write_mode_tools() -> Vec<String> {
     [
         "read_file",
         "edit_file",
+        "apply_patch",
         "write_file",
         "delete_file",
         "move_file",

@@ -190,7 +190,7 @@ pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
          Use the available tools to inspect and modify files. Prefer read_file with line ranges over dumping whole files.\n\
          Search before reading; limit command output, batch independent searches, and avoid redundant tool calls.\n\
          Run focused tests first and expand when needed. Preserve failures and complete the user's task.\n\
-         Use edit_file for targeted search-replace changes; use write_file only for new files or intentional full rewrites, and delete_file/move_file for removing or renaming files.\n\
+         Use apply_patch for coordinated exact replacements across files. Use edit_file for targeted search-replace changes; use write_file only for new files or intentional full rewrites, and delete_file/move_file for removing or renaming files.\n\
          Use todo_write to keep a concise task list.\n\
          Tool calls must follow the provided JSON schemas. Continue working until the task is complete, then answer clearly."
     );
@@ -990,6 +990,7 @@ fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
 fn tool_enabled(run: &AgentRun, name: &str) -> bool {
     tools::TOOL_NAMES.contains(&name)
         && !run.config.project_denies(name)
+        && !(name == "apply_patch" && run.config.project_denies("edit_file"))
         && run
             .config_store
             .as_ref()
@@ -1022,13 +1023,10 @@ async fn check_permission(
     cancellation: &Cancellation,
     events: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
 ) -> Result<bool> {
-    if run
-        .config
-        .permissions
-        .deny
-        .iter()
-        .any(|rule| rule_matches(rule, name, input))
-    {
+    if run.config.permissions.deny.iter().any(|rule| {
+        rule_matches(rule, name, input)
+            || (name == "apply_patch" && tools::patch_denied(rule, input, &run.cwd))
+    }) {
         return Ok(false);
     }
     if run
@@ -1580,6 +1578,8 @@ mod tests {
 
     #[test]
     fn permission_policy_confirms_writes_only_in_confirmation_mode() {
+        assert!(PermissionPolicy::ConfirmWrites.needs_prompt("apply_patch", &json!({})));
+        assert!(!PermissionPolicy::Auto.needs_prompt("apply_patch", &json!({})));
         assert!(!PermissionPolicy::Auto.needs_prompt("read_file", &json!({"path": "a"})));
         assert!(!PermissionPolicy::Auto.needs_prompt("edit_file", &json!({"path": "a"})));
         assert!(!PermissionPolicy::Auto.needs_prompt("bash", &json!({"command": "cargo test"})));

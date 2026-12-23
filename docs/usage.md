@@ -168,3 +168,23 @@ Use `$ARGUMENTS` in the template to insert the supplied text; otherwise argument
 are appended. Commands are prompts, not shell scripts, and normal tool permissions
 still apply. Files are limited to 32 KiB. Custom commands appear in the chat
 palette and can be selected with the keyboard or mouse.
+
+### Пакетные правки
+
+`apply_patch` принимает от 1 до 32 точных замен в существующих текстовых
+файлах проекта. Пример аргументов инструмента
+
+```json
+{"edits":[
+  {"path":"lib.rs","old_string":"fn old_name()","new_string":"fn new_name()"},
+  {"path":"main.rs","old_string":"lib::old_name();","new_string":"lib::new_name();"}
+]}
+```
+
+Относительные пути задаются от корня проекта. Ссылки, каталог `.git` и переходы
+через `..` запрещены. Лимиты составляют 2 МиБ на файл и 256 КиБ на общий diff.
+Каждый непустой фрагмент должен встретиться ровно один раз с учётом предыдущих
+замен. Ошибка проверки отменяет весь пакет до записи. При ошибке записи
+AccordCode пытается вернуть исходное содержимое и сообщает о сбоях отката.
+Аварийное завершение процесса и одновременная запись из других программ
+могут оставить частичные изменения.

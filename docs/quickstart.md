@@ -125,12 +125,12 @@ modifyOtherKeys=2). `Esc` останавливает текущий ответ �
 `bash` запускается через bubblewrap с записью в рабочий каталог; без
 bubblewrap он недоступен. Хостовые файлы остаются доступны для чтения,
 а сеть и некоторые сокеты могут быть доступны. `write mode` разрешает чтение и
-`edit_file`, но не `bash` (вызов `bash` отклоняется как недоступный в
+`edit_file` и `apply_patch`, но не `bash` (вызов `bash` отклоняется как недоступный в
 этом режиме). `plan mode` оставляет только read-only инструменты. В
 Council `auto` даёт инструменты с изоляцией shell-команд,
 `write` — подтверждаемые правки без shell, `plan` — только
 планирование (Planner → Critic → revision) без Implementer/Reviewer и
-без изменения файлов. Агент умеет `read_file`, `edit_file`, `glob`,
+без изменения файлов. Агент умеет `read_file`, `edit_file`, `apply_patch`, `glob`,
 `grep`, `bash`, `todo_write`; действуют правила allow/deny с
 запоминанием правил (`/permissions`). Большие счётчики токенов в
 thinking-заголовках, футере, `/context`, `/cost` и отчёте Council
@@ -217,7 +217,7 @@ Council `Shift+Tab` переключает `auto` / `write` / `plan`, котор
 `/arena "<task>" [--budget <tokens|$>] [--no-review]`. Фазы: Planner
 (JSON: steps/files_to_touch/risks) → Critic (APPROVE/REVISE с severity
 blocking|nit) → один раунд правок → Implementer (реально правит файлы
-через `read_file`/`edit_file`/`glob`/`grep`/`bash`/`todo_write`) →
+через `read_file`/`edit_file`/`apply_patch`/`glob`/`grep`/`bash`/`todo_write`) →
 Reviewer (видит дифф, только blocking) → один раунд фиксов; в `plan`
 режиме выполняется только планирование. Каждая фаза стримится в UI и
 пишется в JSONL сессии (`council_phase` с reasoning, трейсом
