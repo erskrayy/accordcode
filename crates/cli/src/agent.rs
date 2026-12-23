@@ -151,6 +151,7 @@ impl Budget {
     }
 }
 
+#[derive(Clone)]
 pub struct AgentRun {
     pub fallback_model: Option<(String, u64)>,
     pub model: ModelRef,
@@ -359,6 +360,18 @@ fn request_history(messages: &[Message]) -> Vec<Message> {
     history
 }
 
+const LOCAL_READS: [&str; 3] = ["read_file", "glob", "grep"];
+
+fn scout_task(input: &Value) -> Result<&str> {
+    input["task"]
+        .as_str()
+        .map(str::trim)
+        .filter(|task| {
+            !task.is_empty() && task.chars().count() <= 1024 && !task.contains("[image:")
+        })
+        .ok_or_else(|| AccordError::invalid("Expected a text-only scout task of 1–1024 characters"))
+}
+
 pub async fn run_chat(
     transport: &HttpModelTransport<SecretToolStore>,
     mut request: AgentRun,
@@ -370,12 +383,7 @@ pub async fn run_chat(
         return run(transport, request, cancellation, events).await;
     };
     request.read_only = true;
-    request.allowed_tools = Some(
-        ["read_file", "glob", "grep"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-    );
+    request.allowed_tools = Some(LOCAL_READS.into_iter().map(String::from).collect());
     let task = request
         .messages
         .pop()
@@ -392,6 +400,56 @@ pub async fn run_chat(
     history.append(&mut result.messages);
     result.messages = history;
     Ok(result)
+}
+
+async fn run_scout(
+    transport: &HttpModelTransport<SecretToolStore>,
+    run: &AgentRun,
+    task: &str,
+    cancellation: Cancellation,
+    total_metrics: &mut Vec<ResponseMetrics>,
+    events: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
+) -> tools::ToolOutcome {
+    let mut child = run.clone();
+    child.role = "scout".into();
+    child.read_only = true;
+    child.session = None;
+    child.allowed_tools = Some(
+        LOCAL_READS
+            .into_iter()
+            .filter(|n| tool_enabled(run, n))
+            .map(String::from)
+            .collect(),
+    );
+    child.system.push_str("\nYou are a read-only scout. Search local code, then return concise findings with file paths and line numbers. Finish within four model requests.");
+    child.messages = vec![Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: task.to_owned(),
+        }],
+    }];
+    child.max_iterations = child.max_iterations.min(4);
+    child.max_output_tokens = child.max_output_tokens.min(1024);
+    let mut report = |event| {
+        if let AgentEvent::Metrics(metrics) = event {
+            if let Some(session) = &run.session {
+                let _ = session.append(&SessionEvent::UsageRecord {
+                    turn: run.turn,
+                    metrics: metrics.clone(),
+                });
+            }
+            total_metrics.push(metrics.clone());
+            events(AgentEvent::Metrics(metrics))?;
+        }
+        Ok(())
+    };
+    match Box::pin(self::run(transport, child, cancellation, &mut report)).await {
+        Ok(result) if !result.interrupted && !result.text.trim().is_empty() => {
+            tools::ToolOutcome::ok(truncate_text(&result.text, 4096))
+        }
+        Ok(_) => tools::ToolOutcome::error("Scout stopped without a report"),
+        Err(_) => tools::ToolOutcome::error("Scout request failed"),
+    }
 }
 
 pub async fn run(
@@ -436,6 +494,7 @@ pub async fn run(
     let mut warned_80 = false;
     let mut context_window = run.config.context_window.max(1000);
 
+    let mut scout_used = false;
     let mut pending_images = Vec::new();
     let mut iteration = 0;
     loop {
@@ -911,14 +970,35 @@ pub async fn run(
                                 image: None,
                             },
                             Ok(()) => {
-                                let outcome = tools::execute(
-                                    &runtime,
-                                    &name,
-                                    &input,
-                                    &cancellation,
-                                    &run.config,
-                                )
-                                .await;
+                                let outcome = if name == "scout" {
+                                    match scout_task(&input) {
+                                        Err(e) => tools::ToolOutcome::error(e.to_string()),
+                                        Ok(_) if scout_used => tools::ToolOutcome::error(
+                                            "Scout already used this turn",
+                                        ),
+                                        Ok(task) => {
+                                            scout_used = true;
+                                            run_scout(
+                                                transport,
+                                                &run,
+                                                task,
+                                                cancellation.clone(),
+                                                &mut total_metrics,
+                                                events,
+                                            )
+                                            .await
+                                        }
+                                    }
+                                } else {
+                                    tools::execute(
+                                        &runtime,
+                                        &name,
+                                        &input,
+                                        &cancellation,
+                                        &run.config,
+                                    )
+                                    .await
+                                };
                                 let _ = run_hooks(
                                     &run.config.hooks,
                                     "post_tool",
@@ -1542,6 +1622,18 @@ mod tests {
         assert!(unavailable_tool_message("bash", true).contains("Write or Auto"));
         assert!(unavailable_tool_message("read_file", true).contains("allowed tools list"));
         assert!(unavailable_tool_message("bash", false).contains("allowed tools list"));
+    }
+
+    #[test]
+    fn scout_only_accepts_bounded_plain_text() {
+        assert_eq!(
+            scout_task(&json!({"task":" find callers "})).unwrap(),
+            "find callers"
+        );
+        for task in [" ", "[image:/tmp/test.png]", &"a".repeat(1025)] {
+            assert!(scout_task(&json!({"task":task})).is_err());
+        }
+        assert!(!LOCAL_READS.contains(&"scout"));
     }
 
     #[test]

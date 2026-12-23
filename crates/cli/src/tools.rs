@@ -16,7 +16,8 @@ use tokio::io::AsyncReadExt;
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 12] = [
+pub const TOOL_NAMES: [&str; 13] = [
+    "scout",
     "read_file",
     "edit_file",
     "apply_patch",
@@ -62,7 +63,7 @@ pub struct ToolOutcome {
 }
 
 impl ToolOutcome {
-    fn ok(output: impl Into<String>) -> Self {
+    pub(crate) fn ok(output: impl Into<String>) -> Self {
         Self {
             output: output.into(),
             is_error: false,
@@ -172,6 +173,11 @@ pub fn definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "scout".to_owned(),
+            description: "Delegate one independent local code search to a read-only agent without chat history. Once per turn, up to 4 model requests. Prefer grep for simple questions.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"task":{"type":"string","maxLength":1024}},"required":["task"],"additionalProperties":false}),
+        },
+        ToolDefinition {
             name: "glob".to_owned(),
             description: "List files matching a glob pattern relative to the working directory (supports *, ** and ?).".to_owned(),
             input_schema: json!({
@@ -269,6 +275,7 @@ pub fn description_for(name: &str, input: &Value) -> String {
             input["from"].as_str().unwrap_or("?"),
             input["to"].as_str().unwrap_or("?")
         ),
+        "scout" => input["task"].as_str().unwrap_or("?").to_owned(),
         "glob" => input["pattern"].as_str().unwrap_or("?").to_owned(),
         "grep" => format!(
             "{:?} in {}",
