@@ -28,7 +28,11 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
     ];
     let mut result = Vec::new();
     let mut names = HashSet::new();
-    for root in roots {
+    for (prefix, root) in roots
+        .into_iter()
+        .map(|root| (String::new(), root))
+        .chain(crate::commands::plugin_dirs(home, "skills"))
+    {
         if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
             || !root
                 .parent()
@@ -66,9 +70,11 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
             {
                 continue;
             }
-            if let Some((name, description, disable_model_invocation)) = metadata(&text)
-                && names.insert(name.clone())
-            {
+            if let Some((name, description, disable_model_invocation)) = metadata(&text) {
+                let name = format!("{prefix}{name}");
+                if !names.insert(name.clone()) {
+                    continue;
+                }
                 result.push(Skill {
                     name,
                     description,

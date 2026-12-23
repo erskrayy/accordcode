@@ -43,13 +43,58 @@ pub fn list_skills(cwd: &Path, args: &str) -> Result<String> {
     Ok(output)
 }
 
+fn valid_component(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+pub(crate) fn plugin_dirs(home: &Path, kind: &str) -> Vec<(String, PathBuf)> {
+    let base = home.join(".accordcode");
+    let plugins = base.join("plugins");
+    let directory = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !home.is_absolute() || !directory(&base) || !directory(&plugins) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(plugins) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<_> = entries
+        .flatten()
+        .take(128)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let root = entry.path().join(kind);
+            (valid_component(&name) && directory(&entry.path()) && directory(&root))
+                .then_some((format!("{name}:"), root))
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn plugin_file(home: &Path, kind: &str, name: &str) -> Option<PathBuf> {
+    let (plugin, item) = name.split_once(':')?;
+    if !valid_component(item) {
+        return None;
+    }
+    plugin_dirs(home, kind)
+        .into_iter()
+        .find(|(prefix, _)| prefix.strip_suffix(':') == Some(plugin))
+        .map(|(_, root)| root.join(format!("{item}.md")))
+}
+
 /// Discover local command names for completion; project entries shadow user entries.
 pub fn custom_command_names(cwd: &Path, home: &Path) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
-    for root in [
-        cwd.join(".accordcode/commands"),
-        home.join(".accordcode/commands"),
-    ] {
+    for (prefix, root) in [
+        (String::new(), cwd.join(".accordcode/commands")),
+        (String::new(), home.join(".accordcode/commands")),
+    ]
+    .into_iter()
+    .chain(plugin_dirs(home, "commands"))
+    {
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
@@ -74,14 +119,10 @@ pub fn custom_command_names(cwd: &Path, home: &Path) -> Vec<String> {
             let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-            {
+            if !valid_component(name) {
                 continue;
             }
-            let name = format!("/{name}");
+            let name = format!("/{prefix}{name}");
             if name != "/skill" && canonical(&name).is_none() {
                 names.insert(name);
             }
@@ -124,19 +165,15 @@ pub fn custom_prompt(cwd: &Path, home: &Path, input: &str) -> Result<Option<Stri
     let Some(name) = raw.strip_prefix('/') else {
         return Ok(None);
     };
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        || canonical(raw).is_some()
-    {
+    if canonical(raw).is_some() {
         return Ok(None);
     }
-    for root in [
-        cwd.join(".accordcode/commands"),
-        home.join(".accordcode/commands"),
-    ] {
-        let path = root.join(format!("{name}.md"));
+    let paths = if valid_component(name) {
+        [cwd, home].map(|root| Some(root.join(".accordcode/commands").join(format!("{name}.md"))))
+    } else {
+        [plugin_file(home, "commands", name), None]
+    };
+    for path in paths.into_iter().flatten() {
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -946,20 +983,15 @@ fn profile_task(home: Option<&Path>, args: &str) -> Result<String> {
         .trim()
         .split_once(char::is_whitespace)
         .ok_or_else(usage)?;
-    if !name
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-    {
-        return Err(usage());
-    }
     let instructions = if name == "scout" {
         "Find the relevant code with minimal reads. Report concise findings with file paths and line numbers.".to_owned()
     } else {
-        let path = home
-            .filter(|p| p.is_absolute())
-            .ok_or_else(usage)?
-            .join(".accordcode/agents")
-            .join(format!("{name}.md"));
+        let home = home.filter(|p| p.is_absolute()).ok_or_else(usage)?;
+        let path = if valid_component(name) {
+            home.join(".accordcode/agents").join(format!("{name}.md"))
+        } else {
+            plugin_file(home, "agents", name).ok_or_else(usage)?
+        };
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 32768) {
             return Err(AccordError::invalid(format!(
                 "Expected a regular agent profile up to 32 KiB at {}",
@@ -1248,6 +1280,56 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
 #[cfg(test)]
 mod command_palette_tests {
     use super::*;
+
+    #[test]
+    fn plugin_commands_and_agents_are_namespaced() {
+        let home = std::env::temp_dir().join(format!("accord-plugin-{}", std::process::id()));
+        let plugin = home.join(".accordcode/plugins/demo");
+        for kind in ["commands", "agents"] {
+            fs::create_dir_all(plugin.join(kind)).unwrap();
+            fs::write(plugin.join(kind).join("review.md"), "Inspect $ARGUMENTS").unwrap();
+        }
+        let cwd = home.join("project");
+        assert_eq!(custom_command_names(&cwd, &home), ["/demo:review"]);
+        assert_eq!(
+            custom_prompt(&cwd, &home, "/demo:review src")
+                .unwrap()
+                .as_deref(),
+            Some("Inspect src")
+        );
+        assert!(
+            profile_task(Some(&home), "demo:review src")
+                .unwrap()
+                .contains("Inspect")
+        );
+        assert!(profile_task(Some(&home), "demo:../commands/review src").is_err());
+        let skill = plugin.join("skills/check");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: check\ndescription: Check code\ndisable-model-invocation: true\n---\n",
+        )
+        .unwrap();
+        let skills = crate::skills::discover(&cwd, &home);
+        assert_eq!(skills[0].name, "demo:check");
+        assert!(skills[0].disable_model_invocation);
+        assert!(
+            custom_prompt(&cwd, &home, "/skill demo:check")
+                .unwrap()
+                .unwrap()
+                .contains("skills/check/SKILL.md")
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&plugin, plugin.with_file_name("link")).unwrap();
+            assert!(
+                custom_prompt(&cwd, &home, "/link:review")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn agent_profiles_require_explicit_safe_names_and_tasks() {
