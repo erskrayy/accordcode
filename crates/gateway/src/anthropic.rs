@@ -13,6 +13,11 @@ use crate::{
 };
 
 pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
+    let target = std::env::var("ACCORDCODE_ANTHROPIC_CACHE").ok();
+    body_with_cache(request, target.as_deref())
+}
+
+pub(crate) fn body_with_cache(request: &NormalizedRequest, target: Option<&str>) -> Result<Value> {
     let messages: Vec<Value> = request.messages.iter().map(|message| {
         let content: Vec<Value> = message.content.iter().map(|block| match block {
             ContentBlock::Text { text } => json!({"type": "text", "text": text}),
@@ -26,6 +31,9 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
         "model": request.model.model_id, "max_tokens": request.limits.max_output_tokens,
         "messages": messages, "stream": true,
     });
+    if target == Some(request.model.connection_id.as_str()) {
+        body["cache_control"] = json!({"type": "ephemeral", "ttl": "5m"});
+    }
     if let Some(system) = &request.system {
         body["system"] = json!(system);
     }

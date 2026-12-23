@@ -416,7 +416,19 @@ fn tool_error_results_are_encoded_for_every_protocol() {
     let responses = crate::openai_responses::body(&request).unwrap();
     assert_eq!(responses["input"][2]["type"], "function_call_output");
     assert_eq!(responses["input"][2]["output"], "Error: Permission denied");
-    let anthropic = crate::anthropic::body(&request).unwrap();
+    for target in [None, Some("other")] {
+        assert!(
+            crate::anthropic::body_with_cache(&request, target)
+                .unwrap()
+                .get("cache_control")
+                .is_none()
+        );
+    }
+    let anthropic = crate::anthropic::body_with_cache(&request, Some("conn-test")).unwrap();
+    assert_eq!(
+        anthropic["cache_control"],
+        serde_json::json!({"type":"ephemeral","ttl":"5m"})
+    );
     assert_eq!(anthropic["messages"][2]["content"][0]["is_error"], true);
     assert!(chat.get("reasoning_effort").is_none());
     assert!(responses.get("reasoning").is_none());
