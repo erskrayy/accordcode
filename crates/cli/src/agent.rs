@@ -366,6 +366,7 @@ pub async fn run(
     events: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
 ) -> Result<AgentResult> {
     let runtime = ToolRuntime {
+        jobs: Default::default(),
         root: run.cwd.clone(),
         todos: Arc::clone(&run.todos),
         read_only: run.read_only,
@@ -1053,6 +1054,7 @@ async fn check_permission(
     }
     let description = if tools::is_write_tool(name) {
         let runtime = ToolRuntime {
+            jobs: Default::default(),
             root: run.cwd.clone(),
             todos: Arc::clone(&run.todos),
             read_only: run.read_only,

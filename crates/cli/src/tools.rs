@@ -47,6 +47,7 @@ pub struct TodoItem {
 
 #[derive(Clone)]
 pub struct ToolRuntime {
+    pub jobs: Arc<Mutex<BashJobs>>,
     pub root: PathBuf,
     pub todos: Arc<Mutex<Vec<TodoItem>>>,
     pub read_only: bool,
@@ -199,14 +200,17 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "bash".to_owned(),
-            description: "Run a shell command in the working directory. Output is truncated and cancelled processes are killed as a process group.".to_owned(),
+            description: "Run a shell command in the working directory. Set background=true to run concurrently. Before finishing this turn call bash with only job_id and action (status, wait for output, or cancel). Uncollected jobs are cancelled at turn end.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_ms": {"type": "integer"}
+                    "timeout_ms": {"type": "integer"},
+                    "background": {"type":"boolean"},
+                    "job_id": {"type":"integer","minimum":1},
+                    "action": {"type":"string","enum":["status","wait","cancel"]}
                 },
-                "required": ["command"]
+                "additionalProperties": false
             }),
         },
         ToolDefinition {
@@ -273,6 +277,14 @@ pub fn description_for(name: &str, input: &Value) -> String {
         ),
         "web_search" => input["query"].as_str().unwrap_or("").to_owned(),
         "web_fetch" => input["url"].as_str().unwrap_or("").to_owned(),
+        "bash" if input["job_id"].is_u64() && input.get("command").is_none() => format!(
+            "{} job #{}",
+            input["action"].as_str().unwrap_or("unknown"),
+            input["job_id"]
+        ),
+        "bash" if input["background"] == true => {
+            format!("[background] {}", input["command"].as_str().unwrap_or(""))
+        }
         "bash" => input["command"].as_str().unwrap_or("").to_owned(),
         "todo_write" => {
             let count = input["todos"].as_array().map_or(0, Vec::len);
@@ -293,7 +305,8 @@ pub fn permission_pattern(name: &str, input: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(" ");
             if first.is_empty() {
-                "bash".to_owned()
+                // Remembering a job action must never authorize shell commands.
+                "bash:".to_owned()
             } else {
                 format!("bash:{first}*")
             }
@@ -600,7 +613,7 @@ pub async fn execute(
     name: &str,
     input: &Value,
     cancellation: &Cancellation,
-    config: &AppConfig,
+    _config: &AppConfig,
 ) -> ToolOutcome {
     if runtime.read_only && (is_write_tool(name) || name == "bash") {
         return ToolOutcome::error("Plan mode is read-only: this tool is disabled");
@@ -627,7 +640,7 @@ pub async fn execute(
             .await
             .unwrap_or_else(|_| ToolOutcome::error("Tool execution task failed"))
         }
-        "bash" => bash(runtime, input, cancellation, config).await,
+        "bash" => bash(runtime, input, cancellation).await,
         "web_search" => web_search(input, cancellation).await,
         "web_fetch" => {
             match crate::web_fetch::fetch(input["url"].as_str().unwrap_or(""), cancellation).await {
@@ -1899,12 +1912,98 @@ fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
     }
 }
 
-async fn bash(
-    runtime: &ToolRuntime,
-    input: &Value,
-    cancellation: &Cancellation,
-    config: &AppConfig,
-) -> ToolOutcome {
+#[derive(Default)]
+pub struct BashJobs {
+    next: u64,
+    active: std::collections::HashMap<u64, BashJob>,
+}
+
+struct BashJob {
+    cancel: Cancellation,
+    task: tokio::task::JoinHandle<ToolOutcome>,
+}
+
+impl Drop for BashJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+async fn bash(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> ToolOutcome {
+    if input.get("job_id").is_some() || input.get("action").is_some() {
+        let (Some(id), Some(action @ ("status" | "wait" | "cancel"))) =
+            (input["job_id"].as_u64(), input["action"].as_str())
+        else {
+            return ToolOutcome::error("Provide job_id and action: status, wait or cancel");
+        };
+        if input.get("command").is_some() || input.get("background").is_some() {
+            return ToolOutcome::error("Job actions cannot include a command or background flag");
+        }
+        let mut job = {
+            let mut jobs = runtime.jobs.lock().unwrap();
+            let Some(job) = jobs.active.get(&id) else {
+                return ToolOutcome::error("Unknown or already collected bash job");
+            };
+            if action == "status" {
+                return ToolOutcome::ok(if job.task.is_finished() {
+                    "finished; use wait for output"
+                } else {
+                    "running"
+                });
+            }
+            jobs.active.remove(&id).unwrap()
+        };
+        if action == "cancel" {
+            job.cancel.cancel();
+        }
+        return (&mut job.task)
+            .await
+            .unwrap_or_else(|_| ToolOutcome::error("Background command failed"));
+    }
+    if input
+        .get("background")
+        .is_some_and(|flag| !flag.is_boolean())
+    {
+        return ToolOutcome::error("background must be boolean");
+    }
+    if input["background"] != true {
+        return run_shell(&runtime.root, input, cancellation).await;
+    }
+    if input["command"].as_str().unwrap_or("").trim().is_empty() || cancellation.is_cancelled() {
+        return ToolOutcome::error("Missing command or cancelled turn");
+    }
+    let mut jobs = runtime.jobs.lock().unwrap();
+    if jobs.active.len() >= 4 {
+        return ToolOutcome::error("Collect a job with wait first (limit 4)");
+    }
+    jobs.next += 1;
+    let id = jobs.next;
+    let root = runtime.root.clone();
+    let input = input.clone();
+    let parent = cancellation.clone();
+    let cancel = Cancellation::default();
+    let child = cancel.clone();
+    let task = tokio::spawn(async move {
+        let shell = run_shell(&root, &input, &child);
+        tokio::pin!(shell);
+        tokio::select! {
+            result = &mut shell => result,
+            _ = wait_cancel(&parent) => {
+                child.cancel();
+                shell.await
+            }
+        }
+    });
+    jobs.active.insert(id, BashJob { cancel, task });
+    ToolOutcome::ok(format!(
+        "Queued bash job_id={id}. Use wait to collect output before ending this turn."
+    ))
+}
+
+async fn run_shell(workspace: &Path, input: &Value, cancellation: &Cancellation) -> ToolOutcome {
+    if cancellation.is_cancelled() {
+        return ToolOutcome::error("Command cancelled before launch");
+    }
     let command = input["command"].as_str().unwrap_or("");
     if command.trim().is_empty() {
         return ToolOutcome::error("bash requires command");
@@ -1915,7 +2014,7 @@ async fn bash(
         .clamp(100, 600_000);
     // Fail closed when bubblewrap or user namespaces are unavailable. The host
     // filesystem is read-only except the explicitly selected workspace.
-    let root = match fs::canonicalize(&runtime.root) {
+    let root = match fs::canonicalize(workspace) {
         Ok(root) if safe_workspace(&root) => root,
         _ => return ToolOutcome::error("bash requires a non-system workspace"),
     };
@@ -1948,10 +2047,11 @@ async fn bash(
             "-c",
         ])
         .arg(command)
-        .current_dir(&runtime.root)
+        .current_dir(workspace)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .process_group(0)
         .spawn()
     {
@@ -2003,7 +2103,7 @@ async fn bash(
     }
     let out = stdout_output.lock().unwrap().text(64 * 1024);
     let err = stderr_output.lock().unwrap().text(32 * 1024);
-    let _ = config;
+
     let mut output = String::new();
     if !out.trim().is_empty() {
         output.push_str(&out);
@@ -2180,6 +2280,7 @@ mod tests {
 
     fn runtime(root: &Path) -> ToolRuntime {
         ToolRuntime {
+            jobs: Default::default(),
             root: root.to_path_buf(),
             todos: Arc::new(Mutex::new(Vec::new())),
             read_only: false,
@@ -2688,6 +2789,78 @@ mod tests {
         assert!(!dir.join("new.txt").exists());
         assert!(dir.join("nested/b.txt").exists());
         assert!(!dir.join("nested/c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn bash_background_stops_when_turn_ends() {
+        let dir = temp_dir("bg-drop");
+        let rt = runtime(&dir);
+        let token = Cancellation::default();
+        let start = json!({"command":"touch started; sleep 0.4; touch leaked","background":true});
+        let action = json!({"job_id":1,"action":"status"});
+        let rule = permission_pattern("bash", &action);
+        assert!(rule_matches(&rule, "bash", &action));
+        assert!(!rule_matches(&rule, "bash", &start));
+        let config = AppConfig::default();
+        assert!(!execute(&rt, "bash", &start, &token, &config).await.is_error);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            execute(&rt, "bash", &action, &token, &config).await.output,
+            "running"
+        );
+        drop(rt);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!dir.join("leaked").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bash_background_is_turn_local_and_collects_once() {
+        let dir = temp_dir("bg");
+        let mut rt = runtime(&dir);
+        let config = AppConfig::default();
+        let token = Cancellation::default();
+        let start = json!({"command":"printf ready; exit 7","background":true});
+        let wait = json!({"job_id":1,"action":"wait"});
+        rt.read_only = true;
+        assert!(execute(&rt, "bash", &start, &token, &config).await.is_error);
+        rt.read_only = false;
+        assert!(
+            execute(&rt, "bash", &start, &token, &config)
+                .await
+                .output
+                .contains("job_id=1")
+        );
+        assert!(
+            execute(&runtime(&dir), "bash", &wait, &token, &config)
+                .await
+                .is_error
+        );
+        let result = execute(&rt, "bash", &wait, &token, &config).await;
+        assert!(
+            result.is_error
+                && result.output.contains("ready")
+                && result.output.contains("exit code 7"),
+            "{}",
+            result.output
+        );
+        assert!(execute(&rt, "bash", &wait, &token, &config).await.is_error);
+        let slow = json!({"command":"sleep 10","background":true});
+        assert!(!execute(&rt, "bash", &slow, &token, &config).await.is_error);
+        let stop = json!({"job_id":2,"action":"cancel"});
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute(&rt, "bash", &stop, &token, &config),
+        )
+        .await
+        .unwrap();
+        assert!(result.output.contains("cancelled"), "{}", result.output);
     }
 
     #[tokio::test]
