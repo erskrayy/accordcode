@@ -13,6 +13,9 @@ use crate::{
     tools::TodoItem,
 };
 
+mod plugins;
+pub use plugins::handle_plugins;
+
 pub struct CommandSpec {
     pub name: &'static str,
     pub description: &'static str,
@@ -109,12 +112,13 @@ fn component_dirs(base: &Path, kind: &str) -> Vec<PathBuf> {
     roots
 }
 
-fn plugin_body(text: String, name: &str) -> String {
-    if name.contains(':') && text.lines().next() == Some("---") {
-        let mut lines = text.split_inclusive('\n').skip(1);
-        while let Some(line) = lines.next() {
-            if line.trim_end() == "---" {
-                return lines.collect();
+fn plugin_body(text: &str, from_plugin: bool) -> &str {
+    if from_plugin && text.lines().next() == Some("---") {
+        let mut body = text;
+        for (i, line) in text.split_inclusive('\n').enumerate() {
+            body = &body[line.len()..];
+            if i > 0 && line.trim_end() == "---" {
+                return body;
             }
         }
     }
@@ -122,6 +126,18 @@ fn plugin_body(text: String, name: &str) -> String {
 }
 
 pub(crate) fn plugin_dirs(home: &Path, kind: &str) -> Vec<(String, PathBuf)> {
+    let mut dirs = Vec::new();
+    for (name, path) in installed_plugins(home) {
+        if plugins::enabled(&path) {
+            for root in component_dirs(&path, kind) {
+                dirs.push((format!("{name}:"), root));
+            }
+        }
+    }
+    dirs
+}
+
+fn installed_plugins(home: &Path) -> Vec<(String, PathBuf)> {
     let base = home.join(".accordcode");
     let plugins = base.join("plugins");
     let directory = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
@@ -140,13 +156,7 @@ pub(crate) fn plugin_dirs(home: &Path, kind: &str) -> Vec<(String, PathBuf)> {
         })
         .collect();
     packages.sort();
-    let mut dirs = Vec::new();
-    for (name, path) in packages {
-        for root in component_dirs(&path, kind) {
-            dirs.push((format!("{name}:"), root));
-        }
-    }
-    dirs
+    packages
 }
 
 fn plugin_file(home: &Path, kind: &str, name: &str) -> Option<PathBuf> {
@@ -266,7 +276,7 @@ pub fn custom_prompt(cwd: &Path, home: &Path, input: &str) -> Result<Option<Stri
         }
         let template = fs::read_to_string(&path)
             .map_err(|error| AccordError::invalid(format!("Cannot read command: {error}")))?;
-        let template = plugin_body(template, name);
+        let template = plugin_body(&template, name.contains(':'));
         if template.len() > 32 * 1024 || template.trim().is_empty() {
             return Err(AccordError::invalid("Command is empty or too large"));
         }
@@ -274,7 +284,7 @@ pub fn custom_prompt(cwd: &Path, home: &Path, input: &str) -> Result<Option<Stri
         let prompt = if template.contains("$ARGUMENTS") {
             template.replace("$ARGUMENTS", args)
         } else if args.is_empty() {
-            template
+            template.to_owned()
         } else {
             format!("{}\n\n{}", template.trim_end(), args)
         };
@@ -396,6 +406,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/skills",
         description: "List available local skills",
+    },
+    CommandSpec {
+        name: "/plugins",
+        description: "Browse, install or toggle local plugins",
     },
     CommandSpec {
         name: "/hooks",
@@ -1077,11 +1091,11 @@ fn profile_task(home: Option<&Path>, args: &str) -> Result<String> {
         }
         let text = fs::read_to_string(path)
             .map_err(|e| AccordError::invalid(format!("Cannot read agent profile: {e}")))?;
-        let text = plugin_body(text, name);
+        let text = plugin_body(&text, name.contains(':'));
         if text.trim().is_empty() || text.len() > 32768 {
             return Err(AccordError::invalid("Invalid agent profile size"));
         }
-        text
+        text.to_owned()
     };
     Ok(format!(
         "Read-only agent {name}. Only local file reads and searches are available.\n{}\n\nTask: {}",

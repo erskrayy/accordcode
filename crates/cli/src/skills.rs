@@ -87,7 +87,7 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
     result
 }
 
-fn metadata(text: &str) -> Option<(String, String, bool)> {
+pub(crate) fn metadata(text: &str) -> Option<(String, String, bool)> {
     let mut lines = text.lines().peekable();
     if lines.next()?.trim() != "---" {
         return None;

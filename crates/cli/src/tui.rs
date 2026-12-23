@@ -2182,6 +2182,9 @@ impl App {
             "/skills" => {
                 self.output(commands::list_skills(Path::new(&self.cwd), args)?);
             }
+            "/plugins" => {
+                self.output(commands::handle_plugins(Path::new(&self.cwd), args)?);
+            }
             "/model" => {
                 self.command_model(args)?;
             }
