@@ -165,7 +165,8 @@ import json, pathlib, signal, subprocess, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 child = subprocess.Popen(['/usr/bin/sleep', '60'])
 settings = sys.argv[sys.argv.index('--settings') + 1]
-pathlib.Path('child.json').write_text(json.dumps({'pid':child.pid,'settings':settings}))
+pathlib.Path('child.tmp').write_text(json.dumps({'pid':child.pid,'settings':settings}))
+pathlib.Path('child.tmp').replace('child.json')
 while True:
     time.sleep(0.02)
 "#,
@@ -253,7 +254,8 @@ async fn dropping_run_future_stops_child_and_gateway() {
     let script = setup.root.join("fake-drop");
     fs::write(&script, r#"#!/usr/bin/python3
 import json, os, pathlib, sys, time
-pathlib.Path('drop.json').write_text(json.dumps({'pid':os.getpid(),'url':os.environ['ANTHROPIC_BASE_URL'],'settings':sys.argv[sys.argv.index('--settings')+1]}))
+pathlib.Path('drop.tmp').write_text(json.dumps({'pid':os.getpid(),'url':os.environ['ANTHROPIC_BASE_URL'],'settings':sys.argv[sys.argv.index('--settings')+1]}))
+pathlib.Path('drop.tmp').replace('drop.json')
 time.sleep(60)
 "#).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
