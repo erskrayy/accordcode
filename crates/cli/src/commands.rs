@@ -50,6 +50,77 @@ fn valid_component(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+fn plugin_subdir(base: &Path, relative: &str) -> Option<PathBuf> {
+    let mut path = base.to_owned();
+    for part in Path::new(relative).components() {
+        match part {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(name) => path.push(name),
+            _ => return None,
+        }
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+    }
+    (path != base).then_some(path)
+}
+
+fn component_dirs(base: &Path, kind: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut add = |relative: &str| {
+        if let Some(path) = plugin_subdir(base, relative)
+            && !roots.contains(&path)
+        {
+            roots.push(path);
+        }
+    };
+    add(kind);
+    add(&format!(".opencode/{kind}"));
+    if kind == "skills" {
+        add(".agents/skills");
+    }
+    for format in [".claude-plugin", ".codex-plugin"] {
+        let Some(dir) = plugin_subdir(base, format) else {
+            continue;
+        };
+        let file = dir.join("plugin.json");
+        if !fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= 65536) {
+            continue;
+        }
+        let Some(manifest) = fs::read(file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        else {
+            continue;
+        };
+        let field = &manifest[kind];
+        for value in field
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(field))
+            .iter()
+            .take(16)
+        {
+            if let Some(relative) = value.as_str().filter(|v| v.len() <= 512) {
+                add(relative);
+            }
+        }
+    }
+    roots
+}
+
+fn plugin_body(text: String, name: &str) -> String {
+    if name.contains(':') && text.lines().next() == Some("---") {
+        let mut lines = text.split_inclusive('\n').skip(1);
+        while let Some(line) = lines.next() {
+            if line.trim_end() == "---" {
+                return lines.collect();
+            }
+        }
+    }
+    text
+}
+
 pub(crate) fn plugin_dirs(home: &Path, kind: &str) -> Vec<(String, PathBuf)> {
     let base = home.join(".accordcode");
     let plugins = base.join("plugins");
@@ -60,17 +131,21 @@ pub(crate) fn plugin_dirs(home: &Path, kind: &str) -> Vec<(String, PathBuf)> {
     let Ok(entries) = fs::read_dir(plugins) else {
         return Vec::new();
     };
-    let mut dirs: Vec<_> = entries
+    let mut packages: Vec<_> = entries
         .flatten()
         .take(128)
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let root = entry.path().join(kind);
-            (valid_component(&name) && directory(&entry.path()) && directory(&root))
-                .then_some((format!("{name}:"), root))
+            (valid_component(&name) && directory(&entry.path())).then_some((name, entry.path()))
         })
         .collect();
-    dirs.sort();
+    packages.sort();
+    let mut dirs = Vec::new();
+    for (name, path) in packages {
+        for root in component_dirs(&path, kind) {
+            dirs.push((format!("{name}:"), root));
+        }
+    }
     dirs
 }
 
@@ -81,8 +156,9 @@ fn plugin_file(home: &Path, kind: &str, name: &str) -> Option<PathBuf> {
     }
     plugin_dirs(home, kind)
         .into_iter()
-        .find(|(prefix, _)| prefix.strip_suffix(':') == Some(plugin))
+        .filter(|(prefix, _)| prefix.strip_suffix(':') == Some(plugin))
         .map(|(_, root)| root.join(format!("{item}.md")))
+        .find(|p| fs::symlink_metadata(p).is_ok())
 }
 
 /// Discover local command names for completion; project entries shadow user entries.
@@ -190,6 +266,7 @@ pub fn custom_prompt(cwd: &Path, home: &Path, input: &str) -> Result<Option<Stri
         }
         let template = fs::read_to_string(&path)
             .map_err(|error| AccordError::invalid(format!("Cannot read command: {error}")))?;
+        let template = plugin_body(template, name);
         if template.len() > 32 * 1024 || template.trim().is_empty() {
             return Err(AccordError::invalid("Command is empty or too large"));
         }
@@ -1000,6 +1077,7 @@ fn profile_task(home: Option<&Path>, args: &str) -> Result<String> {
         }
         let text = fs::read_to_string(path)
             .map_err(|e| AccordError::invalid(format!("Cannot read agent profile: {e}")))?;
+        let text = plugin_body(text, name);
         if text.trim().is_empty() || text.len() > 32768 {
             return Err(AccordError::invalid("Invalid agent profile size"));
         }
@@ -1280,6 +1358,55 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
 #[cfg(test)]
 mod command_palette_tests {
     use super::*;
+
+    #[test]
+    fn portable_plugin_layouts() {
+        let home = std::env::temp_dir().join(format!("accord-portable-{}", std::process::id()));
+        let base = home.join(".accordcode/plugins/demo");
+        for dir in [
+            ".claude-plugin",
+            ".codex-plugin",
+            ".opencode/commands",
+            "extra",
+            "bundle/test",
+            "commands",
+        ] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        fs::write(
+            base.join(".claude-plugin/plugin.json"),
+            r#"{"commands":["./extra","../outside","/tmp"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            base.join(".codex-plugin/plugin.json"),
+            r#"{"skills":"./bundle"}"#,
+        )
+        .unwrap();
+        fs::write(
+            base.join("bundle/test/SKILL.md"),
+            "---\nname: test\ndescription: example\n---\n",
+        )
+        .unwrap();
+        for path in ["extra/one.md", ".opencode/commands/two.md"] {
+            fs::write(
+                base.join(path),
+                "---\r\nmodel: other\r\n---\r\nCheck $ARGUMENTS",
+            )
+            .unwrap();
+        }
+        assert_eq!(component_dirs(&base, "commands").len(), 3);
+        for name in ["one", "two"] {
+            assert_eq!(
+                custom_prompt(&home, &home, &format!("/demo:{name} file"))
+                    .unwrap()
+                    .as_deref(),
+                Some("Check file")
+            );
+        }
+        assert_eq!(crate::skills::discover(&home, &home)[0].name, "demo:test");
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn plugin_commands_and_agents_are_namespaced() {
