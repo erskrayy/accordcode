@@ -12,6 +12,7 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 zeroize.workspace = true
+nix.workspace = true
 
 [lints]
 workspace = true

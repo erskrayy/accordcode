@@ -26,8 +26,9 @@ accordcode
 в `connections.json`. Для переноса профилей между storage каталогами используйте
 `accordcode connections <storage> backup <path>` и
 `accordcode connections <storage> restore <path>`. Backup содержит только
-метаданные и `SecretRef`, без значений API-ключей; профили с sensitive custom
-headers (auth/key/token/secret/cookie) отклоняются. backup и restore
+метаданные и `SecretRef`, без значений API-ключей; профили с любыми custom
+headers отклоняются, чтобы произвольное имя header не скопировало секрет.
+backup и restore
 отклоняют paths с symlink-компонентами. restore работает только в пустое
 хранилище без pending cleanup и active leases, после чего каждый ключ вводится
 заново через `rekey`. В списке видны имя, модель и ID подключения. `E`

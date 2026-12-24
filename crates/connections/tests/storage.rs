@@ -602,7 +602,7 @@ fn metadata_backup_rejects_symlinks_and_invalid_documents() {
 }
 
 #[test]
-fn metadata_backup_rejects_sensitive_headers() {
+fn metadata_backup_rejects_custom_headers() {
     let directory = TestDirectory::new();
     let secrets = FakeSecretStore::default();
     let store = FileConnectionStore::open(directory.data(), secrets).unwrap();
@@ -612,6 +612,7 @@ fn metadata_backup_rejects_sensitive_headers() {
         "Authorization",
         "X-API-Key",
         "X-Custom-Auth",
+        "X-Credential",
         "X-Secret",
         "Cookie",
     ] {
@@ -623,7 +624,12 @@ fn metadata_backup_rejects_sensitive_headers() {
         store.save(&profile, None).unwrap();
 
         let error = store.backup(&backup).unwrap_err();
-        assert!(error.message.to_ascii_lowercase().contains("sensitive"));
+        assert!(
+            error
+                .message
+                .to_ascii_lowercase()
+                .contains("custom headers")
+        );
         assert!(!backup.exists());
     }
 }
@@ -692,4 +698,24 @@ fn restore_rejects_a_symlinked_parent_directory() {
             .restore(linked.join("connections-backup.json"))
             .is_err()
     );
+}
+
+#[test]
+fn restore_rejects_fifo_without_blocking() {
+    let directory = TestDirectory::new();
+    let store = FileConnectionStore::open(directory.data(), FakeSecretStore::default()).unwrap();
+    let fifo = directory.0.join("backup.fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+    assert!(store.restore(&fifo).is_err());
+}
+
+#[test]
+fn backup_rejects_fifo_parent_without_blocking() {
+    let directory = TestDirectory::new();
+    let store = FileConnectionStore::open(directory.data(), FakeSecretStore::default()).unwrap();
+    let fifo = directory.0.join("parent.fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+    assert!(store.backup(fifo.join("connections-backup.json")).is_err());
 }

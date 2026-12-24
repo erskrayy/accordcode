@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- No new dependencies, domain DTO changes or `CONTRACT_VERSION` change.
+- No new external packages, domain DTO changes or `CONTRACT_VERSION` change; reuse the existing workspace `nix` dependency for platform file flags.
 - Only fake secrets and local mocks; no paid API or real-key acceptance in this block.
 - Do not modify Claude Code, its files or global settings.
 - Update README, quickstart, contracts, completions and external CONTEXT; make one local commit without push.
@@ -22,7 +22,9 @@
 - Backup never contains API-key values and has mode 0600.
 - Pending cleanup is not silently discarded.
 - Restore never overwrites a nonempty store or creates keys implicitly.
-- Symlinks, invalid JSON and wrong versions leave the target unchanged.
+- Symlinks, FIFOs, invalid JSON and wrong versions leave the target unchanged.
+- All custom headers are rejected for backup so arbitrary credential names cannot leak key material.
+- Metadata and lease lock paths use platform no-follow/nonblocking opens and inode revalidation.
 - `rekey` after restore rotates the reference and restores request access.
 
 ## Task 1: Store backup and restore

@@ -273,8 +273,8 @@ accordcode connections <storage> restore <path>
 `add`, `edit` и `rekey` читают API-ключ из `/dev/tty` со скрытым эхом.
 `backup` сохраняет только метаданные и `SecretRef` в приватный JSON (mode
 `0600`), без значений ключей; backup отклоняется при непустом `pending_cleanup`
-и при sensitive custom headers (auth/key/token/secret/cookie), чтобы
-такой header не скопировал секрет в plaintext. Paths backup/restore не должны
+и при любых custom headers, чтобы произвольное имя header не скопировало
+секрет в plaintext. Paths backup/restore не должны
 содержать symlink-компоненты. `restore` принимает только корректный backup и
 пустое хранилище без pending cleanup и active leases, не перезаписывает
 существующие подключения и не создаёт ключи. Active lease виден между

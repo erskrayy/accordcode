@@ -44,6 +44,7 @@ name = "accordcode-connections"
 version = "0.1.2"
 dependencies = [
  "accordcode-domain",
+ "nix",
  "serde",
  "serde_json",
  "url",
