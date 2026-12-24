@@ -523,3 +523,173 @@ fn selected_connection_survives_restart_and_clears_on_delete() {
     assert_eq!(store.selected_connection().unwrap(), None);
     assert!(store.get(&first.id).unwrap().is_some());
 }
+
+#[test]
+fn metadata_backup_round_trip_needs_rekey() {
+    let source_directory = TestDirectory::new();
+    let target_directory = TestDirectory::new();
+    let source_secrets = FakeSecretStore::default();
+    let source = FileConnectionStore::open(source_directory.data(), source_secrets).unwrap();
+    let profile = create(&source, FIRST);
+    source.select_connection(&profile.id).unwrap();
+    let backup = source_directory.0.join("connections-backup.json");
+
+    source.backup(&backup).unwrap();
+    let bytes = fs::read(&backup).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(!text.contains(std::str::from_utf8(FIRST).unwrap()));
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let target_secrets = FakeSecretStore::default();
+    let target = FileConnectionStore::open(target_directory.data(), target_secrets).unwrap();
+    target.restore(&backup).unwrap();
+    assert_eq!(target.list().unwrap(), vec![profile.clone()]);
+    assert_eq!(
+        target.selected_connection().unwrap(),
+        Some(profile.id.clone())
+    );
+    assert!(target.acquire(&profile.id).is_err());
+
+    let rotated = target.save(&profile, Some(&key(FIRST))).unwrap().profile;
+    assert_ne!(rotated.auth, profile.auth);
+    assert_eq!(
+        target.acquire(&profile.id).unwrap().secret().expose(),
+        FIRST
+    );
+}
+
+#[test]
+fn metadata_backup_preserves_cleanup_and_restore_target() {
+    let source_directory = TestDirectory::new();
+    let target_directory = TestDirectory::new();
+    let source_secrets = FakeSecretStore::default();
+    let source =
+        FileConnectionStore::open(source_directory.data(), source_secrets.clone()).unwrap();
+    let profile = create(&source, FIRST);
+    source_secrets.0.fail_delete.store(true, Ordering::Relaxed);
+    assert!(source.delete(&profile.id).is_err());
+    let backup = source_directory.0.join("connections-backup.json");
+    assert!(source.backup(&backup).is_err());
+    assert!(!backup.exists());
+    source_secrets.0.fail_delete.store(false, Ordering::Relaxed);
+    source.retry_cleanup().unwrap();
+    source.backup(&backup).unwrap();
+
+    let target_secrets = FakeSecretStore::default();
+    let target = FileConnectionStore::open(target_directory.data(), target_secrets).unwrap();
+    let existing = create(&target, SECOND);
+    assert!(target.restore(&backup).is_err());
+    assert_eq!(target.list().unwrap(), vec![existing]);
+}
+
+#[test]
+fn metadata_backup_rejects_symlinks_and_invalid_documents() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets).unwrap();
+    let backup = directory.0.join("connections-backup.json");
+    fs::write(&backup, b"not json").unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(store.restore(&backup).is_err());
+
+    let linked = directory.0.join("linked-backup.json");
+    std::os::unix::fs::symlink(&backup, &linked).unwrap();
+    assert!(store.restore(&linked).is_err());
+    assert!(store.backup(&linked).is_err());
+}
+
+#[test]
+fn metadata_backup_rejects_sensitive_headers() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets).unwrap();
+    let mut profile = create(&store, FIRST);
+    let backup = directory.0.join("connections-backup.json");
+    for name in [
+        "Authorization",
+        "X-API-Key",
+        "X-Custom-Auth",
+        "X-Secret",
+        "Cookie",
+    ] {
+        profile.headers.clear();
+        profile.headers.insert(
+            name.to_owned(),
+            format!("Bearer {}", std::str::from_utf8(FIRST).unwrap()),
+        );
+        store.save(&profile, None).unwrap();
+
+        let error = store.backup(&backup).unwrap_err();
+        assert!(error.message.to_ascii_lowercase().contains("sensitive"));
+        assert!(!backup.exists());
+    }
+}
+
+#[test]
+fn delete_observes_leases_from_other_store_instances() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let first = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let second = FileConnectionStore::open(directory.data(), secrets).unwrap();
+    let profile = create(&first, FIRST);
+    let unrelated = create(&first, SECOND);
+    let lease = first.acquire(&profile.id).unwrap();
+
+    assert!(second.delete(&unrelated.id).is_ok());
+    assert!(second.delete(&profile.id).is_err());
+    drop(lease);
+    second.delete(&profile.id).unwrap();
+}
+
+#[test]
+fn restore_observes_leases_from_other_store_instances() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let first = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let second = FileConnectionStore::open(directory.data(), secrets).unwrap();
+    let profile = create(&first, FIRST);
+    let lease = first.acquire(&profile.id).unwrap();
+    let empty = serde_json::json!({
+        "version": 1,
+        "connections": [],
+        "pending_cleanup": []
+    });
+    fs::write(
+        directory.data().join("connections.json"),
+        serde_json::to_vec(&empty).unwrap(),
+    )
+    .unwrap();
+    let backup = directory.0.join("connections-backup.json");
+    fs::write(&backup, serde_json::to_vec(&empty).unwrap()).unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(second.restore(&backup).is_err());
+    drop(lease);
+    second.restore(&backup).unwrap();
+}
+
+#[test]
+fn restore_rejects_a_symlinked_parent_directory() {
+    let source_directory = TestDirectory::new();
+    let target_directory = TestDirectory::new();
+    let source =
+        FileConnectionStore::open(source_directory.data(), FakeSecretStore::default()).unwrap();
+    create(&source, FIRST);
+    let real = source_directory.0.join("real");
+    fs::create_dir(&real).unwrap();
+    let backup = real.join("connections-backup.json");
+    source.backup(&backup).unwrap();
+    let linked = source_directory.0.join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let target =
+        FileConnectionStore::open(target_directory.data(), FakeSecretStore::default()).unwrap();
+
+    assert!(
+        target
+            .restore(linked.join("connections-backup.json"))
+            .is_err()
+    );
+}

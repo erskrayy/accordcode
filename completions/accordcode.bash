@@ -7,7 +7,10 @@ _accordcode() {
         if (( COMP_CWORD == 2 )); then
             compopt -o dirnames
         elif (( COMP_CWORD == 3 )) && [[ ${COMP_WORDS[1]} == connections ]]; then
-            COMPREPLY=( $(compgen -W 'list add edit rekey delete activate model check test retry-cleanup' -- "$cur") )
+            COMPREPLY=( $(compgen -W 'list add edit rekey delete activate model check test retry-cleanup backup restore' -- "$cur") )
+        elif (( COMP_CWORD == 4 )) && [[ ${COMP_WORDS[3]} == backup || ${COMP_WORDS[3]} == restore ]]; then
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            compopt -o filenames
         fi
         return
     fi

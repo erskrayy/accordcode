@@ -5,7 +5,9 @@ case "$words[2]" in
         if (( CURRENT == 3 )); then
             _directories
         elif (( CURRENT == 4 )) && [[ "$words[2]" == connections ]]; then
-            compadd list add edit rekey delete activate model check test retry-cleanup
+            compadd list add edit rekey delete activate model check test retry-cleanup backup restore
+        elif (( CURRENT == 5 )) && [[ "$words[4]" == backup || "$words[4]" == restore ]]; then
+            _files
         fi
         return ;;
 esac

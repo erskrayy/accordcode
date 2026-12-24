@@ -2,8 +2,8 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -17,6 +17,9 @@ use url::{Host, Url};
 use crate::secrets::validate_key;
 
 const FORMAT_VERSION: u16 = 1;
+// Linux and the other supported Unix targets use this value for O_NOFOLLOW.
+const O_NOFOLLOW: i32 = 0o400000;
+const LEASE_LOCK_FILE: &str = ".connections-leases.lock";
 
 pub(crate) fn storage_error(message: &'static str) -> AccordError {
     AccordError {
@@ -113,6 +116,25 @@ pub fn validate_profile(profile: &ConnectionProfile) -> Result<()> {
     Ok(())
 }
 
+fn validate_backup_headers(document: &Document) -> Result<()> {
+    for profile in &document.connections {
+        for name in profile.headers.keys() {
+            let name = name.to_ascii_lowercase();
+            let sensitive = name.contains("auth")
+                || name.contains("key")
+                || name.contains("token")
+                || name.contains("secret")
+                || name.contains("cookie");
+            if sensitive {
+                return Err(AccordError::invalid(
+                    "Sensitive connection headers cannot be included in a metadata backup; remove them before backup",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -191,6 +213,8 @@ pub struct ConnectionLease<S: SecretStore> {
     inner: Arc<Inner<S>>,
     profile: ConnectionProfile,
     secret: SecretValue,
+    lease_lock: File,
+    connection_lock: File,
 }
 
 impl<S: SecretStore> ConnectionLease<S> {
@@ -215,6 +239,10 @@ impl<S: SecretStore> std::fmt::Debug for ConnectionLease<S> {
 
 impl<S: SecretStore> Drop for ConnectionLease<S> {
     fn drop(&mut self) {
+        // Each lease owns a separate open file description. Explicitly unlock
+        // it so an inherited descriptor cannot keep the shared lease locked.
+        let _ = self.lease_lock.unlock();
+        let _ = self.connection_lock.unlock();
         if let Ok(mut state) = self.inner.state.lock()
             && let Some(count) = state.active.get_mut(&self.profile.id)
         {
@@ -234,6 +262,168 @@ fn private_file(path: &Path) -> Result<()> {
             "Storage files must be regular private files (mode 0600)",
         )),
     }
+}
+
+fn reject_symlink_components(path: &Path, allow_missing_leaf: bool) -> Result<()> {
+    let components: Vec<_> = path.components().collect();
+    let mut current = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => current.push(".."),
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() {
+                            return Err(storage_error("Backup paths must not contain symlinks"));
+                        }
+                        if index + 1 < components.len() && !metadata.is_dir() {
+                            return Err(storage_error(
+                                "Backup path contains a non-directory component",
+                            ));
+                        }
+                    }
+                    Err(error)
+                        if allow_missing_leaf
+                            && index + 1 == components.len()
+                            && error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        return Err(storage_error("Cannot inspect backup path components"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_file(opened: &fs::Metadata, at_path: &fs::Metadata) -> bool {
+    opened.dev() == at_path.dev() && opened.ino() == at_path.ino()
+}
+
+fn read_private_backup(path: &Path) -> Result<Vec<u8>> {
+    reject_symlink_components(path, false)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| storage_error("Cannot open connection backup without following symlinks"))?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|_| storage_error("Cannot inspect opened connection backup"))?;
+    if !opened_metadata.is_file() || opened_metadata.permissions().mode() & 0o077 != 0 {
+        return Err(storage_error(
+            "Connection backup must be a regular private file (mode 0600)",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|_| storage_error("Cannot read connection backup"))?;
+    // Revalidate the path and compare the opened inode with the path. This
+    // closes the check/read race for a replaced final component and catches a
+    // parent directory replaced by a symlink during the read.
+    reject_symlink_components(path, false)?;
+    let path_metadata = fs::symlink_metadata(path)
+        .map_err(|_| storage_error("Cannot revalidate connection backup"))?;
+    if path_metadata.file_type().is_symlink() || !same_file(&opened_metadata, &path_metadata) {
+        return Err(storage_error("Connection backup changed while being read"));
+    }
+    Ok(bytes)
+}
+
+fn write_private_backup(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    reject_symlink_components(parent, false)?;
+    let parent_directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(parent)
+        .map_err(|_| storage_error("Cannot open backup destination directory"))?;
+    let opened_parent = parent_directory
+        .metadata()
+        .map_err(|_| storage_error("Cannot inspect backup destination directory"))?;
+    let path_parent = fs::symlink_metadata(parent)
+        .map_err(|_| storage_error("Cannot inspect backup destination directory"))?;
+    if !path_parent.is_dir()
+        || path_parent.file_type().is_symlink()
+        || !same_file(&opened_parent, &path_parent)
+    {
+        return Err(storage_error(
+            "Backup destination directory must not be a symlink",
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            return Err(storage_error(
+                "Backup destination already exists; refusing to overwrite it",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(storage_error("Cannot inspect backup destination")),
+    }
+    let temporary = parent.join(format!(".accordcode-backup-{}.tmp", random_id()?));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(&temporary)
+        .map_err(|_| storage_error("Cannot create private backup temporary file"))?;
+    if file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .is_err()
+    {
+        let _ = fs::remove_file(&temporary);
+        return Err(storage_error(
+            "Cannot write private backup; destination unchanged",
+        ));
+    }
+    let temporary_metadata = file
+        .metadata()
+        .map_err(|_| storage_error("Cannot inspect private backup temporary file"))?;
+    if fs::hard_link(&temporary, path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(storage_error(
+            "Cannot create backup; destination unchanged or already exists",
+        ));
+    }
+    let destination = fs::symlink_metadata(path)
+        .map_err(|_| storage_error("Backup written; destination could not be revalidated"))?;
+    if !destination.is_file()
+        || destination.file_type().is_symlink()
+        || destination.permissions().mode() & 0o077 != 0
+        || !same_file(&temporary_metadata, &destination)
+    {
+        let _ = fs::remove_file(&temporary);
+        return Err(storage_error(
+            "Backup destination changed during write; inspect backup file",
+        ));
+    }
+    reject_symlink_components(parent, false)?;
+    let current_parent = fs::symlink_metadata(parent)
+        .map_err(|_| storage_error("Backup written; destination directory changed"))?;
+    if !same_file(&opened_parent, &current_parent) {
+        let _ = fs::remove_file(&temporary);
+        return Err(storage_error(
+            "Backup destination directory changed during write; inspect backup file",
+        ));
+    }
+    fs::remove_file(&temporary)
+        .map_err(|_| storage_error("Backup written; temporary file cleanup failed"))?;
+    parent_directory.sync_all().map_err(|_| {
+        storage_error("Backup written, but directory durability could not be confirmed")
+    })
 }
 
 impl<S: SecretStore> FileConnectionStore<S> {
@@ -305,6 +495,75 @@ impl<S: SecretStore> FileConnectionStore<S> {
         lock.lock()
             .map_err(|_| storage_error("Cannot lock connections directory"))?;
         Ok(lock)
+    }
+
+    fn open_lease_lock(&self) -> Result<File> {
+        let path = self.inner.directory.join(LEASE_LOCK_FILE);
+        private_file(&path)?;
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| storage_error("Cannot open connection lease lock"))
+    }
+
+    fn acquire_lease_shared(&self) -> Result<File> {
+        let lock = self.open_lease_lock()?;
+        lock.lock_shared()
+            .map_err(|_| storage_error("Cannot acquire connection lease lock"))?;
+        Ok(lock)
+    }
+
+    fn open_connection_lease_lock(&self, connection_id: &ConnectionId) -> Result<File> {
+        let path = self.inner.directory.join(format!(
+            ".connections-lease-{}.lock",
+            connection_id.as_str()
+        ));
+        private_file(&path)?;
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| storage_error("Cannot open connection lease lock"))
+    }
+
+    fn acquire_connection_lease_shared(&self, connection_id: &ConnectionId) -> Result<File> {
+        let lock = self.open_connection_lease_lock(connection_id)?;
+        lock.lock_shared()
+            .map_err(|_| storage_error("Cannot acquire connection lease lock"))?;
+        Ok(lock)
+    }
+
+    fn ensure_no_active_connection_lease(&self, connection_id: &ConnectionId) -> Result<()> {
+        let lock = self.open_connection_lease_lock(connection_id)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => Err(AccordError::invalid(
+                "Connection is active; release all task leases before deleting it",
+            )),
+            Err(std::fs::TryLockError::Error(_)) => {
+                Err(storage_error("Cannot inspect active connection leases"))
+            }
+        }
+    }
+
+    fn ensure_no_active_leases(&self) -> Result<()> {
+        let lock = self.open_lease_lock()?;
+        match lock.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => Err(AccordError::invalid(
+                "Connection is active; release all task leases before deleting or restoring it",
+            )),
+            Err(std::fs::TryLockError::Error(_)) => {
+                Err(storage_error("Cannot inspect active connection leases"))
+            }
+        }
     }
 
     fn read_document(&self) -> Result<Document> {
@@ -382,6 +641,49 @@ impl<S: SecretStore> FileConnectionStore<S> {
     pub fn cleanup_pending(&self) -> Result<bool> {
         let (state, _lock) = self.locked_state()?;
         Ok(!state.document.pending_cleanup.is_empty())
+    }
+
+    /// Write a metadata-only backup without exporting any secret values.
+    pub fn backup(&self, destination: impl AsRef<Path>) -> Result<()> {
+        let (state, _lock) = self.locked_state()?;
+        if !state.document.pending_cleanup.is_empty() {
+            return Err(storage_error(
+                "Secret cleanup is pending; run retry_cleanup before backup",
+            ));
+        }
+        validate_backup_headers(&state.document)?;
+        let bytes = serde_json::to_vec_pretty(&state.document)
+            .map_err(|_| storage_error("Cannot serialize connection metadata backup"))?;
+        write_private_backup(destination.as_ref(), &bytes)
+    }
+
+    /// Restore metadata into an empty store. Secret values are deliberately
+    /// left to the existing rekey flow.
+    pub fn restore(&self, source: impl AsRef<Path>) -> Result<()> {
+        let source = source.as_ref();
+        let bytes = read_private_backup(source)?;
+        let document: Document = serde_json::from_slice(&bytes)
+            .map_err(|_| storage_error("Invalid connection backup JSON; target unchanged"))?;
+        document.validate()?;
+        validate_backup_headers(&document)?;
+        if !document.pending_cleanup.is_empty() {
+            return Err(storage_error(
+                "Backup contains a pending cleanup journal; target unchanged",
+            ));
+        }
+        let (mut state, _lock) = self.locked_state()?;
+        if !state.document.connections.is_empty() || !state.document.pending_cleanup.is_empty() {
+            return Err(storage_error(
+                "Restore requires an empty connections store with no pending cleanup",
+            ));
+        }
+        self.ensure_no_active_leases()?;
+        if !state.active.is_empty() {
+            return Err(storage_error(
+                "Restore requires an empty connections store with no active leases",
+            ));
+        }
+        self.persist(&mut state, document)
     }
 
     pub fn selected_connection(&self) -> Result<Option<ConnectionId>> {
@@ -519,11 +821,15 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .map_err(|_| storage_error("Secure secret store is unavailable"))?
             .ok_or_else(|| storage_error("Connection key is missing; supply a new key"))?;
         validate_key(&secret)?;
+        let lease_lock = self.acquire_lease_shared()?;
+        let connection_lock = self.acquire_connection_lease_shared(connection_id)?;
         *state.active.entry(connection_id.clone()).or_default() += 1;
         Ok(ConnectionLease {
             inner: self.inner.clone(),
             profile,
             secret,
+            lease_lock,
+            connection_lock,
         })
     }
 }
@@ -555,6 +861,7 @@ impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
 
     fn delete(&self, connection_id: &ConnectionId) -> Result<()> {
         let (mut state, _lock) = self.locked_state()?;
+        self.ensure_no_active_connection_lease(connection_id)?;
         if state.active.contains_key(connection_id) {
             return Err(AccordError::invalid(
                 "Connection is active; release all task leases before deleting it",

@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 pub type Store = FileConnectionStore<SecretToolStore>;
 
 const FRAME_LIMIT: u64 = 65_536;
-const HELP: &str = "Usage: accordcode connections <storage-directory> [list | add | edit <id> | rekey <id> | delete <id> | activate <id> | model <id> <model-id> | check <id> | test <id> | retry-cleanup]";
+const HELP: &str = "Usage: accordcode connections <storage-directory> [list | add | edit <id> | rekey <id> | delete <id> | activate <id> | model <id> <model-id> | check <id> | test <id> | retry-cleanup | backup <path> | restore <path>]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -345,7 +345,26 @@ pub async fn command(storage: &Path, args: &[OsString]) -> Result<()> {
         return relay(Path::new(socket)).await;
     }
     let store = Store::open(storage, SecretToolStore::default())?;
-    let arguments: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
+    if let [op, path] = args
+        && (op == "backup" || op == "restore")
+    {
+        let message = if op == "backup" {
+            store.backup(Path::new(path))?;
+            "Backup written; API keys were not exported"
+        } else {
+            store.restore(Path::new(path))?;
+            "Connection metadata restored; rekey each connection before use"
+        };
+        println!("{message}");
+        return Ok(());
+    }
+    let arguments = args
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .ok_or_else(|| AccordError::invalid("Connection arguments must be valid UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     operate(&store, &arguments).await
 }
 
@@ -387,6 +406,14 @@ pub async fn operate(store: &Store, arguments: &[&str]) -> Result<()> {
             store.retry_cleanup()?;
             "Secret cleanup complete".to_owned()
         }
+        ["backup", path] => {
+            store.backup(Path::new(*path))?;
+            "Backup written; API keys were not exported".to_owned()
+        }
+        ["restore", path] => {
+            store.restore(Path::new(*path))?;
+            "Connection metadata restored; rekey each connection before use".to_owned()
+        }
         [op @ ("delete" | "activate" | "check" | "test"), id] => {
             let request = serde_json::from_value(json!({"op": op, "id": id}))
                 .map_err(|_| AccordError::invalid("Invalid connection ID"))?;
@@ -402,4 +429,49 @@ pub async fn operate(store: &Store, arguments: &[&str]) -> Result<()> {
     };
     println!("{message}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn backup_and_restore_commands_use_metadata_only_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("source");
+        let store = Store::open(&storage, SecretToolStore::default()).unwrap();
+        let backup = directory.path().join("connections-backup.json");
+        operate(&store, &["backup", backup.to_str().unwrap()])
+            .await
+            .unwrap();
+        assert!(backup.exists());
+
+        let target =
+            Store::open(directory.path().join("target"), SecretToolStore::default()).unwrap();
+        operate(&target, &["restore", backup.to_str().unwrap()])
+            .await
+            .unwrap();
+        assert!(target.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn connection_help_includes_backup_and_restore() {
+        assert!(HELP.contains("backup <path>"));
+        assert!(HELP.contains("restore <path>"));
+    }
+
+    #[tokio::test]
+    async fn backup_command_preserves_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("source");
+        let backup = directory
+            .path()
+            .join(OsString::from_vec(b"backup-\xff".to_vec()));
+        let arguments = vec![OsString::from("backup"), backup.clone().into_os_string()];
+
+        command(&storage, &arguments).await.unwrap();
+        assert!(backup.exists());
+    }
 }

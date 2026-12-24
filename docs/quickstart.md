@@ -266,13 +266,26 @@ accordcode connections <storage> activate <id>
 accordcode connections <storage> model <id> <model-id>
 accordcode connections <storage> check <id>
 accordcode connections <storage> retry-cleanup
+accordcode connections <storage> backup <path>
+accordcode connections <storage> restore <path>
 ```
 
 `add`, `edit` и `rekey` читают API-ключ из `/dev/tty` со скрытым эхом.
+`backup` сохраняет только метаданные и `SecretRef` в приватный JSON (mode
+`0600`), без значений ключей; backup отклоняется при непустом `pending_cleanup`
+и при sensitive custom headers (auth/key/token/secret/cookie), чтобы
+такой header не скопировал секрет в plaintext. Paths backup/restore не должны
+содержать symlink-компоненты. `restore` принимает только корректный backup и
+пустое хранилище без pending cleanup и active leases, не перезаписывает
+существующие подключения и не создаёт ключи. Active lease виден между
+экземплярами store; удаление unrelated connection не блокируется. После
+restore выполните `rekey <id>` для каждого подключения. backup не перезаписывает
+существующий файл.
+
 `check` делает только явный `GET` к model-list endpoint (без inference);
 успех подтверждает доступ к этому endpoint, но не проверяет конкретную
-модель. Команды `connections` требуют, чтобы хранилище не было занято
-запущенным TUI или Claude-сеансом.
+модель. `list`/`backup` доступны во время активных задач; `delete` активного ID
+и `restore` при любом active lease отклоняются, включая leases других окон.
 
 ## Интеграция с настоящим Claude Code (необязательно)
 
@@ -312,7 +325,9 @@ accordcode claude <storage-directory> [connection-id] [-- <Claude args>]
 - Не коммитьте `.local/`, `.claude/`, `connections.json`, сессии и ключи:
   они перечислены в `.gitignore`.
 - При ошибке очистки старого ключа показывается предупреждение; запустите
-  `retry-cleanup` после освобождения хранилища.
+  `retry-cleanup` после освобождения хранилища. Для переноса подключений используйте
+  `backup`/`restore` только для метаданных, затем `rekey`; зашифрованный экспорт
+  самих ключей в этот блок не входит.
 - В тестах и CI используются только фиктивные ключи и loopback mock.
   Платные/live API-вызовы не выполняются.
 
@@ -374,7 +389,7 @@ OpenCode v2.6.4 отдельно проверены на loopback mock с фик
   `--plain`/`--print` работают без интерактивного подтверждения прав и
   без запроса доверия к каталогу (deny-правила всё равно применяются).
 - Реальные ключи и live API, пользовательский или зашифрованный OS
-  keyring и backups, другие ОС, а также полные возможности Codex/OpenCode
+  keyring, зашифрованный экспорт ключей, другие ОС, а также полные возможности Codex/OpenCode
   вне нормализованного контракта не проверялись. Матрица профилей и
   версии клиентов: [compatibility.md](compatibility.md).
 
