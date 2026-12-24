@@ -19,6 +19,9 @@ _arguments \
     '--session-id[Set session ID]:ID:' '--name[Name session]:title:' \
     '--no-session-persistence[Do not persist session]' \
     '--permission-mode[Initial permission mode]:mode:(auto plan write)' \
-    '--tools[Restrict model tools]:tools:(none read_file grep glob)' \
+    '--sandbox[Limit tool access]:sandbox:(read-only workspace-write)' \
+    '--no-network[Isolate shell networking and disable web tools]' \
+    '*--add-dir[Add a workspace directory]:directory:_directories' \
+    '--tools[Restrict model tools]:tools:(none scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch)' \
     '--output-format[Answer format]:format:(text json stream-json)' \
     '--input-format[Prompt format]:format:(text stream-json)'

@@ -3,16 +3,17 @@ complete -c accordcode -n '__fish_is_first_token' -a 'agent resume connections c
 complete -c accordcode -n 'set -l w (commandline -opc); test (count $w) -eq 2; and contains -- "$w[2]" connections claude' -a '(__fish_complete_directories)'
 complete -c accordcode -n 'set -l w (commandline -opc); test (count $w) -eq 3; and test "$w[2]" = connections' -a 'list add edit rekey delete activate model check test retry-cleanup'
 set -l normal 'set -l w (commandline -opc); not contains -- "$w[2]" connections claude'
-for flag in help version plain plan arena continue resume no-session-persistence
+for flag in help version plain plan arena continue resume no-session-persistence no-network
     complete -c accordcode -n "$normal" -l $flag
 end
 for flag in print model fallback-model budget session-id name
     complete -c accordcode -n "$normal" -l $flag -x
 end
-for flag in cwd storage
+for flag in cwd storage add-dir
     complete -c accordcode -n "$normal" -l $flag -x -a '(__fish_complete_directories)'
 end
 complete -c accordcode -n "$normal" -l permission-mode -x -a "auto plan write"
-complete -c accordcode -n "$normal" -l tools -x -a "none read_file grep glob"
+complete -c accordcode -n "$normal" -l sandbox -x -a "read-only workspace-write"
+complete -c accordcode -n "$normal" -l tools -x -a "none scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch"
 complete -c accordcode -n "$normal" -l output-format -x -a 'text json stream-json'
 complete -c accordcode -n "$normal" -l input-format -x -a 'text stream-json'

@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::tools::TodoItem;
 
 const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
+const SESSION_DELETE_MARKER: &[u8] = b"accordcode-session-delete-v1\n";
 const SNAPSHOT_MAX_FILES: usize = 500;
 const SNAPSHOT_MAX_FILE_BYTES: u64 = 256 * 1024;
 const SNAPSHOT_SKIP: [&str; 8] = [
@@ -777,6 +778,7 @@ impl SessionStore {
         title: Option<Option<String>>,
         pinned: Option<bool>,
     ) -> Result<()> {
+        let _session = self.open_existing(id)?;
         let mut prefs = self.preferences(id)?;
         if let Some(title) = title {
             prefs.title = title;
@@ -828,6 +830,60 @@ impl SessionStore {
         self.directory.join(format!("{id}.snaps"))
     }
 
+    fn deletion_marker_path(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.delete"))
+    }
+
+    fn deletion_marker(&self, id: &str) -> Result<bool> {
+        let path = self.deletion_marker_path(id);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                let bytes = fs::read(&path)
+                    .map_err(|_| storage_error("Cannot read session deletion marker"))?;
+                if bytes.as_slice() != SESSION_DELETE_MARKER {
+                    return Err(storage_error("Unexpected session deletion marker"));
+                }
+                Ok(true)
+            }
+            Ok(_) => Err(storage_error("Unexpected session deletion marker")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(storage_error("Cannot inspect session deletion marker")),
+        }
+    }
+
+    fn ensure_not_deleting(&self, id: &str) -> Result<()> {
+        if self.deletion_marker(id)? {
+            Err(storage_error("Session deletion is pending; retry delete"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_deletion_marker(&self, id: &str) -> Result<()> {
+        let path = self.deletion_marker_path(id);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(SESSION_DELETE_MARKER)
+                    .and_then(|()| file.sync_all());
+                if result.is_err() {
+                    let _ = fs::remove_file(&path);
+                    return Err(storage_error("Cannot write session deletion marker"));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.deletion_marker(id).map(|_| ())
+            }
+            Err(_) => Err(storage_error("Cannot create session deletion marker")),
+        }
+    }
+
     pub fn create(
         &self,
         id: &str,
@@ -836,6 +892,7 @@ impl SessionStore {
         model: &str,
     ) -> Result<SessionLog> {
         validate_id(id)?;
+        self.ensure_not_deleting(id)?;
         let path = self.path_for(id);
         let file = OpenOptions::new()
             .create_new(true)
@@ -848,6 +905,8 @@ impl SessionStore {
                 ),
                 _ => storage_error("Cannot create session file"),
             })?;
+        file.try_lock_shared()
+            .map_err(|_| storage_error("Cannot lock new session"))?;
         let log = SessionLog {
             id: id.to_owned(),
             store: self.clone(),
@@ -864,6 +923,7 @@ impl SessionStore {
 
     pub fn open_existing(&self, id: &str) -> Result<SessionLog> {
         validate_id(id)?;
+        self.ensure_not_deleting(id)?;
         let path = self.path_for(id);
         if !path.is_file() {
             return Err(AccordError {
@@ -873,9 +933,15 @@ impl SessionStore {
         }
         let file = OpenOptions::new()
             .append(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .mode(0o600)
             .open(&path)
             .map_err(|_| storage_error("Cannot open session file"))?;
+        file.try_lock_shared()
+            .map_err(|_| storage_error("Session is busy"))?;
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+            return Err(storage_error("Invalid session file"));
+        }
         Ok(SessionLog {
             id: id.to_owned(),
             store: self.clone(),
@@ -889,10 +955,165 @@ impl SessionStore {
         Ok(sessions.last().map(|meta| meta.id.clone()))
     }
 
+    /// Write only visible conversation text to a new, owner-readable local file.
+    pub fn export_transcript(&self, id: &str, destination: &Path) -> Result<()> {
+        let (_, state) = self.load(id)?;
+        let mut transcript = String::from("# Conversation\n");
+        // A rewind removes messages from the visible transcript, not the event log.
+        for entry in state.transcript {
+            let (role, text) = match entry.kind {
+                TranscriptKind::User(text) => ("User", text),
+                TranscriptKind::Assistant { text, .. } => ("Assistant", text),
+                TranscriptKind::Council { text, .. } => ("Council", text),
+                _ => continue,
+            };
+            let mut visible = String::new();
+            let mut remaining = text.as_str();
+            while let Some(start) = remaining.find("[image:") {
+                visible.push_str(&remaining[..start]);
+                visible.push_str("[image omitted]");
+                let Some(end) = remaining[start..].find(']') else {
+                    remaining = "";
+                    break;
+                };
+                remaining = &remaining[start + end + 1..];
+            }
+            visible.push_str(remaining);
+            if !visible.trim().is_empty() {
+                transcript.push_str(&format!("\n## {role}\n\n{visible}\n"));
+            }
+        }
+        Self::write_export(destination, &transcript)
+    }
+
+    pub fn write_export(destination: &Path, transcript: &str) -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)
+            .map_err(|_| storage_error("Cannot create export (destination must not exist)"))?;
+        file.write_all(transcript.as_bytes())
+            .map_err(|_| storage_error("Cannot write export"))
+    }
+
     pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+        let _session = self.open_existing(id)?;
         let mut prefs = self.preferences(id)?;
         prefs.archived = archived;
         self.save_preferences(id, &prefs)
+    }
+
+    pub fn delete_archived(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        let marker_exists = self.deletion_marker(id)?;
+        let path = self.path_for(id);
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && marker_exists => None,
+            Err(_) => return Err(storage_error("Cannot open session to delete")),
+        };
+        if let Some(file) = &file {
+            // All active logs hold shared locks, including sessions in other processes.
+            file.try_lock().map_err(|_| {
+                storage_error("Close this session in all windows before deleting it")
+            })?;
+            if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+                return Err(storage_error("Invalid session file"));
+            }
+        }
+
+        let prefs = self.directory.join(format!("{id}.meta.json"));
+        let prefs_metadata = match fs::symlink_metadata(&prefs) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(storage_error("Cannot inspect session metadata")),
+        };
+        if let Some(metadata) = &prefs_metadata {
+            if !metadata.is_file() {
+                return Err(AccordError::invalid(
+                    "Only archived sessions can be deleted",
+                ));
+            }
+            let bytes =
+                fs::read(&prefs).map_err(|_| storage_error("Cannot read session metadata"))?;
+            let preferences: SessionPreferences = serde_json::from_slice(&bytes)
+                .map_err(|_| storage_error("Invalid session metadata"))?;
+            if !preferences.archived {
+                return Err(AccordError::invalid(
+                    "Only archived sessions can be deleted",
+                ));
+            }
+        } else if !marker_exists {
+            return Err(AccordError::invalid(
+                "Only archived sessions can be deleted",
+            ));
+        }
+
+        let snapshots = self.snapshot_dir(id);
+        let invalid = || storage_error("Unexpected snapshot contents. Session kept.");
+        let mut snapshot_files = Vec::new();
+        match fs::symlink_metadata(&snapshots) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_dir() => {
+                for entry in fs::read_dir(&snapshots).map_err(|_| invalid())? {
+                    let entry = entry.map_err(|_| invalid())?;
+                    let name = entry.file_name().into_string().map_err(|_| invalid())?;
+                    let number = name
+                        .strip_suffix(".json")
+                        .or_else(|| name.strip_prefix('.')?.strip_suffix(".tmp"));
+                    if !number
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                        || !entry.file_type().is_ok_and(|t| t.is_file())
+                    {
+                        return Err(invalid());
+                    }
+                    snapshot_files.push(entry.path());
+                }
+            }
+            _ => return Err(invalid()),
+        }
+
+        // The marker survives any mid-deletion error and prevents ID reuse.
+        self.write_deletion_marker(id)?;
+        let pending = || storage_error("Session deletion is pending; retry delete");
+        for snapshot in snapshot_files {
+            match fs::remove_file(snapshot) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(pending()),
+            }
+        }
+        match fs::remove_dir(&snapshots) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(pending()),
+        }
+        if prefs_metadata.is_some() {
+            match fs::remove_file(&prefs) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(pending()),
+            }
+        }
+        if file.is_some() {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(pending()),
+            }
+        }
+        match fs::remove_file(self.deletion_marker_path(id)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(pending()),
+        }
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<SessionMeta>> {
@@ -914,6 +1135,9 @@ impl SessionStore {
             let Some(id) = name.strip_suffix(".jsonl") else {
                 continue;
             };
+            if self.deletion_marker(id)? {
+                continue;
+            }
             let Ok(metadata) = fs::metadata(&path) else {
                 continue;
             };
@@ -958,7 +1182,7 @@ impl SessionStore {
     }
 
     pub fn load(&self, id: &str) -> Result<(SessionLog, SessionState)> {
-        validate_id(id)?;
+        let log = self.open_existing(id)?;
         let path = self.path_for(id);
         let file = File::open(&path).map_err(|_| AccordError {
             kind: ErrorKind::NotFound,
@@ -985,12 +1209,11 @@ impl SessionStore {
             };
             state.apply(&event);
         }
-        let log = self.open_existing(id)?;
         Ok((log, state))
     }
 
     pub fn fork(&self, source_id: &str) -> Result<String> {
-        validate_id(source_id)?;
+        let _source_log = self.open_existing(source_id)?;
         let source = self.path_for(source_id);
         let bytes = fs::read(&source).map_err(|_| storage_error("Cannot read session to fork"))?;
         let new_id = new_session_id();
@@ -1339,6 +1562,19 @@ impl SessionLog {
     }
 }
 
+impl Drop for SessionLog {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let file = file
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A subprocess can inherit the descriptor until exec. Unlocking the
+            // open file description releases the lock for that descriptor too.
+            let _ = file.unlock();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
@@ -1546,6 +1782,155 @@ mod tests {
             .create(&dir)
             .unwrap();
         dir
+    }
+
+    #[test]
+    fn markdown_export_is_private_and_never_overwrites() {
+        let storage = temp_storage("markdown");
+        let store = SessionStore::open(&storage).unwrap();
+        let log = store.create("demo", "/secret", "", "").unwrap();
+        log.append(&SessionEvent::UserMessage {
+            turn: 1,
+            text: "Hello [image:/private/photo.png]".into(),
+            timestamp: 1,
+        })
+        .unwrap();
+        log.append(&SessionEvent::AssistantMessage {
+            turn: 1,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "visible reply".into(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call".into(),
+                        name: "bash".into(),
+                        input: serde_json::json!({"command":"hidden command"}),
+                    },
+                ],
+            },
+            reasoning: Some("hidden thinking".into()),
+            interrupted: false,
+        })
+        .unwrap();
+        log.append(&SessionEvent::UserMessage {
+            turn: 2,
+            text: "hidden by rewind".into(),
+            timestamp: 2,
+        })
+        .unwrap();
+        log.append(&SessionEvent::Rewind {
+            turn: 2,
+            code: false,
+            dialog: true,
+        })
+        .unwrap();
+        let destination = storage.join("transcript.md");
+        store.export_transcript("demo", &destination).unwrap();
+        let text = fs::read_to_string(&destination).unwrap();
+        assert!(text.contains("## User\n\nHello [image omitted]"));
+        assert!(!text.contains("/private") && !text.contains("/secret"));
+        assert!(text.contains("visible reply") && !text.contains("hidden"));
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(store.export_transcript("demo", &destination).is_err());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), text);
+        fs::remove_dir_all(storage).unwrap();
+    }
+
+    #[test]
+    fn delete_archived_protects_open_sessions_and_preserves_neighbors() {
+        let storage = temp_storage("delete-active");
+        let first_window = SessionStore::open(&storage).unwrap();
+        let second_window = SessionStore::open(&storage).unwrap();
+        let target = first_window
+            .create("ses-delete-active", "/tmp", "", "")
+            .unwrap();
+        let other_window_log = second_window.open_existing("ses-delete-active").unwrap();
+        let neighbor = first_window.create("ses-neighbor", "/tmp", "", "").unwrap();
+        first_window
+            .set_archived("ses-delete-active", true)
+            .unwrap();
+
+        assert!(second_window.delete_archived("ses-delete-active").is_err());
+        assert!(first_window.path_for("ses-delete-active").is_file());
+        drop(other_window_log);
+        drop(target);
+        second_window.delete_archived("ses-delete-active").unwrap();
+        assert!(!first_window.path_for("ses-delete-active").exists());
+        assert!(first_window.path_for("ses-neighbor").is_file());
+        drop(neighbor);
+        assert!(first_window.delete_archived("ses-neighbor").is_err());
+        assert!(first_window.path_for("ses-neighbor").is_file());
+        fs::remove_dir_all(storage).unwrap();
+    }
+
+    #[test]
+    fn delete_archived_rejects_foreign_files_and_symlinks() {
+        let storage = temp_storage("delete-safety");
+        let store = SessionStore::open(&storage).unwrap();
+        let target = store.create("ses-delete-safe", "/tmp", "", "").unwrap();
+        let neighbor = store.create("ses-safe-neighbor", "/tmp", "", "").unwrap();
+        store.set_archived("ses-delete-safe", true).unwrap();
+        drop(target);
+        let snapshots = store.snapshot_dir("ses-delete-safe");
+        fs::create_dir(&snapshots).unwrap();
+        fs::write(snapshots.join("1.json"), "{}").unwrap();
+        fs::write(snapshots.join("foreign.txt"), "keep").unwrap();
+        assert!(store.delete_archived("ses-delete-safe").is_err());
+        assert!(store.path_for("ses-delete-safe").is_file());
+        assert!(snapshots.join("foreign.txt").is_file());
+
+        fs::remove_file(snapshots.join("foreign.txt")).unwrap();
+        fs::remove_file(snapshots.join("1.json")).unwrap();
+        fs::remove_dir(&snapshots).unwrap();
+        let neighbor_snapshots = store.snapshot_dir("ses-safe-neighbor");
+        fs::create_dir(&neighbor_snapshots).unwrap();
+        fs::write(neighbor_snapshots.join("1.json"), "neighbor").unwrap();
+        std::os::unix::fs::symlink(&neighbor_snapshots, &snapshots).unwrap();
+        assert!(store.delete_archived("ses-delete-safe").is_err());
+        assert_eq!(
+            fs::read_to_string(neighbor_snapshots.join("1.json")).unwrap(),
+            "neighbor"
+        );
+
+        fs::remove_file(store.path_for("ses-delete-safe")).unwrap();
+        std::os::unix::fs::symlink(
+            store.path_for("ses-safe-neighbor"),
+            store.path_for("ses-delete-safe"),
+        )
+        .unwrap();
+        assert!(store.delete_archived("ses-delete-safe").is_err());
+        assert!(store.path_for("ses-safe-neighbor").is_file());
+        drop(neighbor);
+        fs::remove_dir_all(storage).unwrap();
+    }
+
+    #[test]
+    fn delete_archived_recovers_pending_partial_delete_without_reusing_id() {
+        let storage = temp_storage("delete-retry");
+        let store = SessionStore::open(&storage).unwrap();
+        let log = store.create("ses-delete-retry", "/tmp", "", "").unwrap();
+        store.set_archived("ses-delete-retry", true).unwrap();
+        drop(log);
+        let snapshots = store.snapshot_dir("ses-delete-retry");
+        fs::create_dir(&snapshots).unwrap();
+        fs::write(snapshots.join("1.json"), "{}").unwrap();
+        let marker = store.directory.join("ses-delete-retry.delete");
+        fs::write(&marker, b"accordcode-session-delete-v1\n").unwrap();
+        let preferences = store.preferences_path("ses-delete-retry").unwrap();
+        fs::remove_file(preferences).unwrap();
+        fs::remove_file(store.path_for("ses-delete-retry")).unwrap();
+        fs::remove_dir_all(&snapshots).unwrap();
+
+        assert!(store.create("ses-delete-retry", "/tmp", "", "").is_err());
+        store.delete_archived("ses-delete-retry").unwrap();
+        assert!(!marker.exists());
+        assert!(!store.path_for("ses-delete-retry").exists());
+        fs::remove_dir_all(storage).unwrap();
     }
 
     #[test]

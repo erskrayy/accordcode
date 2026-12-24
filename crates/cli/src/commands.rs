@@ -386,7 +386,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/sessions",
-        description: "Browse sessions · archive [id] · archived · restore <id>",
+        description: "Browse sessions · archive [id] · archived · restore <id> · delete <id> [--confirm]",
     },
     CommandSpec {
         name: "/rewind",
@@ -463,6 +463,36 @@ pub fn session_archive(
     current: &str,
     args: &str,
 ) -> Result<String> {
+    if let Some(rest) = args.trim().strip_prefix("delete ") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        return match parts.as_slice() {
+            [id, "--confirm"] => {
+                store.delete_archived(id)?;
+                Ok(format!(
+                    "Deleted {id} permanently: conversation, settings and rewind snapshots removed"
+                ))
+            }
+            [id] if *id != "--confirm" => Ok(format!(
+                "Delete {id} permanently? Conversation, settings and rewind snapshots will be removed. Re-run /sessions delete {id} --confirm to confirm."
+            )),
+            _ => Err(AccordError::invalid(
+                "Use /sessions delete <id> [--confirm]",
+            )),
+        };
+    }
+    if let Some(rest) = args.trim().strip_prefix("export ") {
+        let (id, path) = rest
+            .trim()
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| AccordError::invalid("Use /sessions export <id|.> <path>"))?;
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(AccordError::invalid("Export path is required"));
+        }
+        let id = if id == "." { current } else { id };
+        store.export_transcript(id, Path::new(path))?;
+        return Ok(format!("Exported {id} locally to {path}"));
+    }
     let parts: Vec<_> = args.split_whitespace().collect();
     let (id, archived) = match parts.as_slice() {
         ["archive"] => (current, true),
@@ -490,7 +520,7 @@ pub fn session_archive(
         }
         _ => {
             return Err(AccordError::invalid(
-                "Use /sessions archive [id], /sessions archived or /sessions restore <id>",
+                "Use /sessions export <id|.> <path>, /sessions archive [id], /sessions archived, /sessions restore <id> or /sessions delete <id> [--confirm]",
             ));
         }
     };
@@ -612,7 +642,44 @@ pub fn memory_path(cwd: &Path) -> PathBuf {
     }
 }
 
-pub fn handle_permissions(config: &mut AppConfig, args: &str) -> Result<String> {
+pub fn tool_limits(store: &crate::config::ConfigStore, config: &AppConfig) -> Vec<String> {
+    let mut limits = Vec::new();
+    if let Some(mode) = store.access.sandbox {
+        let label = match mode {
+            crate::tools::Sandbox::ReadOnly => "read-only",
+            crate::tools::Sandbox::WorkspaceWrite => "workspace-write",
+        };
+        limits.push(format!("Tool sandbox · {label}"));
+        for dir in &store.access.extra_dirs {
+            limits.push(format!("  + {}", dir.display()));
+        }
+    }
+    if store.access.no_network {
+        limits.push("Network disabled for web tools and Bash".into());
+    }
+    if let Some(names) = &store.tool_limit {
+        let allowed = if names.is_empty() {
+            "none".into()
+        } else {
+            names.join(", ")
+        };
+        limits.push(format!("Tool allowlist · {allowed}"));
+    }
+    let denied = crate::tools::TOOL_NAMES
+        .into_iter()
+        .filter(|name| config.project_denies(name))
+        .collect::<Vec<_>>();
+    if !denied.is_empty() {
+        limits.push(format!("Project denies · {}", denied.join(", ")));
+    }
+    limits
+}
+
+pub fn handle_permissions(
+    config: &mut AppConfig,
+    store: &crate::config::ConfigStore,
+    args: &str,
+) -> Result<String> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     match tokens.as_slice() {
         [] => {
@@ -633,6 +700,10 @@ pub fn handle_permissions(config: &mut AppConfig, args: &str) -> Result<String> 
                     config.permissions.deny.join(", ")
                 }
             ));
+            for limit in tool_limits(store, config) {
+                out.push('\n');
+                out.push_str(&limit);
+            }
             Ok(out)
         }
         ["allow", rule] => {
@@ -1638,6 +1709,30 @@ mod command_palette_tests {
             assert!(!names.contains(&name), "{name}");
         }
         assert!(!help_text().contains("/arena-view"));
+    }
+
+    #[test]
+    fn sessions_delete_requires_confirmation_and_removes_all_session_files() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::open(root.path()).unwrap();
+        let log = store.create("ses-delete", "/tmp", "", "").unwrap();
+        store.set_archived("ses-delete", true).unwrap();
+        let snapshots = root.path().join("sessions/ses-delete.snaps");
+        fs::create_dir(&snapshots).unwrap();
+        fs::write(snapshots.join("1.json"), "{}").unwrap();
+        drop(log);
+
+        let warning = session_archive(&store, "current", "delete ses-delete").unwrap();
+        assert!(warning.contains("permanently"));
+        assert!(root.path().join("sessions/ses-delete.jsonl").is_file());
+        assert!(root.path().join("sessions/ses-delete.meta.json").is_file());
+        assert!(snapshots.join("1.json").is_file());
+
+        let result = session_archive(&store, "current", "delete ses-delete --confirm").unwrap();
+        assert!(result.contains("Deleted ses-delete"));
+        assert!(!root.path().join("sessions/ses-delete.jsonl").exists());
+        assert!(!root.path().join("sessions/ses-delete.meta.json").exists());
+        assert!(!snapshots.exists());
     }
 
     #[test]

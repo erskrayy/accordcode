@@ -1,5 +1,6 @@
 use std::{
     fs,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -48,6 +49,7 @@ pub struct TodoItem {
 
 #[derive(Clone)]
 pub struct ToolRuntime {
+    pub access: ToolAccess,
     pub jobs: Arc<Mutex<BashJobs>>,
     pub root: PathBuf,
     pub todos: Arc<Mutex<Vec<TodoItem>>>,
@@ -113,7 +115,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "apply_patch".to_owned(),
-            description: "Batch 1-32 exact replacements in existing workspace text files. Use relative paths. Each old_string must be nonempty and unique after preceding edits. All edits are checked before writing.".to_owned(),
+            description: "Batch 1-32 exact replacements in existing workspace text files. Use relative paths in the main workspace and absolute paths in additional directories. Each old_string must be nonempty and unique after preceding edits. All edits are checked before writing.".to_owned(),
             input_schema: json!({"type":"object","required":["edits"],"properties":{"edits":{
                 "type":"array","minItems":1,"maxItems":32,"items":{"type":"object",
                 "properties":{"path":{"type":"string"},"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"}},
@@ -622,6 +624,9 @@ pub async fn execute(
     cancellation: &Cancellation,
     _config: &AppConfig,
 ) -> ToolOutcome {
+    if let Some(reason) = runtime.access.blocked(name) {
+        return ToolOutcome::error(reason);
+    }
     if runtime.read_only && (is_write_tool(name) || name == "bash") {
         return ToolOutcome::error("Plan mode is read-only: this tool is disabled");
     }
@@ -922,12 +927,21 @@ fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
     if raw.is_empty() {
         return ToolOutcome::error("read_file requires path");
     }
-    let path = resolve_path(&runtime.root, raw);
+    let path = match runtime.read_path(raw) {
+        Ok(path) => path,
+        Err(e) => return ToolOutcome::error(e),
+    };
     if is_image_path(input) {
         let (Ok(root), Ok(target)) = (runtime.root.canonicalize(), path.canonicalize()) else {
             return ToolOutcome::error("Cannot resolve image path");
         };
-        if !target.starts_with(root) {
+        if !target.starts_with(root)
+            && !runtime
+                .access
+                .extra_dirs
+                .iter()
+                .any(|dir| target.starts_with(dir))
+        {
             return ToolOutcome::error("Image must be inside the workspace");
         }
         return match crate::agent::load_image(&target) {
@@ -1034,21 +1048,115 @@ fn safe_workspace(root: &Path) -> bool {
         .any(|path| root.starts_with(path))
 }
 
-const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
-
-fn writable_root(runtime: &ToolRuntime) -> std::result::Result<PathBuf, String> {
-    let root =
-        fs::canonicalize(&runtime.root).map_err(|error| format!("Invalid workspace: {error}"))?;
-    if !safe_workspace(&root) {
-        return Err("Editing system workspaces is disabled".to_owned());
-    }
-    Ok(root)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sandbox {
+    ReadOnly,
+    WorkspaceWrite,
 }
+
+/// Process limits are independent of the mode selected in the chat.
+#[derive(Clone, Debug, Default)]
+pub struct ToolAccess {
+    pub sandbox: Option<Sandbox>,
+    pub no_network: bool,
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+impl ToolAccess {
+    pub fn prepare(&mut self) -> accordcode_domain::Result<()> {
+        use accordcode_domain::AccordError;
+        if !self.extra_dirs.is_empty() {
+            self.sandbox.get_or_insert(Sandbox::WorkspaceWrite);
+        }
+        if self.sandbox.is_some() {
+            let cwd = std::env::current_dir()
+                .map_err(|_| AccordError::invalid("Cannot resolve workspace"))?;
+            if !safe_workspace(&cwd) {
+                return Err(AccordError::invalid(
+                    "--sandbox requires a non-system workspace",
+                ));
+            }
+            for dir in &mut self.extra_dirs {
+                *dir = dir.canonicalize().map_err(|_| {
+                    AccordError::invalid(format!("Cannot resolve --add-dir {}", dir.display()))
+                })?;
+                if !dir.is_dir() || !safe_workspace(dir) {
+                    return Err(AccordError::invalid(
+                        "--add-dir requires a non-system directory",
+                    ));
+                }
+            }
+            self.extra_dirs.sort();
+            self.extra_dirs.dedup();
+            self.extra_dirs.retain(|dir| !dir.starts_with(&cwd));
+        }
+        Ok(())
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.sandbox == Some(Sandbox::ReadOnly)
+    }
+
+    pub fn blocked(&self, tool: &str) -> Option<&'static str> {
+        if self.no_network && matches!(tool, "web_fetch" | "web_search") {
+            Some("Web tools are disabled by --no-network")
+        } else if self.read_only() && (is_write_tool(tool) || tool == "bash") {
+            Some("Writes and shell commands are disabled by --sandbox read-only")
+        } else {
+            None
+        }
+    }
+}
+
+impl ToolRuntime {
+    fn read_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let path = resolve_path(&self.root, raw);
+        if self.access.sandbox.is_none() {
+            return Ok(path);
+        }
+        let target = path
+            .canonicalize()
+            .map_err(|e| format!("Cannot resolve path: {e}"))?;
+        if !target.starts_with(&self.root)
+            && !self
+                .access
+                .extra_dirs
+                .iter()
+                .any(|dir| target.starts_with(dir))
+        {
+            return Err(
+                "Path is outside the sandbox. Include its directory with --add-dir.".into(),
+            );
+        }
+        if !target.is_dir() && !target.is_file() {
+            return Err("Sandbox requires a regular file or directory".into());
+        }
+        Ok(target)
+    }
+}
+
+const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Resolve a path for a write operation inside `root` without following
 /// symlinks and without letting `..` or absolute paths escape the workspace.
-fn writable_path(root: &Path, raw: &str, tool: &str) -> std::result::Result<PathBuf, String> {
+fn writable_path(
+    runtime: &ToolRuntime,
+    raw: &str,
+    tool: &str,
+) -> std::result::Result<PathBuf, String> {
+    if runtime.read_only || runtime.access.read_only() {
+        return Err("Workspace is read-only".into());
+    }
     let raw_path = Path::new(raw);
+    let root = runtime
+        .access
+        .extra_dirs
+        .iter()
+        .find(|dir| raw_path.starts_with(dir))
+        .unwrap_or(&runtime.root);
+    if !safe_workspace(root) || root.canonicalize().as_ref().ok() != Some(root) {
+        return Err("Editing system or changed workspace roots is disabled".into());
+    }
     let relative = if raw_path.is_absolute() {
         raw_path
             .strip_prefix(root)
@@ -1076,6 +1184,9 @@ fn writable_path(root: &Path, raw: &str, tool: &str) -> std::result::Result<Path
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
                     return Err(format!("{tool} does not follow symlinks: {raw}"));
+                }
+                if last && metadata.is_file() && metadata.nlink() > 1 {
+                    return Err(format!("{tool} does not modify hard-linked files: {raw}"));
                 }
                 if metadata.is_dir() {
                     if last {
@@ -1123,7 +1234,7 @@ pub fn patch_denied(rule: &str, input: &Value, root: &Path) -> bool {
 fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutcome {
     use std::{
         io::{Read, Seek, Write},
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        os::unix::fs::OpenOptionsExt,
     };
     struct Change {
         file: fs::File,
@@ -1142,10 +1253,6 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
     else {
         return ToolOutcome::error("apply_patch requires 1-32 edits");
     };
-    let root = match writable_root(runtime) {
-        Ok(r) => r,
-        Err(error) => return ToolOutcome::error(error),
-    };
     let mut changes = std::collections::BTreeMap::<&str, Change>::new();
     for edit in edits {
         let (Some(raw), Some(old), Some(new)) = (
@@ -1155,22 +1262,28 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
         ) else {
             return ToolOutcome::error("Each edit requires path, old_string and new_string");
         };
+        // Keep a single spelling per file so repeated edits share one staged change.
+        let parts = if Path::new(raw).starts_with(&runtime.root) {
+            raw
+        } else {
+            raw.strip_prefix('/').unwrap_or(raw)
+        };
         if raw.len() > 4096
             || raw.chars().any(char::is_control)
-            || raw
+            || parts
                 .split('/')
                 .any(|p| matches!(p, "" | "." | ".." | ".git"))
             || old.is_empty()
             || new.contains('\0')
         {
             return ToolOutcome::error(
-                "Use a clean relative path, unique nonempty old_string and text replacement",
+                "Use a relative workspace path or absolute --add-dir path, a unique nonempty old_string and a text replacement",
             );
         }
         let change = match changes.entry(raw) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let path = match writable_path(&root, raw, "apply_patch") {
+                let path = match writable_path(runtime, raw, "apply_patch") {
                     Ok(p) => p,
                     Err(e) => return ToolOutcome::error(e),
                 };
@@ -1298,11 +1411,7 @@ fn write_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolO
             "write_file content exceeds {MAX_WRITE_BYTES} bytes"
         ));
     }
-    let root = match writable_root(runtime) {
-        Ok(root) => root,
-        Err(error) => return ToolOutcome::error(error),
-    };
-    let target = match writable_path(&root, raw, "write_file") {
+    let target = match writable_path(runtime, raw, "write_file") {
         Ok(path) => path,
         Err(message) => return ToolOutcome::error(message),
     };
@@ -1361,11 +1470,7 @@ fn delete_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> Tool
     if raw.is_empty() {
         return ToolOutcome::error("delete_file requires path");
     }
-    let root = match writable_root(runtime) {
-        Ok(root) => root,
-        Err(error) => return ToolOutcome::error(error),
-    };
-    let path = match writable_path(&root, raw, "delete_file") {
+    let path = match writable_path(runtime, raw, "delete_file") {
         Ok(path) => path,
         Err(message) => return ToolOutcome::error(message),
     };
@@ -1399,15 +1504,11 @@ fn move_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
     if from_raw.is_empty() || to_raw.is_empty() {
         return ToolOutcome::error("move_file requires from and to");
     }
-    let root = match writable_root(runtime) {
-        Ok(root) => root,
-        Err(error) => return ToolOutcome::error(error),
-    };
-    let from = match writable_path(&root, from_raw, "move_file") {
+    let from = match writable_path(runtime, from_raw, "move_file") {
         Ok(path) => path,
         Err(message) => return ToolOutcome::error(message),
     };
-    let to = match writable_path(&root, to_raw, "move_file") {
+    let to = match writable_path(runtime, to_raw, "move_file") {
         Ok(path) => path,
         Err(message) => return ToolOutcome::error(message),
     };
@@ -1461,11 +1562,7 @@ fn edit_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
         .as_str()
         .or_else(|| input["replace"].as_str())
         .unwrap_or("");
-    let root = match writable_root(runtime) {
-        Ok(root) => root,
-        Err(error) => return ToolOutcome::error(error),
-    };
-    let path = match writable_path(&root, raw, "edit_file") {
+    let path = match writable_path(runtime, raw, "edit_file") {
         Ok(path) => path,
         Err(message) => return ToolOutcome::error(message),
     };
@@ -1698,13 +1795,10 @@ fn glob(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
     if pattern.is_empty() {
         return ToolOutcome::error("glob requires pattern");
     }
-    let base = input["path"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .map_or_else(
-            || runtime.root.clone(),
-            |value| resolve_path(&runtime.root, value),
-        );
+    let base = match runtime.read_path(input["path"].as_str().unwrap_or("")) {
+        Ok(path) => path,
+        Err(e) => return ToolOutcome::error(e),
+    };
     let mut matches = Vec::new();
     let mut stack = vec![base.clone()];
     let mut visited = 0usize;
@@ -1808,13 +1902,10 @@ fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
     let case_sensitive = input["case_sensitive"].as_bool().unwrap_or(true);
     let filter = input["glob"].as_str().filter(|value| !value.is_empty());
     let max_results = input["max_results"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
-    let base = input["path"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .map_or_else(
-            || runtime.root.clone(),
-            |value| resolve_path(&runtime.root, value),
-        );
+    let base = match runtime.read_path(input["path"].as_str().unwrap_or("")) {
+        Ok(path) => path,
+        Err(e) => return ToolOutcome::error(e),
+    };
     if !base.exists() {
         return ToolOutcome::error(format!("Search path does not exist: {}", base.display()));
     }
@@ -1972,7 +2063,7 @@ async fn bash(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation)
         return ToolOutcome::error("background must be boolean");
     }
     if input["background"] != true {
-        return run_shell(&runtime.root, input, cancellation).await;
+        return run_shell(&runtime.root, &runtime.access, input, cancellation).await;
     }
     if input["command"].as_str().unwrap_or("").trim().is_empty() || cancellation.is_cancelled() {
         return ToolOutcome::error("Missing command or cancelled turn");
@@ -1984,12 +2075,13 @@ async fn bash(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation)
     jobs.next += 1;
     let id = jobs.next;
     let root = runtime.root.clone();
+    let access = runtime.access.clone();
     let input = input.clone();
     let parent = cancellation.clone();
     let cancel = Cancellation::default();
     let child = cancel.clone();
     let task = tokio::spawn(async move {
-        let shell = run_shell(&root, &input, &child);
+        let shell = run_shell(&root, &access, &input, &child);
         tokio::pin!(shell);
         tokio::select! {
             result = &mut shell => result,
@@ -2005,7 +2097,12 @@ async fn bash(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation)
     ))
 }
 
-async fn run_shell(workspace: &Path, input: &Value, cancellation: &Cancellation) -> ToolOutcome {
+async fn run_shell(
+    workspace: &Path,
+    access: &ToolAccess,
+    input: &Value,
+    cancellation: &Cancellation,
+) -> ToolOutcome {
     if cancellation.is_cancelled() {
         return ToolOutcome::error("Command cancelled before launch");
     }
@@ -2017,28 +2114,52 @@ async fn run_shell(workspace: &Path, input: &Value, cancellation: &Cancellation)
         .as_u64()
         .unwrap_or(30_000)
         .clamp(100, 600_000);
-    // Fail closed when bubblewrap or user namespaces are unavailable. The host
-    // filesystem is read-only except the explicitly selected workspace.
-    let root = match fs::canonicalize(workspace) {
-        Ok(root) if safe_workspace(&root) => root,
-        _ => return ToolOutcome::error("bash requires a non-system workspace"),
-    };
-    let mut child = match tokio::process::Command::new("/usr/bin/bwrap")
+    let mut shell = tokio::process::Command::new("/usr/bin/bwrap");
+    if access.sandbox.is_some() {
+        // Only the runtime and explicitly selected workspaces enter the mount namespace.
+        shell
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .env("LANG", "C.UTF-8");
+        for path in [
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/etc/ld.so.cache",
+        ] {
+            shell.args(["--ro-bind-try", path, path]);
+        }
+        if !access.no_network {
+            for path in [
+                "/etc/hosts",
+                "/etc/resolv.conf",
+                "/etc/nsswitch.conf",
+                "/etc/ssl/certs",
+            ] {
+                shell.args(["--ro-bind-try", path, path]);
+            }
+        }
+    } else {
+        shell.args(["--ro-bind", "/", "/"]);
+    }
+    shell.args(["--tmpfs", "/tmp", "--tmpfs", "/run"]);
+    for root in std::iter::once(workspace).chain(access.extra_dirs.iter().map(PathBuf::as_path)) {
+        if !safe_workspace(root) || root.canonicalize().as_deref().ok() != Some(root) {
+            return ToolOutcome::error("bash requires an unchanged non-system workspace");
+        }
+        shell.arg("--bind").arg(root).arg(root);
+    }
+    shell.arg("--unshare-all");
+    if !access.no_network {
+        shell.arg("--share-net");
+    }
+    let mut child = match shell
+        .arg("--chdir")
+        .arg(workspace)
         .args([
-            "--ro-bind",
-            "/",
-            "/",
-            "--tmpfs",
-            "/tmp",
-            "--tmpfs",
-            "/run",
-            "--bind",
-        ])
-        .arg(&root)
-        .arg(&root)
-        .args([
-            "--unshare-all",
-            "--share-net",
             "--die-with-parent",
             "--new-session",
             "--proc",
@@ -2285,6 +2406,7 @@ mod tests {
 
     fn runtime(root: &Path) -> ToolRuntime {
         ToolRuntime {
+            access: Default::default(),
             jobs: Default::default(),
             root: root.to_path_buf(),
             todos: Arc::new(Mutex::new(Vec::new())),
@@ -2923,6 +3045,119 @@ mod tests {
         // The PID namespace kills background children when the shell exits.
         assert!(!outcome.is_error);
         assert!(outcome.output.contains("before timeout"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_checks_native_tools_and_additional_roots() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut rt = runtime(project.path());
+        rt.access.extra_dirs = vec![other.path().to_owned()];
+        rt.access.prepare().unwrap();
+        assert_eq!(rt.access.sandbox, Some(Sandbox::WorkspaceWrite));
+        let token = Cancellation::default();
+        let config = AppConfig::default();
+        let path = other.path().join("notes");
+        let write = json!({"path":path,"content":"shared"});
+        assert!(!preview_change(&rt, "write_file", &write).is_error);
+        assert!(
+            !execute(&rt, "write_file", &write, &token, &config)
+                .await
+                .is_error
+        );
+        let read = json!({"path":path});
+        assert!(read_file(&rt, &read).output.contains("shared"));
+        let patch = json!({"edits":[{"path":path,"old_string":"shared","new_string":"updated"}]});
+        assert!(!apply_patch(&rt, &patch, false).is_error);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        let secret = outside.path().join("outside");
+        fs::write(&secret, "never reveal").unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join("link")).unwrap();
+        for path in [secret.clone(), project.path().join("link/outside")] {
+            let input = json!({"path":path,"pattern":"never","overwrite":true,"content":"bad"});
+            for name in ["read_file", "glob", "grep", "write_file", "delete_file"] {
+                let result = execute(&rt, name, &input, &token, &config).await;
+                assert!(
+                    result.is_error && !result.output.contains("never reveal"),
+                    "{name}"
+                );
+            }
+        }
+        fs::hard_link(&secret, project.path().join("hard")).unwrap();
+        assert!(
+            write_file(
+                &rt,
+                &json!({"path":"hard","content":"bad","overwrite":true})
+            )
+            .is_error
+        );
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "never reveal");
+        rt.access.sandbox = Some(Sandbox::ReadOnly);
+        rt.access.no_network = true;
+        for name in [
+            "bash",
+            "web_search",
+            "web_fetch",
+            "apply_patch",
+            "move_file",
+            "write_file",
+            "edit_file",
+            "delete_file",
+        ] {
+            let result = execute(&rt, name, &write, &token, &config).await;
+            assert!(
+                result.is_error && result.output.contains("disabled by"),
+                "{name}"
+            );
+        }
+        assert!(!read_file(&rt, &read).is_error);
+    }
+
+    #[tokio::test]
+    async fn sandbox_isolates_shell_network_and_background_commands() {
+        let project = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let mut rt = runtime(project.path());
+        rt.access.sandbox = Some(Sandbox::WorkspaceWrite);
+        rt.access.extra_dirs.push(extra.path().to_path_buf());
+        rt.access.no_network = true;
+        let host_net = fs::read_link("/proc/self/ns/net").unwrap();
+        let cmd = format!(
+            "test ! -e /etc/passwd && test \"$HOME\" = /tmp && printf ok > '{}/out' && readlink /proc/self/ns/net",
+            extra.path().display()
+        );
+        let cancel = Cancellation::default();
+        let config = AppConfig::default();
+        for background in [false, true] {
+            let mut result = execute(
+                &rt,
+                "bash",
+                &json!({"command":cmd,"background":background}),
+                &cancel,
+                &config,
+            )
+            .await;
+            if background {
+                assert!(!result.is_error, "{}", result.output);
+                result = execute(
+                    &rt,
+                    "bash",
+                    &json!({"job_id":1,"action":"wait"}),
+                    &cancel,
+                    &config,
+                )
+                .await;
+            }
+            assert!(!result.is_error, "{}", result.output);
+            assert!(
+                result.output.contains("net:[")
+                    && !result.output.contains(host_net.to_str().unwrap()),
+                "{}",
+                result.output
+            );
+            assert_eq!(fs::read_to_string(extra.path().join("out")).unwrap(), "ok");
+        }
     }
 
     #[tokio::test]

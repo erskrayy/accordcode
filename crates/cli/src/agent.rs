@@ -452,18 +452,41 @@ async fn run_scout(
     }
 }
 
+fn tool_runtime(run: &AgentRun) -> ToolRuntime {
+    ToolRuntime {
+        access: run
+            .config_store
+            .as_ref()
+            .map(|store| store.access.clone())
+            .unwrap_or_default(),
+        jobs: Default::default(),
+        root: run.cwd.clone(),
+        todos: Arc::clone(&run.todos),
+        read_only: run.read_only,
+    }
+}
+
 pub async fn run(
     transport: &HttpModelTransport<SecretToolStore>,
     mut run: AgentRun,
     cancellation: Cancellation,
     events: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
 ) -> Result<AgentResult> {
-    let runtime = ToolRuntime {
-        jobs: Default::default(),
-        root: run.cwd.clone(),
-        todos: Arc::clone(&run.todos),
-        read_only: run.read_only,
-    };
+    let runtime = tool_runtime(&run);
+    if runtime.access.sandbox.is_some() {
+        run.system
+            .push_str("\nFile tools are restricted to the workspace.");
+        for dir in &runtime.access.extra_dirs {
+            run.system.push_str(&format!(
+                " Additional authorized directory (use absolute paths): {}",
+                dir.display()
+            ));
+        }
+    }
+    if runtime.access.no_network {
+        run.system
+            .push_str("\nNetwork access for tools is disabled.");
+    }
     let all_tools = tools::definitions();
     let tools_for_model: Vec<ToolDefinition> = all_tools
         .into_iter()
@@ -923,13 +946,13 @@ pub async fn run(
                         "Read at most two images per batch. Retry in the next step.",
                     )
                 } else if !tool_enabled(&run, &name) {
-                    tools::ToolOutcome {
-                        output: unavailable_tool_message(&name, run.read_only),
-                        is_error: true,
-                        diff: None,
-                        files_changed: Vec::new(),
-                        image: None,
-                    }
+                    tools::ToolOutcome::error(
+                        runtime
+                            .access
+                            .blocked(&name)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| unavailable_tool_message(&name, run.read_only)),
+                    )
                 } else {
                     let permitted = check_permission(
                         &mut run,
@@ -1115,6 +1138,10 @@ fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
 
 fn tool_enabled(run: &AgentRun, name: &str) -> bool {
     tools::TOOL_NAMES.contains(&name)
+        && run
+            .config_store
+            .as_ref()
+            .is_none_or(|store| store.access.blocked(name).is_none())
         && !run.config.project_denies(name)
         && !(name == "apply_patch" && run.config.project_denies("edit_file"))
         && run
@@ -1168,12 +1195,7 @@ async fn check_permission(
         return Ok(true);
     }
     let description = if tools::is_write_tool(name) {
-        let runtime = ToolRuntime {
-            jobs: Default::default(),
-            root: run.cwd.clone(),
-            todos: Arc::clone(&run.todos),
-            read_only: run.read_only,
-        };
+        let runtime = tool_runtime(run);
         let preview = tools::preview_change(&runtime, name, input);
         let detail = preview.diff.unwrap_or(preview.output);
         let lines: Vec<_> = detail.lines().take(12).collect();

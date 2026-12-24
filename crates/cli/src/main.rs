@@ -49,6 +49,7 @@ pub struct LaunchOptions {
     pub plan: bool,
     pub write_mode: bool,
     pub tools: Option<Vec<String>>,
+    pub access: tools::ToolAccess,
     pub arena: bool,
     pub budget: Option<String>,
     pub resume: Option<String>,
@@ -74,6 +75,9 @@ Usage:
   accordcode --permission-mode auto|plan|write  initial mode (write requires TUI)
   accordcode --print <prompt> --fallback-model <id>   switch on HTTP 429 or 5xx
   accordcode --tools read_file,glob,grep|none   restrict model tools for this process
+  accordcode --sandbox read-only|workspace-write  confine tools to workspace directories
+  accordcode --add-dir DIR                    include another workspace (repeatable)
+  accordcode --no-network                     disable web tools and isolate shell networking
   accordcode [agent] --plan                   start in read-only plan mode
   accordcode resume | [agent] --resume [<id>] | --continue
   accordcode [agent] --cwd <path> --model <name> --budget <tokens|$amount>
@@ -160,6 +164,7 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
             }
             "--plain" => options.plain = true,
             "--plan" => options.plan = true,
+            "--no-network" => options.access.no_network = true,
             "--arena" => options.arena = true,
             flag if matches!(
                 flag.split('=').next(),
@@ -168,6 +173,8 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                         | "--input-format"
                         | "--output-format"
                         | "--tools"
+                        | "--sandbox"
+                        | "--add-dir"
                         | "--permission-mode"
                 )
             ) =>
@@ -178,7 +185,28 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                     index += 1;
                     strings.get(index).map(String::as_str).unwrap_or_default()
                 };
-                if flag.split('=').next() == Some("--fallback-model") {
+                if flag.split('=').next() == Some("--sandbox") {
+                    if options.access.sandbox.is_some() {
+                        return Err(AccordError::invalid("Specify --sandbox only once"));
+                    }
+                    options.access.sandbox = Some(match value {
+                        "read-only" => tools::Sandbox::ReadOnly,
+                        "workspace-write" => tools::Sandbox::WorkspaceWrite,
+                        _ => {
+                            return Err(AccordError::invalid(
+                                "Expected --sandbox read-only or workspace-write",
+                            ));
+                        }
+                    });
+                } else if flag.split('=').next() == Some("--add-dir") {
+                    if value.is_empty()
+                        || value.starts_with('-')
+                        || value.chars().any(char::is_control)
+                    {
+                        return Err(AccordError::invalid("--add-dir requires a directory"));
+                    }
+                    options.access.extra_dirs.push(PathBuf::from(value));
+                } else if flag.split('=').next() == Some("--fallback-model") {
                     if options.fallback_model.is_some()
                         || value.trim().is_empty()
                         || value.starts_with('-')
@@ -330,6 +358,14 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
     {
         return Err(AccordError::invalid("--print requires a non-empty prompt"));
     }
+    if options.access.read_only() {
+        if matches!(mode, Some("auto" | "write")) {
+            return Err(AccordError::invalid(
+                "--sandbox read-only conflicts with the selected permission mode",
+            ));
+        }
+        options.plan = true;
+    }
     if options.plan && matches!(mode, Some("auto" | "write")) {
         return Err(AccordError::invalid(
             "--plan conflicts with the selected permission mode",
@@ -397,6 +433,37 @@ fn stdin_prompt(reader: impl Read, stream: bool) -> Result<String> {
 }
 
 #[test]
+fn sandbox_launch_options() {
+    let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    let opts = parse(&[
+        "--sandbox=read-only",
+        "--no-network",
+        "--add-dir",
+        "../lib",
+        "--add-dir=vendor",
+    ])
+    .unwrap()
+    .unwrap();
+    assert!(opts.plan && opts.access.read_only() && opts.access.no_network);
+    assert_eq!(
+        opts.access.extra_dirs,
+        [PathBuf::from("../lib"), PathBuf::from("vendor")]
+    );
+    assert!(parse(&["--sandbox", "read-only", "--permission-mode=auto"]).is_err());
+    assert!(parse(&["--sandbox=workspace-write", "--sandbox=read-only"]).is_err());
+    assert!(parse(&["--sandbox=unknown"]).is_err());
+    assert!(parse(&["--add-dir", "--plan"]).is_err());
+    assert!(
+        parse(&["--add-dir=/etc"])
+            .unwrap()
+            .unwrap()
+            .access
+            .prepare()
+            .is_err()
+    );
+}
+
+#[test]
 fn stdin_print_input() {
     let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
     assert!(
@@ -434,6 +501,7 @@ fn prepare_options(mut options: LaunchOptions) -> Result<LaunchOptions> {
         std::env::set_current_dir(&canonical)
             .map_err(|_| AccordError::invalid("Cannot change working directory"))?;
     }
+    options.access.prepare()?;
     let storage = match options.storage.clone() {
         Some(storage) => storage,
         None => terminal::default_storage()?,

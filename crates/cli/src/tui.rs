@@ -280,6 +280,9 @@ enum ClickAction {
     TrustDecline,
     ModelChoice(usize),
     SessionSelect(usize),
+    SessionsArchived,
+    SessionArchive,
+    SessionsRefresh,
     QueueEdit(usize),
     ToggleSessions,
     DiffFile(usize),
@@ -448,6 +451,7 @@ impl SessionPreview {
 
 #[derive(Default)]
 struct SessionBrowser {
+    archived: bool,
     all: Vec<SessionMeta>,
     filtered: Vec<usize>,
     query: String,
@@ -586,6 +590,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         .flatten();
     let mut config_store = ConfigStore::open(storage)?;
     config_store.tool_limit = options.tools.clone();
+    config_store.access = options.access.clone();
     let config_store = Arc::new(config_store);
     let session_store = SessionStore::open(storage)?;
     let cwd = std::env::current_dir()
@@ -1159,6 +1164,22 @@ impl App {
                     );
                 }
             }
+            ClickAction::SessionsArchived => {
+                let archived = !self.session_browser.archived;
+                if let Err(error) = self.refresh_sessions(archived) {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+            ClickAction::SessionArchive => {
+                if let Err(error) = self.archive_selected_session() {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
+            ClickAction::SessionsRefresh => {
+                if let Err(error) = self.refresh_sessions(self.session_browser.archived) {
+                    self.set_notice(clean_text(&error.message), Tone::Error);
+                }
+            }
             ClickAction::ToggleSessions => {
                 if self.sessions_sidebar {
                     self.sessions_sidebar = false;
@@ -1659,6 +1680,10 @@ impl App {
     }
 
     fn cycle_mode(&mut self) -> Result<()> {
+        if self.config_store.access.read_only() {
+            self.set_notice("Plan mode is locked by --sandbox read-only", Tone::Info);
+            return Ok(());
+        }
         self.mode = self.mode.next();
         self.clear_notice();
         Ok(())
@@ -2102,6 +2127,11 @@ impl App {
                 return self.send();
             }
             "/plan" => {
+                if self.config_store.access.read_only() {
+                    return Err(AccordError::invalid(
+                        "Plan mode is locked by --sandbox read-only",
+                    ));
+                }
                 if self.mode == AccessMode::Plan {
                     self.mode = AccessMode::Auto;
                     self.output("Plan mode off — auto mode on");
@@ -2175,7 +2205,8 @@ impl App {
                 }
             }
             "/permissions" => {
-                let output = commands::handle_permissions(&mut self.config, args)?;
+                let output =
+                    commands::handle_permissions(&mut self.config, &self.config_store, args)?;
                 if !args.trim().is_empty() {
                     self.config_store.save(&self.config)?;
                 }
@@ -2503,9 +2534,7 @@ impl App {
                 } else {
                     Path::new(args.trim()).to_path_buf()
                 };
-                std::fs::write(&target, markdown).map_err(|error| {
-                    AccordError::invalid(format!("Cannot write export: {error}"))
-                })?;
+                SessionStore::write_export(&target, &markdown)?;
                 self.output(format!("Exported session to {}", target.display()));
                 self.set_notice("Session exported", Tone::Success);
             }
@@ -2542,6 +2571,7 @@ impl App {
                     format!("Directory: {}", self.cwd),
                     format!("Mode: {}", self.mode.label()),
                 ];
+                lines.extend(commands::tool_limits(&self.config_store, &self.config));
                 match &self.profile {
                     Some(profile) => lines.push(format!(
                         "Provider: {} ({}) · protocol {:?} · profile {}",
@@ -2841,20 +2871,7 @@ impl App {
                 "Stop the current response/Council before browsing sessions.",
             ));
         }
-        let mut all: Vec<SessionMeta> = self
-            .session_store
-            .list()?
-            .into_iter()
-            .filter(|meta| meta.pinned || meta.turns > 0 || !meta.first_message.trim().is_empty())
-            .collect();
-        all.sort_by(|left, right| {
-            right.pinned.cmp(&left.pinned).then_with(|| {
-                right
-                    .updated_at
-                    .cmp(&left.updated_at)
-                    .then_with(|| right.created_at.cmp(&left.created_at))
-            })
-        });
+        let all = self.session_entries(false)?;
         let mut browser = SessionBrowser {
             all,
             ..SessionBrowser::default()
@@ -2871,6 +2888,57 @@ impl App {
         self.session_browser = browser;
         self.open(Page::Sessions)?;
         self.load_session_preview();
+        Ok(())
+    }
+
+    fn session_entries(&self, archived: bool) -> Result<Vec<SessionMeta>> {
+        let mut all: Vec<SessionMeta> = self
+            .session_store
+            .list_by_archive(archived)?
+            .into_iter()
+            .filter(|meta| {
+                archived || meta.pinned || meta.turns > 0 || !meta.first_message.trim().is_empty()
+            })
+            .collect();
+        all.sort_by(|left, right| {
+            right.pinned.cmp(&left.pinned).then_with(|| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| right.created_at.cmp(&left.created_at))
+            })
+        });
+        Ok(all)
+    }
+
+    fn refresh_sessions(&mut self, archived: bool) -> Result<()> {
+        let all = self.session_entries(archived)?;
+        let selected = self
+            .session_browser
+            .selected_meta()
+            .map(|meta| meta.id.clone());
+        self.session_browser.all = all;
+        self.session_browser.archived = archived;
+        self.session_browser.preview_id = None;
+        self.session_browser.refilter(false);
+        if let Some(position) = self
+            .session_browser
+            .filtered
+            .iter()
+            .position(|index| Some(&self.session_browser.all[*index].id) == selected.as_ref())
+        {
+            self.session_browser.selected = position;
+        }
+        self.load_session_preview();
+        Ok(())
+    }
+
+    fn archive_selected_session(&mut self) -> Result<()> {
+        if let Some(meta) = self.session_browser.selected_meta() {
+            self.session_store
+                .set_archived(&meta.id, !self.session_browser.archived)?;
+            self.refresh_sessions(self.session_browser.archived)?;
+        }
         Ok(())
     }
 
@@ -2937,6 +3005,11 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
+            KeyCode::Char('a') if control => self.archive_selected_session()?,
+            KeyCode::Tab => self.refresh_sessions(!self.session_browser.archived)?,
+            KeyCode::Char('r') if control => {
+                self.refresh_sessions(self.session_browser.archived)?
+            }
             KeyCode::Up => self.session_move_selection(-1),
             KeyCode::Down => self.session_move_selection(1),
             KeyCode::PageUp => self.session_move_selection(-8),
@@ -4625,7 +4698,41 @@ impl App {
     }
 
     fn render_sessions(&self, frame: &mut Frame<'_>, area: Rect) {
-        let content = tui_theme::inset(area, 1, 1, 1);
+        let mut content = tui_theme::inset(area, 1, 1, 1);
+        if content.height > 1 {
+            let archived = self.session_browser.archived;
+            let labels = [
+                (
+                    if archived { "Active" } else { "Archived" },
+                    "Tab",
+                    ClickAction::SessionsArchived,
+                ),
+                (
+                    if archived { "Restore" } else { "Archive" },
+                    "Ctrl-A",
+                    ClickAction::SessionArchive,
+                ),
+                ("Refresh", "Ctrl-R", ClickAction::SessionsRefresh),
+            ];
+            let mut x = content.x;
+            for (label, shortcut, action) in labels {
+                let mut spans = vec![Span::styled(label, tui_theme::label())];
+                if content.width >= 49 {
+                    spans.push(Span::styled(format!(" {shortcut}"), tui_theme::muted()));
+                }
+                let line = Line::from(spans);
+                let width = (line.width() as u16 + 2).min(content.right().saturating_sub(x));
+                if width == 0 {
+                    break;
+                }
+                let button = Rect::new(x, content.y, width, 1);
+                frame.render_widget(Paragraph::new(line), button);
+                self.add_hit(button, action);
+                x += width;
+            }
+            content.y += 1;
+            content.height -= 1;
+        }
         if content.width == 0 || content.height == 0 {
             return;
         }
@@ -4652,7 +4759,15 @@ impl App {
                 browser.all.len()
             )
         };
-        let block = tui_theme::panel("Sessions", Some(&detail), true);
+        let block = tui_theme::panel(
+            if browser.archived {
+                "Archived sessions"
+            } else {
+                "Sessions"
+            },
+            Some(&detail),
+            true,
+        );
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -8260,6 +8375,8 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
                 &[
                     "/sessions opens the session picker",
                     "/sessions archive [id] · archived · restore <id>",
+                    "/sessions delete <id> [--confirm]   permanent deletion",
+                    "/sessions export <id|.> <path>   text only",
                     "Type to search · ↑/↓ select · Enter resume · Esc cancel",
                 ],
             ),
@@ -8794,6 +8911,47 @@ mod tests {
                 .flat_map(|line| &line.spans)
                 .any(|span| span.style == tui_theme::code_block())
         );
+    }
+
+    #[tokio::test]
+    async fn session_browser_archive_restore_controls() {
+        let mut app = test_app().await;
+        app.session
+            .append(&SessionEvent::UserMessage {
+                turn: 1,
+                text: "session for archive".into(),
+                timestamp: 1,
+            })
+            .unwrap();
+        app.open_sessions().unwrap();
+        app.refresh_sessions(false).unwrap();
+        let Some(id) = app
+            .session_browser
+            .selected_meta()
+            .map(|meta| meta.id.clone())
+        else {
+            panic!("dummy session expected");
+        };
+        app.handle_click(ClickAction::SessionArchive);
+        assert!(!app.session_browser.all.iter().any(|meta| meta.id == id));
+        app.handle_click(ClickAction::SessionsArchived);
+        assert!(app.session_browser.archived);
+        let position = app
+            .session_browser
+            .filtered
+            .iter()
+            .position(|index| app.session_browser.all[*index].id == id)
+            .unwrap();
+        app.session_browser.selected = position;
+        app.sessions_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(!app.session_browser.all.iter().any(|meta| meta.id == id));
+        app.sessions_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        assert!(!app.session_browser.archived);
+        assert!(app.session_browser.all.iter().any(|meta| meta.id == id));
+        app.sessions_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .unwrap();
     }
 
     #[tokio::test]

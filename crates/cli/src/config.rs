@@ -151,6 +151,7 @@ struct Preferences {
 
 pub struct ConfigStore {
     pub tool_limit: Option<Vec<String>>,
+    pub access: crate::tools::ToolAccess,
     path: PathBuf,
 }
 
@@ -171,6 +172,7 @@ impl ConfigStore {
         Ok(Self {
             path: storage.join("config.json"),
             tool_limit: None,
+            access: Default::default(),
         })
     }
 

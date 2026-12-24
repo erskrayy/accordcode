@@ -65,6 +65,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     )?);
     let mut config_store = ConfigStore::open(storage)?;
     config_store.tool_limit = options.tools.clone();
+    config_store.access = options.access.clone();
     let config_store = Arc::new(config_store);
     let session_store = SessionStore::open(storage)?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -657,6 +658,11 @@ impl Repl {
                 println!();
             }
             "/plan" => {
+                if self.config_store.access.read_only() {
+                    return Err(AccordError::invalid(
+                        "Plan mode is locked by --sandbox read-only",
+                    ));
+                }
                 self.plan = !self.plan;
                 println!(
                     "Plan mode {}",
@@ -716,7 +722,8 @@ impl Repl {
                 }
             ),
             "/permissions" => {
-                let output = commands::handle_permissions(&mut self.config, args)?;
+                let output =
+                    commands::handle_permissions(&mut self.config, &self.config_store, args)?;
                 if !args.is_empty() {
                     self.config_store.save(&self.config)?;
                 }
@@ -948,9 +955,7 @@ impl Repl {
                 } else {
                     PathBuf::from(args)
                 };
-                std::fs::write(&target, markdown).map_err(|error| {
-                    AccordError::invalid(format!("Cannot write export: {error}"))
-                })?;
+                SessionStore::write_export(&target, &markdown)?;
                 println!("Exported session to {}", target.display());
             }
             "/clear" => {
@@ -985,6 +990,9 @@ impl Repl {
                 println!("AccordCode v{}", env!("CARGO_PKG_VERSION"));
                 println!("Session: {}", self.session.id);
                 println!("Directory: {}", self.cwd.display());
+                for limit in commands::tool_limits(&self.config_store, &self.config) {
+                    println!("{limit}");
+                }
                 println!(
                     "Mode: {}",
                     if self.plan {
