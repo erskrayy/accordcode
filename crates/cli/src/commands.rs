@@ -386,7 +386,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/sessions",
-        description: "Browse sessions · archive [id] · archived · restore <id> · delete <id> [--confirm]",
+        description: "Browse sessions · archive [id] · archived · restore <id> · export <id|.> <path> · delete <id> [--confirm]",
     },
     CommandSpec {
         name: "/rewind",
@@ -473,7 +473,7 @@ pub fn session_archive(
                 ))
             }
             [id] if *id != "--confirm" => Ok(format!(
-                "Delete {id} permanently? Conversation, settings and rewind snapshots will be removed. Re-run /sessions delete {id} --confirm to confirm."
+                "Delete {id} permanently? Conversation, settings and /rewind snapshots will be removed. Re-run /sessions delete {id} --confirm to confirm."
             )),
             _ => Err(AccordError::invalid(
                 "Use /sessions delete <id> [--confirm]",
@@ -1713,6 +1713,7 @@ mod command_palette_tests {
 
     #[test]
     fn sessions_delete_requires_confirmation_and_removes_all_session_files() {
+        assert!(help_text().contains("export <id|.> <path>"));
         let root = tempfile::tempdir().unwrap();
         let store = crate::session::SessionStore::open(root.path()).unwrap();
         let log = store.create("ses-delete", "/tmp", "", "").unwrap();
