@@ -5,10 +5,10 @@ complete -c accordcode -n 'set -l w (commandline -opc); test (count $w) -eq 2; a
 complete -c accordcode -n 'set -l w (commandline -opc); test (count $w) -eq 3; and test "$w[2]" = connections' -a 'list add edit rekey delete activate model check test retry-cleanup backup restore'
 complete -c accordcode -n 'set -l w (commandline -opc); test (count $w) -eq 4; and test "$w[2]" = connections; and contains -- "$w[3]" backup restore' -a '(__fish_complete_path)'
 set -l normal 'set -l w (commandline -opc); not contains -- "$w[2]" connections claude'
-for flag in help version plain plan arena continue resume no-session-persistence no-network bg
+for flag in help version plain plan arena continue resume no-session-persistence no-network bg tmux
     complete -c accordcode -n "$normal" -l $flag
 end
-for flag in print model fallback-model budget session-id name
+for flag in print model fallback-model budget session-id name worktree
     complete -c accordcode -n "$normal" -l $flag -x
 end
 for flag in cwd storage add-dir

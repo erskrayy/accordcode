@@ -65,6 +65,8 @@ pub struct LaunchOptions {
     pub json_schema: Option<Arc<ResponseSchema>>,
     pub plain: bool,
     pub background: bool,
+    pub worktree: Option<String>,
+    pub tmux: bool,
 }
 
 #[derive(Debug)]
@@ -125,6 +127,7 @@ Usage:
   accordcode --print <prompt> --no-session-persistence  skip chat log and snapshots
   accordcode --plain [options]                line-mode REPL without mouse capture
   accordcode --bg PROMPT                      run a detached task
+  accordcode --worktree NAME [--tmux]          start in a new sibling checkout at HEAD
   accordcode tasks [list|logs ID|attach ID|queue ID TEXT|stop ID] [--storage DIR]
   accordcode --storage <directory> [options]
   accordcode --help | --version
@@ -207,6 +210,7 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
             }
             "--plain" => options.plain = true,
             "--bg" => options.background = true,
+            "--tmux" => options.tmux = true,
             "--plan" => options.plan = true,
             "--no-network" => options.access.no_network = true,
             "--arena" => options.arena = true,
@@ -214,6 +218,7 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                 flag.split('=').next(),
                 Some(
                     "--fallback-model"
+                        | "--worktree"
                         | "--input-format"
                         | "--output-format"
                         | "--json-schema"
@@ -232,7 +237,14 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                     index += 1;
                     strings.get(index).map(String::as_str).unwrap_or_default()
                 };
-                if flag.split('=').next() == Some("--json-schema") {
+                if flag.split('=').next() == Some("--worktree") {
+                    if options.worktree.is_some() || session::validate_id(value).is_err() {
+                        return Err(AccordError::invalid(
+                            "Specify one --worktree NAME using letters, digits, hyphens or underscores",
+                        ));
+                    }
+                    options.worktree = Some(value.to_owned());
+                } else if flag.split('=').next() == Some("--json-schema") {
                     if options.json_schema.is_some() {
                         return Err(AccordError::invalid("Specify --json-schema only once"));
                     }
@@ -396,6 +408,26 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
     }
     if !prompt_parts.is_empty() {
         options.prompt = Some(prompt_parts.join(" "));
+    }
+    if options.tmux
+        && (options.worktree.is_none() || options.background || options.print || options.plain)
+    {
+        return Err(AccordError::invalid(
+            "--tmux requires an interactive --worktree NAME",
+        ));
+    }
+    if options.worktree.is_some() {
+        if options.storage.as_ref().is_some_and(|p| p.is_relative())
+            || options.access.extra_dirs.iter().any(|p| p.is_relative())
+        {
+            return Err(AccordError::invalid(
+                "Use absolute --storage and --add-dir paths with --worktree",
+            ));
+        }
+        options
+            .access
+            .sandbox
+            .get_or_insert(tools::Sandbox::WorkspaceWrite);
     }
     if options.background {
         if options.arena
@@ -590,11 +622,22 @@ fn prepare_options(mut options: LaunchOptions) -> Result<LaunchOptions> {
             .map_err(|_| AccordError::invalid("Cannot change working directory"))?;
     }
     options.access.prepare()?;
+    if let Some(name) = &options.worktree {
+        let root = std::env::current_dir()
+            .map_err(|_| AccordError::invalid("Cannot resolve repository"))?;
+        let dir = create_worktree(&root, name)?;
+        eprintln!("Worktree: {}", dir.display());
+        std::env::set_current_dir(dir)
+            .map_err(|_| AccordError::invalid("Cannot enter worktree"))?;
+        options.access.prepare()?;
+    }
     let storage = match options.storage.clone() {
         Some(storage) => storage,
         None => terminal::default_storage()?,
     };
-    if let Some(model) = &options.model {
+    if !options.tmux
+        && let Some(model) = &options.model
+    {
         let store = connections::Store::open(&storage, SecretToolStore::default())?;
         let selected = store
             .selected_connection()?
@@ -626,6 +669,70 @@ fn prepare_options(mut options: LaunchOptions) -> Result<LaunchOptions> {
     }
     options.storage = Some(storage);
     Ok(options)
+}
+
+fn create_worktree(root: &Path, name: &str) -> Result<PathBuf> {
+    let repo = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| AccordError::invalid("Invalid repository root"))?;
+    if !root.join(".git").exists() {
+        return Err(AccordError::invalid(
+            "Run --worktree from the Git repository root",
+        ));
+    }
+    let dir = root.with_file_name(format!("{repo}-accord-{name}"));
+    if dir.symlink_metadata().is_ok() {
+        return Err(AccordError::invalid("Worktree destination already exists"));
+    }
+    let status = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            &format!("accord/{name}"),
+            "--",
+        ])
+        .arg(&dir)
+        .arg("HEAD")
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        return Err(AccordError::invalid(
+            "Cannot create Git worktree; check HEAD, branch name and destination",
+        ));
+    }
+    Ok(dir)
+}
+
+fn start_tmux(name: &str, arguments: &[OsString]) -> std::io::Result<()> {
+    let socket = format!("accord-{}", std::process::id());
+    let status = std::process::Command::new("tmux")
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            &socket,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            &format!("accord-{name}"),
+            "-c",
+        ])
+        .arg(std::env::current_dir()?)
+        .arg(std::env::current_exe()?)
+        .arg("__tmux_worker")
+        .args(arguments)
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("tmux failed; worktree retained"));
+    }
+    println!("tmux -L {socket} attach");
+    Ok(())
 }
 
 async fn launch_terminal(options: LaunchOptions) -> Result<()> {
@@ -733,7 +840,8 @@ async fn main() -> ExitCode {
         return background::exit(background::manage(&arguments[1..]).await);
     }
     let worker = arguments.first().is_some_and(|arg| arg == "__bg_worker");
-    let options = match parse_options(&arguments[usize::from(worker)..]) {
+    let in_tmux = arguments.first().is_some_and(|arg| arg == "__tmux_worker");
+    let mut options = match parse_options(&arguments[usize::from(worker || in_tmux)..]) {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) => {
@@ -741,6 +849,11 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if in_tmux {
+        options.worktree = None;
+        options.cwd = None;
+        options.tmux = false;
+    }
     if options.background && !worker {
         return background::exit(background::spawn(&arguments));
     }
@@ -751,6 +864,11 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if options.tmux
+        && let Some(name) = &options.worktree
+    {
+        return background::exit(start_tmux(name, &arguments).map_err(Into::into));
+    }
     if options.background {
         return background::exit(background::work(options).await);
     }
@@ -781,6 +899,21 @@ fn session_launch_flags() {
             .unwrap()
             .no_session_persistence
     );
+}
+
+#[test]
+fn isolated_task_arguments() {
+    let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(parse(&["--worktree", "test-1", "--tmux", "task"]).is_ok());
+    assert!(parse(&["--worktree=task", "--bg", "test"]).is_ok());
+    for args in [
+        &["--tmux"][..],
+        &["--worktree=../etc"],
+        &["--worktree=a", "--worktree=b"],
+        &["--worktree=a", "--tmux", "--bg", "task"],
+    ] {
+        assert!(parse(args).is_err());
+    }
 }
 
 #[test]

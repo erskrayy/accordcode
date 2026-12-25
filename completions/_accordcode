@@ -15,6 +15,7 @@ esac
 _arguments \
     '1:command:(agent resume tasks connections claude)' \
     '--bg[Run a detached task]' \
+    '--worktree[Create Git worktree]:name:' '--tmux[Start worktree in tmux]' \
     '--help[Show help]' '--version[Show version]' \
     '--plain[Use plain terminal]' '--plan[Read-only planning]' '--arena[Start Council]' \
     '--print[Print answer]:prompt:' '--continue[Resume latest session]' '--resume[Resume session]::session ID:' \
