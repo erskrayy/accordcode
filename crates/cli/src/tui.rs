@@ -5329,7 +5329,7 @@ impl App {
             if !self.settings.message().is_empty() {
                 tui_theme::status_line(self.settings.message(), self.settings.message_tone())
             } else {
-                self.settings.hints()
+                self.settings.hints(area.width)
             }
         } else if self.page == Page::Sessions {
             tui_theme::hint_bar(&[

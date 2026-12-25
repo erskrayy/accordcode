@@ -774,9 +774,9 @@ impl Settings {
         self.message.clear();
     }
 
-    pub fn hints(&self) -> Line<'static> {
-        match &self.screen {
-            Screen::List => tui_theme::hint_bar(&[
+    pub fn hints(&self, width: u16) -> Line<'static> {
+        let items: &[(&str, &str)] = match &self.screen {
+            Screen::List => &[
                 ("a", "add"),
                 ("e", "edit"),
                 ("m", "model"),
@@ -785,21 +785,55 @@ impl Settings {
                 ("enter", "use"),
                 ("d", "delete"),
                 ("esc", "chat"),
-            ]),
-            Screen::Form(_) => tui_theme::hint_bar(&[
+            ],
+            Screen::Form(_) => &[
                 ("tab", "next field"),
                 ("←/→", "change"),
                 ("ctrl+s", "save"),
                 ("esc", "cancel"),
-            ]),
-            Screen::Models(_) => tui_theme::hint_bar(&[
+            ],
+            Screen::Models(_) => &[
                 ("↑/↓", "choose"),
                 ("enter", "set default"),
                 ("ctrl+r", "refresh"),
                 ("esc", "cancel"),
-            ]),
-            Screen::Delete => tui_theme::hint_bar(&[("y", "confirm delete"), ("esc", "cancel")]),
+            ],
+            Screen::Delete => &[("y", "confirm delete"), ("esc", "cancel")],
+        };
+        let mut hints = tui_theme::hint_bar(items);
+        if hints.width() > usize::from(width) {
+            let compact: &[(&str, &str)] = match self.screen {
+                Screen::List => &[
+                    ("esc", "chat"),
+                    ("a", "add"),
+                    ("enter", "use"),
+                    ("e", "edit"),
+                    ("m", "model"),
+                    ("t", "test"),
+                    ("ctrl+r", "refresh"),
+                    ("d", "delete"),
+                ],
+                Screen::Form(_) => &[
+                    ("esc", "cancel"),
+                    ("ctrl+s", "save"),
+                    ("tab", "next"),
+                    ("←/→", "change"),
+                ],
+                Screen::Models(_) => &[
+                    ("esc", "cancel"),
+                    ("enter", "set"),
+                    ("↑/↓", "choose"),
+                    ("ctrl+r", "refresh"),
+                ],
+                Screen::Delete => &[("esc", "cancel"), ("y", "delete")],
+            };
+            hints = tui_theme::hint_bar(compact);
+            // Each additional shortcut contributes a separator, key and label.
+            while hints.width() > usize::from(width) {
+                hints.spans.truncate(hints.spans.len().saturating_sub(3));
+            }
         }
+        hints
     }
 
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, store: &Store) {
@@ -1532,6 +1566,16 @@ fn connection_card(
 
 #[cfg(test)]
 mod advanced_tests {
+    #[test]
+    fn narrow_connection_hints_keep_complete_actions() {
+        let settings = super::Settings::new();
+        for width in 20..=120 {
+            let hints = settings.hints(width);
+            assert!(hints.width() <= width as usize, "{width}: {hints}");
+            assert!(hints.to_string().contains("esc chat"));
+            assert!(hints.to_string().contains("a add"));
+        }
+    }
     use super::*;
 
     #[test]
