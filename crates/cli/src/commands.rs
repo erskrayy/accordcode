@@ -346,7 +346,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/review",
-        description: "Review tracked Git changes without tools: /review [path]",
+        description: "Review Git changes without tools: /review [path] or /review --pr N [base]",
     },
     CommandSpec {
         name: "/diff",
@@ -1178,6 +1178,36 @@ fn profile_task(home: Option<&Path>, args: &str) -> Result<String> {
 
 pub fn review_prompt(cwd: &Path, path: &str) -> Result<String> {
     use std::{io::Read, path::Component, process::Stdio};
+    let mut args = path.split_whitespace();
+    let range = if args.next() == Some("--pr") {
+        let usage =
+            || AccordError::invalid("Use /review --pr <positive number> [local base branch]");
+        let number = args
+            .next()
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(usage)?;
+        let base = match args.next() {
+            None => "HEAD".to_owned(),
+            Some(name)
+                if !name.starts_with('-')
+                    && !name.contains("..")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b)) =>
+            {
+                format!("refs/heads/{name}")
+            }
+            _ => return Err(usage()),
+        };
+        if args.next().is_some() {
+            return Err(usage());
+        }
+        Some(format!("{base}...refs/pull/{number}/head"))
+    } else {
+        None
+    };
+    let path = if range.is_some() { "." } else { path };
     let path = if path.is_empty() { "." } else { path };
     if Path::new(path)
         .components()
@@ -1191,7 +1221,11 @@ pub fn review_prompt(cwd: &Path, path: &str) -> Result<String> {
     let too_large = || AccordError::invalid("Diff exceeds 24 KiB. Use /review <smaller path>.");
     let mut prompt = String::new();
     for staged in [true, false] {
+        if range.is_some() && !staged {
+            break;
+        }
         let mut git = Command::new("git");
+        git.env("GIT_NO_LAZY_FETCH", "1");
         git.current_dir(cwd).args([
             "--literal-pathspecs",
             "-c",
@@ -1204,7 +1238,9 @@ pub fn review_prompt(cwd: &Path, path: &str) -> Result<String> {
             "--no-renames",
             "--submodule=short",
         ]);
-        if staged {
+        if let Some(range) = &range {
+            git.arg(range);
+        } else if staged {
             git.arg("--cached");
         }
         let mut child = git
@@ -1226,12 +1262,19 @@ pub fn review_prompt(cwd: &Path, path: &str) -> Result<String> {
             return Err(too_large());
         }
         if read.is_err() || !status.is_ok_and(|s| s.success()) {
+            if range.is_some() {
+                return Err(AccordError::invalid(
+                    "Cannot compare PR. Check local refs/pull/<number>/head, base branch and merge base.",
+                ));
+            }
             return Err(AccordError::invalid(
                 "Cannot read Git diff. Check the repository and path.",
             ));
         }
         if !bytes.is_empty() {
-            prompt.push_str(if staged {
+            prompt.push_str(if range.is_some() {
+                "\nPull request changes since merge base:\n"
+            } else if staged {
                 "\nStaged changes:\n"
             } else {
                 "\nUnstaged changes:\n"
@@ -1244,6 +1287,9 @@ pub fn review_prompt(cwd: &Path, path: &str) -> Result<String> {
         }
     }
     if prompt.is_empty() {
+        if range.is_some() {
+            return Err(AccordError::invalid("No PR changes in this workspace"));
+        }
         return Err(AccordError::invalid(
             "No tracked changes to review. Stage new files first.",
         ));
@@ -1751,6 +1797,48 @@ mod command_palette_tests {
         }
         assert_eq!(canonical("/quit"), Some("/exit"));
         assert_eq!(canonical("/reset"), Some("/clear"));
+    }
+}
+
+#[test]
+fn review_local_pr_ignores_dirty_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(dir.path())
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null"
+                ])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-qm", "base", "--allow-empty"]);
+    git(&["checkout", "-qb", "feature"]);
+    fs::write(dir.path().join("code"), "pr change").unwrap();
+    git(&["add", "code"]);
+    git(&["commit", "-qm", "change"]);
+    git(&["update-ref", "refs/pull/17/head", "HEAD"]);
+    git(&["checkout", "-q", "main"]);
+    fs::write(dir.path().join("local"), "private dirty data").unwrap();
+    git(&["add", "local"]);
+    for args in ["--pr 17", "--pr 17 main"] {
+        let prompt = review_prompt(dir.path(), args).unwrap();
+        assert!(prompt.contains("+pr change") && !prompt.contains("private dirty data"));
+    }
+    for args in ["--pr 18", "--pr -1", "--pr 17 --stat", "--pr 17 main extra"] {
+        assert!(review_prompt(dir.path(), args).is_err());
     }
 }
 
