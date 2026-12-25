@@ -24,6 +24,8 @@ _arguments \
     '--sandbox[Limit tool access]:sandbox:(read-only workspace-write)' \
     '--no-network[Isolate shell networking and disable web tools]' \
     '*--add-dir[Add a workspace directory]:directory:_directories' \
+    '--allowed-tools[Allow model tools]:tools:(none scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch)' \
+    '--disallowed-tools[Deny model tools]:tools:(none scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch)' \
     '--tools[Restrict model tools]:tools:(none scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch)' \
     '--json-schema[Validate final JSON answer]:schema:' \
     '--output-format[Answer format]:format:(text json stream-json)' \

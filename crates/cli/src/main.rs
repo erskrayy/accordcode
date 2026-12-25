@@ -112,6 +112,7 @@ Usage:
   accordcode --permission-mode auto|plan|write  initial mode (write requires TUI)
   accordcode --print <prompt> --fallback-model <id>   switch on HTTP 429 or 5xx
   accordcode --tools read_file,glob,grep|none   restrict model tools for this process
+  accordcode --allowed-tools LIST --disallowed-tools LIST  deny takes priority over allow
   accordcode --sandbox read-only|workspace-write  confine tools to workspace directories
   accordcode --add-dir DIR                    include another workspace (repeatable)
   accordcode --no-network                     disable web tools and isolate shell networking
@@ -147,6 +148,7 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
     }
     let mut input_format = None;
     let mut mode = None;
+    let mut denied = None;
     let mut prompt_parts = Vec::new();
     while index < strings.len() {
         let argument = strings[index].as_str();
@@ -211,6 +213,8 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                         | "--output-format"
                         | "--json-schema"
                         | "--tools"
+                        | "--allowed-tools"
+                        | "--disallowed-tools"
                         | "--sandbox"
                         | "--add-dir"
                         | "--permission-mode"
@@ -265,23 +269,30 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                         ));
                     }
                     mode = Some(value);
-                } else if flag.split('=').next() == Some("--tools") {
-                    if options.tools.is_some() {
-                        return Err(AccordError::invalid("Specify --tools only once"));
+                } else if let Some(key @ ("--tools" | "--allowed-tools" | "--disallowed-tools")) =
+                    flag.split('=').next()
+                {
+                    let target = if key == "--disallowed-tools" {
+                        &mut denied
+                    } else {
+                        &mut options.tools
+                    };
+                    if target.is_some() {
+                        return Err(AccordError::invalid(format!("Duplicate tool list: {key}")));
                     }
-                    let mut allowed = Vec::new();
+                    let mut names = Vec::new();
                     if value != "none" {
                         for name in value.split(',').map(str::trim) {
                             if !tools::TOOL_NAMES.contains(&name) {
                                 return Err(AccordError::invalid(format!(
-                                    "Expected --tools none or names from {}",
+                                    "Expected {key} none or names from {}",
                                     tools::TOOL_NAMES.join(", ")
                                 )));
                             }
-                            allowed.push(name.to_owned());
+                            names.push(name.to_owned());
                         }
                     }
-                    options.tools = Some(allowed);
+                    *target = Some(names);
                 } else if flag.starts_with("--input-format") {
                     input_format = Some(match value {
                         "text" => false,
@@ -435,6 +446,15 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
         return Err(AccordError::invalid(
             "--no-session-persistence requires --print without session or resume flags",
         ));
+    }
+    if let Some(denied) = denied {
+        let allowed = options
+            .tools
+            .get_or_insert_with(|| tools::TOOL_NAMES.map(str::to_owned).to_vec());
+        allowed.retain(|name| {
+            !denied.contains(name)
+                && !(name == "apply_patch" && denied.iter().any(|d| d == "edit_file"))
+        });
     }
     Ok(Some(options))
 }
@@ -729,6 +749,37 @@ fn session_launch_flags() {
             .unwrap()
             .no_session_persistence
     );
+}
+
+#[test]
+fn tool_denials_take_priority_in_any_order() {
+    let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    for args in [
+        ["--tools=grep,bash", "--disallowed-tools=bash"],
+        ["--disallowed-tools=bash", "--allowed-tools=grep,bash"],
+    ] {
+        assert_eq!(
+            parse(&args).unwrap().unwrap().tools,
+            Some(vec!["grep".to_owned()])
+        );
+    }
+    let names = parse(&["--disallowed-tools", "bash,grep"])
+        .unwrap()
+        .unwrap()
+        .tools
+        .unwrap();
+    assert_eq!(names.len(), tools::TOOL_NAMES.len() - 2);
+    assert!(!names.iter().any(|n| n == "bash" || n == "grep"));
+    assert!(parse(&["--tools=none", "--allowed-tools=bash"]).is_err());
+    assert!(parse(&["--disallowed-tools=bogus"]).is_err());
+    assert_eq!(
+        parse(&["--tools=apply_patch", "--disallowed-tools=edit_file"])
+            .unwrap()
+            .unwrap()
+            .tools,
+        Some(vec![])
+    );
+    assert!(parse(&["--disallowed-tools=bash", "--disallowed-tools=grep"]).is_err());
 }
 
 #[test]
