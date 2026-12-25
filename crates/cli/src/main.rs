@@ -4,6 +4,7 @@ mod commands;
 mod config;
 mod connections;
 mod council_engine;
+mod lsp;
 mod memory;
 mod models;
 mod pricing;

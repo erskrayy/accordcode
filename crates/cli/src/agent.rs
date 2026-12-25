@@ -920,7 +920,7 @@ pub async fn run(
                         input: input.clone(),
                     });
                 }
-                let outcome = if !valid {
+                let mut outcome = if !valid {
                     tools::ToolOutcome {
                         output: "Invalid tool arguments: expected a JSON object. Please retry with valid arguments.".to_owned(),
                         is_error: true,
@@ -1036,6 +1036,30 @@ pub async fn run(
                         }
                     }
                 };
+                if !outcome.is_error
+                    && tool_enabled(&run, "lsp")
+                    && matches!(
+                        name.as_str(),
+                        "apply_patch" | "write_file" | "edit_file" | "move_file"
+                    )
+                    && let Some(path) = outcome.files_changed.last()
+                    && !run.config.permissions.deny.iter().any(|rule| {
+                        rule_matches(
+                            rule,
+                            "lsp",
+                            &serde_json::json!({"action":"diagnostics","path":path}),
+                        )
+                    })
+                    && let Ok(text) = crate::lsp::query(
+                        &runtime.root,
+                        &serde_json::json!({"action":"diagnostics","path":path}),
+                        &cancellation,
+                    )
+                    .await
+                    && !text.is_empty()
+                {
+                    outcome.output.push_str(&format!("\nLSP ({path}):\n{text}"));
+                }
                 if let Some(session) = &run.session {
                     let _ = session.append(&SessionEvent::ToolResult {
                         turn: run.turn,
@@ -1138,6 +1162,7 @@ fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
 
 fn tool_enabled(run: &AgentRun, name: &str) -> bool {
     tools::TOOL_NAMES.contains(&name)
+        && (name != "lsp" || crate::lsp::server().is_some())
         && run
             .config_store
             .as_ref()

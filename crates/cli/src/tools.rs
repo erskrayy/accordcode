@@ -17,7 +17,8 @@ use tokio::io::AsyncReadExt;
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 14] = [
+    "lsp",
     "scout",
     "read_file",
     "edit_file",
@@ -88,6 +89,11 @@ impl ToolOutcome {
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
+        ToolDefinition {
+            name: "lsp".into(),
+            description: "Inspect workspace diagnostics or navigate to definitions/references. For navigation supply 1-based line and UTF-16 column.".into(),
+            input_schema: json!({"type":"object","required":["action","path"],"properties":{"action":{"type":"string","enum":["diagnostics","definition","references"]},"path":{"type":"string"},"line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1}}}),
+        },
         ToolDefinition {
             name: "web_search".to_owned(),
             description: "Search the web for current information. Search queries are sent to the configured external search provider.".to_owned(),
@@ -320,7 +326,7 @@ pub fn permission_pattern(name: &str, input: &Value) -> String {
                 format!("bash:{first}*")
             }
         }
-        "read_file" | "edit_file" | "write_file" | "delete_file" => {
+        "lsp" | "read_file" | "edit_file" | "write_file" | "delete_file" => {
             format!("{name}:{}", input["path"].as_str().unwrap_or("*"))
         }
         "move_file" => format!("move_file:{}", input["from"].as_str().unwrap_or("*")),
@@ -352,7 +358,7 @@ pub fn rule_matches(rule: &str, tool: &str, input: &Value) -> bool {
             });
         }
         "bash" => input["command"].as_str().unwrap_or("").to_owned(),
-        "read_file" | "edit_file" | "write_file" | "delete_file" => {
+        "lsp" | "read_file" | "edit_file" | "write_file" | "delete_file" => {
             input["path"].as_str().unwrap_or("").to_owned()
         }
         "move_file" => input["from"].as_str().unwrap_or("").to_owned(),
@@ -652,6 +658,10 @@ pub async fn execute(
             .await
             .unwrap_or_else(|_| ToolOutcome::error("Tool execution task failed"))
         }
+        "lsp" => match crate::lsp::query(&runtime.root, input, cancellation).await {
+            Ok(text) => ToolOutcome::ok(text),
+            Err(error) => ToolOutcome::error(error),
+        },
         "bash" => bash(runtime, input, cancellation).await,
         "web_search" => web_search(input, cancellation).await,
         "web_fetch" => {
@@ -1035,7 +1045,7 @@ fn line_range(input: &Value, raw: &str, label: &str, content: &str) -> ToolOutco
     ToolOutcome::ok(output)
 }
 
-fn safe_workspace(root: &Path) -> bool {
+pub(crate) fn safe_workspace(root: &Path) -> bool {
     root.parent().is_some()
         && !["/tmp", "/home", "/mnt", "/media"]
             .iter()
@@ -3192,6 +3202,15 @@ mod tests {
         let outcome = execute(&runtime(&dir), "bash", &json!({"command":"test -z \"$(find /run -mindepth 1 -print -quit)\" && test ! -S /var/run/docker.sock && printf isolated"}), &Cancellation::default(), &AppConfig::default()).await;
         assert!(!outcome.is_error, "{}", outcome.output);
         assert!(outcome.output.contains("isolated"));
+    }
+
+    #[test]
+    fn lsp_supports_diagnostics_and_navigation() {
+        let tool = definitions().into_iter().find(|t| t.name == "lsp").unwrap();
+        assert_eq!(
+            tool.input_schema["properties"]["action"]["enum"],
+            json!(["diagnostics", "definition", "references"])
+        );
     }
 
     #[test]
