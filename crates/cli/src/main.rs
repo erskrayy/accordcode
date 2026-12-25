@@ -1,4 +1,5 @@
 mod agent;
+mod background;
 mod commands;
 mod config;
 mod connections;
@@ -63,6 +64,7 @@ pub struct LaunchOptions {
     pub output_format: Option<OutputFormat>,
     pub json_schema: Option<Arc<ResponseSchema>>,
     pub plain: bool,
+    pub background: bool,
 }
 
 #[derive(Debug)]
@@ -122,6 +124,8 @@ Usage:
   accordcode --session-id <id> --name <title>  create a new session (either flag optional)
   accordcode --print <prompt> --no-session-persistence  skip chat log and snapshots
   accordcode --plain [options]                line-mode REPL without mouse capture
+  accordcode --bg PROMPT                      run a detached task
+  accordcode tasks [list|logs ID|attach ID|queue ID TEXT|stop ID] [--storage DIR]
   accordcode --storage <directory> [options]
   accordcode --help | --version
   accordcode claude <storage-directory> [connection-id] [-- <Claude arguments>]
@@ -202,6 +206,7 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                 }
             }
             "--plain" => options.plain = true,
+            "--bg" => options.background = true,
             "--plan" => options.plan = true,
             "--no-network" => options.access.no_network = true,
             "--arena" => options.arena = true,
@@ -391,6 +396,23 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
     }
     if !prompt_parts.is_empty() {
         options.prompt = Some(prompt_parts.join(" "));
+    }
+    if options.background {
+        if options.arena
+            || options.plain
+            || options.resume.is_some()
+            || options.resume_picker
+            || options.no_session_persistence
+            || options.prompt.as_deref() == Some("-")
+        {
+            return Err(AccordError::invalid(
+                "--bg needs a new persistent task with an inline prompt",
+            ));
+        }
+        options.print = true;
+        options
+            .output_format
+            .get_or_insert(OutputFormat::StreamJson);
     }
     if let Some(stream) = input_format {
         if !options.print || options.prompt.as_deref() != Some("-") {
@@ -707,7 +729,11 @@ async fn main() -> ExitCode {
             }
         };
     }
-    let options = match parse_options(&arguments) {
+    if arguments.first().is_some_and(|arg| arg == "tasks") {
+        return background::exit(background::manage(&arguments[1..]).await);
+    }
+    let worker = arguments.first().is_some_and(|arg| arg == "__bg_worker");
+    let options = match parse_options(&arguments[usize::from(worker)..]) {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) => {
@@ -715,6 +741,9 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if options.background && !worker {
+        return background::exit(background::spawn(&arguments));
+    }
     let options = match prepare_options(options) {
         Ok(options) => options,
         Err(error) => {
@@ -722,6 +751,9 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if options.background {
+        return background::exit(background::work(options).await);
+    }
     let result = launch_terminal(options).await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -749,6 +781,21 @@ fn session_launch_flags() {
             .unwrap()
             .no_session_persistence
     );
+}
+
+#[test]
+fn background_requires_new_noninteractive_task() {
+    let parse = |args: &[&str]| parse_options(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(parse(&["--bg", "task", "--no-network"]).is_ok());
+    for args in [
+        &["--bg"][..],
+        &["--bg", "--permission-mode=write", "task"],
+        &["--bg", "--continue", "task"],
+        &["--bg", "--arena", "task"],
+        &["--bg", "--print", "-"],
+    ] {
+        assert!(parse(args).is_err());
+    }
 }
 
 #[test]

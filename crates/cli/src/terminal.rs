@@ -43,6 +43,7 @@ pub fn default_storage() -> Result<PathBuf> {
 }
 
 struct Repl {
+    cancel: Cancellation,
     store: Arc<Store>,
     config_store: Arc<ConfigStore>,
     config: AppConfig,
@@ -59,6 +60,15 @@ struct Repl {
 }
 
 pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
+    run_with_cancel(storage, options, Cancellation::default(), None).await
+}
+
+pub async fn run_with_cancel(
+    storage: &Path,
+    options: crate::LaunchOptions,
+    cancel: Cancellation,
+    task: Option<&Path>,
+) -> Result<()> {
     let store = Arc::new(connections::Store::open(
         storage,
         SecretToolStore::default(),
@@ -108,6 +118,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
         None => Budget::empty(),
     };
     let mut repl = Repl {
+        cancel,
         transport: Arc::new(HttpModelTransport::new(Arc::clone(&store))?),
         store,
         config_store,
@@ -126,44 +137,53 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     repl.turn = repl.state.turn;
 
     if options.print {
-        let prompt = options
+        let mut input_prompt = options
             .prompt
             .clone()
             .ok_or_else(|| AccordError::invalid("--print requires a prompt"))?;
         let format = options.output_format.unwrap_or(OutputFormat::Text);
-        let prompt = match &options.json_schema {
-            Some(schema) => format!(
-                "{prompt}\n\nReturn only a JSON value matching this JSON Schema, without Markdown:\n{}",
-                schema.source
-            ),
-            None => prompt,
-        };
-        let text = repl
-            .run_once(
-                &prompt,
-                options.plan,
-                Some(format),
-                options.fallback_model,
-                false,
-            )
-            .await?;
-        let structured = options
-            .json_schema
-            .as_ref()
-            .map(|s| s.validate(&text))
-            .transpose()?;
-        match format {
-            OutputFormat::Text => writeln!(io::stdout(), "{text}").map_err(io_failure)?,
-            _ => {
-                let mut record =
-                    json!({"type":"result","session_id":repl.session.id,"result":text});
-                if let Some(value) = structured {
-                    record["structured_output"] = value;
+        loop {
+            let input = input_prompt;
+            let prompt = match &options.json_schema {
+                Some(schema) => format!(
+                    "{input}\n\nReturn only a JSON value matching this JSON Schema, without Markdown:\n{}",
+                    schema.source
+                ),
+                None => input,
+            };
+            let text = repl
+                .run_once(
+                    &prompt,
+                    options.plan,
+                    Some(format),
+                    options.fallback_model.clone(),
+                    false,
+                )
+                .await?;
+            let structured = options
+                .json_schema
+                .as_ref()
+                .map(|s| s.validate(&text))
+                .transpose()?;
+            match format {
+                OutputFormat::Text => writeln!(io::stdout(), "{text}").map_err(io_failure)?,
+                _ => {
+                    let mut record =
+                        json!({"type":"result","session_id":repl.session.id,"result":text});
+                    if let Some(value) = structured {
+                        record["structured_output"] = value;
+                    }
+                    write_json(record)?;
                 }
-                write_json(record)?;
             }
+            let Some(dir) = task else { return Ok(()) };
+            let Some(next) = crate::background::next(dir, false)
+                .map_err(|_| AccordError::invalid("Cannot read task queue"))?
+            else {
+                return Ok(());
+            };
+            input_prompt = next;
         }
-        return Ok(());
     }
 
     println!("AccordCode\n{}", commands::help_text());
@@ -333,7 +353,7 @@ impl Repl {
                 &self.cwd,
                 self.turn + 1,
                 prompt,
-                Cancellation::default(),
+                self.cancel.clone(),
             )
             .await?;
         }
@@ -386,7 +406,7 @@ impl Repl {
             &self.transport,
             run,
             isolated.then_some(original),
-            Cancellation::default(),
+            self.cancel.clone(),
             &mut |event| {
                 if format == Some(OutputFormat::StreamJson)
                     && let Some(value) = stream_record(&event)

@@ -1,6 +1,7 @@
 #compdef accordcode
 
 case "$words[2]" in
+    tasks) compadd list logs attach queue stop; return ;;
     connections|claude)
         if (( CURRENT == 3 )); then
             _directories
@@ -12,7 +13,8 @@ case "$words[2]" in
         return ;;
 esac
 _arguments \
-    '1:command:(agent resume connections claude)' \
+    '1:command:(agent resume tasks connections claude)' \
+    '--bg[Run a detached task]' \
     '--help[Show help]' '--version[Show version]' \
     '--plain[Use plain terminal]' '--plan[Read-only planning]' '--arena[Start Council]' \
     '--print[Print answer]:prompt:' '--continue[Resume latest session]' '--resume[Resume session]::session ID:' \
