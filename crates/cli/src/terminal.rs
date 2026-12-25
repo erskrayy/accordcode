@@ -131,6 +131,13 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
             .clone()
             .ok_or_else(|| AccordError::invalid("--print requires a prompt"))?;
         let format = options.output_format.unwrap_or(OutputFormat::Text);
+        let prompt = match &options.json_schema {
+            Some(schema) => format!(
+                "{prompt}\n\nReturn only a JSON value matching this JSON Schema, without Markdown:\n{}",
+                schema.source
+            ),
+            None => prompt,
+        };
         let text = repl
             .run_once(
                 &prompt,
@@ -140,9 +147,21 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
                 false,
             )
             .await?;
+        let structured = options
+            .json_schema
+            .as_ref()
+            .map(|s| s.validate(&text))
+            .transpose()?;
         match format {
             OutputFormat::Text => writeln!(io::stdout(), "{text}").map_err(io_failure)?,
-            _ => write_json(json!({"type":"result","session_id":repl.session.id,"result":text}))?,
+            _ => {
+                let mut record =
+                    json!({"type":"result","session_id":repl.session.id,"result":text});
+                if let Some(value) = structured {
+                    record["structured_output"] = value;
+                }
+                write_json(record)?;
+            }
         }
         return Ok(());
     }
@@ -1229,6 +1248,49 @@ fn stream_record(event: &AgentEvent) -> Option<serde_json::Value> {
         }
         _ => return None,
     })
+}
+
+#[test]
+fn json_schema_response() {
+    let schema = crate::ResponseSchema::parse(r##"{"$defs":{"item":{"type":"integer","minimum":1}},"type":"array","items":{"$ref":"#/$defs/item"}}"##).unwrap();
+    assert_eq!(schema.validate("[1,2]").unwrap(), json!([1, 2]));
+    for invalid in ["[0]", "null", "[1] extra", "```json\n[1]\n```", ""] {
+        assert!(schema.validate(invalid).is_err());
+    }
+}
+
+#[test]
+fn json_schema_options() {
+    let parse = |args: &[&str]| {
+        crate::parse_options(
+            &args
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+        )
+    };
+    for format in ["json", "stream-json", "text"] {
+        assert!(
+            parse(&[
+                "--print=hi",
+                "--json-schema",
+                r#"{"type":"object"}"#,
+                "--output-format",
+                format
+            ])
+            .is_ok()
+        );
+    }
+    assert!(parse(&["--json-schema={}"]).is_err());
+    assert!(parse(&["--print=hi", "--json-schema={}", "--json-schema={}"]).is_err());
+    for bad in [
+        "{",
+        "[]",
+        r#"{"type":"bad"}"#,
+        r#"{"$ref":"file:///missing.json"}"#,
+    ] {
+        assert!(parse(&["--print=hi", "--json-schema", bad]).is_err());
+    }
 }
 
 #[test]

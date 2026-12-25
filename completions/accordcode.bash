@@ -22,7 +22,7 @@ _accordcode() {
         --output-format) choices='text json stream-json' ;;
         --input-format) choices='text stream-json' ;;
         --model|--fallback-model|--budget|--print|--name|--session-id) return ;;
-        *) choices+='--help --version --plain --plan --arena --print --continue --resume --cwd --storage --model --fallback-model --budget --session-id --name --no-session-persistence --output-format --input-format --tools --permission-mode --sandbox --no-network --add-dir' ;;
+        *) choices+='--help --version --plain --plan --arena --print --continue --resume --cwd --storage --model --fallback-model --budget --session-id --name --no-session-persistence --output-format --input-format --json-schema --tools --permission-mode --sandbox --no-network --add-dir' ;;
     esac
     COMPREPLY=( $(compgen -W "$choices" -- "$cur") )
 }

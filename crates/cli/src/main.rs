@@ -61,7 +61,43 @@ pub struct LaunchOptions {
     pub print: bool,
     pub stream_input: bool,
     pub output_format: Option<OutputFormat>,
+    pub json_schema: Option<Arc<ResponseSchema>>,
     pub plain: bool,
+}
+
+#[derive(Debug)]
+pub struct ResponseSchema {
+    source: String,
+    validator: jsonschema::Validator,
+}
+
+impl ResponseSchema {
+    fn parse(source: &str) -> Result<Self> {
+        if source.len() > 32 * 1024 {
+            return Err(AccordError::invalid("--json-schema exceeds 32 KiB"));
+        }
+        let schema: serde_json::Value = serde_json::from_str(source)
+            .map_err(|e| AccordError::invalid(format!("Invalid --json-schema JSON: {e}")))?;
+        let validator = jsonschema::validator_for(&schema).map_err(|e| {
+            AccordError::invalid(format!("Invalid --json-schema at #{}", e.instance_path))
+        })?;
+        Ok(Self {
+            source: schema.to_string(),
+            validator,
+        })
+    }
+
+    fn validate(&self, text: &str) -> Result<serde_json::Value> {
+        let value = serde_json::from_str(text)
+            .map_err(|e| AccordError::invalid(format!("Expected JSON response: {e}")))?;
+        self.validator.validate(&value).map_err(|e| {
+            AccordError::invalid(format!(
+                "Response violates --json-schema at #{} (rule #{})",
+                e.instance_path, e.schema_path
+            ))
+        })?;
+        Ok(value)
+    }
 }
 
 fn usage() -> &'static str {
@@ -71,6 +107,7 @@ Usage:
   accordcode [agent] --print \"<prompt>\"       non-interactive, answer to stdout
   accordcode --print - [--input-format text|stream-json]  read stdin until EOF
   accordcode --print PROMPT --output-format text|json|stream-json
+  accordcode --print PROMPT --json-schema '<JSON>'  require a matching JSON answer
   accordcode [agent] --arena [\"<task>\"]       start Council arena immediately
   accordcode --permission-mode auto|plan|write  initial mode (write requires TUI)
   accordcode --print <prompt> --fallback-model <id>   switch on HTTP 429 or 5xx
@@ -172,6 +209,7 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                     "--fallback-model"
                         | "--input-format"
                         | "--output-format"
+                        | "--json-schema"
                         | "--tools"
                         | "--sandbox"
                         | "--add-dir"
@@ -185,7 +223,12 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                     index += 1;
                     strings.get(index).map(String::as_str).unwrap_or_default()
                 };
-                if flag.split('=').next() == Some("--sandbox") {
+                if flag.split('=').next() == Some("--json-schema") {
+                    if options.json_schema.is_some() {
+                        return Err(AccordError::invalid("Specify --json-schema only once"));
+                    }
+                    options.json_schema = Some(Arc::new(ResponseSchema::parse(value)?));
+                } else if flag.split('=').next() == Some("--sandbox") {
                     if options.access.sandbox.is_some() {
                         return Err(AccordError::invalid("Specify --sandbox only once"));
                     }
@@ -346,6 +389,9 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
     }
     if options.fallback_model.is_some() && !options.print {
         return Err(AccordError::invalid("--fallback-model requires --print"));
+    }
+    if options.json_schema.is_some() && !options.print {
+        return Err(AccordError::invalid("--json-schema requires --print"));
     }
     if options.output_format.is_some() && !options.print {
         return Err(AccordError::invalid("--output-format requires --print"));

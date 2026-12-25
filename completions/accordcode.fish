@@ -16,5 +16,6 @@ end
 complete -c accordcode -n "$normal" -l permission-mode -x -a "auto plan write"
 complete -c accordcode -n "$normal" -l sandbox -x -a "read-only workspace-write"
 complete -c accordcode -n "$normal" -l tools -x -a "none scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch"
+complete -c accordcode -n "$normal" -l json-schema -x
 complete -c accordcode -n "$normal" -l output-format -x -a 'text json stream-json'
 complete -c accordcode -n "$normal" -l input-format -x -a 'text stream-json'
