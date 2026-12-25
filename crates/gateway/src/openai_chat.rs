@@ -115,9 +115,14 @@ impl Decoder {
             } else {
                 0
             };
+            let output_tokens = counter(usage, "completion_tokens")?;
             let parsed = Usage {
                 input_tokens: prompt_tokens,
-                output_tokens: counter(usage, "completion_tokens")?,
+                output_tokens,
+                reasoning_tokens: crate::transport::reasoning_tokens(
+                    &usage["completion_tokens_details"],
+                    output_tokens,
+                )?,
                 cached_input_tokens: cached_input_tokens.min(prompt_tokens),
                 cache_write_tokens: 0,
             };

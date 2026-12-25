@@ -113,6 +113,7 @@ fn check_output(protocol: ApiProtocol, events: &[StreamEvent]) {
                 input_tokens: 9,
                 output_tokens: 7,
                 cached_input_tokens,
+                reasoning_tokens: None,
                 cache_write_tokens,
             }),
             StreamEvent::Finished(FinishReason::ToolUse)
@@ -254,6 +255,7 @@ fn anthropic_stream_emits_thinking_and_ignores_signature_delta() {
                 input_tokens: 1,
                 output_tokens: 2,
                 cached_input_tokens: 0,
+                reasoning_tokens: None,
                 cache_write_tokens: 0
             }),
             StreamEvent::Finished(FinishReason::Stop),
@@ -287,6 +289,7 @@ fn chat_stream_emits_reasoning_and_accepts_repeated_identical_usage() {
                 input_tokens: 3,
                 output_tokens: 1,
                 cached_input_tokens: 0,
+                reasoning_tokens: None,
                 cache_write_tokens: 0
             }),
             StreamEvent::Finished(FinishReason::Stop),
@@ -495,10 +498,10 @@ fn tool_error_results_are_encoded_for_every_protocol() {
 }
 
 #[test]
-fn chat_and_responses_usage_preserve_cached_input_tokens() {
+fn chat_and_responses_usage_preserve_cached_input_tokens_and_reasoning() {
     let chat = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
-        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":80},\"completion_tokens_details\":{\"reasoning_tokens\":3}}}\n\n",
         "data: [DONE]\n\n",
     );
     let (events, result) = decode(ApiProtocol::OpenAiChatCompletions, [chat.as_bytes()]);
@@ -507,8 +510,20 @@ fn chat_and_responses_usage_preserve_cached_input_tokens() {
         input_tokens: 100,
         output_tokens: 5,
         cached_input_tokens: 80,
+        reasoning_tokens: Some(3),
         cache_write_tokens: 0,
     })));
+    for value in ["6", "-1", "1.5"] {
+        let invalid = chat.replace(
+            r#""reasoning_tokens":3"#,
+            &format!(r#""reasoning_tokens":{value}"#),
+        );
+        assert!(
+            decode(ApiProtocol::OpenAiChatCompletions, [invalid.as_bytes()])
+                .1
+                .is_err()
+        );
+    }
     let deepseek = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_cache_hit_tokens\":60,\"prompt_cache_miss_tokens\":40}}\n\n",
@@ -520,6 +535,7 @@ fn chat_and_responses_usage_preserve_cached_input_tokens() {
         input_tokens: 100,
         output_tokens: 5,
         cached_input_tokens: 60,
+        reasoning_tokens: None,
         cache_write_tokens: 0,
     })));
     let responses = concat!(
@@ -530,7 +546,7 @@ fn chat_and_responses_usage_preserve_cached_input_tokens() {
         "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"item_id\":\"msg\",\"content_index\":0,\"text\":\"ok\",\"sequence_number\":4}\n\n",
         "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"output_index\":0,\"item_id\":\"msg\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"ok\",\"annotations\":[]},\"sequence_number\":5}\n\n",
         "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\",\"annotations\":[]}]},\"sequence_number\":6}\n\n",
-        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":70}}},\"sequence_number\":7}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":70},\"output_tokens_details\":{\"reasoning_tokens\":3}}},\"sequence_number\":7}\n\n",
     );
     let (events, result) = decode(ApiProtocol::OpenAiResponses, [responses.as_bytes()]);
     result.unwrap();
@@ -538,6 +554,7 @@ fn chat_and_responses_usage_preserve_cached_input_tokens() {
         input_tokens: 100,
         output_tokens: 5,
         cached_input_tokens: 70,
+        reasoning_tokens: Some(3),
         cache_write_tokens: 0,
     })));
 }

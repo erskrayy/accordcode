@@ -71,6 +71,7 @@ impl ModelTransport for Discussion {
                 input_tokens: 10,
                 output_tokens: 2,
                 cached_input_tokens: 0,
+                reasoning_tokens: None,
                 cache_write_tokens: 0,
             }))?;
             emit(StreamEvent::Finished(FinishReason::Stop))

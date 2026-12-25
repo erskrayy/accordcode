@@ -778,6 +778,7 @@ pub async fn run(
             input_tokens: estimated_context,
             output_tokens: output_chars.div_ceil(4),
             cached_input_tokens: 0,
+            reasoning_tokens: None,
             cache_write_tokens: 0,
         });
         let ttft_ms = first_token
@@ -810,6 +811,7 @@ pub async fn run(
         metrics.connection_id = Some(run.connection_id.clone());
         metrics.cached_input_tokens = usage.cached_input_tokens;
         metrics.cache_write_tokens = usage.cache_write_tokens;
+        metrics.reasoning_tokens = usage.reasoning_tokens;
         {
             let mut budget = run.budget.lock().unwrap();
             budget.add(usage.input_tokens.saturating_add(usage.output_tokens), cost);

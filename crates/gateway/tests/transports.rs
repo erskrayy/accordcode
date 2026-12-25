@@ -445,6 +445,7 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
                     input_tokens: 9,
                     output_tokens: 7,
                     cached_input_tokens,
+                    reasoning_tokens: None,
                     cache_write_tokens,
                 }),
                 StreamEvent::Finished(FinishReason::ToolUse)

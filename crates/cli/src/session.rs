@@ -70,6 +70,9 @@ pub struct ResponseMetrics {
     pub cached_input_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// Provider-reported subset of output tokens, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -590,6 +593,7 @@ impl ResponseMetrics {
             cost_usd,
             estimated,
             cached_input_tokens: 0,
+            reasoning_tokens: None,
             cache_write_tokens: 0,
         }
     }
@@ -629,6 +633,7 @@ pub fn metric_cost(
         input_tokens: metric.input_tokens,
         output_tokens: metric.output_tokens,
         cached_input_tokens: metric.cached_input_tokens,
+        reasoning_tokens: metric.reasoning_tokens,
         cache_write_tokens: metric.cache_write_tokens,
     };
     usage_cost(&usage, Some(&price))
@@ -2252,6 +2257,7 @@ mod tests {
             input_tokens: 1_000_000,
             output_tokens: 500_000,
             cached_input_tokens: 0,
+            reasoning_tokens: None,
             cache_write_tokens: 0,
         };
         let price = crate::config::Price {
@@ -2266,6 +2272,7 @@ mod tests {
             input_tokens: 1_000_000,
             output_tokens: 0,
             cached_input_tokens: 800_000,
+            reasoning_tokens: None,
             cache_write_tokens: 100_000,
         };
         let cached_price = crate::config::Price {

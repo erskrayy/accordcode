@@ -79,6 +79,7 @@ fn stream_json_preserves_tool_fragments_finish_and_errors() {
             input_tokens: 10,
             output_tokens: 2,
             cached_input_tokens: 0,
+            reasoning_tokens: None,
             cache_write_tokens: 0,
         }),
         StreamEvent::Finished(FinishReason::ToolUse),

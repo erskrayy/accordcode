@@ -353,9 +353,14 @@ impl Decoder {
                     .transpose()?
                     .unwrap_or(0)
                     .min(input_tokens);
+                let output_tokens = counter(&response["usage"], "output_tokens")?;
                 events.push(StreamEvent::Usage(Usage {
                     input_tokens,
-                    output_tokens: counter(&response["usage"], "output_tokens")?,
+                    output_tokens,
+                    reasoning_tokens: crate::transport::reasoning_tokens(
+                        &response["usage"]["output_tokens_details"],
+                        output_tokens,
+                    )?,
                     cached_input_tokens,
                     cache_write_tokens: 0,
                 }));

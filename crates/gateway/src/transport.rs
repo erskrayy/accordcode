@@ -59,6 +59,17 @@ pub(crate) fn counter(value: &Value, field: &str) -> Result<u64> {
         .ok_or_else(invalid_stream)
 }
 
+pub(crate) fn reasoning_tokens(details: &Value, output: u64) -> Result<Option<u64>> {
+    match details.get("reasoning_tokens") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n <= output)
+            .map(Some)
+            .ok_or_else(invalid_stream),
+    }
+}
+
 pub(crate) fn parse(frame: &Frame) -> Result<Value> {
     let value: Value = serde_json::from_str(&frame.data).map_err(|_| invalid_stream())?;
     if !value.is_object() {

@@ -2360,6 +2360,9 @@ impl App {
                         } else {
                             usage.push_str(" (cache included in input)");
                         }
+                        if let Some(tokens) = metric.reasoning_tokens {
+                            usage.push_str(&format!("\nreasoning {tokens} (included in output)"));
+                        }
                         usage
                     }
                     None => "Context: unavailable — provider usage not reported for this request."
@@ -2474,6 +2477,15 @@ impl App {
                             human_tokens(output)
                         ));
                     }
+                }
+                let mut counts = metrics
+                    .iter()
+                    .filter_map(|metric| metric.reasoning_tokens)
+                    .peekable();
+                if counts.peek().is_some() {
+                    let reported = counts.clone().count();
+                    let tokens = counts.fold(0u64, u64::saturating_add);
+                    text.push_str(&format!("Reasoning: {tokens} (included in output; reported for {reported}/{} requests)\n", metrics.len()));
                 }
                 if metrics.iter().any(|metric| metric.estimated) {
                     text.push_str("Model and role totals include estimated usage.\n");
@@ -10632,6 +10644,7 @@ mod tests {
         app.session_state.metrics.push(ResponseMetrics {
             input_tokens: 120,
             output_tokens: 40,
+            reasoning_tokens: Some(17),
             model: "test".into(),
             ..Default::default()
         });
@@ -10644,6 +10657,10 @@ mod tests {
         });
         app.execute_chat_command_args("/cost", "").unwrap();
         let text = rendered_text(&app, 120);
+        assert!(
+            text.contains("Reasoning: 17 (included in output; reported for 1/2 requests)"),
+            "{text}"
+        );
         assert!(
             text.contains("Provider reported: 1 requests · in 120 · out 40"),
             "{text}"
@@ -10681,6 +10698,7 @@ mod tests {
                 input_tokens: 1234,
                 output_tokens: 56,
                 cached_input_tokens: 500,
+                reasoning_tokens: Some(21),
                 ..Default::default()
             },
         });
@@ -10698,6 +10716,7 @@ mod tests {
         assert!(text.contains("1290"), "{text}");
         assert!(text.contains("input 1234"), "{text}");
         assert!(text.contains("output 56"), "{text}");
+        assert!(text.contains("reasoning 21 (included in output)"), "{text}");
         assert!(text.contains("cache read 500"), "{text}");
     }
 
