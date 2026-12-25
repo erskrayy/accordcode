@@ -6,6 +6,14 @@ use ratatui::{
     widgets::{Block, BorderType, Padding, Paragraph, Wrap},
 };
 
+#[test]
+fn preserves_distinct_theme_colors() {
+    assert_ne!(
+        WARNING, INLINE_CODE,
+        "warning and inline code need distinct palette entries"
+    );
+}
+
 pub const ACCENT: Color = Color::Rgb(222, 138, 104);
 pub const ACTIVE: Color = Color::Rgb(139, 195, 158);
 pub const WARNING: Color = Color::Rgb(229, 192, 123);
@@ -16,7 +24,140 @@ pub const TEXT: Color = Color::Rgb(226, 230, 238);
 pub const SELECTED_BG: Color = Color::Rgb(42, 47, 58);
 pub const USER_BG: Color = Color::Rgb(35, 39, 48);
 const CODE_BG: Color = Color::Rgb(28, 31, 39);
-const INLINE_CODE: Color = Color::Rgb(229, 192, 123);
+const INLINE_CODE: Color = Color::Rgb(229, 192, 124);
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+#[derive(Default)]
+pub struct Preferences {
+    colors: Vec<(Color, Color)>,
+    keys: Vec<(KeyEvent, KeyEvent)>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Document {
+    colors: std::collections::BTreeMap<String, String>,
+    keys: std::collections::BTreeMap<String, String>,
+}
+
+impl Preferences {
+    pub fn load() -> crate::Result<Self> {
+        let Some(path) = std::env::var_os("ACCORDCODE_UI") else {
+            return Ok(Self::default());
+        };
+        let path = std::path::Path::new(&path);
+        if !path.is_absolute()
+            || !path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 65536)
+        {
+            return Err(crate::AccordError::invalid(
+                "ACCORDCODE_UI requires an absolute JSON file path (max 64 KiB)",
+            ));
+        }
+        let data = std::fs::read(path)
+            .map_err(|_| crate::AccordError::invalid("Cannot read ACCORDCODE_UI"))?;
+        Self::parse(&data).map_err(crate::AccordError::invalid)
+    }
+
+    fn parse(data: &[u8]) -> Result<Self, String> {
+        let doc: Document =
+            serde_json::from_slice(data).map_err(|e| format!("Invalid UI settings: {e}"))?;
+        let mut prefs = Self::default();
+        for (role, value) in doc.colors {
+            let from = match role.as_str() {
+                "accent" => ACCENT,
+                "active" => ACTIVE,
+                "warning" => WARNING,
+                "error" => ERROR,
+                "muted" => MUTED,
+                "border" => BORDER,
+                "text" => TEXT,
+                "selected_bg" => SELECTED_BG,
+                "user_bg" => USER_BG,
+                "code_bg" => CODE_BG,
+                "inline_code" => INLINE_CODE,
+                _ => return Err(format!("Unknown UI color: {role}")),
+            };
+            let rgb = value
+                .strip_prefix('#')
+                .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                .ok_or_else(|| format!("Expected #RRGGBB for {role}"))?;
+            prefs.colors.push((
+                from,
+                Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8),
+            ));
+        }
+        for (action, value) in doc.keys {
+            let key = value
+                .strip_prefix('F')
+                .and_then(|v| v.parse::<u8>().ok())
+                .filter(|n| (4..=12).contains(n))
+                .ok_or("Use F4 through F12 for custom bindings")?;
+            let from = KeyEvent::new(KeyCode::F(key), KeyModifiers::NONE);
+            if prefs.keys.iter().any(|(k, _)| *k == from) {
+                return Err(format!("Duplicate shortcut: {value}"));
+            }
+            let to = match action.as_str() {
+                "chat" => KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+                "connections" => KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),
+                "council" => KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE),
+                "actions" => KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                "mode" => KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                _ => return Err(format!("Unknown UI action: {action}")),
+            };
+            prefs.keys.push((from, to));
+        }
+        Ok(prefs)
+    }
+
+    pub fn key(&self, key: KeyEvent) -> KeyEvent {
+        self.keys
+            .iter()
+            .find(|(from, _)| *from == key)
+            .map_or(key, |(_, to)| *to)
+    }
+
+    pub fn apply(&self, buffer: &mut ratatui::buffer::Buffer) {
+        if self.colors.is_empty() {
+            return;
+        }
+        for cell in &mut buffer.content {
+            for color in [&mut cell.fg, &mut cell.bg] {
+                if let Some((_, new)) = self.colors.iter().find(|(old, _)| old == color) {
+                    *color = *new;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_ui_maps_colors_and_preserves_interrupt() {
+    let prefs = Preferences::parse(br##"{"colors":{"accent":"#0102FF"},"keys":{"actions":"F6"}}"##)
+        .unwrap();
+    let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 1, 1));
+    buf.content[0].fg = ACCENT;
+    prefs.apply(&mut buf);
+    assert_eq!(buf.content[0].fg, Color::Rgb(1, 2, 255));
+    let stop = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(prefs.key(stop), stop);
+    assert_eq!(
+        prefs
+            .key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE))
+            .code,
+        KeyCode::Char('o')
+    );
+    for invalid in [
+        r#"{"keys":{"actions":"F6","chat":"F6"}}"#,
+        r#"{"keys":{"chat":"Ctrl+C"}}"#,
+        r#"{"colors":{"accent":"bad"}}"#,
+    ] {
+        assert!(Preferences::parse(invalid.as_bytes()).is_err());
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {

@@ -224,6 +224,20 @@ AccordCode и сохраняют сеть; хуки запускаются вн�
 См. [автодополнение оболочки](completions/README.md),
 [настройки проекта](docs/config-layers.md) и [потоковый ввод](docs/headless.md).
 
+### Цвета и клавиши TUI
+
+Передайте абсолютный путь в `ACCORDCODE_UI` к своему JSON-файлу до 64 КиБ:
+
+```json
+{"colors":{"accent":"#95BFFF","user_bg":"#192235"},"keys":{"actions":"F6","mode":"F7"}}
+```
+
+Цвета `#RRGGBB`: `accent`, `active`, `warning`, `error`, `muted`, `border`,
+`text`, `selected_bg`, `user_bg`, `code_bg`, `inline_code`. Для `chat`,
+`connections`, `council`, `actions` и `mode` можно назначить дополнительные
+клавиши F4–F12. Штатные сочетания и Ctrl+C сохраняются. Настройки читаются
+при запуске TUI. В окнах доверия и разрешений действуют штатные клавиши.
+
 ### Языковой сервер (Linux)
 
 `ACCORDCODE_LSP=/абсолютный/путь/к/серверу` включает инструмент `lsp`.

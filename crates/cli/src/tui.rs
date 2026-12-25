@@ -582,6 +582,7 @@ struct App {
 }
 
 pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
+    let preferences = tui_theme::Preferences::load()?;
     let store = Arc::new(Store::open(storage, SecretToolStore::default())?);
     let active = store
         .selected_connection()?
@@ -761,7 +762,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     }
     let (input_sender, input_events) = mpsc::unbounded_channel();
     spawn_input_thread(input_sender);
-    let result = event_loop(&mut terminal, &mut app, input_events).await;
+    let result = event_loop(&mut terminal, &mut app, input_events, &preferences).await;
     drop(modes);
     let restored = ratatui::try_restore().map_err(terminal_error);
     result.and(restored)
@@ -771,6 +772,7 @@ async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     mut input_events: mpsc::UnboundedReceiver<InputEvent>,
+    preferences: &tui_theme::Preferences,
 ) -> Result<()> {
     let mut dirty = true;
     let mut deferred = VecDeque::new();
@@ -778,7 +780,10 @@ async fn event_loop(
     loop {
         if app.collect() || app.collect_council() || app.tick() || dirty {
             terminal
-                .draw(|frame| app.render(frame))
+                .draw(|frame| {
+                    app.render(frame);
+                    preferences.apply(frame.buffer_mut());
+                })
                 .map_err(terminal_error)?;
             dirty = false;
         }
@@ -796,6 +801,11 @@ async fn event_loop(
             handled = true;
             match event {
                 InputEvent::Key(key) => {
+                    let key = if app.trust_prompt || app.permission_prompt.is_some() {
+                        key
+                    } else {
+                        preferences.key(key)
+                    };
                     let result =
                         interruptible_key(app.key(key), &mut input_events, &mut deferred).await;
                     match result {
