@@ -47,3 +47,12 @@ their logs and queue state stay available.
 
 PDF reads accept `page` and optional inclusive `end_page`. The range is limited
 to 100 pages and extracted text to 1 MiB.
+
+## Offline CLI acceptance test
+
+Run `cargo test -p accordcode --locked --offline --test core_loopback -- --ignored`
+on Linux with bubblewrap, `timeout` and the `/usr/bin/secret-tool` mount point.
+The test runs the compiled CLI with temporary storage, a dummy secret helper
+inside bubblewrap and an HTTP server bound to `127.0.0.1`. It checks a retry
+after missing connection setup, a nested scout, a queued follow-up, Council
+editing and reviewing a local file, and a read-only planning run.
