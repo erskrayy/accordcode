@@ -143,6 +143,21 @@ test("TypeScript SDK end-to-end against local server and mock provider", async (
   }
   assert.ok((await client.listTasks()).tasks.some((entry) => entry.id === task.id));
 
+  // Queue and stop endpoints for a long-running background task.
+  const slowTask = await client.startTask("SLOW background task", "plan");
+  const queued = await client.queueTask(slowTask.id, "Queued follow-up");
+  assert.equal(queued.ok, true);
+  const stopped = await client.stopTask(slowTask.id);
+  assert.equal(stopped.ok, true);
+  let finalStatus = "";
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const tasks = await client.listTasks();
+    finalStatus = String(tasks.tasks.find((entry) => entry.id === slowTask.id)?.status ?? "");
+    if (["done", "cancelled", "failed", "interrupted"].includes(finalStatus)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(["done", "cancelled", "failed", "interrupted"].includes(finalStatus), finalStatus);
+
   // Binary smoke: the built binary exists and is executable.
   assert.ok(existsSync(join(env.work, "hello.txt")));
 });
