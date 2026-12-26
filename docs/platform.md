@@ -1,0 +1,254 @@
+# Platform interfaces: HTTP API, SDK, ACP, Web, Desktop, Remote, Updates
+
+This document describes the external interfaces added on the `parallel/platform`
+worktree. All of them reuse the existing AccordCode agent loop, session store,
+connection store, tools and background task runner. There is no second agent
+core. Only loopback mock providers and dummy keys are used by the tests.
+
+## 1. Local HTTP API (`accordcode serve`)
+
+```sh
+accordcode serve \
+  --storage ~/.local/share/accordcode/connections \
+  --cwd ~/Projects/my-project \
+  --port 8787 --token "$ACCORDCODE_API_TOKEN"
+```
+
+- Default bind: `127.0.0.1:8787`. Non-loopback `--host` values are rejected.
+- Token: `--token`, `--token-file`, or `ACCORDCODE_API_TOKEN`. If omitted, a
+  random 256-bit token is generated and printed once as
+  `ACCORDCODE_SERVER_TOKEN=...` together with `ACCORDCODE_SERVER_URL=...`
+  (`--port 0` chooses an ephemeral port).
+- Default sandbox is `workspace-write`; `--sandbox read-only`, `--add-dir` and
+  `--no-network` restrict tools further. All API sessions run in `--cwd`.
+- Auth: `Authorization: Bearer TOKEN` or `X-Api-Key: TOKEN` (constant-time
+  hash comparison). `/api/v1/health`, `/api/v1/version`,
+  `/api/v1/openapi.json`, `/devices/pair` and the static Web UI are public;
+  everything else requires a valid token.
+- Request body limit is 1 MiB; bodies have a 20 s timeout; prompts are limited
+  to 32 KiB; sessions only accept IDs matching `session::validate_id`.
+- Graceful shutdown on SIGINT/SIGTERM cancels active generations, denies pending
+  permissions and drains in-flight requests for up to 3 seconds.
+
+Endpoints (all under `/api/v1`, versioned; full schema at
+`GET /api/v1/openapi.json`):
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | liveness, version, API version, uptime |
+| GET | `/version` | package/contract/API versions |
+| GET | `/openapi.json` | OpenAPI 3.1 description |
+| GET | `/models` | connections + cached models (never auth/key/headers) |
+| GET | `/sessions?archived=` | list persisted sessions |
+| POST | `/sessions` | create session (`name`, `model`, `connection_id`) |
+| GET | `/sessions/{id}` | messages, cost, context, todos, running state |
+| GET | `/sessions/{id}/messages` | message history |
+| POST | `/sessions/{id}/messages` | send prompt (`text`, `mode`, `model`, `connection_id`) -> 202 |
+| GET | `/sessions/{id}/events` | SSE stream (`since=N` or `Last-Event-ID`) |
+| POST | `/sessions/{id}/cancel` | cancel active generation |
+| GET | `/sessions/{id}/tools` | tool states, permission rules, sandbox limits |
+| POST | `/sessions/{id}/permissions/{request_id}` | resolve pending permission |
+| POST | `/sessions/{id}/model` | change session model when idle |
+| GET/POST | `/tasks` | list / start background tasks (admin) |
+| GET | `/tasks/{id}/logs` | task log tail (admin) |
+| POST | `/tasks/{id}/stop`, `/queue` | stop / queue follow-up (admin) |
+| GET/POST/DELETE | `/devices`, `/devices/pairing`, `/devices/{id}/approve`, `/devices/{id}` | device authorization (admin) |
+| GET | `/devices/me` | device approval/file-access status |
+| POST | `/devices/pair` | pair using one-time code (public) |
+
+### Modes, permissions and streaming
+
+`mode` values: `plan` (read-only), `write` (confirm tool writes and `bash` via
+permission requests), `auto` (no prompts; still subject to config deny rules
+and sandbox). Only one generation may run per session at a time (409).
+
+SSE events carry `id`, `event: <type>` and JSON `data` with `type` and
+`prompt_id`: `text_delta`, `reasoning_delta`, `tool_start`, `tool_result`,
+`permission_request` (with `request_id`, `tool`, `description`, `pattern`),
+`metrics`, `message_complete`, `notice`, `error`, `agent_finished`, `finished`.
+Events are buffered per session (2000 entries) for `since`/`Last-Event-ID`
+reconnection; message history remains durable in the session store.
+`ACCORDCODE_PERMISSION_TIMEOUT_SECS` (1–3600, default 300) auto-denies an
+unanswered permission request.
+
+### Device authorization and file-access consent
+
+1. Admin calls `POST /api/v1/devices/pairing` -> one-time code (10 min TTL).
+2. Device calls `POST /api/v1/devices/pair` with `name` and `code` -> gets a
+   device token in `pending` state; only `GET /devices/me` works until approved.
+3. Admin calls `POST /api/v1/devices/{id}/approve` with
+   `{"allow_files": true|false}`. Devices are limited to session operations;
+   admin-only routes return 403.
+4. Without `allow_files`, a device may only send `plan` prompts; `write`/`auto`
+   are rejected with 415. Revoking a device invalidates the token immediately.
+
+## 2. SDKs (not published)
+
+### TypeScript (`sdk/typescript`)
+
+Zero dependencies, native `fetch` streams, Node 22.18+/26 type stripping.
+
+```ts
+import { AccordCodeClient, AccordCodeError } from "./sdk/typescript/src/index.ts";
+
+const client = new AccordCodeClient({
+  baseUrl: "http://127.0.0.1:8787",
+  token: process.env.ACCORDCODE_TOKEN!,
+});
+const session = await client.createSession({ name: "demo" });
+for await (const event of client.prompt(session.id, "Inspect the repo", { mode: "plan" })) {
+  if (event.data.type === "text_delta") process.stdout.write(event.data.text ?? "");
+  if (event.data.type === "permission_request") {
+    await client.resolvePermission(session.id, event.data.request_id!, "allow");
+  }
+}
+```
+
+Provides sessions/history/models/model switch, send prompt, SSE stream with
+reconnect (`streamEvents`, `prompt`), cancel, tools, permissions, tasks, device
+pairing/approval, and typed `AccordCodeError` (`status`, `kind`, `body`).
+Examples: `sdk/typescript/examples/`. Integration test:
+`sdk/typescript/tests/sdk.test.ts`.
+
+### Python (`sdk/python`)
+
+Standard-library only (`urllib`), same surface (`AccordCodeClient`, `prompt`,
+`stream_events` with reconnect/on_reconnect, permissions, tasks, devices,
+`AccordCodeError`). Examples: `sdk/python/examples/`. Tests:
+`sdk/python/tests/test_sdk.py`.
+
+## 3. ACP and editors
+
+`accordcode acp [--storage DIR] [--cwd DIR] [--sandbox ...] [--no-network]`
+speaks newline-delimited JSON-RPC 2.0 over stdio (Agent Client Protocol):
+
+- `initialize` -> `protocolVersion` 1, `agentCapabilities` (`loadSession`,
+  prompt/mcp capabilities), `authMethods`, `agentInfo`.
+- `session/new` / `session/load` (`cwd` must match the process working
+  directory), `session/prompt`, `session/cancel`, `session/close`.
+- Streaming `session/update`: `agent_message_chunk`, `agent_thought_chunk`,
+  `tool_call`, `tool_call_update`; history replay on `session/load`.
+- Permissions: agent sends `session/request_permission` with allow/deny/
+  always options; the client response is mapped to the existing permission
+  reply. Tool calls run in write/confirm mode by default.
+- Unknown methods return JSON-RPC `-32601`; invalid prompts `-32602`;
+  EOF cancels active generations, drains pending responses and exits 0.
+
+Mock-client test: `python3 tests/platform/test_acp.py`.
+
+### Editor setup
+
+- **VS Code**: minimal local extension in `extensions/vscode` (not published).
+  Install via "Developer: Install Extension from Location..." and run
+  **AccordCode: Open Chat (ACP)**; configure `accordcode.path` and
+  `accordcode.storage`. It implements the ACP client, streaming output, tool
+  cards, permission buttons and cancel.
+- **Any ACP editor**: configure the agent command as
+  `accordcode acp --cwd <workspace>` (typically launched with the workspace as
+  the process working directory), stdin/stdout JSON-RPC, no auth method.
+
+## 4. Web UI (`web/`)
+
+Served by `accordcode serve` at `/` (`index.html`, `app.js`, `styles.css`,
+embedded at compile time). Features: token gate stored in `sessionStorage`,
+session list/create, model and mode selection, streamed assistant output,
+markdown/code/diff rendering (HTML-escaped), tool cards, permission
+allow/deny/always buttons, stop/cancel, cost and context stats, responsive
+sidebar on mobile. The provider API key never reaches the frontend: `/models`
+only returns connection metadata and model IDs. Browser smoke check:
+`python3 tests/platform/test_web.py` (headless Chromium loads the real UI
+with a connected model and session).
+
+## 5. Desktop (`desktop/`)
+
+`desktop/accordcode-desktop.sh` starts `accordcode serve` on an ephemeral
+loopback port, opens the Web UI in a dedicated Chrome/Chromium `--app` window
+with a temporary profile (or `xdg-open`), and owns the server lifecycle
+(SIGINT/SIGTERM/exit kills the server and removes temporary files). `--no-open`
+keeps it headless for smoke checks. Full native Electron/Tauri packaging is
+blocked offline by missing Electron/Tauri and `webkit2gtk`; see
+`desktop/README.md`.
+
+## 6. Remote control (`accordcode remote`)
+
+```sh
+# Admin (same server):
+accordcode remote http://127.0.0.1:8787 --token "$ADMIN" pair-code
+accordcode remote http://127.0.0.1:8787 --token "$ADMIN" devices
+accordcode remote http://127.0.0.1:8787 --token "$ADMIN" approve dev-... --allow-files
+
+# Device (separate process, private token file mode 0600):
+accordcode remote http://127.0.0.1:8787 pair laptop CODE --token-file ~/.config/accordcode/device.json
+accordcode remote http://127.0.0.1:8787 --token-file ~/.config/accordcode/device.json status
+accordcode remote http://127.0.0.1:8787 --token-file ~/.config/accordcode/device.json sessions
+accordcode remote http://127.0.0.1:8787 --token-file ~/.config/accordcode/device.json new --name task
+accordcode remote http://127.0.0.1:8787 --token-file ~/.config/accordcode/device.json \
+  prompt ses-... "Inspect files" --mode plan --approve-tools
+accordcode remote http://127.0.0.1:8787 --token-file ~/.config/accordcode/device.json cancel ses-...
+accordcode remote http://127.0.0.1:8787 --token-file ~/.config/accordcode/device.json watch ses-...
+```
+
+Only HTTPS or loopback HTTP URLs are accepted; the token file is bound to its
+server URL. `prompt`/`watch` stream SSE and reconnect with the last event ID
+(8 retries, `--no-reconnect` disables). Permissions are denied unless
+`--approve-tools`; without explicit `--allow-files` consent only `plan` mode
+is allowed. Each server has its own storage/workspace, so sessions and tokens
+are isolated between servers. Two-process test: `python3
+tests/platform/test_remote.py`.
+
+## 7. Installation and updates
+
+- `accordcode update --manifest URL|PATH [--check|--apply] [--binary PATH]
+  [--target TRIPLE] [--json]`: JSON manifest with `version` and
+  `targets.<triple>.{url,sha256,size}`. Only HTTPS or loopback HTTP URLs
+  (local manifest paths allowed). SHA-256 and size are verified before an
+  atomic rename in the target directory; the old binary is kept until commit
+  and restored on failure; symlink/non-regular targets are refused; settings
+  and sessions are untouched.
+- `scripts/install.sh` (Linux/macOS) and `scripts/install.ps1` (Windows):
+  detect host triple, download manifest and binary, verify SHA-256/size,
+  install atomically with backup/rollback into `~/.local/bin` (or `--dir`,
+  `$LOCALAPPDATA\AccordCode\bin` on Windows). `scripts/build-release.sh`
+  produces per-target artifacts and manifests using the same schema.
+- CI: `.github/workflows/ci.yml` (fmt, clippy, workspace tests, web/extension
+  syntax, installer/update mock tests; SDK/ACP keyring tests documented as
+  opt-in) and `.github/workflows/release.yml` (matrix build + artifact
+  manifest only, no publishing). No releases were published and no real
+  installation was modified.
+
+## Verification performed
+
+```sh
+export CARGO_TARGET_DIR=$PWD/target
+cargo fmt --all -- --check
+cargo clippy --workspace --locked --offline --all-targets -- -D warnings
+cargo test --workspace --locked --offline
+git diff --check
+node --check web/app.js && node --check extensions/vscode/extension.js
+ACCORDCODE_BIN=$PWD/target/debug/accordcode node --test sdk/typescript/tests/sdk.test.ts
+python3 -m unittest -v sdk/python/tests/test_sdk.py
+python3 tests/platform/test_acp.py
+python3 tests/platform/test_remote.py
+python3 tests/platform/test_update.py
+python3 tests/platform/test_web.py
+```
+
+SDK/ACP/remote/Web scripts use an isolated temporary storage/workspace, a
+loopback mock provider (`tests/platform/mock_provider.py`) and dummy API keys
+stored temporarily in the OS keyring (`secret-tool store` then
+`secret-tool clear`). If the Secret Service is locked or unavailable those
+scripts cannot run; the cargo test suite and installer/update tests remain
+runnable without it.
+
+## Limitations and blockers
+
+- No cloud machines, paid infrastructure, deployment, push or publication.
+- ACP supports text prompts only (no image/audio/embedded context, no MCP
+  servers); `session/prompt` uses write/confirm permission mode.
+- Native desktop packaging requires Electron/Tauri/WebKitGTK, unavailable
+  offline here; the Chromium app-mode launcher is the working alternative.
+- The HTTP API stores no per-device session scoping beyond workspace/storage
+  isolation: an approved device can access all sessions in that server's
+  storage/workspace (and cannot switch workspace).
+- Real provider/SSE interoperability was not tested; all checks use a local
+  mock provider and dummy credentials.
