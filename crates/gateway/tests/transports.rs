@@ -551,7 +551,7 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
 
 #[tokio::test]
 async fn http_errors_are_redacted_and_retry_is_bounded_before_output() {
-    for status in [401, 429, 503] {
+    for status in [400, 401, 403, 404, 429, 500, 503] {
         let server = MockServer::new(vec![Reply::status(status), Reply::sse(CHAT)]).await;
         let setup = Setup::new(
             format!("{}/custom/v1/", server.url),
@@ -560,8 +560,8 @@ async fn http_errors_are_redacted_and_retry_is_bounded_before_output() {
         );
         let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
         assert_terminal(&events, &result);
-        if status == 401 {
-            assert!(result.unwrap_err().message.contains("401"));
+        if status < 429 {
+            assert!(result.unwrap_err().message.contains(&status.to_string()));
             assert_eq!(server.requests().len(), 1);
             assert_eq!(events.len(), 1);
         } else {

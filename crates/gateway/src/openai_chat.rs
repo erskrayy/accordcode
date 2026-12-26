@@ -66,7 +66,6 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
 #[derive(Default)]
 pub(crate) struct Decoder {
     tools: Tools,
-    fragments: std::collections::BTreeMap<u32, Vec<String>>,
     reason: Option<FinishReason>,
     usage: Option<Usage>,
 }
@@ -124,7 +123,12 @@ impl Decoder {
                     output_tokens,
                 )?,
                 cached_input_tokens: cached_input_tokens.min(prompt_tokens),
-                cache_write_tokens: 0,
+                cache_write_tokens: usage
+                    .pointer("/prompt_tokens_details/cache_write_tokens")
+                    .filter(|v| !v.is_null())
+                    .map(|_| counter(&usage["prompt_tokens_details"], "cache_write_tokens"))
+                    .transpose()?
+                    .unwrap_or(0),
             };
             if self
                 .usage
@@ -191,6 +195,14 @@ impl Decoder {
                     return Err(unsupported());
                 }
                 let tool = self.tools.entry(tool_index).or_default();
+                // The first non-empty argument commits the fragmented id and name.
+                if !tool.arguments.is_empty()
+                    && [&call["id"], &call["function"]["name"]]
+                        .iter()
+                        .any(|v| !v.is_null() && *v != "")
+                {
+                    return Err(invalid_stream());
+                }
                 if let Some(id) = call.get("id") {
                     tool.id.push_str(id.as_str().ok_or_else(invalid_stream)?);
                 }
@@ -201,12 +213,11 @@ impl Decoder {
                     }
                     if let Some(arguments) = function.get("arguments") {
                         let fragment = arguments.as_str().ok_or_else(invalid_stream)?;
-                        tool.delta(tool_index + 1, fragment)?;
                         if !fragment.is_empty() {
-                            self.fragments
-                                .entry(tool_index)
-                                .or_default()
-                                .push(fragment.to_owned());
+                            if tool.arguments.is_empty() {
+                                events.push(tool.start(tool_index + 1)?);
+                            }
+                            events.push(tool.delta(tool_index + 1, fragment)?);
                         }
                     }
                 }
@@ -223,12 +234,8 @@ impl Decoder {
                     return Err(invalid_stream());
                 }
                 let block_index = tool_index + 1;
-                events.push(tool.start(block_index)?);
-                for fragment in self.fragments.remove(&tool_index).unwrap_or_default() {
-                    events.push(StreamEvent::ToolInputDelta {
-                        block_index,
-                        partial_json: fragment,
-                    });
+                if tool.arguments.is_empty() {
+                    events.push(tool.start(block_index)?);
                 }
                 events.extend(tool.end(block_index)?);
             }

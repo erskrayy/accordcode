@@ -223,10 +223,23 @@ pub(crate) async fn controlled<T>(
     cancellation: &Cancellation,
     deadline: tokio::time::Instant,
 ) -> Result<T> {
+    controlled_until(
+        operation,
+        cancellation,
+        (deadline, "Model request timed out"),
+    )
+    .await
+}
+
+async fn controlled_until<T>(
+    operation: impl Future<Output = Result<T>>,
+    cancellation: &Cancellation,
+    (deadline, message): (tokio::time::Instant, &'static str),
+) -> Result<T> {
     tokio::select! {
         biased;
         _ = until_cancelled(cancellation) => { cancellation.check()?; unreachable!() },
-        _ = tokio::time::sleep_until(deadline) => Err(failure("Model request timed out")),
+        _ = tokio::time::sleep_until(deadline) => Err(failure(message)),
         result = operation => result,
     }
 }
@@ -337,6 +350,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         authorization.set_sensitive(true);
         let mut attempt = 0;
         let first_token_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let initial_limit = stream_read_deadline(deadline, first_token_deadline, None);
         let mut response = loop {
             cancellation.check()?;
             let mut builder = self
@@ -357,7 +371,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             } else {
                 builder = builder.header(AUTHORIZATION, authorization.clone());
             }
-            let result = controlled(
+            let result = controlled_until(
                 async {
                     builder.send().await.map_err(|error| {
                         if error.is_connect() {
@@ -368,7 +382,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                     })
                 },
                 cancellation,
-                deadline,
+                initial_limit,
             )
             .await;
             let response = match result {
@@ -378,13 +392,13 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         && error.message == "Model connection failed before response" =>
                 {
                     attempt += 1;
-                    controlled(
+                    controlled_until(
                         async {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             Ok(())
                         },
                         cancellation,
-                        deadline,
+                        initial_limit,
                     )
                     .await?;
                     continue;
@@ -408,7 +422,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 }
                 attempt += 1;
                 drop(response);
-                controlled(
+                controlled_until(
                     async {
                         tokio::time::sleep(
                             delay
@@ -419,7 +433,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         Ok(())
                     },
                     cancellation,
-                    deadline,
+                    initial_limit,
                 )
                 .await?;
                 continue;
@@ -441,28 +455,19 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         }
         let mut sse = SseDecoder::default();
         let mut decoder = Decoder::new(profile.protocol);
-        let mut received_first_token = false;
         let mut idle_deadline = None;
         loop {
-            let (read_deadline, timeout_message) =
-                stream_read_deadline(deadline, first_token_deadline, idle_deadline);
-            let chunk = controlled(
+            let read_limit = stream_read_deadline(deadline, first_token_deadline, idle_deadline);
+            let chunk = controlled_until(
                 async {
                     response.chunk().await.map_err(|_| {
                         failure("Provider stream interrupted; automatic replay disabled")
                     })
                 },
                 cancellation,
-                read_deadline,
+                read_limit,
             )
-            .await
-            .map_err(|error| {
-                if error.message == "Model request timed out" && read_deadline < deadline {
-                    failure(timeout_message)
-                } else {
-                    error
-                }
-            })?;
+            .await?;
             let Some(chunk) = chunk else {
                 sse.eof()?;
                 return Err(invalid_stream());
@@ -477,7 +482,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                             | StreamEvent::ToolStart { .. }
                             | StreamEvent::ToolInputDelta { .. }
                     ) {
-                        received_first_token = true;
+                        idle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
                     }
                     let done = matches!(event, StreamEvent::Finished(_));
                     if let Err(error) = emit(event) {
@@ -488,9 +493,6 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         return Ok(());
                     }
                 }
-            }
-            if received_first_token {
-                idle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
             }
         }
     }

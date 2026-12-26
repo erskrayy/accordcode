@@ -58,15 +58,24 @@ struct Part {
     ended: bool,
 }
 
+#[derive(Default)]
+struct Summary {
+    text: String,
+    wrapped: bool,
+    text_done: bool,
+    closed: bool,
+}
+
 enum ItemContent {
     Message(BTreeMap<u32, Part>),
     Reasoning {
         block_index: u32,
-        summary_index: u32,
-        text: String,
-        ended: bool,
+        parts: Vec<Summary>,
     },
-    Tool { block_index: u32, tool: ToolCall },
+    Tool {
+        block_index: u32,
+        tool: ToolCall,
+    },
 }
 
 struct Item {
@@ -93,22 +102,21 @@ impl Item {
                     return Err(invalid_stream());
                 }
             }
-            ItemContent::Reasoning {
-                summary_index,
-                text: expected,
-                ended,
-                ..
-            } => {
-                if text(value, "type")? != "reasoning" || !ended {
+            ItemContent::Reasoning { parts, .. } => {
+                if text(value, "type")? != "reasoning" {
                     return Err(invalid_stream());
                 }
                 let summary = value["summary"].as_array().ok_or_else(invalid_stream)?;
-                if summary.len() != 1
-                    || *summary_index != 0
-                    || text(&summary[0], "type")? != "summary_text"
-                    || text(&summary[0], "text")? != expected
-                {
+                if summary.len() != parts.len() {
                     return Err(invalid_stream());
+                }
+                for (entry, part) in summary.iter().zip(parts) {
+                    if !part.closed
+                        || text(entry, "type")? != "summary_text"
+                        || text(entry, "text")? != part.text
+                    {
+                        return Err(invalid_stream());
+                    }
                 }
             }
             ItemContent::Message(parts) => {
@@ -224,14 +232,15 @@ impl Decoder {
                         ItemContent::Tool { block_index, tool }
                     }
                     "reasoning" => {
-                        if item["summary"].as_array().is_none_or(|parts| !parts.is_empty()) {
+                        if item["summary"]
+                            .as_array()
+                            .is_none_or(|parts| !parts.is_empty())
+                        {
                             return Err(unsupported());
                         }
                         ItemContent::Reasoning {
                             block_index: self.block()?,
-                            summary_index: 0,
-                            text: String::new(),
-                            ended: false,
+                            parts: Vec::new(),
                         }
                     }
                     _ => return Err(unsupported()),
@@ -319,21 +328,51 @@ impl Decoder {
                     events.extend(tool.end(*block_index)?);
                 }
             }
-            "response.reasoning_summary_text.delta" => {
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done" => {
                 let item = self.item(&value)?;
-                let ItemContent::Reasoning {
-                    block_index,
-                    summary_index,
-                    text: accumulated,
-                    ended,
-                } = &mut item.content
-                else {
+                let ItemContent::Reasoning { block_index, parts } = &mut item.content else {
                     return Err(invalid_stream());
                 };
-                let incoming_index = index(&value, "summary_index")?;
-                if *ended || incoming_index != *summary_index {
+                let i = index(&value, "summary_index")? as usize;
+                let added = kind == "response.reasoning_summary_part.added";
+                if i == parts.len() && i < 1024 && parts.last().is_none_or(|p| p.closed) {
+                    parts.push(Summary {
+                        wrapped: added,
+                        ..Default::default()
+                    });
+                } else if added {
                     return Err(invalid_stream());
                 }
+                let part = parts
+                    .get_mut(i)
+                    .filter(|p| !p.closed)
+                    .ok_or_else(invalid_stream)?;
+                if added || kind == "response.reasoning_summary_part.done" {
+                    if !part.wrapped
+                        || part.text_done == added
+                        || text(&value["part"], "type")? != "summary_text"
+                        || text(&value["part"], "text")? != part.text
+                    {
+                        return Err(invalid_stream());
+                    }
+                    part.closed = !added;
+                    return Ok(events);
+                }
+                if part.text_done {
+                    return Err(invalid_stream());
+                }
+                if kind == "response.reasoning_summary_text.done" {
+                    if text(&value, "text")? != part.text {
+                        return Err(invalid_stream());
+                    }
+                    part.text_done = true;
+                    part.closed = !part.wrapped;
+                    return Ok(events);
+                }
+                let accumulated = &mut part.text;
                 let delta = text(&value, "delta")?;
                 if accumulated.len() + delta.len() > 8 * 1024 * 1024 {
                     return Err(invalid_stream());
@@ -345,25 +384,6 @@ impl Decoder {
                         text: delta.to_owned(),
                     });
                 }
-            }
-            "response.reasoning_summary_text.done" => {
-                let item = self.item(&value)?;
-                let ItemContent::Reasoning {
-                    summary_index,
-                    text: accumulated,
-                    ended,
-                    ..
-                } = &mut item.content
-                else {
-                    return Err(invalid_stream());
-                };
-                if *ended
-                    || index(&value, "summary_index")? != *summary_index
-                    || text(&value, "text")? != accumulated
-                {
-                    return Err(invalid_stream());
-                }
-                *ended = true;
             }
             "response.content_part.done" => {
                 let content_index = index(&value, "content_index")?;
@@ -387,11 +407,6 @@ impl Decoder {
                     .get_mut(&index(&value, "output_index")?)
                     .ok_or_else(invalid_stream)?;
                 if item.ended {
-                    return Err(invalid_stream());
-                }
-                if let ItemContent::Reasoning { ended, .. } = &item.content
-                    && !ended
-                {
                     return Err(invalid_stream());
                 }
                 item.validate(&value["item"])?;
