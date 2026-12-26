@@ -26,17 +26,20 @@ checkpoints.
 mode `0700`, a lock, an `alive` lease and an append-only log. The state records
 the currently executing prompt separately from queued prompts. A failed or
 interrupted task therefore keeps the prompt that was in flight and all queued
-prompts; `background::resume` reopens the task and returns the prompt to the
-caller. A successful `next` clears the current prompt and advances exactly one
-queued prompt. A worker error is returned to the process supervisor after the
-state is marked `failed`.
+prompts. `background::resume` returns a `ResumedTask` containing that prompt
+and holds the worker lease until the value is dropped. A successful `next`
+clears the current prompt and advances exactly one queued prompt. A worker
+error is returned to the process supervisor after the state is marked `failed`.
 
 `resume` is intentionally a core API in this branch. Command registration is
 outside the permitted files and must be wired by the CLI command layer before
-users can invoke it from `tasks`. The caller must launch the worker with the
-original access restrictions, execute the returned prompt, and call `next`
-only after that execution completes.
+users can invoke it from `tasks`. The caller must retain the `ResumedTask`
+while executing its prompt under the original access restrictions, then call
+`next` only after that execution completes.
 
 `tasks clean` removes only task directories whose state is `done`, `failed`,
 `cancelled` or `interrupted`. Running and stopping tasks remain on disk so
 their logs and queue state stay available.
+
+PDF reads accept `page` and optional inclusive `end_page`. The range is limited
+to 100 pages and extracted text to 1 MiB.

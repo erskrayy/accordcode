@@ -1,15 +1,15 @@
 # Core integration points
 
-The core branch adds `background::resume(dir: &Path) -> Result<Option<String>>`.
+The core branch adds `background::resume(dir: &Path) -> Result<Option<ResumedTask>>`.
 Register `tasks resume <task-id>` and `tasks clean` commands in the command dispatch layer when
 integrating this branch. The handler should:
 
 1. Resolve and validate the task directory using the existing task storage
    rules.
-2. Call `background::resume` and launch a worker with the original
+2. Call `background::resume` and retain the returned lease while launching a worker with the original
    `LaunchOptions`, including sandbox, `--add-dir`, `--no-network`, tool
    filters and permission mode.
-3. Feed the returned prompt to the worker. On successful completion call
+3. Feed `ResumedTask.prompt` to the worker. On successful completion call
    `background::next(dir, false)`; on failure call `background::next(dir, true)`.
 4. Preserve the existing task log and process-tree cancellation behavior.
 

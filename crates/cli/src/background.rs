@@ -171,11 +171,27 @@ pub fn next(dir: &Path, failed: bool) -> Result<Option<String>> {
     })
 }
 
-/// Reopen a failed or interrupted task and return its prompt for execution.
+/// A resumed task's prompt and the lease that keeps its state marked running.
+pub struct ResumedTask {
+    #[allow(dead_code)] // Read by the command-layer integration point.
+    pub prompt: String,
+    _alive: File,
+}
+
+/// Reopen a failed or interrupted task and hold its worker lease until dropped.
 #[allow(dead_code)]
-pub fn resume(dir: &Path) -> Result<Option<String>> {
-    update(dir, |state| {
-        if !matches!(state.status.as_str(), "failed" | "interrupted") {
+pub fn resume(dir: &Path) -> Result<Option<ResumedTask>> {
+    let alive = open(dir.join("alive"))?;
+    match alive.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Err("Task already has an active worker".into()),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let prompt = update(dir, |state| {
+        if !matches!(
+            state.status.as_str(),
+            "failed" | "interrupted" | "running" | "stopping"
+        ) {
             return Err("Only failed or interrupted tasks can be resumed".into());
         }
         state.status = "running".into();
@@ -187,7 +203,11 @@ pub fn resume(dir: &Path) -> Result<Option<String>> {
             return Ok(Some(prompt));
         }
         Err("Task has no pending prompt to resume".into())
-    })
+    })?;
+    Ok(prompt.map(|prompt| ResumedTask {
+        prompt,
+        _alive: alive,
+    }))
 }
 
 fn request(dir: &Path, text: Option<String>) -> Result<()> {
@@ -294,8 +314,11 @@ fn failed_task_keeps_current_and_queued_prompts_for_resume() -> Result<()> {
     request(dir, Some("second".into()))?;
     assert_eq!(next(dir, false)?.as_deref(), Some("first"));
     assert!(next(dir, true)?.is_none());
+    drop(alive);
     assert_eq!(read_state(dir)?.status, "failed");
-    assert_eq!(resume(dir)?.as_deref(), Some("first"));
+    let resumed = resume(dir)?.unwrap();
+    assert_eq!(resumed.prompt, "first");
+    assert_eq!(read_state(dir)?.status, "running");
     assert_eq!(next(dir, false)?.as_deref(), Some("second"));
     assert!(next(dir, false)?.is_none());
     assert_eq!(read_state(dir)?.status, "done");
@@ -318,8 +341,12 @@ fn interrupted_task_can_be_reopened_once() -> Result<()> {
         },
     )?;
     drop(alive);
-    assert_eq!(resume(dir)?.as_deref(), Some("retry me"));
+    let resumed = resume(dir)?.unwrap();
+    assert_eq!(resumed.prompt, "retry me");
+    assert_eq!(read_state(dir)?.status, "running");
     assert!(next(dir, false)?.is_none());
+    drop(resumed);
+    assert_eq!(read_state(dir)?.status, "done");
     assert!(resume(dir).is_err());
     Ok(())
 }
