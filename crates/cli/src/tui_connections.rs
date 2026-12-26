@@ -593,10 +593,6 @@ impl Form {
     }
 }
 
-fn char_width(ch: char) -> usize {
-    Span::raw(ch.to_string()).width()
-}
-
 fn text_view(text: &str, masked: bool, max_width: usize) -> (String, u16) {
     if max_width == 0 {
         return (String::new(), 0);
@@ -613,25 +609,9 @@ fn text_view(text: &str, masked: bool, max_width: usize) -> (String, u16) {
         };
         return (display, u16::try_from(column).unwrap_or(u16::MAX));
     }
-    let total: usize = text.chars().map(char_width).sum();
-    if total <= max_width {
-        return (text.to_owned(), u16::try_from(total).unwrap_or(u16::MAX));
-    }
-    let available = max_width.saturating_sub(1);
-    let chars: Vec<char> = text.chars().collect();
-    let mut width = 0;
-    let mut start = chars.len();
-    for (index, ch) in chars.iter().enumerate().rev() {
-        let ch_width = char_width(*ch);
-        if width + ch_width > available {
-            break;
-        }
-        width += ch_width;
-        start = index;
-    }
-    let mut display = String::from("…");
-    display.extend(&chars[start..]);
-    (display, u16::try_from(1 + width).unwrap_or(u16::MAX))
+    let display = crate::tui::tui_layout::tail(text, max_width);
+    let width = Span::raw(display.as_str()).width();
+    (display, u16::try_from(width).unwrap_or(u16::MAX))
 }
 
 fn model_entries(profile: &ConnectionProfile) -> Vec<accordcode_domain::ModelInfo> {
@@ -926,7 +906,12 @@ impl Settings {
                         .add_modifier(Modifier::BOLD),
                 )),
             ];
-            let height = u16::try_from(lines.len()).unwrap_or(7);
+            let height = u16::try_from(
+                Paragraph::new(lines.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(list_area.width),
+            )
+            .unwrap_or(u16::MAX);
             if list_area.height >= height && list_area.width >= button_width {
                 let top = list_area.y + list_area.height.saturating_sub(height) / 2;
                 let y = top.saturating_add(height.saturating_sub(1));
@@ -1235,23 +1220,49 @@ impl Settings {
     }
 
     fn render_delete(&self, frame: &mut Frame<'_>, area: Rect, profile: &ConnectionProfile) {
-        let delete_label = " Delete (y) ";
-        let cancel_label = " Cancel (Esc) ";
+        let compact = area.width < 60;
+        let delete_label = if compact {
+            "Delete (y)"
+        } else {
+            " Delete (y) "
+        };
+        let cancel_label = if compact {
+            "Cancel (Esc)"
+        } else {
+            " Cancel (Esc) "
+        };
         let lines = vec![
             Line::from(vec![
                 Span::raw("Delete "),
                 Span::styled(
-                    format!("\"{}\"?", clean_text(&profile.name)),
+                    format!(
+                        "\"{}\"?",
+                        crate::tui::tui_layout::truncate_display_width(
+                            &clean_text(&profile.name),
+                            usize::from(area.width.saturating_sub(18))
+                        )
+                    ),
                     Style::default()
                         .fg(tui_theme::ERROR)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::styled(
-                "Its API key will be removed from the system keyring.",
+                if compact {
+                    "API key removed too."
+                } else {
+                    "Its API key will be removed from the system keyring."
+                },
                 tui_theme::muted(),
             ),
-            Line::styled("This action cannot be undone.", tui_theme::muted()),
+            Line::styled(
+                if compact {
+                    "Cannot be undone."
+                } else {
+                    "This action cannot be undone."
+                },
+                tui_theme::muted(),
+            ),
             Line::from(""),
             Line::from(vec![
                 Span::styled(
@@ -1535,7 +1546,13 @@ fn connection_card(
                 tui_theme::MUTED
             }),
         ),
-        Span::styled(clean_text(&profile.name), primary),
+        Span::styled(
+            crate::tui::tui_layout::truncate_display_width(
+                &clean_text(&profile.name),
+                width.saturating_sub(if active { 12 } else { 4 }),
+            ),
+            primary,
+        ),
     ];
     if active {
         first.push(Span::styled(
@@ -1552,10 +1569,19 @@ fn connection_card(
     );
     let lines = vec![
         Line::from(first),
-        Line::from(vec![Span::raw("    "), Span::styled(detail, secondary)]),
         Line::from(vec![
             Span::raw("    "),
-            Span::styled(profile.id.as_str().to_owned(), tertiary),
+            Span::styled(
+                crate::tui::tui_layout::tail(&detail, width.saturating_sub(4)),
+                secondary,
+            ),
+        ]),
+        Line::from(vec![
+            Span::raw("    "),
+            Span::styled(
+                crate::tui::tui_layout::tail(profile.id.as_str(), width.saturating_sub(4)),
+                tertiary,
+            ),
         ]),
     ];
     lines

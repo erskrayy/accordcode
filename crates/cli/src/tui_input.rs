@@ -5,6 +5,23 @@ use ratatui::{
 
 pub const INPUT_LIMIT: usize = 32 * 1024;
 
+// Span borrows its text; return slices of the caller's string, including newlines.
+pub(crate) fn graphemes(text: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    for part in text.split_inclusive('\n') {
+        let mut rest = part;
+        for g in Span::raw(part).styled_graphemes(ratatui::style::Style::default()) {
+            let (head, tail) = rest.split_at(g.symbol.len());
+            result.push(head);
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            result.push(rest);
+        }
+    }
+    result
+}
+
 pub struct VisualLayout {
     pub lines: Vec<String>,
     pub attachment_ranges: Vec<Vec<std::ops::Range<usize>>>,
@@ -45,6 +62,30 @@ impl Editor {
     pub fn take(&mut self) -> String {
         self.cursor = 0;
         std::mem::take(&mut self.text)
+    }
+
+    /// Keep an in-progress edit attached to its row when a retry is prepended.
+    pub fn shift_queue_target(&mut self, queue_len: usize) {
+        let Some(("/queue", args)) = self.text.trim_start().split_once(char::is_whitespace) else {
+            return;
+        };
+        let Some(("replace" | "remove", rest)) = args.trim_start().split_once(char::is_whitespace)
+        else {
+            return;
+        };
+        let rest = rest.trim_start();
+        let Some(number) = rest.split_whitespace().next() else {
+            return;
+        };
+        let Ok(index) = number.parse::<usize>() else {
+            return;
+        };
+        if (1..=queue_len).contains(&index) && index < 9 {
+            // Only the final digit changes, so the cursor and input limit stay intact.
+            let end = self.text.len() - rest.len() + number.len();
+            self.text
+                .replace_range(end - 1..end, &(index + 1).to_string());
+        }
     }
 
     /// Inserts text at the cursor, normalizing line endings and dropping other controls.
@@ -100,10 +141,9 @@ impl Editor {
         {
             return Some(start);
         }
-        self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
+        graphemes(&self.text[..self.cursor])
+            .last()
+            .map(|s| self.cursor - s.len())
     }
 
     fn next_boundary(&self) -> Option<usize> {
@@ -113,8 +153,7 @@ impl Editor {
         {
             return Some(end);
         }
-        let ch = self.text[self.cursor..].chars().next()?;
-        Some(self.cursor + ch.len_utf8())
+        Some(self.cursor + graphemes(&self.text[self.cursor..]).first()?.len())
     }
 
     fn move_left(&mut self) -> bool {
@@ -287,7 +326,7 @@ impl Editor {
 
     fn move_line(&mut self, up: bool) -> bool {
         let start = self.line_start();
-        let column = self.text[start..self.cursor].chars().count();
+        let column = Span::raw(&self.text[start..self.cursor]).width();
         if up {
             if start == 0 {
                 return false;
@@ -380,33 +419,28 @@ impl Editor {
             previous = end;
         }
         display.push_str(&self.text[previous..]);
-        for (index, ch) in display.char_indices() {
-            if index == display_cursor && cursor.is_none() {
-                if column >= width
-                    && let Some(next) = display[index..].chars().next()
-                    && next != '\n'
-                {
-                    lines.push(String::new());
-                    attachment_ranges.push(Vec::new());
-                    column = 0;
-                }
-                cursor = Some((lines.len() - 1, column));
-            }
-            if ch == '\n' {
-                lines.push(String::new());
-                attachment_ranges.push(Vec::new());
-                column = 0;
-                continue;
-            }
-            let char_width = char_width(ch);
+        let mut offset = 0;
+        for ch in graphemes(&display) {
+            let index = offset;
+            offset += ch.len();
+            let char_width = Span::raw(ch).width();
             if column > 0 && column + char_width > width {
                 lines.push(String::new());
                 attachment_ranges.push(Vec::new());
                 column = 0;
             }
+            if (index..offset).contains(&display_cursor) {
+                cursor = Some((lines.len() - 1, column));
+            }
+            if ch == "\n" {
+                lines.push(String::new());
+                attachment_ranges.push(Vec::new());
+                column = 0;
+                continue;
+            }
             if let Some(line) = lines.last_mut() {
                 let start = line.len();
-                line.push(ch);
+                line.push_str(ch);
                 if labels.iter().any(|range| range.contains(&index)) {
                     let ranges = attachment_ranges.last_mut().unwrap();
                     if let Some(last) = ranges
@@ -459,14 +493,17 @@ fn truncate_to_limit(text: &mut String, limit: usize) {
     text.truncate(end);
 }
 
-fn nth_char_boundary(text: &str, count: usize) -> usize {
-    text.char_indices()
-        .nth(count)
-        .map_or(text.len(), |(index, _)| index)
-}
-
-fn char_width(ch: char) -> usize {
-    Span::raw(ch.to_string()).width()
+fn nth_char_boundary(text: &str, mut count: usize) -> usize {
+    let mut index = 0;
+    for g in graphemes(text) {
+        let width = Span::raw(g).width();
+        if width > count {
+            break;
+        }
+        count -= width;
+        index += g.len();
+    }
+    index
 }
 
 #[cfg(test)]
@@ -569,6 +606,18 @@ mod tests {
         assert_eq!(editor.text(), "zero one two!\n");
     }
 
+    #[test]
+    fn graphemes_are_atomic_at_wrap_and_delete() {
+        let mut e = Editor::new();
+        e.set("е\u{301}👩‍💻я".into());
+        assert_eq!(e.visual_lines(3).lines, ["е\u{301}👩‍💻", "я"]);
+        e.move_left();
+        e.backspace();
+        assert_eq!(e.text(), "е\u{301}я");
+        e.move_left();
+        e.delete();
+        assert_eq!(e.text(), "я");
+    }
     #[test]
     fn visual_layout_wraps_and_tracks_cursor() {
         let mut editor = Editor::new();

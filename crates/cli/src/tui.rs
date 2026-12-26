@@ -47,11 +47,15 @@ use crate::{
     },
     tools::TodoItem,
     tui_connections::{Settings, profile_name},
-    tui_input::{Editor, INPUT_LIMIT},
+    tui_input::{Editor, INPUT_LIMIT, graphemes},
     tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, TEXT, Tone, WARNING},
 };
 
+#[path = "tui_layout.rs"]
+pub(crate) mod tui_layout;
+
 const MAX_INPUT_HISTORY: usize = 50;
+const MAX_QUEUED_MESSAGES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccessMode {
@@ -69,7 +73,7 @@ impl AccessMode {
         }
     }
 
-    fn line(self) -> Line<'static> {
+    fn line(self, shortcut: &str) -> Line<'static> {
         let text = match self {
             Self::Auto => "auto mode on",
             Self::Write => "write mode on",
@@ -83,7 +87,7 @@ impl AccessMode {
                     .fg(tui_theme::TEXT)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" (shift+tab to cycle)", tui_theme::muted()),
+            Span::styled(format!(" ({shortcut} to cycle)"), tui_theme::muted()),
         ])
     }
 
@@ -257,6 +261,7 @@ enum CollapseKey {
     AssistantReasoning(usize),
     AssistantTool(usize, usize),
     ToolResult(usize),
+    FullOutput(usize),
     TurnActions(usize),
     PendingReasoning,
     CouncilReasoning(usize),
@@ -275,6 +280,7 @@ enum ClickAction {
     CycleReasoning,
     OpenConnections,
     OpenContext,
+    OpenCost,
     CloseHelp,
     TrustAccept,
     TrustDecline,
@@ -284,6 +290,7 @@ enum ClickAction {
     SessionArchive,
     SessionsRefresh,
     QueueEdit(usize),
+    QueueRemove(usize),
     ToggleSessions,
     DiffFile(usize),
 }
@@ -514,6 +521,7 @@ struct RenderLine {
 }
 
 struct App {
+    preferences: tui_theme::Preferences,
     page: Page,
     settings: Settings,
     store: Arc<Store>,
@@ -631,6 +639,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     }
     let initial_turn = session_state.turn;
     let mut app = App {
+        preferences,
         page: if options.arena {
             Page::Council
         } else if active.is_some() {
@@ -762,7 +771,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     }
     let (input_sender, input_events) = mpsc::unbounded_channel();
     spawn_input_thread(input_sender);
-    let result = event_loop(&mut terminal, &mut app, input_events, &preferences).await;
+    let result = event_loop(&mut terminal, &mut app, input_events).await;
     drop(modes);
     let restored = ratatui::try_restore().map_err(terminal_error);
     result.and(restored)
@@ -772,7 +781,6 @@ async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     mut input_events: mpsc::UnboundedReceiver<InputEvent>,
-    preferences: &tui_theme::Preferences,
 ) -> Result<()> {
     let mut dirty = true;
     let mut deferred = VecDeque::new();
@@ -782,7 +790,7 @@ async fn event_loop(
             terminal
                 .draw(|frame| {
                     app.render(frame);
-                    preferences.apply(frame.buffer_mut());
+                    app.preferences.apply(frame.buffer_mut());
                 })
                 .map_err(terminal_error)?;
             dirty = false;
@@ -791,7 +799,12 @@ async fn event_loop(
             && size != last_size
         {
             last_size = size;
+            app.selection = None;
+            app.pending_click = None;
+            app.pending_connections_click = None;
+            app.dragging = false;
             dirty = true;
+            continue;
         }
         let mut handled = false;
         while let Some(event) = deferred
@@ -804,7 +817,7 @@ async fn event_loop(
                     let key = if app.trust_prompt || app.permission_prompt.is_some() {
                         key
                     } else {
-                        preferences.key(key)
+                        app.preferences.key(key)
                     };
                     let result =
                         interruptible_key(app.key(key), &mut input_events, &mut deferred).await;
@@ -1134,10 +1147,17 @@ impl App {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
-            ClickAction::OpenContext => {
-                if let Err(error) = self.execute_chat_command_args("/context", "") {
+            ClickAction::OpenContext | ClickAction::OpenCost => {
+                let command = if matches!(action, ClickAction::OpenContext) {
+                    "/context"
+                } else {
+                    "/cost"
+                };
+                let draft = std::mem::take(&mut self.input);
+                if let Err(error) = self.execute_chat_command_args(command, "") {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
+                self.input = draft;
             }
             ClickAction::OpenConnections => {
                 if let Err(error) = self.open(Page::Connections) {
@@ -1154,20 +1174,26 @@ impl App {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
+            ClickAction::QueueRemove(index) => {
+                if self.editing_queue() {
+                    self.set_notice("Finish editing the queue first", Tone::Warning);
+                } else if self.queued_messages.remove(index).is_some() {
+                    self.set_notice("Removed queued message", Tone::Success);
+                }
+            }
             ClickAction::QueueEdit(index) => {
-                if self.pending.is_some() {
-                    self.set_notice(
-                        "Wait for the response or stop it before editing the queue",
-                        Tone::Warning,
-                    );
-                } else if !self.input.is_empty() {
+                if !self.input.is_empty() {
                     self.set_notice(
                         "Finish or clear your draft before editing the queue",
                         Tone::Warning,
                     );
                 } else if let Some(message) = self.queued_messages.get(index) {
-                    self.input
-                        .set(format!("/queue replace {} {message}", index + 1));
+                    let edit = format!("/queue replace {} {message}", index + 1);
+                    if edit.len() > INPUT_LIMIT {
+                        self.set_notice("Message too long for inline edit", Tone::Warning);
+                        return;
+                    }
+                    self.input.set(edit);
                     self.set_notice(
                         "Edit the queued message and press Enter to save",
                         Tone::Info,
@@ -1252,7 +1278,10 @@ impl App {
         match mouse.kind {
             MouseKind::ScrollUp | MouseKind::ScrollDown => {
                 let up = matches!(mouse.kind, MouseKind::ScrollUp);
-                if self.trust_prompt {
+                if self.trust_prompt
+                    || self.memory_editor.is_some()
+                    || self.permission_prompt.is_some()
+                {
                     return;
                 }
                 if self.help_open {
@@ -1295,6 +1324,17 @@ impl App {
                     action.filter(|action| {
                         matches!(action, ClickAction::TrustAccept | ClickAction::TrustDecline)
                     })
+                } else if self.help_open {
+                    action.filter(|a| matches!(a, ClickAction::CloseHelp))
+                } else if self.memory_editor.is_some() {
+                    None
+                } else if self.permission_prompt.is_some() {
+                    action.filter(|a| {
+                        matches!(
+                            a,
+                            ClickAction::Permission(_) | ClickAction::PermissionCancel
+                        )
+                    })
                 } else if self.model_picker.is_some() {
                     action.filter(|action| matches!(action, ClickAction::ModelChoice(_)))
                 } else {
@@ -1302,6 +1342,9 @@ impl App {
                 };
                 if self.page == Page::Connections
                     && !self.trust_prompt
+                    && !self.help_open
+                    && self.memory_editor.is_none()
+                    && self.permission_prompt.is_none()
                     && self.model_picker.is_none()
                     && allowed_action.is_none()
                 {
@@ -1860,6 +1903,12 @@ impl App {
         if text.is_empty() {
             return;
         }
+        if self.session_state.transcript.last().is_some_and(|entry| {
+            entry.turn == self.turn
+                && matches!(&entry.kind,TranscriptKind::Notice(previous) if previous==&text)
+        }) {
+            return;
+        }
         self.session_state.transcript.push(TranscriptEntry {
             turn: self.turn,
             kind: TranscriptKind::Notice(text),
@@ -1974,9 +2023,11 @@ impl App {
                 "Unknown command: {command}. Use /help."
             )));
         };
-        self.input.clear();
-        self.command_index = 0;
-        self.reset_history_nav();
+        if name != "/queue" {
+            self.input.clear();
+            self.command_index = 0;
+            self.reset_history_nav();
+        }
         match name {
             "/copy" => {
                 let text = self
@@ -2070,6 +2121,9 @@ impl App {
                         ));
                     }
                 }
+                self.input.clear();
+                self.command_index = 0;
+                self.reset_history_nav();
                 self.set_notice("Queue updated", Tone::Success);
             }
             "/help" => {
@@ -2363,11 +2417,35 @@ impl App {
                         if let Some(tokens) = metric.reasoning_tokens {
                             usage.push_str(&format!("\nreasoning {tokens} (included in output)"));
                         }
+                        usage.push_str(&format!(
+                            "\nProvider reported · {} · request cost {}",
+                            metric.tps_text(),
+                            metric_cost(metric, Some(&self.config.prices))
+                                .map_or_else(|| "$?".into(), crate::pricing::format_usd)
+                        ));
                         usage
                     }
                     None => "Context: unavailable — provider usage not reported for this request."
                         .to_owned(),
                 };
+                if let Some(profile) = &profile
+                    && let Some(model) = profile.model_ids.first()
+                    && let Some((total, true)) =
+                        self.session_state.context_usage(profile.id.as_str(), model)
+                {
+                    text = format!("Estimated context: ~{total} tokens (no provider usage)");
+                    if known {
+                        text.push_str(&format!(
+                            " / {window} (~{:.1}%)",
+                            total as f64 * 100. / window as f64
+                        ));
+                    }
+                }
+                if !known {
+                    text.push_str(&format!(
+                        "\nConfigured fallback: {window} tokens (unverified)"
+                    ));
+                }
                 text.push_str("\nNext request may differ. Provider does not report exact per-category usage for system instructions, tools, images, or conversation.");
                 self.output(text);
             }
@@ -2429,16 +2507,16 @@ impl App {
                 let mut by_role: std::collections::BTreeMap<String, (u64, u64)> =
                     std::collections::BTreeMap::new();
                 for metric in metrics {
-                    total_in += metric.input_tokens;
-                    total_out += metric.output_tokens;
+                    total_in = total_in.saturating_add(metric.input_tokens);
+                    total_out = total_out.saturating_add(metric.output_tokens);
                     if metric_cost(metric, Some(&self.config.prices)).is_none() {
                         cost_known = false;
                     }
                     let entry = by_model
                         .entry(metric.model.clone())
                         .or_insert((0, 0, Some(0.0)));
-                    entry.0 += metric.input_tokens;
-                    entry.1 += metric.output_tokens;
+                    entry.0 = entry.0.saturating_add(metric.input_tokens);
+                    entry.1 = entry.1.saturating_add(metric.output_tokens);
                     if let Some(cost) = metric_cost(metric, Some(&self.config.prices)) {
                         if let Some(existing) = &mut entry.2 {
                             *existing += cost;
@@ -2447,8 +2525,8 @@ impl App {
                         entry.2 = None;
                     }
                     let role = by_role.entry(metric.role.clone()).or_default();
-                    role.0 += metric.input_tokens;
-                    role.1 += metric.output_tokens;
+                    role.0 = role.0.saturating_add(metric.input_tokens);
+                    role.1 = role.1.saturating_add(metric.output_tokens);
                 }
                 let summary = summarize_costs_with(metrics, Some(&self.config.prices));
                 let reported: Vec<_> = metrics.iter().filter(|metric| !metric.estimated).collect();
@@ -2468,8 +2546,14 @@ impl App {
                 );
                 for (label, group) in [("Provider reported", reported), ("Estimated", estimated)] {
                     if !group.is_empty() {
-                        let input = group.iter().map(|metric| metric.input_tokens).sum::<u64>();
-                        let output = group.iter().map(|metric| metric.output_tokens).sum::<u64>();
+                        let input = group
+                            .iter()
+                            .map(|metric| metric.input_tokens)
+                            .fold(0, u64::saturating_add);
+                        let output = group
+                            .iter()
+                            .map(|metric| metric.output_tokens)
+                            .fold(0, u64::saturating_add);
                         text.push_str(&format!(
                             "{label}: {} requests · in {} · out {} tokens\n",
                             group.len(),
@@ -2515,6 +2599,27 @@ impl App {
                         human_tokens(input),
                         human_tokens(output)
                     ));
+                }
+                if !metrics.is_empty() {
+                    text.push_str("Requests (latest 10, costs calculated from rates):\n");
+                    for (index, m) in metrics.iter().enumerate().rev().take(10) {
+                        let source = if m.estimated {
+                            "Estimated"
+                        } else {
+                            "Provider reported"
+                        };
+                        let price = metric_cost(m, Some(&self.config.prices))
+                            .map_or_else(|| "$?".into(), crate::pricing::format_usd);
+                        text.push_str(&format!(
+                            "  #{} {} · {source} · in {} · out {} · {} · {}\n",
+                            index + 1,
+                            clean_text(&m.model),
+                            m.input_tokens,
+                            m.output_tokens,
+                            m.tps_text(),
+                            price
+                        ));
+                    }
                 }
                 if metrics.is_empty() {
                     text.push_str("  (no model requests recorded yet)");
@@ -3520,7 +3625,12 @@ impl App {
                 }
             }
             KeyCode::Esc => {
-                if let Some(pending) = &self.pending {
+                if self.editing_queue() {
+                    self.input.clear();
+                    self.command_index = 0;
+                    self.reset_history_nav();
+                    self.set_notice("Queue edit cancelled", Tone::Info);
+                } else if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
                     self.set_notice("Stopping response…", Tone::Info);
                 } else if !self.queued_messages.is_empty() {
@@ -3717,12 +3827,23 @@ impl App {
         Ok(())
     }
 
+    fn editing_queue(&self) -> bool {
+        self.input.text().split_whitespace().next() == Some("/queue")
+    }
+
     fn send(&mut self) -> Result<()> {
+        self.send_with_draft(true)
+    }
+
+    fn send_with_draft(&mut self, submit_draft: bool) -> Result<()> {
+        if !submit_draft && (self.pending.is_some() || self.queued_messages.is_empty()) {
+            return Ok(());
+        }
         if self.pending.is_some() {
             if self.input.text().trim().is_empty() {
                 return Ok(());
             }
-            if self.queued_messages.len() >= 8 {
+            if self.queued_messages.len() >= MAX_QUEUED_MESSAGES {
                 self.set_notice("Queue is full (8 messages)", Tone::Warning);
                 return Ok(());
             }
@@ -3747,23 +3868,13 @@ impl App {
             .first()
             .cloned()
             .ok_or_else(|| AccordError::invalid("The selected connection has no models"))?;
-        let request = if self.queued_messages.is_empty() {
-            self.input.take()
-        } else {
-            if !self.input.text().trim().is_empty() {
-                self.queued_messages.push_back(self.input.take());
-            }
-            self.queued_messages.pop_front().unwrap_or_default()
-        };
-        self.reset_history_nav();
-        self.command_index = 0;
-        let outgoing = request.trim().to_owned();
-        if self.input_history.last().map(String::as_str) != Some(outgoing.as_str()) {
-            self.input_history.push(outgoing.clone());
-            if self.input_history.len() > MAX_INPUT_HISTORY {
-                self.input_history.remove(0);
-            }
-        }
+        // Validate before consuming either the queue head or the current draft.
+        let outgoing = self
+            .queued_messages
+            .front()
+            .map_or(self.input.text(), String::as_str)
+            .trim()
+            .to_owned();
         let review = outgoing.split_whitespace().next() == Some("/review");
         let isolated = outgoing.split_whitespace().next() == Some("/agent");
         let prompt = if isolated {
@@ -3773,6 +3884,28 @@ impl App {
         } else {
             outgoing.clone()
         };
+        // A failed request may occupy one extra slot ahead of a full queue.
+        let keep_draft = self.queued_messages.len() > MAX_QUEUED_MESSAGES;
+        let submit_draft = submit_draft && !keep_draft;
+        let request = if self.queued_messages.is_empty() {
+            self.input.take()
+        } else {
+            if submit_draft && !self.input.text().trim().is_empty() {
+                self.queued_messages.push_back(self.input.take());
+            }
+            self.queued_messages.pop_front().unwrap_or_default()
+        };
+        if submit_draft {
+            self.reset_history_nav();
+            self.command_index = 0;
+        }
+        if self.input_history.last().map(String::as_str) != Some(outgoing.as_str()) {
+            self.input_history.push(outgoing.clone());
+            if self.input_history.len() > MAX_INPUT_HISTORY {
+                self.input_history.remove(0);
+                self.history_index = self.history_index.map(|index| index.saturating_sub(1));
+            }
+        }
         self.turn += 1;
         let turn = self.turn;
         self.snapshot_for_turn(turn);
@@ -3884,7 +4017,11 @@ impl App {
             metrics: None,
         });
         self.anim_poll = Instant::now();
-        self.clear_notice();
+        if keep_draft && !self.input.is_empty() {
+            self.set_notice("Queue full · draft kept in editor", Tone::Warning);
+        } else {
+            self.clear_notice();
+        }
         self.scroll = 0;
         Ok(())
     }
@@ -4337,9 +4474,16 @@ impl App {
                             }
                         }
                         Err(error) => {
-                            if self.input.is_empty() && self.queued_messages.is_empty() {
-                                let request = std::mem::take(&mut pending.request);
-                                self.input.set(request);
+                            if !pending.request.is_empty() {
+                                if self.input.is_empty() && self.queued_messages.is_empty() {
+                                    let request = std::mem::take(&mut pending.request);
+                                    self.input.set(request);
+                                } else {
+                                    self.pending_click = None;
+                                    self.input.shift_queue_target(self.queued_messages.len());
+                                    self.queued_messages
+                                        .push_front(std::mem::take(&mut pending.request));
+                                }
                             }
                             self.notice = Some(Notice {
                                 text: if error.kind == ErrorKind::Cancelled {
@@ -4368,11 +4512,17 @@ impl App {
         if !done {
             self.pending = Some(pending);
         } else if run_queued && !self.queued_messages.is_empty() {
-            let draft = std::mem::take(&mut self.input);
-            if let Err(error) = self.send() {
+            self.pending_click = None;
+            if self.editing_queue() {
+                self.set_notice(
+                    "Queue paused · finish edit, then Enter to continue",
+                    Tone::Info,
+                );
+                return true;
+            }
+            if let Err(error) = self.send_with_draft(false) {
                 self.set_notice(clean_text(&error.message), Tone::Error);
             }
-            self.input = draft;
         }
         changed
     }
@@ -4381,7 +4531,11 @@ impl App {
         self.hit_regions.borrow_mut().clear();
         self.sidebar_area.set(Rect::default());
         let [header, body, footer] = Layout::vertical([
-            Constraint::Length(if frame.area().height >= 16 { 4 } else { 2 }),
+            Constraint::Length(if frame.area().height >= 24 && frame.area().width >= 80 {
+                4
+            } else {
+                2
+            }),
             Constraint::Min(4),
             Constraint::Length(1),
         ])
@@ -4404,10 +4558,7 @@ impl App {
                 let chat = if self.sessions_sidebar && body.width < 48 {
                     let [hint, rest] =
                         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(chat);
-                    frame.render_widget(
-                        Paragraph::new("Sessions: widen terminal or /sessions"),
-                        hint,
-                    );
+                    frame.render_widget(Paragraph::new("Open /sessions for full list"), hint);
                     rest
                 } else {
                     chat
@@ -4526,7 +4677,11 @@ impl App {
         frame.render_widget(Clear, popup);
         let block = tui_theme::panel(
             "Models",
-            Some("type to filter · ↑↓ select · Enter use · Esc close"),
+            Some(if width >= 64 {
+                "type to filter · ↑↓ select · Enter use · Esc close"
+            } else {
+                "↑↓ Enter Esc"
+            }),
             true,
         );
         let inner = block.inner(popup);
@@ -4543,11 +4698,19 @@ impl App {
         let mut search_spans = vec![Span::styled("⌕  ", tui_theme::accent_bold())];
         if picker.query.is_empty() {
             search_spans.push(Span::styled(
-                "Filter models by name or provider…".to_owned(),
+                if inner.width < 37 {
+                    "Filter models…"
+                } else {
+                    "Filter models by name or provider…"
+                }
+                .to_owned(),
                 tui_theme::muted(),
             ));
         } else {
-            search_spans.push(Span::styled(picker.query.clone(), tui_theme::text()));
+            search_spans.push(Span::styled(
+                tui_layout::tail(&picker.query, usize::from(inner.width.saturating_sub(4))),
+                tui_theme::text(),
+            ));
         }
         let cursor_offset = if picker.query.is_empty() {
             0
@@ -4609,8 +4772,11 @@ impl App {
             let y = list_area.y + u16::try_from(offset).unwrap_or(u16::MAX);
             match row {
                 PickerRow::Group { name, count } => {
-                    let label = format!("  {name}");
                     let count_text = format!("{count}");
+                    let label = format!(
+                        "  {}",
+                        truncate_to_width(name, width.saturating_sub(5 + count_text.len()))
+                    );
                     let used = Span::raw(label.clone()).width();
                     let gap = width
                         .saturating_sub(used + Span::raw(count_text.clone()).width() + 2)
@@ -4669,7 +4835,7 @@ impl App {
                     let budget = width
                         .saturating_sub(fixed + badge_width + usize::from(!badges.is_empty()))
                         .max(4);
-                    let model_name = truncate_to_width(&clean_text(&choice.model_id), budget);
+                    let model_name = tui_layout::tail(&clean_text(&choice.model_id), budget);
                     let model_style = if is_selected {
                         tui_theme::accent_bold()
                     } else {
@@ -4787,7 +4953,7 @@ impl App {
             } else {
                 "Sessions"
             },
-            Some(&detail),
+            (area.width >= 44).then_some(detail.as_str()),
             true,
         );
         let inner = block.inner(area);
@@ -4807,7 +4973,10 @@ impl App {
                 tui_theme::muted(),
             ));
         } else {
-            search_spans.push(Span::styled(browser.query.clone(), tui_theme::text()));
+            search_spans.push(Span::styled(
+                tui_layout::tail(&browser.query, usize::from(inner.width.saturating_sub(4))),
+                tui_theme::text(),
+            ));
         }
         let cursor_offset = if browser.query.is_empty() {
             0
@@ -5149,7 +5318,7 @@ impl App {
         frame.render_widget(Clear, popup);
         let block = tui_theme::panel(
             "Trust this directory?",
-            Some("←/→ choose · Enter confirm"),
+            (width >= 56).then_some("←/→ choose · Enter confirm"),
             true,
         );
         let inner = block.inner(popup);
@@ -5159,7 +5328,7 @@ impl App {
         }
         let text = format!(
             "Do you trust the files in this folder?\n{}",
-            clean_text(&self.cwd)
+            tui_layout::tail(&clean_text(&self.cwd), usize::from(inner.width))
         );
         let top_height = inner.height.saturating_sub(2).max(1);
         frame.render_widget(
@@ -5176,12 +5345,20 @@ impl App {
         let labels: [(ClickAction, &str, bool); 2] = [
             (
                 ClickAction::TrustAccept,
-                " Yes, trust (y) ",
+                if inner.width < 32 {
+                    " Yes (y) "
+                } else {
+                    " Yes, trust (y) "
+                },
                 self.trust_focus == 0,
             ),
             (
                 ClickAction::TrustDecline,
-                " No, exit (n) ",
+                if inner.width < 32 {
+                    " No (n) "
+                } else {
+                    " No, exit (n) "
+                },
                 self.trust_focus == 1,
             ),
         ];
@@ -5235,8 +5412,8 @@ impl App {
         let popup = Rect {
             x: area.x + area.width / 12,
             y: area.y + area.height / 8,
-            width: area.width.saturating_sub(area.width / 6).max(20),
-            height: area.height.saturating_sub(area.height / 4).max(8),
+            width: area.width.saturating_sub(area.width / 6),
+            height: area.height.saturating_sub(area.height / 4),
         };
         frame.render_widget(Clear, popup);
         let block = tui_theme::panel(
@@ -5246,11 +5423,19 @@ impl App {
         );
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
-        if let Some(editor) = &self.memory_editor {
+        if let Some(editor) = &self.memory_editor
+            && !inner.is_empty()
+        {
             let layout = editor.visual_lines(usize::from(inner.width).max(1));
+            let first = (layout.cursor_row + 1).saturating_sub(usize::from(inner.height));
+            frame.set_cursor_position((
+                inner.x + layout.cursor_col.min(usize::from(inner.width - 1)) as u16,
+                inner.y + (layout.cursor_row - first) as u16,
+            ));
             let lines: Vec<Line<'static>> = layout
                 .lines
                 .iter()
+                .skip(first)
                 .take(usize::from(inner.height))
                 .map(|line| Line::styled(line.clone(), tui_theme::text()))
                 .collect();
@@ -5279,8 +5464,15 @@ impl App {
                 tui_theme::muted(),
             ),
         ];
+        let offset = if area.height >= 4 { mascot_width } else { 1 };
         let cwd = Line::from(vec![
-            Span::styled(self.cwd.clone(), tui_theme::muted()),
+            Span::styled(
+                tui_layout::tail(
+                    &clean_text(&self.cwd),
+                    usize::from(area.width.saturating_sub(offset + 20)),
+                ),
+                tui_theme::muted(),
+            ),
             Span::styled(
                 format!(
                     "  ·  session {}",
@@ -5311,7 +5503,6 @@ impl App {
                 );
             }
         }
-        let offset = if area.height >= 4 { mascot_width } else { 1 };
         frame.render_widget(
             Paragraph::new(Line::from(brand)),
             Rect {
@@ -5344,15 +5535,41 @@ impl App {
                 self.settings.hints(area.width)
             }
         } else if self.page == Page::Sessions {
-            tui_theme::hint_bar(&[
-                ("↑↓", "select"),
-                ("Enter", "resume"),
-                ("type", "search"),
-                ("Esc", "cancel"),
-            ])
+            let items = tui_layout::responsive_hint_items(
+                area.width,
+                &[
+                    ("↑↓", "select"),
+                    ("Enter", "resume"),
+                    ("type", "search"),
+                    ("Esc", "cancel"),
+                ],
+            );
+            tui_theme::hint_bar(&items)
+        } else if area.width < 64 {
+            Line::styled(
+                format!(
+                    " {}",
+                    self.mode
+                        .label()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                ),
+                tui_theme::accent_bold(),
+            )
         } else {
-            self.mode.line()
+            self.mode.line(&self.preferences.label("mode", "Shift+Tab"))
         };
+        if left.width() > usize::from(area.width) {
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    truncate_to_width(&left.to_string(), usize::from(area.width)),
+                    left.spans.first().map_or_else(Style::default, |s| s.style),
+                )),
+                area,
+            );
+            return;
+        }
         let left_width = left.width();
         if matches!(self.page, Page::Chat | Page::Council | Page::ArenaView)
             && self.notice.is_none()
@@ -5372,7 +5589,7 @@ impl App {
             let reasoning = format!(" · reasoning {}", self.reasoning_label());
             let reasoning_width = Span::raw(reasoning.as_str()).width();
             let remaining = usize::from(area.width).saturating_sub(left_width);
-            if reasoning_width <= remaining {
+            if reasoning_width + 16 <= remaining {
                 self.add_hit(
                     Rect {
                         x: area.x.saturating_add(width),
@@ -5409,8 +5626,14 @@ impl App {
                                         .min(area.width.saturating_sub(x)),
                                     height: 1,
                                 },
-                                if span.content.contains(" · ctx ") {
+                                if span.content.starts_with("ctx ")
+                                    || span.content.starts_with(" · ctx ")
+                                {
                                     ClickAction::OpenContext
+                                } else if span.content.starts_with(" · $")
+                                    || span.content.starts_with(" · ~$")
+                                {
+                                    ClickAction::OpenCost
                                 } else {
                                     ClickAction::OpenConnections
                                 },
@@ -5468,36 +5691,62 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            let detail = match &cost {
-                Some(cost) => format!("  {model} · {cost}"),
-                None => format!("  {model}"),
-            };
             let mut full = head.clone();
-            full.push(Span::styled(detail, tui_theme::muted()));
+            full.push(Span::styled(format!("  {model}"), tui_theme::muted()));
+            if let Some(cost) = &cost {
+                full.push(Span::styled(format!(" · {cost}"), tui_theme::muted()));
+            }
             let (window, provider_limit) =
                 crate::models::context_window(&profile, &model, self.config.context_window);
-            let context_label = match self
+            let usage = self
                 .session_state
-                .reported_context_usage(profile.id.as_str(), &model)
+                .context_usage(profile.id.as_str(), &model);
+            let compact_label = usage.map_or_else(
+                || "ctx —".into(),
+                |(n, estimated)| format!("ctx {}{n}", if estimated { "~" } else { "" }),
+            );
+            let context_label = if let Some((n, estimated)) = usage
+                && provider_limit
             {
-                Some(context) if provider_limit => format!(
-                    " · ctx {context} ({:.1}%)",
-                    context as f64 / window as f64 * 100.0
-                ),
-                Some(context) => format!(" · ctx {context}"),
-                None => " · ctx —".to_owned(),
+                format!(
+                    "{compact_label}/{} ({}{:.1}%)",
+                    human_tokens(window),
+                    if estimated { "~" } else { "" },
+                    n as f64 * 100. / window as f64
+                )
+            } else {
+                compact_label.clone()
             };
             let mut with_context = full.clone();
-            with_context.push(Span::styled(context_label, tui_theme::muted()));
+            with_context.push(Span::styled(
+                format!(" · {context_label}"),
+                tui_theme::muted(),
+            ));
             with_context.extend(suffixes.iter().cloned());
             with_context.push(Span::raw(" "));
             lines.push(Line::from(with_context));
+            if self.page == Page::Chat {
+                let mut short = vec![Span::styled(
+                    format!("● {}", tui_layout::tail(&model, 16)),
+                    tui_theme::label(),
+                )];
+                if let Some(cost) = &cost {
+                    short.push(Span::styled(format!(" · {cost}"), tui_theme::muted()));
+                }
+                short.push(Span::styled(
+                    format!(" · {context_label}"),
+                    tui_theme::muted(),
+                ));
+                lines.push(Line::from(short));
+                lines.push(Line::styled(context_label, tui_theme::muted()));
+                lines.push(Line::styled(compact_label, tui_theme::muted()));
+            }
             full.extend(suffixes.iter().cloned());
             full.push(Span::raw(" "));
             lines.push(Line::from(full));
             let mut compact = head;
             if let Some(cost) = cost {
-                compact.push(Span::styled(format!("  {cost}"), tui_theme::muted()));
+                compact.push(Span::styled(format!(" · {cost}"), tui_theme::muted()));
             }
             compact.extend(suffixes.iter().cloned());
             compact.push(Span::raw(" "));
@@ -5516,7 +5765,7 @@ impl App {
         let composer_height = composer_height(&self.input, composer_width, area.height);
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
-        let content = tui_theme::inset(conversation, 1, 2, 1);
+        let content = tui_theme::inset(conversation, 1, u16::from(conversation.height >= 12), 0);
         let width = usize::from(content.width).max(1);
         let rendered = if !self.session_state.transcript.is_empty()
             || self.pending.is_some()
@@ -5534,11 +5783,24 @@ impl App {
             let Some(action) = &item.action else {
                 continue;
             };
-            if index >= follow && index < follow.saturating_add(usize::from(content.height)) {
+            if content.width > 0
+                && index >= follow
+                && index < follow.saturating_add(usize::from(content.height))
+            {
                 let row = content.y + u16::try_from(index - follow).unwrap_or(u16::MAX);
                 let hit_width = u16::try_from(item.line.width())
                     .unwrap_or(content.width)
                     .clamp(1, content.width);
+                if let ClickAction::QueueEdit(index) = action
+                    && hit_width >= 4
+                {
+                    self.add_hit(
+                        Rect::new(content.x + hit_width - 3, row, 3, 1),
+                        ClickAction::QueueRemove(*index),
+                    );
+                    self.add_hit(Rect::new(content.x, row, hit_width - 3, 1), action.clone());
+                    continue;
+                }
                 self.add_hit(
                     Rect {
                         x: content.x,
@@ -5551,15 +5813,20 @@ impl App {
             }
         }
         if !lines.is_empty() {
-            let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-            frame.render_widget(
-                paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
-                content,
-            );
+            let visible = lines
+                .into_iter()
+                .skip(follow)
+                .take(usize::from(content.height))
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(visible), content);
         }
         self.render_chat_palette(frame, conversation);
-        if self.diff_panel && conversation.width > 40 {
-            let width = conversation.width / 2;
+        if self.diff_panel && conversation.width >= 16 {
+            let width = if conversation.width < 88 {
+                conversation.width
+            } else {
+                conversation.width / 2
+            };
             let popup = Rect {
                 x: conversation.x + conversation.width - width,
                 y: conversation.y + 1,
@@ -5599,7 +5866,10 @@ impl App {
                             } else {
                                 " "
                             },
-                            clean_text(&self.diff_files[index])
+                            tui_layout::tail(
+                                &clean_text(&self.diff_files[index]),
+                                usize::from(width.saturating_sub(6))
+                            )
                         ),
                         if index == self.diff_selected {
                             tui_theme::label()
@@ -5652,6 +5922,8 @@ impl App {
         };
         let height = if prompt.description.contains("Proposed change") {
             20
+        } else if conversation.width < 60 {
+            11
         } else {
             7
         }
@@ -5801,8 +6073,23 @@ impl App {
         render_chat_transcript(&mut lines, &self.session_state.transcript, width, &expanded);
         if let Some(pending) = &self.pending {
             let elapsed = pending.started.elapsed();
+            let rate = pending
+                .chunks
+                .front()
+                .and_then(|(first, _)| {
+                    let seconds = first.elapsed().as_secs_f64();
+                    (seconds >= 0.2 && pending.chunks.len() > 1).then(|| {
+                        format!(
+                            " · ~{:.1} t/s",
+                            pending.chunks.iter().skip(1).map(|c| c.1).sum::<usize>() as f64
+                                / 4.
+                                / seconds
+                        )
+                    })
+                })
+                .unwrap_or_default();
             let label = format!(
-                "{} responding · {:.1}s · token usage pending",
+                "{} responding {:.1}s{rate}",
                 tui_theme::spinner(elapsed.as_millis() as u64 / 80),
                 elapsed.as_secs_f32()
             );
@@ -5864,14 +6151,17 @@ impl App {
         if !self.queued_messages.is_empty() {
             lines.push(RenderLine {
                 line: Line::from(Span::styled(
-                    format!(
-                        "  {} queued message(s) · /queue remove|replace{}",
-                        self.queued_messages.len(),
-                        if self.pending.is_none() {
-                            " · click to edit · Enter to continue · Esc to discard"
-                        } else {
-                            ""
-                        }
+                    truncate_to_width(
+                        &format!(
+                            "  {} queued · {}",
+                            self.queued_messages.len(),
+                            if self.pending.is_none() {
+                                "Enter resume · click to edit · Esc discard"
+                            } else {
+                                "click to edit · /queue remove|replace"
+                            }
+                        ),
+                        width,
                     ),
                     tui_theme::muted(),
                 )),
@@ -5886,8 +6176,8 @@ impl App {
                 lines.push(RenderLine {
                     line: Line::from(Span::styled(
                         format!(
-                            "{prefix}{}",
-                            truncate_to_width(&preview, width.saturating_sub(prefix.len()))
+                            "{prefix}{} [×]",
+                            truncate_to_width(&preview, width.saturating_sub(prefix.len() + 4))
                         ),
                         tui_theme::muted(),
                     )),
@@ -5895,7 +6185,15 @@ impl App {
                 });
             }
         }
-        lines
+        let mut fitted = Vec::with_capacity(lines.len());
+        for item in lines {
+            if item.line.width() <= width {
+                fitted.push(item)
+            } else {
+                push_render_line(&mut fitted, item.line, item.action, width);
+            }
+        }
+        fitted
     }
 
     #[allow(dead_code)]
@@ -6106,7 +6404,10 @@ impl App {
         push_line(Line::styled("Council", tui_theme::accent_bold()));
         push_line(Line::from(""));
         push_line(Line::styled(
-            "Type a task and press Enter. Shift+Tab switches auto / write / plan mode for Council.",
+            format!(
+                "Type a task and press Enter. {} switches auto / write / plan mode for Council.",
+                self.preferences.label("mode", "Shift+Tab")
+            ),
             tui_theme::text(),
         ));
         push_line(Line::styled(
@@ -6690,7 +6991,7 @@ impl App {
             if !phase.reasoning.is_empty() {
                 let tokens = human_tokens(phase.reasoning.chars().count().div_ceil(4) as u64);
                 left_lines.push(Line::styled(
-                    format!("▾ thinking · {tokens} tok"),
+                    format!("▾ thinking · ~{tokens} tok"),
                     tui_theme::muted().add_modifier(Modifier::ITALIC),
                 ));
             }
@@ -6799,7 +7100,27 @@ impl App {
     }
 
     fn render_help(&self, frame: &mut Frame, area: Rect) {
-        let lines = help_lines(true);
+        let mut lines = help_lines(true);
+        for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+            for (action, default) in [("mode", "Shift+Tab"), ("actions", "Ctrl+O")] {
+                if let Some(rest) = span.content.strip_prefix(default) {
+                    span.content =
+                        format!("{}{rest}", self.preferences.label(action, default)).into();
+                }
+            }
+        }
+        let shortcuts = [
+            ("chat", "F1"),
+            ("connections", "F2"),
+            ("council", "F3"),
+            ("actions", "Ctrl+O"),
+            ("mode", "Shift+Tab"),
+        ];
+        let bindings = shortcuts
+            .into_iter()
+            .map(|(action, key)| format!("{} {action}", self.preferences.label(action, key)))
+            .collect::<Vec<_>>();
+        lines.insert(0, Line::styled(bindings.join(" · "), tui_theme::label()));
         let longest = lines.iter().map(Line::width).max().unwrap_or(0);
         let max_width = area.width.saturating_sub(4).clamp(1, 82);
         let width = u16::try_from(longest + 4)
@@ -6928,24 +7249,7 @@ fn push_indented_wrapped(
 }
 
 fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if Span::raw(text).width() <= max_width {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let width = display_width(ch);
-        if used.saturating_add(width).saturating_add(1) > max_width {
-            break;
-        }
-        out.push(ch);
-        used += width;
-    }
-    out.push('…');
-    out
+    tui_layout::truncate_display_width(text, max_width)
 }
 
 fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
@@ -7396,7 +7700,7 @@ fn push_council_phase(
         let is_open = expanded.get(&reasoning_key).copied().unwrap_or(true);
         let tokens = human_tokens(reasoning.chars().count().div_ceil(4) as u64);
         let header = format!(
-            "{} thinking · {tokens} tok",
+            "{} thinking · ~{tokens} tok",
             if is_open { "▾" } else { "▸" }
         );
         out.push(RenderLine {
@@ -7535,8 +7839,12 @@ fn render_chat_transcript(
         let end = (start + 1..entries.len())
             .find(|&index| matches!(entries[index].kind, TranscriptKind::User(_)))
             .unwrap_or(entries.len());
-        let (mut commands, mut edits, mut thoughts) = (0, 0, 0);
+        let (mut commands, mut edits, mut thoughts, mut errors) = (0, 0, 0, 0);
         for entry in &entries[start..end] {
+            errors += usize::from(matches!(
+                entry.kind,
+                TranscriptKind::ToolResult { is_error: true, .. }
+            ));
             if let TranscriptKind::Assistant {
                 reasoning,
                 tool_calls,
@@ -7569,6 +7877,7 @@ fn render_chat_transcript(
                 (commands, "command", "commands"),
                 (edits, "edit", "edits"),
                 (thoughts, "thought", "thoughts"),
+                (errors, "error", "errors"),
             ] {
                 if count > 0 {
                     summary.push(format!(
@@ -7581,7 +7890,11 @@ fn render_chat_transcript(
                 lines,
                 Line::from(Span::styled(
                     format!("  {} {}", if open { "−" } else { "+" }, summary.join(", ")),
-                    tui_theme::muted(),
+                    if errors > 0 {
+                        Style::default().fg(ERROR)
+                    } else {
+                        tui_theme::muted()
+                    },
                 )),
                 Some(ClickAction::Toggle(key)),
                 width,
@@ -7654,7 +7967,7 @@ fn render_transcript_entry(
                 let is_expanded = block_expanded_in(expanded, &key);
                 let tokens = human_tokens(reasoning.chars().count().div_ceil(4) as u64);
                 let header = format!(
-                    "{} thinking · {tokens} tok",
+                    "{} thinking · ~{tokens} tok",
                     if is_expanded { "▾" } else { "▸" }
                 );
                 lines.push(RenderLine {
@@ -7684,10 +7997,27 @@ fn render_transcript_entry(
                 let key = CollapseKey::AssistantTool(entry_index, call_index);
                 let is_expanded = block_expanded_in(expanded, &key);
                 let arrow = if is_expanded { "▾" } else { "▸" };
-                let description = crate::tools::description_for(name, input);
+                let description = match name.as_str() {
+                    "read_file" if input["page"].is_u64() => format!(
+                        "{} · page {}",
+                        crate::tools::description_for(name, input),
+                        input["page"]
+                    ),
+                    "lsp" => format!(
+                        "{} {}",
+                        input["action"].as_str().unwrap_or("?"),
+                        input["path"].as_str().unwrap_or("?")
+                    ),
+                    _ => crate::tools::description_for(name, input),
+                };
+                let description = clean_text(&description).replace('\n', " ");
                 let prefix = format!("  {arrow} ⚙ {name} ");
                 let budget = width.saturating_sub(Span::raw(prefix).width());
-                let summary = truncate_to_width(&description, budget);
+                let summary = if name == "read_file" {
+                    tui_layout::tail(&description, budget)
+                } else {
+                    truncate_to_width(&description, budget)
+                };
                 lines.push(RenderLine {
                     line: Line::from(vec![
                         Span::styled(format!("  {arrow} "), tui_theme::muted()),
@@ -7758,27 +8088,54 @@ fn render_transcript_entry(
                 Some(ClickAction::Toggle(key)),
                 width,
             );
+            if *is_error
+                && !is_expanded
+                && let Some(first) = output.trim().lines().next()
+            {
+                push_render_line(
+                    lines,
+                    Line::styled(
+                        format!(
+                            "    {}",
+                            truncate_to_width(&clean_text(first), width.saturating_sub(4))
+                        ),
+                        Style::default().fg(ERROR),
+                    ),
+                    None,
+                    width,
+                );
+            }
             if is_expanded {
                 let trimmed = output.trim();
                 let all_lines: Vec<&str> = trimmed.lines().collect();
-                let preview_len = all_lines.len();
+                let full_key = CollapseKey::FullOutput(entry_index);
+                let full = block_expanded_in(expanded, &full_key);
+                let preview_len = if full {
+                    all_lines.len()
+                } else {
+                    all_lines.len().min(12)
+                };
                 if all_lines.is_empty() {
                     push_indented_wrapped(lines, "    ", "(empty)", tui_theme::muted(), width);
                 }
                 for line in &all_lines[..preview_len] {
                     push_indented_wrapped(lines, "    ", line, tui_theme::muted(), width);
                 }
-                if all_lines.len() > preview_len {
-                    push_indented_wrapped(
+                if all_lines.len() > 12 {
+                    let label = if full {
+                        "    ▴ Show less".into()
+                    } else {
+                        format!("    ▸ {} more lines", all_lines.len() - preview_len)
+                    };
+                    push_render_line(
                         lines,
-                        "    ",
-                        &format!("… {} more lines", all_lines.len() - preview_len),
-                        tui_theme::muted(),
+                        Line::styled(label, tui_theme::accent_bold()),
+                        Some(ClickAction::Toggle(full_key)),
                         width,
                     );
                 }
                 if let Some(diff) = diff {
-                    for line in diff.lines().take(100) {
+                    for line in diff.lines() {
                         let color = if line.starts_with('+') {
                             ACTIVE
                         } else if line.starts_with('-') {
@@ -7849,14 +8206,16 @@ fn line_plain(line: &Line<'static>) -> String {
 
 fn visual_column_to_char(line: &str, target: usize) -> usize {
     let mut visual = 0usize;
-    for (index, ch) in line.chars().enumerate() {
-        let width = display_width(ch).max(1);
+    let mut index = 0;
+    for ch in graphemes(line) {
+        let width = Span::raw(ch).width();
         if target < visual.saturating_add(width) {
             return index;
         }
         visual = visual.saturating_add(width);
+        index += ch.chars().count();
     }
-    line.chars().count()
+    index
 }
 
 fn extract_screen_lines(buffer: &Buffer, area: Rect) -> Vec<String> {
@@ -7922,9 +8281,12 @@ fn apply_selection_to_buffer(
             chars.len()
         };
         let mut visual = 0usize;
-        for (index, ch) in chars.iter().enumerate() {
-            let width = display_width(*ch).max(1);
-            if index >= from && index < to {
+        let mut index = 0;
+        for ch in graphemes(line) {
+            let width = Span::raw(ch).width();
+            let selected = index >= from && index < to;
+            index += ch.chars().count();
+            if selected {
                 let start_x = area
                     .x
                     .saturating_add(u16::try_from(visual).unwrap_or(u16::MAX));
@@ -8386,7 +8748,8 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             (
                 "Chat",
                 &[
-                    "Enter Send · Ctrl+J New line · Esc Stop · Ctrl+L Clear",
+                    "Enter Send · Shift+Enter or Ctrl+J New line · Esc Stop · Ctrl+L Clear",
+                    "Queue: click to edit · [×] remove · Enter resume",
                     "Ctrl+O Expand or collapse the latest actions",
                     "↑/↓ History · PgUp/PgDn Scroll · ←/→ Edit",
                     "Ctrl+Shift+V Paste text/image · Ctrl+G Choose image",
@@ -8714,8 +9077,12 @@ fn wrap_styled_chars(tokens: &[(char, Style)], width: usize) -> Vec<Vec<(char, S
     let mut current: Vec<(char, Style)> = Vec::new();
     let mut current_width = 0usize;
     let mut last_space: Option<usize> = None;
-    for &(ch, style) in tokens {
-        let char_width = display_width(ch);
+    let text: String = tokens.iter().map(|t| t.0).collect();
+    let mut rest_tokens = tokens;
+    for ch in graphemes(&text) {
+        let (cluster, tail) = rest_tokens.split_at(ch.chars().count());
+        rest_tokens = tail;
+        let char_width = Span::raw(ch).width();
         while current_width + char_width > width && !current.is_empty() {
             if let Some(space_index) = last_space.filter(|index| *index > 0) {
                 let mut rest = current.split_off(space_index + 1);
@@ -8728,20 +9095,17 @@ fn wrap_styled_chars(tokens: &[(char, Style)], width: usize) -> Vec<Vec<(char, S
             } else {
                 rows.push(std::mem::take(&mut current));
             }
-            current_width = current
-                .iter()
-                .map(|(ch, _)| display_width(*ch))
-                .sum::<usize>();
+            current_width = Span::raw(current.iter().map(|t| t.0).collect::<String>()).width();
             last_space = current.iter().rposition(|(ch, _)| *ch == ' ');
         }
-        if ch == ' ' && current.is_empty() && !rows.is_empty() {
+        if ch == " " && current.is_empty() && !rows.is_empty() {
             continue;
         }
-        if ch == ' ' {
+        if ch == " " {
             last_space = Some(current.len());
         }
         current_width += char_width;
-        current.push((ch, style));
+        current.extend_from_slice(cluster);
     }
     if !current.is_empty() || rows.is_empty() {
         rows.push(current);
@@ -8782,6 +9146,13 @@ fn terminal_error(_: io::Error) -> AccordError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn graphemes_preserve_mouse_and_wrap_positions() {
+        assert_eq!(visual_column_to_char("я👩‍💻X", 3), 4);
+        let rows = wrap_line_to_width(Line::from("я👩‍💻X"), 3);
+        assert_eq!(rows[0].to_string(), "я👩‍💻");
+        assert_eq!(truncate_to_width("я👩‍💻XYZ", 4), "я👩‍💻…");
+    }
     #[test]
     fn wraps_text_at_words_and_keeps_prefix_space() {
         let rows = wrap_styled_chars(
@@ -9028,6 +9399,7 @@ mod tests {
         );
         let session_state = SessionState::new(session_id);
         App {
+            preferences: tui_theme::Preferences::default(),
             page: Page::Chat,
             settings: Settings::new(),
             store,
@@ -10151,6 +10523,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn narrow_dialogs_keep_actions_and_dismissal() {
+        let mut app = test_app().await;
+        app.cwd = format!("/{}Конец", "путь/👩‍💻/".repeat(40));
+        app.trust_prompt = true;
+        for width in [32, 40, 60, 80, 120, 160] {
+            let screen = rendered_screen(&app, width, 24);
+            assert!(screen.contains("Конец"), "{screen}");
+            assert!(
+                app.hit_regions
+                    .borrow()
+                    .iter()
+                    .any(|r| matches!(r.action, ClickAction::TrustDecline))
+            );
+        }
+    }
+    #[tokio::test]
+    async fn action_errors_and_file_types_survive_folding() {
+        let mut app = test_app().await;
+        let calls = vec![
+            (
+                "a".into(),
+                "read_file".into(),
+                serde_json::json!({"path":"отчёт.pdf","page":2}),
+            ),
+            (
+                "b".into(),
+                "read_file".into(),
+                serde_json::json!({"path":"demo.ipynb"}),
+            ),
+            (
+                "c".into(),
+                "read_file".into(),
+                serde_json::json!({"path":"pic.png"}),
+            ),
+            (
+                "d".into(),
+                "lsp".into(),
+                serde_json::json!({"path":"main.rs","action":"diagnostics"}),
+            ),
+        ];
+        app.session_state.transcript = vec![
+            TranscriptEntry {
+                turn: 1,
+                kind: TranscriptKind::Assistant {
+                    text: String::new(),
+                    reasoning: None,
+                    tool_calls: calls,
+                    interrupted: false,
+                    metrics: None,
+                },
+            },
+            TranscriptEntry {
+                turn: 1,
+                kind: TranscriptKind::ToolResult {
+                    name: "lsp".into(),
+                    output: format!("Unavailable\n{}last line", "line\n".repeat(60)),
+                    is_error: true,
+                    diff: None,
+                    duration_ms: None,
+                },
+            },
+        ];
+        assert!(rendered_text(&app, 80).contains("1 error"));
+        app.toggle_block(CollapseKey::TurnActions(0));
+        let text = rendered_text(&app, 80);
+        for expected in [
+            "отчёт.pdf · page 2",
+            "demo.ipynb",
+            "pic.png",
+            "diagnostics main.rs",
+            "Unavailable",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        app.toggle_block(CollapseKey::ToolResult(1));
+        assert!(rendered_text(&app, 80).contains("more lines"));
+        assert!(!rendered_text(&app, 80).contains("last line"));
+        app.toggle_block(CollapseKey::FullOutput(1));
+        assert!(rendered_text(&app, 80).contains("last line"));
+    }
+    #[tokio::test]
+    async fn narrow_queue_rows_fit_and_expose_removal() {
+        let mut app = test_app().await;
+        app.queued_messages.push_back("👩‍💻Привет".repeat(100));
+        for width in [32, 40, 60, 80, 120, 160] {
+            let screen = rendered_screen(&app, width, 24);
+            assert!(screen.contains("[×]"), "{screen}");
+            assert!(
+                app.chat_lines(width as usize - 2)
+                    .iter()
+                    .all(|r| r.line.width() <= width as usize - 2)
+            );
+        }
+        app.input.set("draft".into());
+        click_action(&mut app, |a| matches!(a, ClickAction::QueueRemove(0)));
+        assert!(app.queued_messages.is_empty());
+        assert_eq!(app.input.text(), "draft");
+    }
+    #[tokio::test]
     async fn queue_click_edits_without_overwriting_draft() {
         let mut app = test_app().await;
         app.queued_messages
@@ -10230,12 +10701,163 @@ mod tests {
             .unwrap();
         assert!(app.collect());
         assert!(app.pending.is_none());
-        assert_eq!(app.queued_messages.len(), 2);
+        assert_eq!(
+            app.queued_messages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
         assert!(app.input.is_empty());
         app.chat_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
         assert!(app.queued_messages.is_empty());
         assert!(app.input.is_empty());
+    }
+
+    fn fail_pending_request(app: &mut App) {
+        let (sender, replies) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: "in flight".into(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            generated_chars: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        sender
+            .send(Reply::Done(Err(AccordError::invalid("mock failure"))))
+            .unwrap();
+
+        assert!(app.collect());
+        assert!(app.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_request_keeps_queue_edit_target() {
+        for (edit, expected) in [
+            (
+                "  /queue replace 1 новый\nтекст",
+                vec!["in flight", "новый\nтекст", "two"],
+            ),
+            ("/queue remove 2", vec!["in flight", "one"]),
+        ] {
+            let mut app = test_app().await;
+            app.queued_messages.extend(["one".into(), "two".into()]);
+            app.input.set(edit.into());
+            fail_pending_request(&mut app);
+            app.chat_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            assert_eq!(app.queued_messages, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_request_does_not_grow_full_queue_on_repeated_retry() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        app.queued_messages.extend((1..=8).map(|i| i.to_string()));
+        app.input.set("unsent".into());
+        fail_pending_request(&mut app);
+        app.send().unwrap();
+        assert_eq!(app.pending.as_ref().unwrap().request, "in flight");
+        assert_eq!(app.queued_messages.len(), 8);
+        assert_eq!(app.input.text(), "unsent");
+    }
+
+    #[tokio::test]
+    async fn failed_queued_request_returns_ahead_of_remaining_queue_and_preserves_draft() {
+        let mut app = test_app().await;
+        app.queued_messages.push_back("later queued".into());
+        app.input.set("draft stays here".into());
+        fail_pending_request(&mut app);
+        assert_eq!(app.input.text(), "draft stays here");
+        assert_eq!(
+            app.queued_messages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["in flight", "later queued"]
+        );
+    }
+
+    fn finish_with_queued_message(app: &mut App) {
+        let (sender, replies) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: "first".into(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            generated_chars: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        app.queued_messages.push_back("queued next".into());
+        sender
+            .send(Reply::Done(Ok(agent::AgentResult {
+                messages: Vec::new(),
+                text: "done".into(),
+                reasoning: String::new(),
+                interrupted: false,
+                total_metrics: Vec::new(),
+            })))
+            .unwrap();
+
+        assert!(app.collect());
+    }
+
+    #[tokio::test]
+    async fn queued_autocontinuation_preserves_history_draft() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        app.input_history = (0..MAX_INPUT_HISTORY).map(|i| format!("old {i}")).collect();
+        app.input.set("черновик 👩‍💻".into());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.chat_key(key(KeyCode::Up)).unwrap();
+        finish_with_queued_message(&mut app);
+        assert_eq!(app.input.text(), format!("old {}", MAX_INPUT_HISTORY - 1));
+        app.chat_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.input.text(), "queued next");
+        app.chat_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.input.text(), "черновик 👩‍💻");
+    }
+
+    #[tokio::test]
+    async fn queued_autocontinuation_preserves_a_regular_draft() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        app.input.set("draft for later".into());
+        finish_with_queued_message(&mut app);
+        assert_eq!(app.input.text(), "draft for later");
+        assert!(app.queued_messages.is_empty());
+        assert_eq!(app.pending.as_ref().unwrap().request, "queued next");
+    }
+
+    #[tokio::test]
+    async fn queued_autocontinuation_pauses_when_queue_command_is_being_edited() {
+        let mut app = test_app().await;
+        let edit = "  /queue replace 1 corrected";
+        app.input.set(edit.into());
+        finish_with_queued_message(&mut app);
+        assert!(app.pending.is_none());
+        assert_eq!(app.queued_messages.front().unwrap(), "queued next");
+        assert_eq!(app.input.text(), edit);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|notice| notice.text.contains("Queue paused"))
+        );
+        app.chat_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.input.is_empty());
+        assert_eq!(app.queued_messages.front().unwrap(), "queued next");
     }
 
     #[test]
@@ -10674,14 +11296,12 @@ mod tests {
         assert!(text.contains("Context: unavailable"), "{text}");
     }
 
-    #[tokio::test]
-    async fn clicking_context_opens_reported_usage() {
-        let mut app = test_app().await;
+    fn install_test_connection(app: &App) {
         let path = Path::new(&app.cwd).join("connections.json");
         let mut document =
             serde_json::json!({"version": 1, "connections": [], "pending_cleanup": []});
         document["connections"] = serde_json::json!([{
-            "id": "test", "name": "Test", "base_url": "https://example.com",
+            "id": "test", "name": "Test", "base_url": "http://127.0.0.1:1/v1",
             "protocol": "open_ai_chat_completions", "auth": {"type": "api_key", "data": "fake"},
             "model_ids": ["test-model"], "model_cache": {"models": [{"id": "test-model", "context_window": 10000}], "fetched_at": 0}
         }]);
@@ -10689,6 +11309,42 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_queue_edit_keeps_text_for_correction() {
+        let mut app = test_app().await;
+        app.queued_messages.push_back("original".into());
+        let edit = "/queue replace 2 исправить\nвторую строку";
+        app.input.set(edit.into());
+        assert!(
+            app.chat_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_err()
+        );
+        assert_eq!(app.input.text(), edit);
+        assert_eq!(app.queued_messages[0], "original");
+    }
+
+    #[tokio::test]
+    async fn invalid_queue_prompt_preserves_order_draft_and_history() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        for invalid in ["/agent scout", "/review --pr invalid"] {
+            app.queued_messages = VecDeque::from([invalid.to_owned(), "next".into()]);
+            app.input.set("draft".into());
+            let before = app.queued_messages.clone();
+            assert!(app.send().is_err());
+            assert_eq!(app.queued_messages, before);
+            assert_eq!(app.input.text(), "draft");
+            assert!(app.input_history.is_empty());
+            assert!(app.pending.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn clicking_context_opens_reported_usage() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
         app.session_state.apply(&SessionEvent::UsageRecord {
             turn: 1,
             metrics: ResponseMetrics {
@@ -10702,13 +11358,17 @@ mod tests {
                 ..Default::default()
             },
         });
-        render_test_app(&app, 160, 30);
-        assert!(
-            app.hit_regions
-                .borrow()
-                .iter()
-                .any(|region| matches!(region.action, ClickAction::OpenContext))
-        );
+        app.input.set("черновик".into());
+        for width in [32, 40, 60, 80, 120, 160] {
+            let screen = rendered_screen(&app, width, 30);
+            assert!(screen.contains("ctx 1290"), "{screen}");
+            assert!(
+                app.hit_regions
+                    .borrow()
+                    .iter()
+                    .any(|r| matches!(r.action, ClickAction::OpenContext))
+            );
+        }
         click_action(&mut app, |action| {
             matches!(action, ClickAction::OpenContext)
         });
@@ -10718,6 +11378,23 @@ mod tests {
         assert!(text.contains("output 56"), "{text}");
         assert!(text.contains("reasoning 21 (included in output)"), "{text}");
         assert!(text.contains("cache read 500"), "{text}");
+        assert!(text.contains("TTFT"), "{text}");
+        assert_eq!(app.input.text(), "черновик");
+        app.session_state.apply(&SessionEvent::UsageRecord {
+            turn: 2,
+            metrics: ResponseMetrics {
+                connection_id: Some("test".into()),
+                model: "test-model".into(),
+                role: "assistant".into(),
+                estimated: true,
+                input_tokens: 100,
+                output_tokens: 12,
+                ..Default::default()
+            },
+        });
+        assert!(rendered_screen(&app, 40, 24).contains("ctx ~112"));
+        app.execute_chat_command_args("/context", "").unwrap();
+        assert!(rendered_text(&app, 120).contains("Estimated context: ~112"));
     }
 
     #[tokio::test]

@@ -54,7 +54,7 @@ impl InputParser {
 
     pub fn flush_escape(&mut self) -> Vec<InputEvent> {
         let mut events = Vec::new();
-        if self.buffer == [0x1b] {
+        if !self.paste && self.buffer == [0x1b] {
             self.buffer.clear();
             events.push(InputEvent::Key(KeyEvent::new(
                 KeyCode::Esc,
@@ -109,9 +109,30 @@ impl InputParser {
     fn parse_one(&mut self) -> ParseOutcome {
         let bytes = &self.buffer;
         let first = bytes[0];
+        if first == 0 {
+            return ParseOutcome::Ignore(1);
+        }
         if first == 0x1b {
             if bytes.len() == 1 {
                 return ParseOutcome::NeedMore;
+            }
+            if matches!(bytes[1], b'O' | b']' | b'[') {
+                let end = match bytes[1] {
+                    b'O' => 3.min(bytes.len()),
+                    b']' => bytes
+                        .windows(2)
+                        .position(|w| w == b"\x1b\\" || w[0] == 7)
+                        .unwrap_or(bytes.len()),
+                    _ => bytes
+                        .iter()
+                        .enumerate()
+                        .skip(2)
+                        .find(|(_, b)| **b >= 0x40)
+                        .map_or(bytes.len(), |(i, _)| i),
+                };
+                if let Some(n) = bytes[..end].iter().position(|b| *b == 3) {
+                    return ParseOutcome::Ignore(n);
+                }
             }
             if bytes[1] == b'[' {
                 return self.parse_csi();
@@ -276,8 +297,8 @@ impl InputParser {
                 11..=15 => KeyCode::F((numbers[0] - 10) as u8),
                 17..=21 => KeyCode::F((numbers[0] - 11) as u8),
                 23..=26 => KeyCode::F((numbers[0] - 12) as u8),
-                28..=29 => KeyCode::F((numbers[0] - 15) as u8),
-                31..=34 => KeyCode::F((numbers[0] - 17) as u8),
+                28..=29 => KeyCode::F((numbers[0] - 13) as u8),
+                31..=34 => KeyCode::F((numbers[0] - 14) as u8),
                 _ => return ParseOutcome::Ignore(consumed),
             };
             return ParseOutcome::Event(InputEvent::Key(KeyEvent::new(key, modifiers)), consumed);
@@ -482,6 +503,9 @@ fn decode_utf8(bytes: &[u8]) -> Option<(char, usize)> {
         return Some(('\u{fffd}', 1));
     };
     if bytes.len() < len {
+        if bytes[1..].iter().any(|b| b & 0xc0 != 0x80) {
+            return Some(('\u{fffd}', 1));
+        }
         return None;
     }
     let Ok(text) = std::str::from_utf8(&bytes[..len]) else {
@@ -698,6 +722,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupted_sequences_cannot_swallow_interrupt() {
+        for prefix in [
+            b"\x1b[12".as_slice(),
+            b"\x1b",
+            b"\x1b]",
+            b"\x1bO",
+            b"\xf0",
+            b"\0",
+        ] {
+            let mut p = InputParser::default();
+            p.push(prefix);
+            assert!(
+                p.push(b"\x03").contains(&InputEvent::Key(KeyEvent::new(
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL
+                ))),
+                "{prefix:?}"
+            );
+        }
+    }
+    #[test]
+    fn paste_preserves_split_escape_after_timeout() {
+        let mut p = InputParser::default();
+        assert!(p.push(b"\x1b[200~\x1b").is_empty());
+        assert!(p.flush_escape().is_empty());
+        assert_eq!(p.push(b"[201~"), [InputEvent::Paste(String::new())]);
+    }
     #[test]
     fn parses_bracketed_paste_and_sgr_mouse() {
         let mut parser = InputParser::default();
