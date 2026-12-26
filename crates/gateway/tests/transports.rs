@@ -1005,6 +1005,61 @@ fn catalog_commit_rejects_profile_model_selection_changed_during_fetch() {
 }
 
 #[tokio::test]
+async fn router_relogin_requires_current_official_profile_and_preserves_selection() {
+    use accordcode_gateway::OpenRouterOAuth;
+    let setup = Setup::new(
+        "http://127.0.0.1:1".into(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let new_key = || SecretValue::from_bytes(ROTATED.to_vec()).unwrap();
+    let relogin = |profile| OpenRouterOAuth::relogin(setup.store.clone(), profile, new_key());
+    assert!(relogin(setup.profile.clone()).await.is_err());
+    let profile = OpenRouterOAuth::create_connection(
+        setup.store.clone(),
+        "router".into(),
+        vec!["mock/model".into()],
+        SecretValue::from_bytes(KEY.to_vec()).unwrap(),
+    )
+    .await
+    .unwrap()
+    .profile;
+    setup.store.select_connection(&profile.id).unwrap();
+    let mut edited = profile.clone();
+    edited.name = "renamed".into();
+    setup.store.save(&edited, None).unwrap();
+    assert!(relogin(profile.clone()).await.is_err());
+    assert_eq!(
+        setup.store.acquire(&profile.id).unwrap().secret().expose(),
+        KEY
+    );
+    let current = relogin(edited.clone()).await.unwrap().profile;
+    assert_eq!(current.id, profile.id);
+    assert_eq!(current.name, edited.name);
+    assert_eq!(
+        setup.store.acquire(&profile.id).unwrap().secret().expose(),
+        ROTATED
+    );
+    assert!(setup.store.sign_out(&edited).is_err());
+    setup.store.sign_out(&current).unwrap();
+    assert!(setup.store.acquire(&profile.id).is_err());
+    let signed_out = setup.store.get(&profile.id).unwrap().unwrap();
+    assert_eq!(signed_out.model_ids, profile.model_ids);
+    assert_eq!(
+        setup.store.selected_connection().unwrap(),
+        Some(profile.id.clone())
+    );
+    relogin(signed_out).await.unwrap();
+    assert_eq!(
+        setup.store.acquire(&profile.id).unwrap().secret().expose(),
+        ROTATED
+    );
+    setup.store.delete(&profile.id).unwrap();
+    assert!(relogin(current).await.is_err());
+    assert!(setup.store.get(&profile.id).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn openrouter_connection_stores_key_only_in_vault_and_pins_api_base() {
     let setup = Setup::new(
         "http://127.0.0.1:1".into(),

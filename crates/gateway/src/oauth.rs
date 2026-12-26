@@ -1,7 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use accordcode_connections::{FileConnectionStore, SaveOutcome};
-use accordcode_domain::{AccordError, ApiProtocol, Result, SecretStore, SecretValue};
+use accordcode_domain::{
+    AccordError, ApiProtocol, ConnectionProfile, Result, SecretStore, SecretValue,
+};
 use aws_lc_rs::{digest, rand};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use reqwest::Client;
@@ -126,6 +128,26 @@ impl OpenRouterOAuth {
         .map_err(|_| {
             failure("OpenRouter connection save interrupted; inspect stored connections")
         })?
+    }
+
+    /// Use the profile captured before opening the browser, not a later reload.
+    pub async fn relogin<S: SecretStore + 'static>(
+        store: Arc<FileConnectionStore<S>>,
+        expected: ConnectionProfile,
+        key: SecretValue,
+    ) -> Result<SaveOutcome> {
+        if !matches!(
+            expected.base_url.as_str(),
+            API_BASE | "https://openrouter.ai/api/v1/"
+        ) || expected.protocol != ApiProtocol::OpenAiChatCompletions
+        {
+            return Err(AccordError::invalid(
+                "OpenRouter sign-in requires the official Chat Completions endpoint",
+            ));
+        }
+        tokio::task::spawn_blocking(move || store.rekey_if_current(&expected, &key))
+            .await
+            .map_err(|_| failure("OpenRouter key update interrupted; inspect stored connections"))?
     }
 
     pub async fn begin_localhost(&self) -> Result<(OAuthAuthorization, PendingOpenRouterOAuth)> {
