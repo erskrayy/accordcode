@@ -2022,9 +2022,11 @@ impl App {
                 "Unknown command: {command}. Use /help."
             )));
         };
-        self.input.clear();
-        self.command_index = 0;
-        self.reset_history_nav();
+        if name != "/queue" {
+            self.input.clear();
+            self.command_index = 0;
+            self.reset_history_nav();
+        }
         match name {
             "/copy" => {
                 let text = self
@@ -2118,6 +2120,9 @@ impl App {
                         ));
                     }
                 }
+                self.input.clear();
+                self.command_index = 0;
+                self.reset_history_nav();
                 self.set_notice("Queue updated", Tone::Success);
             }
             "/help" => {
@@ -3849,6 +3854,22 @@ impl App {
             .first()
             .cloned()
             .ok_or_else(|| AccordError::invalid("The selected connection has no models"))?;
+        // Validate before consuming either the queue head or the current draft.
+        let outgoing = self
+            .queued_messages
+            .front()
+            .map_or(self.input.text(), String::as_str)
+            .trim()
+            .to_owned();
+        let review = outgoing.split_whitespace().next() == Some("/review");
+        let isolated = outgoing.split_whitespace().next() == Some("/agent");
+        let prompt = if isolated {
+            commands::agent_prompt(outgoing["/agent".len()..].trim())?
+        } else if review {
+            commands::review_prompt(Path::new(&self.cwd), outgoing["/review".len()..].trim())?
+        } else {
+            outgoing.clone()
+        };
         let request = if self.queued_messages.is_empty() {
             self.input.take()
         } else {
@@ -3859,22 +3880,12 @@ impl App {
         };
         self.reset_history_nav();
         self.command_index = 0;
-        let outgoing = request.trim().to_owned();
         if self.input_history.last().map(String::as_str) != Some(outgoing.as_str()) {
             self.input_history.push(outgoing.clone());
             if self.input_history.len() > MAX_INPUT_HISTORY {
                 self.input_history.remove(0);
             }
         }
-        let review = outgoing.split_whitespace().next() == Some("/review");
-        let isolated = outgoing.split_whitespace().next() == Some("/agent");
-        let prompt = if isolated {
-            commands::agent_prompt(outgoing["/agent".len()..].trim())?
-        } else if review {
-            commands::review_prompt(Path::new(&self.cwd), outgoing["/review".len()..].trim())?
-        } else {
-            outgoing.clone()
-        };
         self.turn += 1;
         let turn = self.turn;
         self.snapshot_for_turn(turn);
@@ -11105,14 +11116,12 @@ mod tests {
         assert!(text.contains("Context: unavailable"), "{text}");
     }
 
-    #[tokio::test]
-    async fn clicking_context_opens_reported_usage() {
-        let mut app = test_app().await;
+    fn install_test_connection(app: &App) {
         let path = Path::new(&app.cwd).join("connections.json");
         let mut document =
             serde_json::json!({"version": 1, "connections": [], "pending_cleanup": []});
         document["connections"] = serde_json::json!([{
-            "id": "test", "name": "Test", "base_url": "https://example.com",
+            "id": "test", "name": "Test", "base_url": "http://127.0.0.1:1/v1",
             "protocol": "open_ai_chat_completions", "auth": {"type": "api_key", "data": "fake"},
             "model_ids": ["test-model"], "model_cache": {"models": [{"id": "test-model", "context_window": 10000}], "fetched_at": 0}
         }]);
@@ -11120,6 +11129,42 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_queue_edit_keeps_text_for_correction() {
+        let mut app = test_app().await;
+        app.queued_messages.push_back("original".into());
+        let edit = "/queue replace 2 исправить\nвторую строку";
+        app.input.set(edit.into());
+        assert!(
+            app.chat_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_err()
+        );
+        assert_eq!(app.input.text(), edit);
+        assert_eq!(app.queued_messages[0], "original");
+    }
+
+    #[tokio::test]
+    async fn invalid_queue_prompt_preserves_order_draft_and_history() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        for invalid in ["/agent scout", "/review --pr invalid"] {
+            app.queued_messages = VecDeque::from([invalid.to_owned(), "next".into()]);
+            app.input.set("draft".into());
+            let before = app.queued_messages.clone();
+            assert!(app.send().is_err());
+            assert_eq!(app.queued_messages, before);
+            assert_eq!(app.input.text(), "draft");
+            assert!(app.input_history.is_empty());
+            assert!(app.pending.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn clicking_context_opens_reported_usage() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
         app.session_state.apply(&SessionEvent::UsageRecord {
             turn: 1,
             metrics: ResponseMetrics {
