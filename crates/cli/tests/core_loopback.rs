@@ -24,10 +24,10 @@ impl SecretStore for Dummy {
     }
 }
 
-fn respond(listener: &TcpListener, delta: Value) -> Value {
+fn receive(listener: &TcpListener) -> (std::net::TcpStream, Value) {
     listener.set_nonblocking(true).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut stream = loop {
+    let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(e)
@@ -56,7 +56,11 @@ fn respond(listener: &TcpListener, delta: Value) -> Value {
     }
     let mut buf = vec![0; size];
     reader.read_exact(&mut buf).unwrap();
-    let request = serde_json::from_slice(&buf).unwrap();
+    (stream, serde_json::from_slice(&buf).unwrap())
+}
+
+fn respond(listener: &TcpListener, delta: Value) -> Value {
+    let (mut stream, request) = receive(listener);
     let reason = if delta.get("tool_calls").is_some() {
         "tool_calls"
     } else {
@@ -134,8 +138,8 @@ fn detached_retry_scout_and_council() {
         "--allowed-tools",
         "scout,grep",
     ]);
-    let task = storage.join("tasks").join(&id);
-    let wait = |expected: &str| {
+    let wait = |id: &str, expected: &str| {
+        let task = storage.join("tasks").join(id);
         for _ in 0..200 {
             let state: Value =
                 serde_json::from_slice(&fs::read(task.join("state")).unwrap()).unwrap();
@@ -154,7 +158,9 @@ fn detached_retry_scout_and_council() {
             fs::read_to_string(task.join("log")).unwrap()
         );
     };
-    wait("failed");
+    wait(&id, "failed");
+    let stopped = cli(&["--bg", "stop during retry"]);
+    wait(&stopped, "failed");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let store = FileConnectionStore::open(&storage, Dummy).unwrap();
     let saved = store
@@ -167,6 +173,18 @@ fn detached_retry_scout_and_council() {
         )
         .unwrap();
     store.select_connection(&saved.profile.id).unwrap();
+    assert_eq!(cli(&["tasks", "resume", &stopped]), stopped);
+    let (pending, request) = receive(&listener);
+    assert!(request.to_string().contains("stop during retry"));
+    cli(&["tasks", "queue", &stopped, "must stay queued"]);
+    cli(&["tasks", "stop", &stopped]);
+    wait(&stopped, "cancelled");
+    drop(pending);
+    let state: Value = serde_json::from_slice(
+        &fs::read(storage.join("tasks").join(&stopped).join("state")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["queue"], json!(["must stay queued"]));
     let (release, queued) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         queued.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -191,7 +209,7 @@ fn detached_retry_scout_and_council() {
     assert_eq!(cli(&["tasks", "resume", &id]), id);
     cli(&["tasks", "queue", &id, "queued input"]);
     release.send(()).unwrap();
-    wait("done");
+    wait(&id, "done");
     let logs = cli(&["tasks", "logs", &id]);
     assert!(logs.contains("retry complete") && logs.contains("follow-up complete"));
     let output = cli(&[
