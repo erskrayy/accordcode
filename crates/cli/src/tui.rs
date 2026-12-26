@@ -260,6 +260,7 @@ enum CollapseKey {
     AssistantReasoning(usize),
     AssistantTool(usize, usize),
     ToolResult(usize),
+    FullOutput(usize),
     TurnActions(usize),
     PendingReasoning,
     CouncilReasoning(usize),
@@ -288,6 +289,7 @@ enum ClickAction {
     SessionArchive,
     SessionsRefresh,
     QueueEdit(usize),
+    QueueRemove(usize),
     ToggleSessions,
     DiffFile(usize),
 }
@@ -1171,20 +1173,26 @@ impl App {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
+            ClickAction::QueueRemove(index) => {
+                if self.input.text().starts_with("/queue") {
+                    self.set_notice("Finish editing the queue first", Tone::Warning);
+                } else if self.queued_messages.remove(index).is_some() {
+                    self.set_notice("Removed queued message", Tone::Success);
+                }
+            }
             ClickAction::QueueEdit(index) => {
-                if self.pending.is_some() {
-                    self.set_notice(
-                        "Wait for the response or stop it before editing the queue",
-                        Tone::Warning,
-                    );
-                } else if !self.input.is_empty() {
+                if !self.input.is_empty() {
                     self.set_notice(
                         "Finish or clear your draft before editing the queue",
                         Tone::Warning,
                     );
                 } else if let Some(message) = self.queued_messages.get(index) {
-                    self.input
-                        .set(format!("/queue replace {} {message}", index + 1));
+                    let edit = format!("/queue replace {} {message}", index + 1);
+                    if edit.len() > INPUT_LIMIT {
+                        self.set_notice("Message too long for inline edit", Tone::Warning);
+                        return;
+                    }
+                    self.input.set(edit);
                     self.set_notice(
                         "Edit the queued message and press Enter to save",
                         Tone::Info,
@@ -1892,6 +1900,12 @@ impl App {
         let text = clean_text(&text.into());
         let text = text.trim_end_matches('\n').to_owned();
         if text.is_empty() {
+            return;
+        }
+        if self.session_state.transcript.last().is_some_and(|entry| {
+            entry.turn == self.turn
+                && matches!(&entry.kind,TranscriptKind::Notice(previous) if previous==&text)
+        }) {
             return;
         }
         self.session_state.transcript.push(TranscriptEntry {
@@ -3605,7 +3619,10 @@ impl App {
                 }
             }
             KeyCode::Esc => {
-                if let Some(pending) = &self.pending {
+                if self.input.text().starts_with("/queue ") {
+                    self.input.clear();
+                    self.set_notice("Queue edit cancelled", Tone::Info);
+                } else if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
                     self.set_notice("Stopping response…", Tone::Info);
                 } else if !self.queued_messages.is_empty() {
@@ -4453,6 +4470,14 @@ impl App {
         if !done {
             self.pending = Some(pending);
         } else if run_queued && !self.queued_messages.is_empty() {
+            self.pending_click = None;
+            if self.input.text().starts_with("/queue") {
+                self.set_notice(
+                    "Queue paused · finish edit, then Enter to continue",
+                    Tone::Info,
+                );
+                return true;
+            }
             let draft = std::mem::take(&mut self.input);
             if let Err(error) = self.send() {
                 self.set_notice(clean_text(&error.message), Tone::Error);
@@ -4466,7 +4491,7 @@ impl App {
         self.hit_regions.borrow_mut().clear();
         self.sidebar_area.set(Rect::default());
         let [header, body, footer] = Layout::vertical([
-            Constraint::Length(if frame.area().height >= 30 && frame.area().width >= 80 {
+            Constraint::Length(if frame.area().height >= 24 && frame.area().width >= 80 {
                 4
             } else {
                 2
@@ -5726,6 +5751,16 @@ impl App {
                 let hit_width = u16::try_from(item.line.width())
                     .unwrap_or(content.width)
                     .clamp(1, content.width);
+                if let ClickAction::QueueEdit(index) = action
+                    && hit_width >= 4
+                {
+                    self.add_hit(
+                        Rect::new(content.x + hit_width - 3, row, 3, 1),
+                        ClickAction::QueueRemove(*index),
+                    );
+                    self.add_hit(Rect::new(content.x, row, hit_width - 3, 1), action.clone());
+                    continue;
+                }
                 self.add_hit(
                     Rect {
                         x: content.x,
@@ -5738,11 +5773,12 @@ impl App {
             }
         }
         if !lines.is_empty() {
-            let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-            frame.render_widget(
-                paragraph.scroll((u16::try_from(follow).unwrap_or(u16::MAX), 0)),
-                content,
-            );
+            let visible = lines
+                .into_iter()
+                .skip(follow)
+                .take(usize::from(content.height))
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(visible), content);
         }
         self.render_chat_palette(frame, conversation);
         if self.diff_panel && conversation.width >= 16 {
@@ -6075,14 +6111,17 @@ impl App {
         if !self.queued_messages.is_empty() {
             lines.push(RenderLine {
                 line: Line::from(Span::styled(
-                    format!(
-                        "  {} queued message(s) · /queue remove|replace{}",
-                        self.queued_messages.len(),
-                        if self.pending.is_none() {
-                            " · click to edit · Enter to continue · Esc to discard"
-                        } else {
-                            ""
-                        }
+                    truncate_to_width(
+                        &format!(
+                            "  {} queued · {}",
+                            self.queued_messages.len(),
+                            if self.pending.is_none() {
+                                "Enter resume · click to edit · Esc discard"
+                            } else {
+                                "click to edit · /queue remove|replace"
+                            }
+                        ),
+                        width,
                     ),
                     tui_theme::muted(),
                 )),
@@ -6097,8 +6136,8 @@ impl App {
                 lines.push(RenderLine {
                     line: Line::from(Span::styled(
                         format!(
-                            "{prefix}{}",
-                            truncate_to_width(&preview, width.saturating_sub(prefix.len()))
+                            "{prefix}{} [×]",
+                            truncate_to_width(&preview, width.saturating_sub(prefix.len() + 4))
                         ),
                         tui_theme::muted(),
                     )),
@@ -6106,7 +6145,15 @@ impl App {
                 });
             }
         }
-        lines
+        let mut fitted = Vec::with_capacity(lines.len());
+        for item in lines {
+            if item.line.width() <= width {
+                fitted.push(item)
+            } else {
+                push_render_line(&mut fitted, item.line, item.action, width);
+            }
+        }
+        fitted
     }
 
     #[allow(dead_code)]
@@ -6901,7 +6948,7 @@ impl App {
             if !phase.reasoning.is_empty() {
                 let tokens = human_tokens(phase.reasoning.chars().count().div_ceil(4) as u64);
                 left_lines.push(Line::styled(
-                    format!("▾ thinking · {tokens} tok"),
+                    format!("▾ thinking · ~{tokens} tok"),
                     tui_theme::muted().add_modifier(Modifier::ITALIC),
                 ));
             }
@@ -7602,7 +7649,7 @@ fn push_council_phase(
         let is_open = expanded.get(&reasoning_key).copied().unwrap_or(true);
         let tokens = human_tokens(reasoning.chars().count().div_ceil(4) as u64);
         let header = format!(
-            "{} thinking · {tokens} tok",
+            "{} thinking · ~{tokens} tok",
             if is_open { "▾" } else { "▸" }
         );
         out.push(RenderLine {
@@ -7741,8 +7788,12 @@ fn render_chat_transcript(
         let end = (start + 1..entries.len())
             .find(|&index| matches!(entries[index].kind, TranscriptKind::User(_)))
             .unwrap_or(entries.len());
-        let (mut commands, mut edits, mut thoughts) = (0, 0, 0);
+        let (mut commands, mut edits, mut thoughts, mut errors) = (0, 0, 0, 0);
         for entry in &entries[start..end] {
+            errors += usize::from(matches!(
+                entry.kind,
+                TranscriptKind::ToolResult { is_error: true, .. }
+            ));
             if let TranscriptKind::Assistant {
                 reasoning,
                 tool_calls,
@@ -7775,6 +7826,7 @@ fn render_chat_transcript(
                 (commands, "command", "commands"),
                 (edits, "edit", "edits"),
                 (thoughts, "thought", "thoughts"),
+                (errors, "error", "errors"),
             ] {
                 if count > 0 {
                     summary.push(format!(
@@ -7787,7 +7839,11 @@ fn render_chat_transcript(
                 lines,
                 Line::from(Span::styled(
                     format!("  {} {}", if open { "−" } else { "+" }, summary.join(", ")),
-                    tui_theme::muted(),
+                    if errors > 0 {
+                        Style::default().fg(ERROR)
+                    } else {
+                        tui_theme::muted()
+                    },
                 )),
                 Some(ClickAction::Toggle(key)),
                 width,
@@ -7890,10 +7946,27 @@ fn render_transcript_entry(
                 let key = CollapseKey::AssistantTool(entry_index, call_index);
                 let is_expanded = block_expanded_in(expanded, &key);
                 let arrow = if is_expanded { "▾" } else { "▸" };
-                let description = crate::tools::description_for(name, input);
+                let description = match name.as_str() {
+                    "read_file" if input["page"].is_u64() => format!(
+                        "{} · page {}",
+                        crate::tools::description_for(name, input),
+                        input["page"]
+                    ),
+                    "lsp" => format!(
+                        "{} {}",
+                        input["action"].as_str().unwrap_or("?"),
+                        input["path"].as_str().unwrap_or("?")
+                    ),
+                    _ => crate::tools::description_for(name, input),
+                };
+                let description = clean_text(&description).replace('\n', " ");
                 let prefix = format!("  {arrow} ⚙ {name} ");
                 let budget = width.saturating_sub(Span::raw(prefix).width());
-                let summary = truncate_to_width(&description, budget);
+                let summary = if name == "read_file" {
+                    tui_layout::tail(&description, budget)
+                } else {
+                    truncate_to_width(&description, budget)
+                };
                 lines.push(RenderLine {
                     line: Line::from(vec![
                         Span::styled(format!("  {arrow} "), tui_theme::muted()),
@@ -7964,27 +8037,54 @@ fn render_transcript_entry(
                 Some(ClickAction::Toggle(key)),
                 width,
             );
+            if *is_error
+                && !is_expanded
+                && let Some(first) = output.trim().lines().next()
+            {
+                push_render_line(
+                    lines,
+                    Line::styled(
+                        format!(
+                            "    {}",
+                            truncate_to_width(&clean_text(first), width.saturating_sub(4))
+                        ),
+                        Style::default().fg(ERROR),
+                    ),
+                    None,
+                    width,
+                );
+            }
             if is_expanded {
                 let trimmed = output.trim();
                 let all_lines: Vec<&str> = trimmed.lines().collect();
-                let preview_len = all_lines.len();
+                let full_key = CollapseKey::FullOutput(entry_index);
+                let full = block_expanded_in(expanded, &full_key);
+                let preview_len = if full {
+                    all_lines.len()
+                } else {
+                    all_lines.len().min(12)
+                };
                 if all_lines.is_empty() {
                     push_indented_wrapped(lines, "    ", "(empty)", tui_theme::muted(), width);
                 }
                 for line in &all_lines[..preview_len] {
                     push_indented_wrapped(lines, "    ", line, tui_theme::muted(), width);
                 }
-                if all_lines.len() > preview_len {
-                    push_indented_wrapped(
+                if all_lines.len() > 12 {
+                    let label = if full {
+                        "    ▴ Show less".into()
+                    } else {
+                        format!("    ▸ {} more lines", all_lines.len() - preview_len)
+                    };
+                    push_render_line(
                         lines,
-                        "    ",
-                        &format!("… {} more lines", all_lines.len() - preview_len),
-                        tui_theme::muted(),
+                        Line::styled(label, tui_theme::accent_bold()),
+                        Some(ClickAction::Toggle(full_key)),
                         width,
                     );
                 }
                 if let Some(diff) = diff {
-                    for line in diff.lines().take(100) {
+                    for line in diff.lines() {
                         let color = if line.starts_with('+') {
                             ACTIVE
                         } else if line.starts_with('-') {
@@ -10370,6 +10470,105 @@ mod tests {
         assert!(app.pending.is_some());
     }
 
+    #[tokio::test]
+    async fn narrow_dialogs_keep_actions_and_dismissal() {
+        let mut app = test_app().await;
+        app.cwd = format!("/{}Конец", "путь/👩‍💻/".repeat(40));
+        app.trust_prompt = true;
+        for width in [32, 40, 60, 80, 120, 160] {
+            let screen = rendered_screen(&app, width, 24);
+            assert!(screen.contains("Конец"), "{screen}");
+            assert!(
+                app.hit_regions
+                    .borrow()
+                    .iter()
+                    .any(|r| matches!(r.action, ClickAction::TrustDecline))
+            );
+        }
+    }
+    #[tokio::test]
+    async fn action_errors_and_file_types_survive_folding() {
+        let mut app = test_app().await;
+        let calls = vec![
+            (
+                "a".into(),
+                "read_file".into(),
+                serde_json::json!({"path":"отчёт.pdf","page":2}),
+            ),
+            (
+                "b".into(),
+                "read_file".into(),
+                serde_json::json!({"path":"demo.ipynb"}),
+            ),
+            (
+                "c".into(),
+                "read_file".into(),
+                serde_json::json!({"path":"pic.png"}),
+            ),
+            (
+                "d".into(),
+                "lsp".into(),
+                serde_json::json!({"path":"main.rs","action":"diagnostics"}),
+            ),
+        ];
+        app.session_state.transcript = vec![
+            TranscriptEntry {
+                turn: 1,
+                kind: TranscriptKind::Assistant {
+                    text: String::new(),
+                    reasoning: None,
+                    tool_calls: calls,
+                    interrupted: false,
+                    metrics: None,
+                },
+            },
+            TranscriptEntry {
+                turn: 1,
+                kind: TranscriptKind::ToolResult {
+                    name: "lsp".into(),
+                    output: format!("Unavailable\n{}last line", "line\n".repeat(60)),
+                    is_error: true,
+                    diff: None,
+                    duration_ms: None,
+                },
+            },
+        ];
+        assert!(rendered_text(&app, 80).contains("1 error"));
+        app.toggle_block(CollapseKey::TurnActions(0));
+        let text = rendered_text(&app, 80);
+        for expected in [
+            "отчёт.pdf · page 2",
+            "demo.ipynb",
+            "pic.png",
+            "diagnostics main.rs",
+            "Unavailable",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        app.toggle_block(CollapseKey::ToolResult(1));
+        assert!(rendered_text(&app, 80).contains("more lines"));
+        assert!(!rendered_text(&app, 80).contains("last line"));
+        app.toggle_block(CollapseKey::FullOutput(1));
+        assert!(rendered_text(&app, 80).contains("last line"));
+    }
+    #[tokio::test]
+    async fn narrow_queue_rows_fit_and_expose_removal() {
+        let mut app = test_app().await;
+        app.queued_messages.push_back("👩‍💻Привет".repeat(100));
+        for width in [32, 40, 60, 80, 120, 160] {
+            let screen = rendered_screen(&app, width, 24);
+            assert!(screen.contains("[×]"), "{screen}");
+            assert!(
+                app.chat_lines(width as usize - 2)
+                    .iter()
+                    .all(|r| r.line.width() <= width as usize - 2)
+            );
+        }
+        app.input.set("draft".into());
+        click_action(&mut app, |a| matches!(a, ClickAction::QueueRemove(0)));
+        assert!(app.queued_messages.is_empty());
+        assert_eq!(app.input.text(), "draft");
+    }
     #[tokio::test]
     async fn queue_click_edits_without_overwriting_draft() {
         let mut app = test_app().await;
