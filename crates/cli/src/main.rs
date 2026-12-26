@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 mod agent;
 mod background;
 mod commands;
@@ -7,6 +9,7 @@ mod council_engine;
 mod lsp;
 mod memory;
 mod models;
+mod platform;
 mod pricing;
 mod session;
 mod skills;
@@ -133,7 +136,11 @@ Usage:
   accordcode --storage <directory> [options]
   accordcode --help | --version
   accordcode claude <storage-directory> [connection-id] [-- <Claude arguments>]
-  accordcode connections <storage-directory> [operation]"
+  accordcode connections <storage-directory> [operation]
+  accordcode serve [--host 127.0.0.1] [--port PORT] [--token TOKEN] [--storage DIR] [--cwd DIR]
+  accordcode acp [--storage DIR] [--cwd DIR]   Agent Client Protocol over stdio
+  accordcode remote <url> [--token TOKEN] <sessions|watch|prompt|cancel>
+  accordcode update [--check|--apply] [--manifest URL] [--storage DIR]"
 }
 
 fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
@@ -839,6 +846,62 @@ async fn main() -> ExitCode {
     }
     if arguments.first().is_some_and(|arg| arg == "tasks") {
         return background::exit(background::manage(&arguments[1..]).await);
+    }
+    if arguments.first().and_then(|value| value.to_str()) == Some("serve") {
+        let args: Vec<String> = arguments[1..]
+            .iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        let result = platform::server::command(&args).await;
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if arguments.first().and_then(|value| value.to_str()) == Some("acp") {
+        let args: Vec<String> = arguments[1..]
+            .iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        let result = platform::acp::command(&args).await;
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if arguments.first().and_then(|value| value.to_str()) == Some("remote") {
+        let args: Vec<String> = arguments[1..]
+            .iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        let result = platform::remote::command(&args).await;
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if arguments.first().and_then(|value| value.to_str()) == Some("update") {
+        let args: Vec<String> = arguments[1..]
+            .iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        let result = platform::update::command(&args).await;
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let worker = arguments.first().is_some_and(|arg| arg == "__bg_worker");
     let in_tmux = arguments.first().is_some_and(|arg| arg == "__tmux_worker");

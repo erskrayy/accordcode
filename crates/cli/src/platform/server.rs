@@ -1,0 +1,1557 @@
+use std::{
+    convert::Infallible,
+    fs,
+    io::Write,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+use accordcode_domain::{AccordError, ErrorKind, Result};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Body, Bytes, Frame, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, mpsc, watch},
+};
+
+use super::{
+    runner::{API_VERSION, EventHub, Platform, Role, RunMode, SERVER_NAME, random_hex},
+    web,
+};
+use crate::{
+    agent::PermissionReply,
+    session::{unix_seconds, validate_id},
+    terminal::clean_text,
+    tools::ToolAccess,
+};
+
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_TASK_LOG_BYTES: usize = 256 * 1024;
+const PAIRING_TTL_SECONDS: u64 = 600;
+
+type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+type Resp = Response<BoxBody>;
+
+pub struct ServerOptions {
+    pub storage: PathBuf,
+    pub cwd: PathBuf,
+    pub host: IpAddr,
+    pub port: u16,
+    pub token: Option<String>,
+    pub access: ToolAccess,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Device {
+    id: String,
+    name: String,
+    token_hash: String,
+    status: String,
+    file_access: bool,
+    created_at: u64,
+    #[serde(default)]
+    approved_at: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pairing {
+    code_hash: String,
+    expires_at: u64,
+    #[serde(default)]
+    used: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct DeviceDocument {
+    #[serde(default)]
+    devices: Vec<Device>,
+    #[serde(default)]
+    pairings: Vec<Pairing>,
+}
+
+struct AppState {
+    platform: Arc<Platform>,
+    admin_token_hash: [u8; 32],
+    devices: Mutex<DeviceDocument>,
+    devices_path: PathBuf,
+    max_body: usize,
+    shutdown: watch::Sender<bool>,
+    active_requests: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl AppState {
+    fn save_devices(&self, document: &DeviceDocument) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(document)
+            .map_err(|_| AccordError::invalid("Cannot serialize device registry"))?;
+        let temporary = self.devices_path.with_extension("json.tmp");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|_| AccordError::invalid("Cannot write device registry"))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&temporary, &self.devices_path))
+            .map_err(|_| AccordError::invalid("Cannot commit device registry"))?;
+        Ok(())
+    }
+}
+
+use std::os::unix::fs::OpenOptionsExt;
+
+struct ChannelBody {
+    rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(frame)) => Poll::Ready(Some(frame)),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn boxed_full(body: impl Into<Bytes>) -> BoxBody {
+    use http_body_util::BodyExt;
+    http_body_util::Full::new(body.into())
+        .map_err(|never: Infallible| match never {})
+        .boxed()
+}
+
+fn json_response(status: StatusCode, value: Value) -> Resp {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(boxed_full(body))
+        .unwrap()
+}
+
+fn text_response(status: StatusCode, content_type: &str, body: &'static str) -> Resp {
+    Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .header("cache-control", "no-cache")
+        .header("x-content-type-options", "nosniff")
+        .header(
+            "content-security-policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:",
+        )
+        .body(boxed_full(body.as_bytes().to_vec()))
+        .unwrap()
+}
+
+fn status_for(kind: &ErrorKind) -> StatusCode {
+    match kind {
+        ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        ErrorKind::Unsupported => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ErrorKind::Cancelled => StatusCode::CONFLICT,
+        ErrorKind::Transport => StatusCode::BAD_GATEWAY,
+        ErrorKind::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn error_response(status: StatusCode, kind: &str, message: &str) -> Resp {
+    json_response(
+        status,
+        json!({"error": {"kind": kind, "message": clean_text(message)}}),
+    )
+}
+
+fn accord_error(error: AccordError) -> Resp {
+    let status = status_for(&error.kind);
+    let kind = serde_json::to_value(&error.kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "error".to_owned());
+    error_response(status, &kind, &error.message)
+}
+
+fn bad_request(message: &str) -> Resp {
+    error_response(StatusCode::BAD_REQUEST, "invalid_input", message)
+}
+
+fn unauthorized() -> Resp {
+    error_response(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Missing or invalid bearer token",
+    )
+}
+
+fn forbidden(message: &str) -> Resp {
+    error_response(StatusCode::FORBIDDEN, "forbidden", message)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hash_token(token: &str) -> [u8; 32] {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, token.as_bytes());
+    let mut output = [0u8; 32];
+    output.copy_from_slice(digest.as_ref());
+    output
+}
+
+fn hash_token_hex(token: &str) -> String {
+    hex(&hash_token(token))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+enum Caller {
+    Admin,
+    Device(Role),
+    PendingDevice(String),
+}
+
+fn authorize(headers: &hyper::HeaderMap, state: &AppState) -> std::result::Result<Caller, Resp> {
+    let token = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .ok_or_else(unauthorized)?;
+    let digest = hash_token(token);
+    if constant_time_eq(&digest, &state.admin_token_hash) {
+        return Ok(Caller::Admin);
+    }
+    let document = state.devices.lock().unwrap();
+    let token_hex = hex(&digest);
+    if let Some(device) = document
+        .devices
+        .iter()
+        .find(|device| constant_time_eq(device.token_hash.as_bytes(), token_hex.as_bytes()))
+    {
+        if device.status != "approved" {
+            return Ok(Caller::PendingDevice(device.id.clone()));
+        }
+        return Ok(Caller::Device(Role::Device {
+            id: device.id.clone(),
+            name: device.name.clone(),
+            file_access: device.file_access,
+        }));
+    }
+    Err(unauthorized())
+}
+
+impl Caller {
+    fn role(&self) -> std::result::Result<Role, Resp> {
+        match self {
+            Caller::Admin => Ok(Role::Admin),
+            Caller::Device(role) => Ok(role.clone()),
+            Caller::PendingDevice(_) => Err(forbidden("Device authorization is pending approval")),
+        }
+    }
+
+    fn require_admin(&self) -> std::result::Result<(), Resp> {
+        match self {
+            Caller::Admin => Ok(()),
+            Caller::Device(_) => Err(forbidden("Administrator token required")),
+            Caller::PendingDevice(_) => Err(forbidden("Device authorization is pending approval")),
+        }
+    }
+}
+
+async fn read_json(req: Request<Incoming>, max: usize) -> std::result::Result<Value, Resp> {
+    use http_body_util::BodyExt;
+    let limited = http_body_util::Limited::new(req.into_body(), max);
+    let collected = tokio::time::timeout(REQUEST_TIMEOUT, limited.collect())
+        .await
+        .map_err(|_| {
+            error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "timeout",
+                "Request body timed out",
+            )
+        })?
+        .map_err(|_| {
+            error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "Request body exceeds the limit",
+            )
+        })?;
+    let bytes = collected.to_bytes();
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| bad_request("Request body must be valid JSON"))
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    query.and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (name == key).then(|| percent_decode(value))
+        })
+    })
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                output.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn sse_response(
+    hub: EventHub,
+    since: u64,
+    mut shutdown: watch::Receiver<bool>,
+    active: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+) -> Resp {
+    let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(64);
+    tokio::spawn(async move {
+        struct Guard(Arc<AtomicUsize>, Arc<Notify>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+                self.1.notify_waiters();
+            }
+        }
+        active.fetch_add(1, Ordering::AcqRel);
+        let _guard = Guard(active, drained);
+        let mut rx_events = hub.subscribe();
+        let notify = hub.notify();
+        let mut last = since;
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.tick().await;
+        loop {
+            let events = hub.since(last);
+            if !events.is_empty() {
+                for event in events {
+                    if event.id <= last {
+                        continue;
+                    }
+                    last = event.id;
+                    let kind = event
+                        .value
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("message");
+                    let payload = format!(
+                        "id: {}\nevent: {}\ndata: {}\n\n",
+                        event.id, kind, event.value
+                    );
+                    if tx
+                        .send(Ok(Frame::data(Bytes::from(payload))))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    return;
+                }
+                _ = tick.tick() => {
+                    if tx.send(Ok(Frame::data(Bytes::from_static(b": keep-alive\n\n")))).await.is_err() {
+                        return;
+                    }
+                }
+                _ = notify.notified() => {}
+                received = rx_events.recv() => {
+                    match received {
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .header("x-accel-buffering", "no")
+        .body(BoxBody::new(ChannelBody { rx }))
+        .unwrap()
+}
+
+async fn handle(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> std::result::Result<Resp, Infallible> {
+    state.active_requests.fetch_add(1, Ordering::AcqRel);
+    struct Guard(Arc<AtomicUsize>, Arc<Notify>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+            self.1.notify_waiters();
+        }
+    }
+    let _guard = Guard(
+        Arc::clone(&state.active_requests),
+        Arc::clone(&state.drained),
+    );
+    let response = route(req, state).await.unwrap_or_else(|resp| resp);
+    Ok(response)
+}
+
+async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Result<Resp, Resp> {
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let path = uri.path().to_owned();
+    let query = uri.query().map(str::to_owned);
+    let headers = req.headers().clone();
+
+    // Static Web UI (no provider keys are ever sent to the browser).
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            return Ok(text_response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                web::INDEX_HTML,
+            ));
+        }
+        ("GET", "/app.js") => {
+            return Ok(text_response(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                web::APP_JS,
+            ));
+        }
+        ("GET", "/styles.css") => {
+            return Ok(text_response(
+                StatusCode::OK,
+                "text/css; charset=utf-8",
+                web::STYLES_CSS,
+            ));
+        }
+        _ => {}
+    }
+
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if segments.as_slice() == ["api", "v1", "health"] {
+        if method != hyper::Method::GET {
+            return Err(error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Use GET",
+            ));
+        }
+        return Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "status": "ok",
+                "name": SERVER_NAME,
+                "version": env!("CARGO_PKG_VERSION"),
+                "api_version": API_VERSION,
+                "uptime_seconds": state.platform.uptime_seconds(),
+            }),
+        ));
+    }
+    if segments.as_slice() == ["api", "v1", "version"] {
+        if method != hyper::Method::GET {
+            return Err(error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Use GET",
+            ));
+        }
+        return Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "name": SERVER_NAME,
+                "version": env!("CARGO_PKG_VERSION"),
+                "contract_version": accordcode_domain::CONTRACT_VERSION,
+                "api_version": API_VERSION,
+            }),
+        ));
+    }
+    if segments.as_slice() == ["api", "v1", "openapi.json"] && method == hyper::Method::GET {
+        return Ok(json_response(StatusCode::OK, openapi_spec()));
+    }
+    if segments.as_slice() == ["api", "v1", "devices", "pair"] && method == hyper::Method::POST {
+        let body = read_json(req, state.max_body).await?;
+        return handle_pair(body, &state);
+    }
+
+    let caller = authorize(&headers, &state)?;
+
+    // Devices status poll is available to pending devices too.
+    if segments.as_slice() == ["api", "v1", "devices", "me"] && method == hyper::Method::GET {
+        return match &caller {
+            Caller::Admin => Ok(json_response(
+                StatusCode::OK,
+                json!({"role": "admin", "status": "approved", "file_access": true}),
+            )),
+            Caller::PendingDevice(id) => {
+                let status = {
+                    let document = state.devices.lock().unwrap();
+                    document
+                        .devices
+                        .iter()
+                        .find(|device| &device.id == id)
+                        .map(|device| (device.status.clone(), device.file_access))
+                };
+                let (status, file_access) = status.unwrap_or_else(|| ("revoked".into(), false));
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({"device_id": id, "role": "device", "status": status, "file_access": file_access}),
+                ))
+            }
+            Caller::Device(Role::Device {
+                id,
+                name,
+                file_access,
+            }) => {
+                let status = {
+                    let document = state.devices.lock().unwrap();
+                    document
+                        .devices
+                        .iter()
+                        .find(|device| &device.id == id)
+                        .map_or("revoked".to_owned(), |device| device.status.clone())
+                };
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({
+                        "device_id": id,
+                        "name": name,
+                        "role": "device",
+                        "status": status,
+                        "file_access": file_access,
+                    }),
+                ))
+            }
+            _ => Ok(forbidden("Unsupported caller")),
+        };
+    }
+
+    let role = caller.role()?;
+    match segments.as_slice() {
+        ["api", "v1", "models"] if method == hyper::Method::GET => state
+            .platform
+            .connections_snapshot()
+            .map(|value| json_response(StatusCode::OK, value))
+            .map_err(accord_error),
+        ["api", "v1", "sessions"] if method == hyper::Method::GET => {
+            let archived = query_param(query.as_deref(), "archived").as_deref() == Some("true");
+            state
+                .platform
+                .list_sessions(archived)
+                .map(|sessions| {
+                    json_response(
+                        StatusCode::OK,
+                        json!({"sessions": sessions, "archived": archived}),
+                    )
+                })
+                .map_err(accord_error)
+        }
+        ["api", "v1", "sessions"] if method == hyper::Method::POST => {
+            let body = read_json(req, state.max_body).await?;
+            let name = body.get("name").and_then(Value::as_str);
+            let connection_id = body.get("connection_id").and_then(Value::as_str);
+            let model = body.get("model").and_then(Value::as_str);
+            state
+                .platform
+                .create_session(name, connection_id, model)
+                .map(|(id, meta)| {
+                    json_response(StatusCode::CREATED, json!({"id": id, "session": meta}))
+                })
+                .map_err(accord_error)
+        }
+        ["api", "v1", "sessions", id] if method == hyper::Method::GET => {
+            check_id(id)?;
+            state
+                .platform
+                .session_detail(id)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "sessions", id, "messages"] if method == hyper::Method::GET => {
+            check_id(id)?;
+            state
+                .platform
+                .messages(id)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "sessions", id, "messages"] if method == hyper::Method::POST => {
+            check_id(id)?;
+            let body = read_json(req, state.max_body).await?;
+            let text = body
+                .get("text")
+                .or_else(|| body.get("prompt"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad_request("Expected text field"))?
+                .to_owned();
+            let mode = match body.get("mode").and_then(Value::as_str) {
+                Some(value) => RunMode::parse(value).map_err(accord_error)?,
+                None => RunMode::Write,
+            };
+            let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
+            let connection_id = body
+                .get("connection_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state
+                .platform
+                .start_prompt(id, text, mode, model, connection_id, role)
+                .await
+                .map(|value| json_response(StatusCode::ACCEPTED, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "sessions", id, "cancel"] if method == hyper::Method::POST => {
+            check_id(id)?;
+            let cancelled = match state.platform.running(id) {
+                Some(run) => {
+                    run.cancel.cancel();
+                    let pending = std::mem::take(&mut *run.pending.lock().unwrap());
+                    for (_, mut entry) in pending {
+                        if let Some(sender) = entry.sender.take() {
+                            let _ = sender.send(PermissionReply::Deny);
+                        }
+                    }
+                    true
+                }
+                None => false,
+            };
+            Ok(json_response(
+                StatusCode::OK,
+                json!({"session_id": id, "cancelled": cancelled}),
+            ))
+        }
+        ["api", "v1", "sessions", id, "events"] if method == hyper::Method::GET => {
+            check_id(id)?;
+            let _ = state
+                .platform
+                .sessions
+                .open_existing(id)
+                .map_err(accord_error)?;
+            let since = query_param(query.as_deref(), "since")
+                .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| {
+                    headers
+                        .get("last-event-id")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            Ok(sse_response(
+                state.platform.hub(id),
+                since,
+                state.shutdown.subscribe(),
+                Arc::clone(&state.active_requests),
+                Arc::clone(&state.drained),
+            ))
+        }
+        ["api", "v1", "sessions", id, "permissions", request_id]
+            if method == hyper::Method::POST =>
+        {
+            check_id(id)?;
+            let body = read_json(req, state.max_body).await?;
+            let decision = body
+                .get("decision")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    bad_request("Expected decision: allow, deny, allow_always or deny_always")
+                })?;
+            let reply = match decision {
+                "allow" => PermissionReply::Allow,
+                "deny" => PermissionReply::Deny,
+                "allow_always" => PermissionReply::AllowAlways,
+                "deny_always" => PermissionReply::DenyAlways,
+                _ => {
+                    return Err(bad_request(
+                        "Decision must be allow, deny, allow_always or deny_always",
+                    ));
+                }
+            };
+            let run = state.platform.running(id).ok_or_else(|| {
+                error_response(StatusCode::NOT_FOUND, "not_found", "No active generation")
+            })?;
+            let ok = run.resolve_permission(request_id, reply);
+            if ok {
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({"ok": true, "request_id": request_id, "decision": decision}),
+                ))
+            } else {
+                Err(error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Unknown or already resolved permission request",
+                ))
+            }
+        }
+        ["api", "v1", "sessions", id, "tools"] if method == hyper::Method::GET => {
+            check_id(id)?;
+            let _ = state.platform.sessions.load(id).map_err(accord_error)?;
+            state
+                .platform
+                .tools_status(id)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "sessions", id, "model"] if method == hyper::Method::POST => {
+            check_id(id)?;
+            let body = read_json(req, state.max_body).await?;
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad_request("Expected model field"))?;
+            let connection_id = body.get("connection_id").and_then(Value::as_str);
+            if state.platform.running(id).is_some() {
+                return Err(error_response(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "Cannot change model while a generation is running",
+                ));
+            }
+            state
+                .platform
+                .set_session_model(id, connection_id, model)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "tasks"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            list_tasks(&state.platform.storage)
+                .map(|tasks| json_response(StatusCode::OK, json!({"tasks": tasks})))
+        }
+        ["api", "v1", "tasks"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let body = read_json(req, state.max_body).await?;
+            let prompt = body
+                .get("prompt")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad_request("Expected prompt field"))?;
+            if prompt.trim().is_empty() || prompt.len() > 32 * 1024 {
+                return Err(bad_request("Prompt must contain 1–32 KiB"));
+            }
+            let mode = body.get("mode").and_then(Value::as_str).unwrap_or("auto");
+            if !matches!(mode, "plan" | "auto") {
+                return Err(bad_request("Background mode must be plan or auto"));
+            }
+            spawn_task(&state.platform.storage, prompt, mode).map(|id| {
+                json_response(StatusCode::ACCEPTED, json!({"id": id, "status": "running"}))
+            })
+        }
+        ["api", "v1", "tasks", id, "logs"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            task_dir(&state.platform.storage, id)?;
+            let path = state.platform.storage.join("tasks").join(id).join("log");
+            let bytes = fs::read(&path).map_err(|_| {
+                error_response(StatusCode::NOT_FOUND, "not_found", "Task log not found")
+            })?;
+            let start = bytes.len().saturating_sub(MAX_TASK_LOG_BYTES);
+            let text = clean_text(&String::from_utf8_lossy(&bytes[start..]));
+            list_tasks(&state.platform.storage).map(|tasks| {
+                let status = tasks
+                    .iter()
+                    .find(|task| task["id"].as_str() == Some(*id))
+                    .and_then(|task| task.get("status"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json_response(
+                    StatusCode::OK,
+                    json!({"id": id, "status": status, "log": text}),
+                )
+            })
+        }
+        ["api", "v1", "tasks", id, "stop"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            task_command(&state.platform.storage, &["stop", id])
+                .map(|value| json_response(StatusCode::OK, value))
+        }
+        ["api", "v1", "tasks", id, "queue"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let body = read_json(req, state.max_body).await?;
+            let text = body
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad_request("Expected text field"))?;
+            if text.trim().is_empty() || text.len() > 32 * 1024 {
+                return Err(bad_request("Queued text must contain 1–32 KiB"));
+            }
+            task_command(&state.platform.storage, &["queue", id, text])
+                .map(|value| json_response(StatusCode::OK, value))
+        }
+        ["api", "v1", "devices"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            let document = state.devices.lock().unwrap();
+            let devices: Vec<_> = document
+                .devices
+                .iter()
+                .map(|device| {
+                    json!({
+                        "id": device.id,
+                        "name": device.name,
+                        "status": device.status,
+                        "file_access": device.file_access,
+                        "created_at": device.created_at,
+                        "approved_at": device.approved_at,
+                    })
+                })
+                .collect();
+            Ok(json_response(StatusCode::OK, json!({"devices": devices})))
+        }
+        ["api", "v1", "devices", "pairing"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let code = random_hex()[..8].to_owned();
+            let expires_at = unix_seconds() + PAIRING_TTL_SECONDS;
+            let mut document = state.devices.lock().unwrap();
+            let now = unix_seconds();
+            document
+                .pairings
+                .retain(|pairing| pairing.expires_at > now && !pairing.used);
+            document.pairings.push(Pairing {
+                code_hash: hash_token_hex(&code),
+                expires_at,
+                used: false,
+            });
+            state.save_devices(&document).map_err(accord_error)?;
+            Ok(json_response(
+                StatusCode::CREATED,
+                json!({"code": code, "expires_at": expires_at, "ttl_seconds": PAIRING_TTL_SECONDS}),
+            ))
+        }
+        ["api", "v1", "devices", id, "approve"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let body = read_json(req, state.max_body).await?;
+            let file_access = body
+                .get("allow_files")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut document = state.devices.lock().unwrap();
+            let device = document
+                .devices
+                .iter_mut()
+                .find(|device| device.id == *id)
+                .ok_or_else(|| {
+                    error_response(StatusCode::NOT_FOUND, "not_found", "Unknown device")
+                })?;
+            device.status = "approved".to_owned();
+            device.file_access = file_access;
+            device.approved_at = Some(unix_seconds());
+            let result = json!({
+                "id": device.id,
+                "status": device.status,
+                "file_access": device.file_access,
+            });
+            state.save_devices(&document).map_err(accord_error)?;
+            Ok(json_response(StatusCode::OK, result))
+        }
+        ["api", "v1", "devices", id] if method == hyper::Method::DELETE => {
+            caller.require_admin()?;
+            let mut document = state.devices.lock().unwrap();
+            let before = document.devices.len();
+            document.devices.retain(|device| device.id != *id);
+            if document.devices.len() == before {
+                return Err(error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Unknown device",
+                ));
+            }
+            state.save_devices(&document).map_err(accord_error)?;
+            Ok(json_response(StatusCode::OK, json!({"deleted": id})))
+        }
+        _ => Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Unknown API route",
+        )),
+    }
+}
+
+fn check_id(id: &str) -> std::result::Result<(), Resp> {
+    validate_id(id)
+        .map_err(|error| error_response(StatusCode::BAD_REQUEST, "invalid_input", &error.message))
+}
+
+fn handle_pair(body: Value, state: &Arc<AppState>) -> std::result::Result<Resp, Resp> {
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty() && name.chars().count() <= 120 && !name.chars().any(char::is_control)
+        })
+        .ok_or_else(|| bad_request("Expected device name (1–120 printable characters)"))?;
+    let code = body
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .ok_or_else(|| bad_request("Expected pairing code"))?;
+    let code_hash = hash_token_hex(code);
+    let mut document = state.devices.lock().unwrap();
+    let now = unix_seconds();
+    let pairing = document
+        .pairings
+        .iter_mut()
+        .find(|pairing| {
+            !pairing.used
+                && pairing.expires_at > now
+                && constant_time_eq(pairing.code_hash.as_bytes(), code_hash.as_bytes())
+        })
+        .ok_or_else(|| forbidden("Invalid or expired pairing code"))?;
+    pairing.used = true;
+    let token = format!("{}{}", random_hex(), random_hex());
+    let device_id = format!("dev-{}", &random_hex()[..12]);
+    document.devices.push(Device {
+        id: device_id.clone(),
+        name: name.to_owned(),
+        token_hash: hash_token_hex(&token),
+        status: "pending".to_owned(),
+        file_access: false,
+        created_at: now,
+        approved_at: None,
+    });
+    state.save_devices(&document).map_err(accord_error)?;
+    Ok(json_response(
+        StatusCode::CREATED,
+        json!({
+            "device_id": device_id,
+            "token": token,
+            "status": "pending",
+        }),
+    ))
+}
+
+fn task_dir(storage: &Path, id: &str) -> std::result::Result<PathBuf, Resp> {
+    if !id.starts_with("task-")
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(bad_request("Invalid task ID"));
+    }
+    let dir = storage.join("tasks").join(id);
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(dir),
+        _ => Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Unknown task ID",
+        )),
+    }
+}
+
+fn list_tasks(storage: &Path) -> std::result::Result<Vec<Value>, Resp> {
+    let root = storage.join("tasks");
+    let mut tasks = Vec::new();
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(tasks),
+        Err(_) => {
+            return Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "Cannot list tasks",
+            ));
+        }
+    };
+    for entry in entries.flatten().take(256) {
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !id.starts_with("task-") {
+            continue;
+        }
+        let state_path = entry.path().join("state");
+        let state: Value = match fs::read(&state_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            Some(value) => value,
+            None => continue,
+        };
+        tasks.push(json!({
+            "id": id,
+            "status": state.get("status").cloned().unwrap_or(Value::Null),
+            "queued": state.get("queue").and_then(Value::as_array).map_or(0, Vec::len),
+        }));
+    }
+    Ok(tasks)
+}
+
+fn spawn_task(storage: &Path, prompt: &str, mode: &str) -> std::result::Result<String, Resp> {
+    let exe = std::env::current_exe().map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            "Cannot locate AccordCode executable",
+        )
+    })?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--bg")
+        .arg(prompt)
+        .arg("--storage")
+        .arg(storage);
+    if mode == "plan" {
+        command.arg("--plan");
+    }
+    let output = command.output().map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            "Cannot start background task",
+        )
+    })?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || !id.starts_with("task-") {
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            &format!(
+                "Cannot start background task: {}",
+                clean_text(&String::from_utf8_lossy(&output.stderr))
+            ),
+        ));
+    }
+    Ok(id)
+}
+
+fn task_command(storage: &Path, args: &[&str]) -> std::result::Result<Value, Resp> {
+    let exe = std::env::current_exe().map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            "Cannot locate AccordCode executable",
+        )
+    })?;
+    let output = std::process::Command::new(exe)
+        .arg("tasks")
+        .args(args)
+        .arg("--storage")
+        .arg(storage)
+        .output()
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "Cannot run task command",
+            )
+        })?;
+    if !output.status.success() {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "conflict",
+            &clean_text(&String::from_utf8_lossy(&output.stderr)),
+        ));
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn openapi_spec() -> Value {
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "AccordCode Local API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Loopback HTTP API for AccordCode sessions, streaming events, tool permissions and background tasks."
+        },
+        "servers": [{"url": "/api/v1"}],
+        "security": [{"bearerAuth": []}],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {"type": "http", "scheme": "bearer"}
+            },
+            "schemas": {
+                "Error": {
+                    "type": "object",
+                    "properties": {
+                        "error": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string"},
+                                "message": {"type": "string"}
+                            },
+                            "required": ["kind", "message"]
+                        }
+                    },
+                    "required": ["error"]
+                },
+                "SessionMeta": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "updated_at": {"type": "integer"},
+                        "created_at": {"type": "integer"},
+                        "cwd": {"type": "string"},
+                        "model": {"type": "string"},
+                        "turns": {"type": "integer"},
+                        "first_message": {"type": "string"},
+                        "input_tokens": {"type": "integer"},
+                        "output_tokens": {"type": "integer"},
+                        "cost_usd": {"type": "number"},
+                        "cost_known": {"type": "boolean"},
+                        "has_council": {"type": "boolean"},
+                        "pinned": {"type": "boolean"}
+                    }
+                },
+                "PromptRequest": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "maxLength": 32768},
+                        "mode": {"type": "string", "enum": ["plan", "write", "auto"]},
+                        "model": {"type": "string"},
+                        "connection_id": {"type": "string"}
+                    },
+                    "required": ["text"]
+                },
+                "PermissionDecision": {
+                    "type": "object",
+                    "properties": {
+                        "decision": {"type": "string", "enum": ["allow", "deny", "allow_always", "deny_always"]}
+                    },
+                    "required": ["decision"]
+                }
+            }
+        },
+        "paths": {
+            "/health": {"get": {"summary": "Health check", "security": [], "responses": {"200": {"description": "OK"}}}},
+            "/version": {"get": {"summary": "Server version", "security": [], "responses": {"200": {"description": "OK"}}}},
+            "/openapi.json": {"get": {"summary": "OpenAPI description", "security": [], "responses": {"200": {"description": "OK"}}}},
+            "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
+            "/sessions": {
+                "get": {
+                    "summary": "List sessions",
+                    "parameters": [{"name": "archived", "in": "query", "schema": {"type": "boolean"}}],
+                    "responses": {"200": {"description": "OK"}}
+                },
+                "post": {
+                    "summary": "Create session",
+                    "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "model": {"type": "string"}, "connection_id": {"type": "string"}}}}}},
+                    "responses": {"201": {"description": "Created"}, "400": {"description": "Invalid"}}
+                }
+            },
+            "/sessions/{id}": {
+                "get": {
+                    "summary": "Session detail with messages, cost and context",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}, "404": {"description": "Not found"}}
+                }
+            },
+            "/sessions/{id}/messages": {
+                "get": {
+                    "summary": "Message history",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}
+                },
+                "post": {
+                    "summary": "Send a prompt",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PromptRequest"}}}},
+                    "responses": {"202": {"description": "Accepted"}, "409": {"description": "Already running"}}
+                }
+            },
+            "/sessions/{id}/cancel": {
+                "post": {
+                    "summary": "Cancel the active generation",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}
+                }
+            },
+            "/sessions/{id}/events": {
+                "get": {
+                    "summary": "Server-Sent Events stream",
+                    "description": "Events: text_delta, reasoning_delta, tool_start, tool_result, permission_request, metrics, message_complete, notice, error, finished. Supports Last-Event-ID or ?since=N.",
+                    "parameters": [
+                        {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
+                        {"name": "since", "in": "query", "schema": {"type": "integer"}}
+                    ],
+                    "responses": {"200": {"description": "text/event-stream"}}
+                }
+            },
+            "/sessions/{id}/tools": {
+                "get": {
+                    "summary": "Tool state, permission rules and access limits",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}
+                }
+            },
+            "/sessions/{id}/model": {
+                "post": {
+                    "summary": "Select the session model",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"model": {"type": "string"}, "connection_id": {"type": "string"}}, "required": ["model"]}}}},
+                    "responses": {"200": {"description": "OK"}}
+                }
+            },
+            "/sessions/{id}/permissions/{request_id}": {
+                "post": {
+                    "summary": "Resolve a pending tool permission request",
+                    "parameters": [
+                        {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
+                        {"name": "request_id", "in": "path", "required": true, "schema": {"type": "string"}}
+                    ],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PermissionDecision"}}}},
+                    "responses": {"200": {"description": "OK"}, "404": {"description": "Unknown request"}}
+                }
+            },
+            "/tasks": {
+                "get": {"summary": "List background tasks (admin)", "responses": {"200": {"description": "OK"}}},
+                "post": {
+                    "summary": "Start a background task (admin)",
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"prompt": {"type": "string"}, "mode": {"type": "string", "enum": ["plan", "auto"]}}, "required": ["prompt"]}}}},
+                    "responses": {"202": {"description": "Accepted"}}
+                }
+            },
+            "/tasks/{id}/logs": {
+                "get": {
+                    "summary": "Read background task logs (admin)",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}
+                }
+            },
+            "/tasks/{id}/stop": {
+                "post": {
+                    "summary": "Stop a background task (admin)",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}
+                }
+            },
+            "/tasks/{id}/queue": {
+                "post": {
+                    "summary": "Queue a follow-up background task message (admin)",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}}},
+                    "responses": {"200": {"description": "OK"}}
+                }
+            },
+            "/devices": {
+                "get": {"summary": "List paired devices (admin)", "responses": {"200": {"description": "OK"}}}
+            },
+            "/devices/pairing": {
+                "post": {"summary": "Create a one-time pairing code (admin)", "responses": {"201": {"description": "Created"}}}
+            },
+            "/devices/pair": {
+                "post": {
+                    "summary": "Pair a device with a one-time code (public)",
+                    "security": [],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "code": {"type": "string"}}, "required": ["name", "code"]}}}},
+                    "responses": {"201": {"description": "Pending approval"}}
+                }
+            },
+            "/devices/me": {
+                "get": {"summary": "Device approval status", "responses": {"200": {"description": "OK"}}}
+            },
+            "/devices/{id}/approve": {
+                "post": {
+                    "summary": "Approve a pending device (admin)",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"allow_files": {"type": "boolean"}}}}}},
+                    "responses": {"200": {"description": "OK"}}
+                }
+            },
+            "/devices/{id}": {
+                "delete": {
+                    "summary": "Revoke a device (admin)",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}}
+                }
+            }
+        }
+    })
+}
+
+/// Runs the local HTTP API until interrupted.
+pub async fn run(options: ServerOptions) -> Result<()> {
+    if !options.host.is_loopback() {
+        return Err(AccordError::invalid(
+            "The API binds only to loopback addresses (127.0.0.1 or ::1)",
+        ));
+    }
+    let token = options
+        .token
+        .filter(|token| !token.trim().is_empty())
+        .unwrap_or_else(|| format!("{}{}", random_hex(), random_hex()));
+    if token.len() < 16 {
+        return Err(AccordError::invalid(
+            "API token must contain at least 16 characters",
+        ));
+    }
+    let platform =
+        Arc::new(Platform::open(options.storage.clone(), options.cwd, options.access).await?);
+    let devices_path = platform.storage.join("devices.json");
+    let document: DeviceDocument = fs::read(&devices_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let (shutdown, _) = watch::channel(false);
+    let state = Arc::new(AppState {
+        platform,
+        admin_token_hash: hash_token(&token),
+        devices: Mutex::new(document),
+        devices_path,
+        max_body: MAX_BODY_BYTES,
+        shutdown,
+        active_requests: Arc::new(AtomicUsize::new(0)),
+        drained: Arc::new(Notify::new()),
+    });
+    let address = SocketAddr::new(options.host, options.port);
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|error| AccordError::invalid(format!("Cannot bind API server: {error}")))?;
+    let local = listener
+        .local_addr()
+        .map_err(|_| AccordError::invalid("Cannot read server address"))?;
+    println!("ACCORDCODE_SERVER_URL=http://{local}");
+    println!("ACCORDCODE_SERVER_TOKEN={token}");
+    let _ = std::io::stdout().flush();
+
+    let accept_state = Arc::clone(&state);
+    let mut shutdown_rx = state.shutdown.subscribe();
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    loop {
+        tokio::select! {
+            _ = shutdown_signal() => {
+                break;
+            }
+            _ = shutdown_rx.changed() => {
+                break;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let state = Arc::clone(&accept_state);
+                        tasks.retain(|task| !task.is_finished());
+                        tasks.push(tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let service = service_fn(move |req| handle(req, Arc::clone(&state)));
+                            let _ = http1::Builder::new()
+                                .keep_alive(true)
+                                .serve_connection(io, service)
+                                .await;
+                        }));
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+    }
+    let _ = state.shutdown.send(true);
+    state.platform.shutdown().await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state.active_requests.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        let notified = state.drained.notified();
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    for task in tasks {
+        task.abort();
+    }
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match terminate.as_mut() {
+                    Some(signal) => { signal.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
+    let mut storage = None;
+    let mut cwd = None;
+    let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut port = 8787u16;
+    let mut token = std::env::var("ACCORDCODE_API_TOKEN").ok();
+    let mut access = ToolAccess {
+        sandbox: Some(crate::tools::Sandbox::WorkspaceWrite),
+        ..Default::default()
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let (key, inline) = match arg.split_once('=') {
+            Some((key, value)) => (key, Some(value.to_owned())),
+            None => (arg, None),
+        };
+        let mut value = || -> Result<String> {
+            if let Some(value) = inline.clone() {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| AccordError::invalid(format!("{key} requires a value")))
+        };
+        match key {
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Err(AccordError::invalid("__help__"));
+            }
+            "--host" => {
+                let raw = value()?;
+                host = match raw.as_str() {
+                    "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    _ => raw
+                        .parse::<IpAddr>()
+                        .map_err(|_| AccordError::invalid("--host expects an IP address"))?,
+                };
+            }
+            "--port" => {
+                port = value()?
+                    .parse::<u16>()
+                    .map_err(|_| AccordError::invalid("--port expects 0–65535"))?;
+            }
+            "--token" => token = Some(value()?),
+            "--token-file" => {
+                let path = value()?;
+                let text = fs::read_to_string(&path)
+                    .map_err(|_| AccordError::invalid("Cannot read --token-file"))?;
+                token = Some(text.trim().to_owned());
+            }
+            "--storage" => storage = Some(PathBuf::from(value()?)),
+            "--cwd" => cwd = Some(PathBuf::from(value()?)),
+            "--sandbox" => {
+                access.sandbox = Some(match value()?.as_str() {
+                    "read-only" => crate::tools::Sandbox::ReadOnly,
+                    "workspace-write" => crate::tools::Sandbox::WorkspaceWrite,
+                    _ => {
+                        return Err(AccordError::invalid(
+                            "--sandbox expects read-only or workspace-write",
+                        ));
+                    }
+                });
+            }
+            "--no-network" => access.no_network = true,
+            "--add-dir" => {
+                let raw = value()?;
+                access.extra_dirs.push(PathBuf::from(raw));
+            }
+            other => {
+                return Err(AccordError::invalid(format!(
+                    "Unknown serve option: {other}. Use --help"
+                )));
+            }
+        }
+        index += 1;
+    }
+    Ok(ServerOptions {
+        storage: storage.unwrap_or(crate::terminal::default_storage()?),
+        cwd: cwd.unwrap_or(
+            std::env::current_dir()
+                .map_err(|_| AccordError::invalid("Cannot resolve current directory"))?,
+        ),
+        host,
+        port,
+        token,
+        access,
+    })
+}
+
+pub fn usage() -> &'static str {
+    "Usage: accordcode serve [options]
+Starts the local HTTP API on loopback (default 127.0.0.1:8787).
+Options:
+  --host 127.0.0.1|::1       Loopback bind address (non-loopback rejected)
+  --port PORT                Port (0 selects an ephemeral port)
+  --token TOKEN              Bearer token (or ACCORDCODE_API_TOKEN; generated if omitted)
+  --token-file PATH          Read bearer token from a private file
+  --storage DIR              Storage directory (default ACCORDCODE_STORAGE)
+  --cwd DIR                  Workspace directory (isolated default workspace)
+  --sandbox read-only|workspace-write  Tool sandbox (default workspace-write)
+  --add-dir DIR              Additional authorized directory (repeatable)
+  --no-network               Disable web tools and isolate shell networking
+Endpoints: /api/v1/health, /api/v1/version, /api/v1/openapi.json, /api/v1/models,
+  /api/v1/sessions, /api/v1/sessions/{id}/messages, /events, /cancel, /tools,
+  /permissions/{request_id}, /api/v1/tasks, /api/v1/devices, and the Web UI at /."
+}
+
+/// CLI entrypoint for `accordcode serve`.
+pub async fn command(args: &[String]) -> Result<()> {
+    let options = match parse_options(args) {
+        Ok(options) => options,
+        Err(error) if error.message == "__help__" => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    run(options).await
+}
