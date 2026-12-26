@@ -17,5 +17,6 @@ pub use session::LocalGateway;
 pub use transport::HttpModelTransport;
 
 pub use probe::{
-    ModelFetch, check_connection, check_connection_detailed, fetch_models_with_key, parse_models,
+    ModelFetch, ModelMetadata, check_connection, check_connection_detailed, fetch_catalog_with_key,
+    fetch_models_with_key, parse_catalog, parse_models,
 };

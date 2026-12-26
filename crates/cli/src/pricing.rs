@@ -112,7 +112,7 @@ impl BuiltinPrice {
 
 fn normalize_model_id(model_id: &str) -> String {
     let mut id = model_id.trim().to_ascii_lowercase();
-    if let Some((_, last)) = id.rsplit_once('/') {
+    if let Some(("anthropic" | "openai" | "deepseek" | "moonshotai", last)) = id.split_once('/') {
         id = last.to_owned();
     }
     id = id.replace('_', "-");
@@ -135,11 +135,7 @@ fn lookup_table(model_id: &str, table: &[BuiltinPrice]) -> Option<Price> {
     }
     for candidate in &candidates {
         for entry in table {
-            if candidate == entry.model
-                || candidate
-                    .strip_prefix(entry.model)
-                    .is_some_and(|rest| rest.starts_with('-'))
-            {
+            if candidate == entry.model {
                 return Some(entry.to_price());
             }
         }
@@ -148,7 +144,7 @@ fn lookup_table(model_id: &str, table: &[BuiltinPrice]) -> Option<Price> {
 }
 
 /// Returns true during DeepSeek's peak UTC windows: Mon–Fri 01:00–04:00 and
-/// 06:00–10:00 UTC. Chinese public holidays are treated as off-peak.
+/// 06:00–10:00 UTC. Estimate only: no Chinese holiday calendar.
 pub fn deepseek_peak_at(unix_seconds: u64) -> bool {
     let days = (unix_seconds / 86_400) as i64;
     let hour = ((unix_seconds % 86_400) / 3_600) as u32;
@@ -170,16 +166,7 @@ fn deepseek_price(pro: bool, peak: bool) -> Price {
 fn builtin_price_at(model_id: &str, unix_seconds: u64) -> Option<Price> {
     let normalized = normalize_model_id(model_id);
     let dotted = normalized.replace('.', "-");
-    let matches = |name: &str| {
-        normalized == name
-            || normalized
-                .strip_prefix(name)
-                .is_some_and(|rest| rest.starts_with('-'))
-            || dotted == name
-            || dotted
-                .strip_prefix(name)
-                .is_some_and(|rest| rest.starts_with('-'))
-    };
+    let matches = |name: &str| normalized == name || dotted == name;
     if matches("deepseek-flash")
         || matches("deepseek-v4-flash")
         || matches("deepseek-v4-flash-vision-exp")
@@ -255,6 +242,8 @@ mod tests {
         assert_eq!(openai.input_per_million, 2.0);
         assert_eq!(openai.cached_input_per_million, Some(0.1));
         assert!(builtin_price_at("unknown-local-model", 0).is_none());
+        assert!(builtin_price_at("gpt-4o-unknown", 0).is_none());
+        assert!(builtin_price_at("local/gpt-4o", 0).is_none());
     }
 
     #[test]
