@@ -52,7 +52,7 @@ use crate::{
 };
 
 #[path = "tui_layout.rs"]
-mod tui_layout;
+pub(crate) mod tui_layout;
 
 const MAX_INPUT_HISTORY: usize = 50;
 
@@ -795,7 +795,12 @@ async fn event_loop(
             && size != last_size
         {
             last_size = size;
+            app.selection = None;
+            app.pending_click = None;
+            app.pending_connections_click = None;
+            app.dragging = false;
             dirty = true;
+            continue;
         }
         let mut handled = false;
         while let Some(event) = deferred
@@ -1256,7 +1261,10 @@ impl App {
         match mouse.kind {
             MouseKind::ScrollUp | MouseKind::ScrollDown => {
                 let up = matches!(mouse.kind, MouseKind::ScrollUp);
-                if self.trust_prompt {
+                if self.trust_prompt
+                    || self.memory_editor.is_some()
+                    || self.permission_prompt.is_some()
+                {
                     return;
                 }
                 if self.help_open {
@@ -1299,6 +1307,17 @@ impl App {
                     action.filter(|action| {
                         matches!(action, ClickAction::TrustAccept | ClickAction::TrustDecline)
                     })
+                } else if self.help_open {
+                    action.filter(|a| matches!(a, ClickAction::CloseHelp))
+                } else if self.memory_editor.is_some() {
+                    None
+                } else if self.permission_prompt.is_some() {
+                    action.filter(|a| {
+                        matches!(
+                            a,
+                            ClickAction::Permission(_) | ClickAction::PermissionCancel
+                        )
+                    })
                 } else if self.model_picker.is_some() {
                     action.filter(|action| matches!(action, ClickAction::ModelChoice(_)))
                 } else {
@@ -1306,6 +1325,9 @@ impl App {
                 };
                 if self.page == Page::Connections
                     && !self.trust_prompt
+                    && !self.help_open
+                    && self.memory_editor.is_none()
+                    && self.permission_prompt.is_none()
                     && self.model_picker.is_none()
                     && allowed_action.is_none()
                 {
@@ -4385,7 +4407,11 @@ impl App {
         self.hit_regions.borrow_mut().clear();
         self.sidebar_area.set(Rect::default());
         let [header, body, footer] = Layout::vertical([
-            Constraint::Length(if frame.area().height >= 16 { 4 } else { 2 }),
+            Constraint::Length(if frame.area().height >= 30 && frame.area().width >= 80 {
+                4
+            } else {
+                2
+            }),
             Constraint::Min(4),
             Constraint::Length(1),
         ])
@@ -4408,10 +4434,7 @@ impl App {
                 let chat = if self.sessions_sidebar && body.width < 48 {
                     let [hint, rest] =
                         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(chat);
-                    frame.render_widget(
-                        Paragraph::new("Sessions: widen terminal or /sessions"),
-                        hint,
-                    );
+                    frame.render_widget(Paragraph::new("Open /sessions for full list"), hint);
                     rest
                 } else {
                     chat
@@ -4530,7 +4553,11 @@ impl App {
         frame.render_widget(Clear, popup);
         let block = tui_theme::panel(
             "Models",
-            Some("type to filter · ↑↓ select · Enter use · Esc close"),
+            Some(if width >= 64 {
+                "type to filter · ↑↓ select · Enter use · Esc close"
+            } else {
+                "↑↓ Enter Esc"
+            }),
             true,
         );
         let inner = block.inner(popup);
@@ -4547,11 +4574,19 @@ impl App {
         let mut search_spans = vec![Span::styled("⌕  ", tui_theme::accent_bold())];
         if picker.query.is_empty() {
             search_spans.push(Span::styled(
-                "Filter models by name or provider…".to_owned(),
+                if inner.width < 37 {
+                    "Filter models…"
+                } else {
+                    "Filter models by name or provider…"
+                }
+                .to_owned(),
                 tui_theme::muted(),
             ));
         } else {
-            search_spans.push(Span::styled(picker.query.clone(), tui_theme::text()));
+            search_spans.push(Span::styled(
+                tui_layout::tail(&picker.query, usize::from(inner.width.saturating_sub(4))),
+                tui_theme::text(),
+            ));
         }
         let cursor_offset = if picker.query.is_empty() {
             0
@@ -4613,8 +4648,11 @@ impl App {
             let y = list_area.y + u16::try_from(offset).unwrap_or(u16::MAX);
             match row {
                 PickerRow::Group { name, count } => {
-                    let label = format!("  {name}");
                     let count_text = format!("{count}");
+                    let label = format!(
+                        "  {}",
+                        truncate_to_width(name, width.saturating_sub(5 + count_text.len()))
+                    );
                     let used = Span::raw(label.clone()).width();
                     let gap = width
                         .saturating_sub(used + Span::raw(count_text.clone()).width() + 2)
@@ -4673,7 +4711,7 @@ impl App {
                     let budget = width
                         .saturating_sub(fixed + badge_width + usize::from(!badges.is_empty()))
                         .max(4);
-                    let model_name = truncate_to_width(&clean_text(&choice.model_id), budget);
+                    let model_name = tui_layout::tail(&clean_text(&choice.model_id), budget);
                     let model_style = if is_selected {
                         tui_theme::accent_bold()
                     } else {
@@ -4791,7 +4829,7 @@ impl App {
             } else {
                 "Sessions"
             },
-            Some(&detail),
+            (area.width >= 44).then_some(detail.as_str()),
             true,
         );
         let inner = block.inner(area);
@@ -4811,7 +4849,10 @@ impl App {
                 tui_theme::muted(),
             ));
         } else {
-            search_spans.push(Span::styled(browser.query.clone(), tui_theme::text()));
+            search_spans.push(Span::styled(
+                tui_layout::tail(&browser.query, usize::from(inner.width.saturating_sub(4))),
+                tui_theme::text(),
+            ));
         }
         let cursor_offset = if browser.query.is_empty() {
             0
@@ -5153,7 +5194,7 @@ impl App {
         frame.render_widget(Clear, popup);
         let block = tui_theme::panel(
             "Trust this directory?",
-            Some("←/→ choose · Enter confirm"),
+            (width >= 56).then_some("←/→ choose · Enter confirm"),
             true,
         );
         let inner = block.inner(popup);
@@ -5163,7 +5204,7 @@ impl App {
         }
         let text = format!(
             "Do you trust the files in this folder?\n{}",
-            clean_text(&self.cwd)
+            tui_layout::tail(&clean_text(&self.cwd), usize::from(inner.width))
         );
         let top_height = inner.height.saturating_sub(2).max(1);
         frame.render_widget(
@@ -5180,12 +5221,20 @@ impl App {
         let labels: [(ClickAction, &str, bool); 2] = [
             (
                 ClickAction::TrustAccept,
-                " Yes, trust (y) ",
+                if inner.width < 32 {
+                    " Yes (y) "
+                } else {
+                    " Yes, trust (y) "
+                },
                 self.trust_focus == 0,
             ),
             (
                 ClickAction::TrustDecline,
-                " No, exit (n) ",
+                if inner.width < 32 {
+                    " No (n) "
+                } else {
+                    " No, exit (n) "
+                },
                 self.trust_focus == 1,
             ),
         ];
@@ -5239,8 +5288,8 @@ impl App {
         let popup = Rect {
             x: area.x + area.width / 12,
             y: area.y + area.height / 8,
-            width: area.width.saturating_sub(area.width / 6).max(20),
-            height: area.height.saturating_sub(area.height / 4).max(8),
+            width: area.width.saturating_sub(area.width / 6),
+            height: area.height.saturating_sub(area.height / 4),
         };
         frame.render_widget(Clear, popup);
         let block = tui_theme::panel(
@@ -5250,11 +5299,19 @@ impl App {
         );
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
-        if let Some(editor) = &self.memory_editor {
+        if let Some(editor) = &self.memory_editor
+            && !inner.is_empty()
+        {
             let layout = editor.visual_lines(usize::from(inner.width).max(1));
+            let first = (layout.cursor_row + 1).saturating_sub(usize::from(inner.height));
+            frame.set_cursor_position((
+                inner.x + layout.cursor_col.min(usize::from(inner.width - 1)) as u16,
+                inner.y + (layout.cursor_row - first) as u16,
+            ));
             let lines: Vec<Line<'static>> = layout
                 .lines
                 .iter()
+                .skip(first)
                 .take(usize::from(inner.height))
                 .map(|line| Line::styled(line.clone(), tui_theme::text()))
                 .collect();
@@ -5283,8 +5340,15 @@ impl App {
                 tui_theme::muted(),
             ),
         ];
+        let offset = if area.height >= 4 { mascot_width } else { 1 };
         let cwd = Line::from(vec![
-            Span::styled(self.cwd.clone(), tui_theme::muted()),
+            Span::styled(
+                tui_layout::tail(
+                    &clean_text(&self.cwd),
+                    usize::from(area.width.saturating_sub(offset + 20)),
+                ),
+                tui_theme::muted(),
+            ),
             Span::styled(
                 format!(
                     "  ·  session {}",
@@ -5315,7 +5379,6 @@ impl App {
                 );
             }
         }
-        let offset = if area.height >= 4 { mascot_width } else { 1 };
         frame.render_widget(
             Paragraph::new(Line::from(brand)),
             Rect {
@@ -5524,7 +5587,7 @@ impl App {
         let composer_height = composer_height(&self.input, composer_width, area.height);
         let [conversation, composer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(composer_height)]).areas(area);
-        let content = tui_theme::inset(conversation, 1, 2, 1);
+        let content = tui_theme::inset(conversation, 1, u16::from(conversation.height >= 12), 0);
         let width = usize::from(content.width).max(1);
         let rendered = if !self.session_state.transcript.is_empty()
             || self.pending.is_some()
@@ -5542,7 +5605,10 @@ impl App {
             let Some(action) = &item.action else {
                 continue;
             };
-            if index >= follow && index < follow.saturating_add(usize::from(content.height)) {
+            if content.width > 0
+                && index >= follow
+                && index < follow.saturating_add(usize::from(content.height))
+            {
                 let row = content.y + u16::try_from(index - follow).unwrap_or(u16::MAX);
                 let hit_width = u16::try_from(item.line.width())
                     .unwrap_or(content.width)
@@ -5566,8 +5632,12 @@ impl App {
             );
         }
         self.render_chat_palette(frame, conversation);
-        if self.diff_panel && conversation.width > 40 {
-            let width = conversation.width / 2;
+        if self.diff_panel && conversation.width >= 16 {
+            let width = if conversation.width < 88 {
+                conversation.width
+            } else {
+                conversation.width / 2
+            };
             let popup = Rect {
                 x: conversation.x + conversation.width - width,
                 y: conversation.y + 1,
@@ -5607,7 +5677,10 @@ impl App {
                             } else {
                                 " "
                             },
-                            clean_text(&self.diff_files[index])
+                            tui_layout::tail(
+                                &clean_text(&self.diff_files[index]),
+                                usize::from(width.saturating_sub(6))
+                            )
                         ),
                         if index == self.diff_selected {
                             tui_theme::label()
@@ -5660,6 +5733,8 @@ impl App {
         };
         let height = if prompt.description.contains("Proposed change") {
             20
+        } else if conversation.width < 60 {
+            11
         } else {
             7
         }

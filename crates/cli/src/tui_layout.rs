@@ -1,5 +1,25 @@
 use ratatui::text::Span;
 
+pub fn tail(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if Span::raw(text).width() <= width {
+        return text.to_owned();
+    }
+    let mut remaining = width - 1;
+    let mut start = text.len();
+    for g in crate::tui_input::graphemes(text).into_iter().rev() {
+        let w = Span::raw(g).width();
+        if w > remaining {
+            break;
+        }
+        remaining -= w;
+        start -= g.len();
+    }
+    format!("…{}", &text[start..])
+}
+
 pub fn truncate_display_width(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
