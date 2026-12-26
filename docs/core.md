@@ -11,6 +11,10 @@ the same sandbox and network restrictions to foreground and background shell
 commands. Tool output is bounded before it enters the model context; the
 session log retains the full tool result where available.
 
+Automatic LSP diagnostics check the destination of a move and the changed
+files of a successful patch in order. All paths share a five-second deadline
+and an eight-message limit. Deny rules are checked separately for each path.
+
 ## Council
 
 `crates/council` persists a checkpoint after each participant result. Members
@@ -51,8 +55,9 @@ to 100 pages and extracted text to 1 MiB.
 ## Offline CLI acceptance test
 
 Run `cargo test -p accordcode --locked --offline --test core_loopback -- --ignored`
-on Linux with bubblewrap, `timeout` and the `/usr/bin/secret-tool` mount point.
+on Linux with bubblewrap, Python 3, `timeout` and the `/usr/bin/secret-tool` mount point.
 The test runs the compiled CLI with temporary storage, a dummy secret helper
 inside bubblewrap and an HTTP server bound to `127.0.0.1`. It checks a retry
 after missing connection setup, a nested scout, a queued follow-up, Council
-editing and reviewing a local file, and a read-only planning run.
+editing and reviewing a local file, a read-only planning run, stopping a retry,
+reading a notebook from an additional directory and multi-file LSP diagnostics.

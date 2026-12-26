@@ -139,6 +139,10 @@ fn check_workspace(listener: TcpListener, cwd: &std::path::Path, cli: &impl Fn(&
         .unwrap()
         .to_string();
     assert!(
+        result.contains("LSP (a.py)") && result.contains("checked a = 1"),
+        "{result}"
+    );
+    assert!(
         result.contains("LSP (b.py)") && result.contains("checked b = 2"),
         "{result}"
     );

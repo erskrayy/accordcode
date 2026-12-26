@@ -1047,23 +1047,45 @@ pub async fn run(
                         name.as_str(),
                         "apply_patch" | "write_file" | "edit_file" | "move_file"
                     )
-                    && let Some(path) = outcome.files_changed.last()
-                    && !run.config.permissions.deny.iter().any(|rule| {
-                        rule_matches(
-                            rule,
-                            "lsp",
-                            &serde_json::json!({"action":"diagnostics","path":path}),
-                        )
-                    })
-                    && let Ok(text) = crate::lsp::query(
-                        &runtime.root,
-                        &serde_json::json!({"action":"diagnostics","path":path}),
-                        &cancellation,
-                    )
-                    .await
-                    && !text.is_empty()
                 {
-                    outcome.output.push_str(&format!("\nLSP ({path}):\n{text}"));
+                    // Share the original time and message limits across the batch.
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut remaining = 8;
+                    let paths = outcome.files_changed.as_slice();
+                    let targets = if name == "move_file" {
+                        paths.last_chunk::<1>().map_or(&[][..], |last| &last[..])
+                    } else {
+                        paths
+                    };
+                    for path in targets {
+                        if cancellation.is_cancelled()
+                            || remaining == 0
+                            || tokio::time::Instant::now() >= deadline
+                        {
+                            break;
+                        }
+                        let input = json!({"action":"diagnostics","path":path});
+                        if run
+                            .config
+                            .permissions
+                            .deny
+                            .iter()
+                            .any(|rule| rule_matches(rule, "lsp", &input))
+                        {
+                            continue;
+                        }
+                        let query = crate::lsp::query(&runtime.root, &input, &cancellation);
+                        if let Ok(Ok(text)) = tokio::time::timeout_at(deadline, query).await
+                            && !text.is_empty()
+                        {
+                            outcome.output.push_str(&format!("\nLSP ({path}):"));
+                            for line in text.lines().take(remaining) {
+                                outcome.output.push('\n');
+                                outcome.output.push_str(line);
+                                remaining -= 1;
+                            }
+                        }
+                    }
                 }
                 if let Some(session) = &run.session {
                     let _ = session.append(&SessionEvent::ToolResult {
