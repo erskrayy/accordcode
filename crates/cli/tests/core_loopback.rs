@@ -84,6 +84,45 @@ fn call(name: &str, input: Value) -> Value {
     json!({"tool_calls":[{"index":0,"id":format!("call_{name}"),"type":"function","function":{"name":name,"arguments":input.to_string()}}]})
 }
 
+fn check_compaction(
+    listener: TcpListener,
+    storage: &std::path::Path,
+    cli: &impl Fn(&[&str]) -> String,
+) {
+    let server = std::thread::spawn(move || {
+        for i in 0..4 {
+            respond(&listener, json!({"content":format!("answer {i}")}));
+        }
+        let summary = respond(&listener, json!({"content":"remembered decision"}));
+        let next = respond(&listener, json!({"content":"continued"}));
+        let resumed = respond(&listener, json!({"content":"restored"}));
+        (summary, next, resumed)
+    });
+    let id = "compactcheck";
+    cli(&["--print", "initial decision", "--session-id", id]);
+    for prompt in ["second", "third", "fourth"] {
+        cli(&["--print", prompt, "--resume", id]);
+    }
+    let config = storage.join("config.json");
+    assert!(!config.exists());
+    fs::write(&config, r#"{"context_window":1000}"#).unwrap();
+    cli(&["--print", &"long prompt ".repeat(800), "--resume", id]);
+    fs::remove_file(config).unwrap();
+    cli(&["--print", "after restart", "--resume", id]);
+    let (summary, next, resumed) = server.join().unwrap();
+    assert!(summary["messages"].to_string().contains("initial decision"));
+    assert!(tools(&summary).is_empty());
+    for req in [next, resumed] {
+        let messages = req["messages"].to_string();
+        assert!(
+            messages.contains("remembered decision")
+                && messages.contains("answer 3")
+                && messages.contains("long prompt")
+                && !messages.contains("initial decision")
+        );
+    }
+}
+
 fn check_workspace(listener: TcpListener, cwd: &std::path::Path, cli: &impl Fn(&[&str]) -> String) {
     let shared = cwd.parent().unwrap().join("shared");
     fs::create_dir(&shared).unwrap();
@@ -266,6 +305,7 @@ send(method='textDocument/publishDiagnostics',params=dict(uri=doc['uri'],diagnos
         .unwrap();
     store.select_connection(&saved.profile.id).unwrap();
     check_workspace(listener.try_clone().unwrap(), &cwd, &cli);
+    check_compaction(listener.try_clone().unwrap(), &storage, &cli);
     assert_eq!(cli(&["tasks", "resume", &stopped]), stopped);
     let (pending, request) = receive(&listener);
     assert!(request.to_string().contains("stop during retry"));

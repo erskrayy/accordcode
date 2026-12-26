@@ -61,3 +61,5 @@ inside bubblewrap and an HTTP server bound to `127.0.0.1`. It checks a retry
 after missing connection setup, a nested scout, a queued follow-up, Council
 editing and reviewing a local file, a read-only planning run, stopping a retry,
 reading a notebook from an additional directory and multi-file LSP diagnostics.
+It also forces automatic context compaction and verifies that a new CLI process
+receives the summary, recent answers and the current prompt on session resume.
