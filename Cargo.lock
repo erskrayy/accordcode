@@ -13,6 +13,9 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "flate2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonschema",
  "nix",
  "ratatui",
@@ -22,6 +25,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "url",
  "zeroize",
 ]
 
