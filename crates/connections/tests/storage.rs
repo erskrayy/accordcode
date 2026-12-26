@@ -283,6 +283,25 @@ fn overrides_survive_restart_and_merge_without_crossing_connections() {
 }
 
 #[test]
+fn sign_out_detaches_key_before_failed_cleanup_and_keeps_inflight_snapshot() {
+    let dir = TestDirectory::new();
+    let vault = FakeSecretStore::default();
+    let store = FileConnectionStore::open(dir.data(), vault.clone()).unwrap();
+    let profile = create(&store, FIRST);
+    let lease = store.acquire(&profile.id).unwrap();
+    vault.0.fail_delete.store(true, Ordering::Relaxed);
+    assert!(store.sign_out(&profile).is_err());
+    assert!(store.cleanup_pending().unwrap());
+    assert!(store.acquire(&profile.id).is_err());
+    assert_eq!(lease.secret().expose(), FIRST);
+    drop(lease);
+    vault.0.fail_delete.store(false, Ordering::Relaxed);
+    store.retry_cleanup().unwrap();
+    assert!(vault.0.values.lock().unwrap().is_empty());
+    assert!(store.get(&profile.id).unwrap().is_some());
+}
+
+#[test]
 fn independent_connections_restart_defaults_and_redaction() {
     let directory = TestDirectory::new();
     let secrets = FakeSecretStore::default();

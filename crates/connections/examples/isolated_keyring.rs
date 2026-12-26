@@ -30,7 +30,20 @@ fn main() {
         .unwrap()
         .profile;
     assert_eq!(store.acquire(&p.id).unwrap().secret().expose(), b"fake-one");
-    store.save(&p, Some(&key("fake-two"))).unwrap();
+    store.sign_out(&p).unwrap();
+    assert!(store.acquire(&p.id).is_err());
+    let detached = store.get(&p.id).unwrap().unwrap();
+    let current = store
+        .rekey_if_current(&detached, &key("fake-relogin"))
+        .unwrap();
+    assert!(!current.cleanup_pending);
+    assert_eq!(
+        store.acquire(&p.id).unwrap().secret().expose(),
+        b"fake-relogin"
+    );
+    store
+        .rekey_if_current(&current.profile, &key("fake-two"))
+        .unwrap();
     assert_eq!(store.acquire(&p.id).unwrap().secret().expose(), b"fake-two");
     assert!(
         Command::new("gdbus")

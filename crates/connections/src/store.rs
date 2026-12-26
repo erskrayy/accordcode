@@ -1071,6 +1071,42 @@ impl<S: SecretStore> FileConnectionStore<S> {
         profile: &ConnectionProfile,
         key: Option<&SecretValue>,
     ) -> Result<SaveOutcome> {
+        self.save_checked(profile, key, false)
+    }
+
+    /// Replace a credential only if the profile shown at sign-in is still current.
+    pub fn rekey_if_current(
+        &self,
+        expected: &ConnectionProfile,
+        key: &SecretValue,
+    ) -> Result<SaveOutcome> {
+        self.save_checked(expected, Some(key), true)
+    }
+
+    /// Disconnect future leases before attempting vault cleanup. Existing leases
+    /// retain their own copy, just as during rotation. No remote revocation.
+    pub fn sign_out(&self, expected: &ConnectionProfile) -> Result<()> {
+        let (mut state, _lock) = self.locked_state()?;
+        let mut next = state.document.clone();
+        let profile = next
+            .connections
+            .iter_mut()
+            .find(|p| *p == expected)
+            .ok_or_else(|| storage_error("Connection changed; review before signing out"))?;
+        next.pending_cleanup.push(secret_ref(profile)?.clone());
+        profile.auth = Auth::ApiKey(SecretRef::try_from(random_id()?)?);
+        profile.model_cache = None;
+        next.catalogs.remove(&expected.id);
+        self.persist(&mut state, next)?;
+        self.clean_pending(&mut state).map_err(|_|storage_error("Signed out locally; secure-store cleanup remains pending; retry_cleanup is required"))
+    }
+
+    fn save_checked(
+        &self,
+        profile: &ConnectionProfile,
+        key: Option<&SecretValue>,
+        require_current: bool,
+    ) -> Result<SaveOutcome> {
         validate_profile(profile)?;
         if let Some(key) = key {
             validate_key(key)?;
@@ -1082,6 +1118,11 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .iter()
             .find(|entry| entry.id == profile.id)
             .cloned();
+        if require_current && previous.as_ref() != Some(profile) {
+            return Err(storage_error(
+                "Connection changed during sign-in; review and sign in again",
+            ));
+        }
         let mut saved = profile.clone();
         if let Some(key) = key {
             let reference = SecretRef::try_from(random_id()?)?;
