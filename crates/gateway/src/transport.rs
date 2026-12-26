@@ -2,9 +2,8 @@ use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use accordcode_connections::{ConnectionLease, FileConnectionStore};
 use accordcode_domain::{
-    AccordError, ApiProtocol, Cancellation, ClientAdapter, ContentBlock, ErrorKind, EventSink,
-    FinishReason, MessageRole, ModelTransport, NormalizedRequest, Result, SecretStore, StreamEvent,
-    Task,
+    AccordError, ApiProtocol, Cancellation, ContentBlock, ErrorKind, EventSink, FinishReason,
+    MessageRole, ModelTransport, NormalizedRequest, Result, SecretStore, StreamEvent, Task,
 };
 use reqwest::{
     Client, StatusCode,
@@ -223,11 +222,39 @@ pub(crate) async fn controlled<T>(
     cancellation: &Cancellation,
     deadline: tokio::time::Instant,
 ) -> Result<T> {
+    controlled_until(
+        operation,
+        cancellation,
+        (deadline, "Model request timed out"),
+    )
+    .await
+}
+
+async fn controlled_until<T>(
+    operation: impl Future<Output = Result<T>>,
+    cancellation: &Cancellation,
+    (deadline, message): (tokio::time::Instant, &'static str),
+) -> Result<T> {
     tokio::select! {
         biased;
         _ = until_cancelled(cancellation) => { cancellation.check()?; unreachable!() },
-        _ = tokio::time::sleep_until(deadline) => Err(failure("Model request timed out")),
+        _ = tokio::time::sleep_until(deadline) => Err(failure(message)),
         result = operation => result,
+    }
+}
+
+fn stream_read_deadline(
+    request_deadline: tokio::time::Instant,
+    first_token_deadline: tokio::time::Instant,
+    idle_deadline: Option<tokio::time::Instant>,
+) -> (tokio::time::Instant, &'static str) {
+    let (stream_deadline, stream_message) = idle_deadline
+        .map(|deadline| (deadline, "Provider stream stalled"))
+        .unwrap_or((first_token_deadline, "First provider token timed out"));
+    if request_deadline <= stream_deadline {
+        (request_deadline, "Model request timed out")
+    } else {
+        (stream_deadline, stream_message)
     }
 }
 
@@ -299,7 +326,11 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         )
         .await?;
         let profile = lease.profile();
-        let adapted = ClientAdapters.adapt(profile, request)?;
+        let adapted = ClientAdapters.adapt_with_override(
+            profile,
+            request,
+            lease.model_override(&request.model.model_id),
+        )?;
         crate::headers::record_request(profile, lease.secret().expose());
         let mut url = Url::parse(&profile.base_url)
             .map_err(|_| AccordError::invalid("Invalid connection URL"))?;
@@ -321,6 +352,8 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             .map_err(|_| AccordError::invalid("Invalid API credential"))?;
         authorization.set_sensitive(true);
         let mut attempt = 0;
+        let first_token_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let initial_limit = stream_read_deadline(deadline, first_token_deadline, None);
         let mut response = loop {
             cancellation.check()?;
             let mut builder = self
@@ -341,7 +374,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             } else {
                 builder = builder.header(AUTHORIZATION, authorization.clone());
             }
-            let result = controlled(
+            let result = controlled_until(
                 async {
                     builder.send().await.map_err(|error| {
                         if error.is_connect() {
@@ -352,7 +385,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                     })
                 },
                 cancellation,
-                deadline,
+                initial_limit,
             )
             .await;
             let response = match result {
@@ -362,13 +395,13 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         && error.message == "Model connection failed before response" =>
                 {
                     attempt += 1;
-                    controlled(
+                    controlled_until(
                         async {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             Ok(())
                         },
                         cancellation,
-                        deadline,
+                        initial_limit,
                     )
                     .await?;
                     continue;
@@ -392,7 +425,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 }
                 attempt += 1;
                 drop(response);
-                controlled(
+                controlled_until(
                     async {
                         tokio::time::sleep(
                             delay
@@ -403,7 +436,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         Ok(())
                     },
                     cancellation,
-                    deadline,
+                    initial_limit,
                 )
                 .await?;
                 continue;
@@ -425,15 +458,17 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         }
         let mut sse = SseDecoder::default();
         let mut decoder = Decoder::new(profile.protocol);
+        let mut idle_deadline = None;
         loop {
-            let chunk = controlled(
+            let read_limit = stream_read_deadline(deadline, first_token_deadline, idle_deadline);
+            let chunk = controlled_until(
                 async {
                     response.chunk().await.map_err(|_| {
                         failure("Provider stream interrupted; automatic replay disabled")
                     })
                 },
                 cancellation,
-                deadline,
+                read_limit,
             )
             .await?;
             let Some(chunk) = chunk else {
@@ -443,6 +478,15 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             for frame in sse.push(&chunk) {
                 for event in decoder.push(&frame?)? {
                     cancellation.check()?;
+                    if matches!(
+                        event,
+                        StreamEvent::TextDelta { .. }
+                            | StreamEvent::ReasoningDelta { .. }
+                            | StreamEvent::ToolStart { .. }
+                            | StreamEvent::ToolInputDelta { .. }
+                    ) {
+                        idle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+                    }
                     let done = matches!(event, StreamEvent::Finished(_));
                     if let Err(error) = emit(event) {
                         *sink_failed = true;

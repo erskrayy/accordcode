@@ -1,6 +1,6 @@
 use accordcode_domain::{
     AccordError, AdaptedRequest, ApiProtocol, ClientAdapter, ClientProfile, ConnectionProfile,
-    ErrorKind, NormalizedRequest, Result,
+    ContentBlock, ErrorKind, ModelMetadata, NormalizedRequest, Result,
 };
 
 use crate::{anthropic, openai_chat, openai_responses, transport::validate};
@@ -55,6 +55,17 @@ impl ClientAdapter for ClientAdapters {
         connection: &ConnectionProfile,
         request: &NormalizedRequest,
     ) -> Result<AdaptedRequest> {
+        self.adapt_with_override(connection, request, None)
+    }
+}
+
+impl ClientAdapters {
+    pub fn adapt_with_override(
+        &self,
+        connection: &ConnectionProfile,
+        request: &NormalizedRequest,
+        settings: Option<&ModelMetadata>,
+    ) -> Result<AdaptedRequest> {
         let encode = encoder(connection.client_profile, connection.protocol).ok_or_else(|| {
             unsupported("Selected client profile has no adapter for this normalized API protocol")
         })?;
@@ -72,6 +83,31 @@ impl ClientAdapter for ClientAdapters {
             &request.model.model_id,
             request.reasoning_effort,
         );
+        if let Some(settings) = settings {
+            settings.validate()?;
+            if settings.tools == Some(false) && !request.tools.is_empty() {
+                return Err(unsupported("Tools disabled for this model"));
+            }
+            for block in request.messages.iter().flat_map(|m| &m.content) {
+                match block {
+                    ContentBlock::Image { .. } if settings.vision == Some(false) => {
+                        return Err(unsupported("Images disabled for this model"));
+                    }
+                    ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                        if settings.tools == Some(false) =>
+                    {
+                        return Err(unsupported("Tool history disabled for this model"));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(limit) = settings.max_output.and_then(|n| u32::try_from(n).ok()) {
+                effective.limits.max_output_tokens = effective.limits.max_output_tokens.min(limit);
+            }
+            if settings.reasoning == Some(false) {
+                effective.reasoning_effort = accordcode_domain::ReasoningEffort::Auto;
+            }
+        }
         let mut adapted = encode(&effective)?;
         crate::headers::merge_headers(
             &mut adapted.headers,

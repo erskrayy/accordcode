@@ -60,6 +60,19 @@ pub fn effective_headers(profile: &ConnectionProfile) -> BTreeMap<String, String
     }
     for (name, value) in &profile.headers {
         let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization"
+                | "x-api-key"
+                | "host"
+                | "cookie"
+                | "proxy-authorization"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+        ) {
+            continue;
+        }
         headers.retain(|existing, _| existing.to_ascii_lowercase() != lower);
         headers.insert(lower, value.clone());
     }
@@ -76,18 +89,8 @@ pub fn merge_headers(target: &mut BTreeMap<String, String>, extra: &BTreeMap<Str
 
 pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     headers
-        .iter()
-        .map(|(name, value)| {
-            let lower = name.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "authorization" | "x-api-key" | "proxy-authorization" | "cookie"
-            ) {
-                (name.clone(), "<redacted>".to_owned())
-            } else {
-                (name.clone(), value.clone())
-            }
-        })
+        .keys()
+        .map(|name| (name.clone(), "<redacted>".to_owned()))
         .collect()
 }
 
@@ -97,20 +100,37 @@ pub fn record_headers(headers: &BTreeMap<String, String>) {
     }
 }
 
-pub fn record_request(profile: &ConnectionProfile, key: &[u8]) {
+pub fn record_request(profile: &ConnectionProfile, _key: &[u8]) {
     let mut headers = effective_headers(profile);
     if profile.protocol == accordcode_domain::ApiProtocol::AnthropicMessages {
-        headers.insert(
-            "x-api-key".to_owned(),
-            String::from_utf8_lossy(key).into_owned(),
-        );
+        headers.insert("x-api-key".to_owned(), String::new());
     } else {
-        headers.insert(
-            "authorization".to_owned(),
-            format!("Bearer {}", String::from_utf8_lossy(key)),
-        );
+        headers.insert("authorization".to_owned(), String::new());
     }
-    record_headers(&headers);
+    let _ = record_profile(profile, &headers);
+}
+
+pub(crate) fn record_profile(
+    profile: &ConnectionProfile,
+    headers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut safe = redact_headers(headers);
+    for (name, value) in headers {
+        if matches!(
+            name.as_str(),
+            "user-agent" | "originator" | "version" | "x-app" | "anthropic-version" | "accept"
+        ) && !profile
+            .headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(name))
+        {
+            safe.insert(name.clone(), value.clone());
+        }
+    }
+    if let Ok(mut slot) = LAST_HEADERS.lock() {
+        *slot = Some(safe.clone());
+    }
+    safe
 }
 
 pub fn last_effective_headers() -> Vec<(String, String)> {

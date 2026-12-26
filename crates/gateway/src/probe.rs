@@ -1,9 +1,13 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use accordcode_connections::{ConnectionLease, validate_profile};
+use accordcode_connections::{ConnectionLease, FileConnectionStore, validate_profile};
 use accordcode_domain::{
-    AccordError, ApiProtocol, ClientAdapter, ClientProfile, ErrorKind, ModelInfo, Result,
-    SecretStore, SecretValue,
+    AccordError, ApiProtocol, ClientAdapter, ClientProfile, ConnectionId, ErrorKind, ModelCache,
+    ModelInfo, Result, SecretStore, SecretValue,
 };
 use reqwest::{Client, StatusCode, header::HeaderValue};
 use serde_json::Value;
@@ -57,6 +61,9 @@ fn auth_headers(
 ) -> Result<BTreeMap<String, String>> {
     let mut headers = profile_headers.clone();
     if protocol == ApiProtocol::AnthropicMessages {
+        headers
+            .entry("anthropic-version".into())
+            .or_insert_with(|| "2023-06-01".into());
         let mut value = HeaderValue::from_bytes(key.expose())
             .map_err(|_| AccordError::invalid("Invalid API key"))?;
         value.set_sensitive(true);
@@ -86,6 +93,18 @@ pub async fn fetch_models_with_key(
     custom_headers: &BTreeMap<String, String>,
     key: &SecretValue,
 ) -> Result<ModelFetch> {
+    fetch_catalog_with_key(base_url, protocol, client_profile, custom_headers, key)
+        .await
+        .map(|(fetch, _)| fetch)
+}
+
+pub async fn fetch_catalog_with_key(
+    base_url: &str,
+    protocol: ApiProtocol,
+    client_profile: ClientProfile,
+    custom_headers: &BTreeMap<String, String>,
+    key: &SecretValue,
+) -> Result<(ModelFetch, BTreeMap<String, ModelMetadata>)> {
     let profile = accordcode_domain::ConnectionProfile {
         id: "probe".to_owned().try_into().unwrap(),
         name: "probe".to_owned(),
@@ -114,7 +133,7 @@ pub async fn fetch_models_with_key(
     let mut last_error: Option<String> = None;
     for url in endpoints {
         let header_map = auth_headers(protocol, key, &headers)?;
-        crate::headers::record_headers(&header_map);
+        let diagnostics = crate::headers::record_profile(&profile, &header_map);
         let mut request = client.get(url.clone());
         for (name, value) in &header_map {
             if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
@@ -150,12 +169,17 @@ pub async fn fetch_models_with_key(
             ));
             continue;
         }
-        let bytes = response
-            .bytes()
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|_| failure("Cannot read model list response"))?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err(failure("Model list response is too large"));
+            .map_err(|_| failure("Cannot read model list response"))?
+        {
+            if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+                return Err(failure("Model list response is too large"));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| failure("Model list response is not valid JSON"))?;
@@ -163,11 +187,14 @@ pub async fn fetch_models_with_key(
         if models.is_empty() {
             return Err(failure("Model list response contained no models"));
         }
-        return Ok(ModelFetch {
-            models,
-            url: url.to_string(),
-            headers: header_map,
-        });
+        return Ok((
+            ModelFetch {
+                models,
+                url: url.to_string(),
+                headers: diagnostics,
+            },
+            parse_catalog(&value)?,
+        ));
     }
     if unauthorized {
         return Err(AccordError::invalid("API key rejected (ключ отклонён)"));
@@ -182,13 +209,77 @@ pub async fn fetch_models_with_key(
     ))
 }
 
-pub fn parse_models(value: &Value) -> Result<Vec<ModelInfo>> {
+fn entries(value: &Value) -> Result<&Vec<Value>> {
     let list = value
         .get("data")
         .and_then(Value::as_array)
         .or_else(|| value.get("models").and_then(Value::as_array))
         .or_else(|| value.as_array())
         .ok_or_else(|| failure("Model list response has no data/models array"))?;
+    Ok(list)
+}
+
+pub use accordcode_domain::ModelMetadata;
+
+pub fn parse_catalog(value: &Value) -> Result<BTreeMap<String, ModelMetadata>> {
+    let mut catalog = BTreeMap::new();
+    for item in entries(value)? {
+        let Some(model) = parse_list(std::slice::from_ref(item))?.pop() else {
+            continue;
+        };
+        let rate = |direct: &str, nested: &str| {
+            item.get(direct).and_then(parse_price).or_else(|| {
+                item["pricing"]
+                    .get(nested)
+                    .and_then(parse_price)
+                    .map(|v| v * 1e6)
+                    .filter(|v| v.is_finite())
+            })
+        };
+        let supported = |name: &str| {
+            item["supported_parameters"]
+                .as_array()
+                .filter(|list| list.iter().any(|s| s == name))
+                .map(|_| true)
+        };
+        let capability = |name: &str| {
+            item["capabilities"][name]
+                .as_bool()
+                .or_else(|| item["capabilities"][name]["supported"].as_bool())
+        };
+        catalog.entry(model.id).or_insert_with(|| ModelMetadata {
+            context_window: model.context_window,
+            max_output: [
+                "/max_output_tokens",
+                "/max_completion_tokens",
+                "/top_provider/max_completion_tokens",
+            ]
+            .into_iter()
+            .filter_map(|p| item.pointer(p))
+            .find_map(|v| v.as_u64().filter(|v| *v > 0)),
+            reasoning: capability("reasoning")
+                .or_else(|| capability("thinking"))
+                .or_else(|| supported("reasoning"))
+                .or_else(|| supported("reasoning_effort")),
+            tools: capability("tools").or_else(|| supported("tools")),
+            vision: capability("vision").or_else(|| {
+                item["architecture"]["input_modalities"]
+                    .as_array()
+                    .map(|m| m.iter().any(|v| v == "image"))
+            }),
+            input: rate("price_in_per_million", "prompt"),
+            output: rate("price_out_per_million", "completion"),
+            cache_read: rate("cache_read_per_million", "input_cache_read"),
+            cache_write: rate("cache_write_per_million", "input_cache_write"),
+        });
+    }
+    Ok(catalog)
+}
+
+pub fn parse_models(value: &Value) -> Result<Vec<ModelInfo>> {
+    parse_list(entries(value)?)
+}
+fn parse_list(list: &[Value]) -> Result<Vec<ModelInfo>> {
     let mut models = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for item in list {
@@ -230,19 +321,24 @@ pub fn parse_models(value: &Value) -> Result<Vec<ModelInfo>> {
             _ => continue,
         };
         let id = id.trim().to_owned();
-        if id.is_empty() || !seen.insert(id.clone()) {
+        if id.is_empty() || id.chars().any(char::is_control) || !seen.insert(id.clone()) {
             continue;
         }
-        let free = price_in.is_some_and(|price| price <= 0.0);
-        let context_window = ["context_length", "context_window", "max_model_len"]
-            .iter()
-            .filter_map(|key| item.get(key))
-            .find_map(|value| {
-                value
-                    .as_u64()
-                    .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
-                    .filter(|value| (1000..=100_000_000).contains(value))
-            });
+        let free = price_in == Some(0.0) && price_out == Some(0.0);
+        let context_window = [
+            "context_length",
+            "context_window",
+            "max_model_len",
+            "max_input_tokens",
+        ]
+        .iter()
+        .filter_map(|key| item.get(key))
+        .find_map(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+                .filter(|value| (1000..=100_000_000).contains(value))
+        });
         models.push(ModelInfo {
             id,
             context_window,
@@ -260,6 +356,7 @@ fn parse_price(value: &Value) -> Option<f64> {
         Value::String(text) => text.trim().parse::<f64>().ok(),
         _ => None,
     }
+    .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 fn first_price(
@@ -281,6 +378,40 @@ fn first_price(
         }
     }
     None
+}
+
+/// Refresh both cache representations atomically without selecting new models.
+pub async fn refresh_catalog<S: SecretStore + 'static>(
+    store: Arc<FileConnectionStore<S>>,
+    id: &ConnectionId,
+) -> Result<ModelFetch> {
+    let reader = store.clone();
+    let id = id.clone();
+    let (lease, snapshot) = tokio::task::spawn_blocking(move || reader.begin_discovery(&id))
+        .await
+        .map_err(|_| failure("Cannot acquire model discovery credentials"))??;
+    let profile = lease.profile();
+    let fetched_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| failure("Invalid system time"))?
+        .as_secs();
+    let (fetch, catalog) = fetch_catalog_with_key(
+        &profile.base_url,
+        profile.protocol,
+        profile.client_profile,
+        &profile.headers,
+        lease.secret(),
+    )
+    .await?;
+    drop(lease);
+    let cache = ModelCache {
+        models: fetch.models.clone(),
+        fetched_at,
+    };
+    tokio::task::spawn_blocking(move || store.commit_discovery(snapshot, cache, catalog))
+        .await
+        .map_err(|_| failure("Model catalog write interrupted"))??;
+    Ok(fetch)
 }
 
 /// Check the configured API via its model-list endpoint without running inference.
@@ -326,6 +457,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn catalog_requires_explicit_units_and_keeps_unknowns() {
+        let mut data=parse_catalog(&json!({"data":[{"id":"m","top_provider":{"max_completion_tokens":99},"pricing":{"prompt":"0.000001","completion":"-1","input_cache_read":"0.0000005","input_cache_write":"NaN"},"supported_parameters":["tools","reasoning"],"architecture":{"input_modalities":["image"]}},"manual"]})).unwrap();
+        assert_eq!(data["manual"], ModelMetadata::default());
+        let m = data.get_mut("m").unwrap();
+        assert_eq!(
+            (m.input, m.output, m.cache_read, m.cache_write),
+            (Some(1.), None, Some(0.5), None)
+        );
+        assert_eq!(
+            (m.tools, m.reasoning, m.vision, m.max_output),
+            (Some(true), Some(true), Some(true), Some(99))
+        );
+        m.apply_overrides(&ModelMetadata {
+            tools: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!((m.tools, m.input), (Some(false), Some(1.)));
+    }
+
+    #[test]
     fn parses_model_context_limits_safely() {
         let models = parse_models(&serde_json::json!({"data": [
             {"id":"a", "context_length": 65536},
@@ -361,7 +513,39 @@ mod tests {
         let alt = json!({"models": [{"name": "m1"}, {"id": "m2", "input_price": 0}]});
         let models = parse_models(&alt).unwrap();
         assert_eq!(models.len(), 2);
-        assert!(models[1].free);
+        assert!(!models[1].free);
+    }
+
+    #[tokio::test]
+    async fn discovery_redacts_custom_headers_and_preserves_anthropic_version() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[\"fixture\"]}")
+                .await
+                .unwrap();
+            String::from_utf8(bytes).unwrap()
+        });
+        let result = fetch_models_with_key(
+            &url,
+            ApiProtocol::AnthropicMessages,
+            ClientProfile::Default,
+            &[("X-Private".into(), "dummy-custom".into())].into(),
+            &SecretValue::from_bytes(b"dummy-key".to_vec()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!format!("{result:?}").contains("dummy-"));
+        let request = server.await.unwrap();
+        assert!(request.contains("anthropic-version: 2023-06-01"));
+        assert!(request.contains("x-api-key: dummy-key"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod anthropic;
 pub mod headers;
+mod oauth;
 mod openai_chat;
 mod openai_responses;
 mod probe;
@@ -10,10 +11,14 @@ mod session;
 mod sse;
 mod transport;
 
+pub use oauth::{
+    OAuthAuthorization, OpenRouterOAuth, PendingHeadlessOpenRouterOAuth, PendingOpenRouterOAuth,
+};
 pub use profiles::{ClientAdapters, effective_reasoning_effort, validate_native_claude};
 pub use session::LocalGateway;
 pub use transport::HttpModelTransport;
 
 pub use probe::{
-    ModelFetch, check_connection, check_connection_detailed, fetch_models_with_key, parse_models,
+    ModelFetch, ModelMetadata, check_connection, check_connection_detailed, fetch_catalog_with_key,
+    fetch_models_with_key, parse_catalog, parse_models, refresh_catalog,
 };

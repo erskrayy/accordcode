@@ -551,7 +551,7 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
 
 #[tokio::test]
 async fn http_errors_are_redacted_and_retry_is_bounded_before_output() {
-    for status in [401, 429, 503] {
+    for status in [400, 401, 403, 404, 429, 500, 503] {
         let server = MockServer::new(vec![Reply::status(status), Reply::sse(CHAT)]).await;
         let setup = Setup::new(
             format!("{}/custom/v1/", server.url),
@@ -560,8 +560,8 @@ async fn http_errors_are_redacted_and_retry_is_bounded_before_output() {
         );
         let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
         assert_terminal(&events, &result);
-        if status == 401 {
-            assert!(result.unwrap_err().message.contains("401"));
+        if status < 429 {
+            assert!(result.unwrap_err().message.contains(&status.to_string()));
             assert_eq!(server.requests().len(), 1);
             assert_eq!(events.len(), 1);
         } else {
@@ -853,6 +853,310 @@ async fn blocking_secret_read_does_not_block_request_timeout_or_cancellation() {
         .unwrap();
         setup.store.delete(&setup.profile.id).unwrap();
     }
+}
+
+#[tokio::test]
+async fn delayed_discovery_cannot_replace_new_limits_or_rotated_credentials() {
+    use accordcode_domain::{ModelCache, ModelInfo, ModelMetadata};
+    for rotate in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let setup = Setup::new(
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+            ApiProtocol::OpenAiChatCompletions,
+            ClientProfile::Default,
+        );
+        let id = &setup.profile.id;
+        let cache = ModelCache {
+            fetched_at: 1,
+            models: vec![ModelInfo {
+                id: "model".into(),
+                context_window: None,
+                price_in: None,
+                price_out: None,
+                free: false,
+            }],
+        };
+        let catalog = |limit| {
+            BTreeMap::from([(
+                "model".into(),
+                ModelMetadata {
+                    max_output: Some(limit),
+                    ..Default::default()
+                },
+            )])
+        };
+        setup
+            .store
+            .save_catalog(&setup.profile, cache.clone(), catalog(128))
+            .unwrap();
+        let current = setup.store.get(id).unwrap().unwrap();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            assert!(
+                String::from_utf8(bytes)
+                    .unwrap()
+                    .contains("authorization: Bearer dummy-transport-key")
+            );
+            if rotate {
+                setup
+                    .store
+                    .save(
+                        &current,
+                        Some(&SecretValue::from_bytes(ROTATED.to_vec()).unwrap()),
+                    )
+                    .unwrap();
+            } else {
+                // Same second, identical basic cache; only the extended limit changes.
+                setup
+                    .store
+                    .save_catalog(&current, cache, catalog(512))
+                    .unwrap();
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"model\",\"max_output_tokens\":256}]}").await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                accordcode_gateway::refresh_catalog(setup.store.clone(), id),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Storage);
+        if rotate {
+            assert!(setup.store.effective_catalog(id).unwrap().is_empty());
+            assert_eq!(setup.store.acquire(id).unwrap().secret().expose(), ROTATED);
+        } else {
+            assert_eq!(setup.store.effective_catalog(id).unwrap(), catalog(512));
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_catalog_updates_metadata_without_replacing_manual_models() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let setup = Setup::new(
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![];
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(socket.read_u8().await.unwrap());
+        }
+        assert!(bytes.starts_with(b"GET /v1/models HTTP/1.1"));
+        socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"new-model\",\"max_output_tokens\":512}]}").await.unwrap();
+    });
+    let id = &setup.profile.id;
+    let fetch = accordcode_gateway::refresh_catalog(setup.store.clone(), id)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    let updated = setup.store.get(id).unwrap().unwrap();
+    assert_eq!(updated.model_ids, setup.profile.model_ids);
+    assert_eq!(updated.model_cache.unwrap().models, fetch.models);
+    assert_eq!(
+        setup.store.effective_catalog(id).unwrap()["new-model"].max_output,
+        Some(512)
+    );
+}
+
+#[test]
+fn catalog_commit_rejects_profile_model_selection_changed_during_fetch() {
+    let setup = Setup::new(
+        "http://127.0.0.1:1/v1".into(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let original = setup.store.get(&setup.profile.id).unwrap().unwrap();
+    let mut changed = original.clone();
+    changed.model_ids = vec!["user-selected-model".into()];
+    setup.store.save(&changed, None).unwrap();
+    let cache = accordcode_domain::ModelCache {
+        models: vec![accordcode_domain::ModelInfo {
+            id: "provider-model".into(),
+            context_window: None,
+            price_in: None,
+            price_out: None,
+            free: false,
+        }],
+        fetched_at: 10,
+    };
+    let catalog = std::collections::BTreeMap::from([(
+        "provider-model".into(),
+        accordcode_domain::ModelMetadata::default(),
+    )]);
+    assert!(setup.store.save_catalog(&original, cache, catalog).is_err());
+    assert_eq!(
+        setup
+            .store
+            .get(&setup.profile.id)
+            .unwrap()
+            .unwrap()
+            .model_ids,
+        vec!["user-selected-model"]
+    );
+}
+
+#[tokio::test]
+async fn router_relogin_requires_current_official_profile_and_preserves_selection() {
+    use accordcode_gateway::OpenRouterOAuth;
+    let setup = Setup::new(
+        "http://127.0.0.1:1".into(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let new_key = || SecretValue::from_bytes(ROTATED.to_vec()).unwrap();
+    let relogin = |profile| OpenRouterOAuth::relogin(setup.store.clone(), profile, new_key());
+    assert!(relogin(setup.profile.clone()).await.is_err());
+    let profile = OpenRouterOAuth::create_connection(
+        setup.store.clone(),
+        "router".into(),
+        vec!["mock/model".into()],
+        SecretValue::from_bytes(KEY.to_vec()).unwrap(),
+    )
+    .await
+    .unwrap()
+    .profile;
+    setup.store.select_connection(&profile.id).unwrap();
+    let mut edited = profile.clone();
+    edited.name = "renamed".into();
+    setup.store.save(&edited, None).unwrap();
+    assert!(relogin(profile.clone()).await.is_err());
+    assert_eq!(
+        setup.store.acquire(&profile.id).unwrap().secret().expose(),
+        KEY
+    );
+    let current = relogin(edited.clone()).await.unwrap().profile;
+    assert_eq!(current.id, profile.id);
+    assert_eq!(current.name, edited.name);
+    assert_eq!(
+        setup.store.acquire(&profile.id).unwrap().secret().expose(),
+        ROTATED
+    );
+    assert!(setup.store.sign_out(&edited).is_err());
+    setup.store.sign_out(&current).unwrap();
+    assert!(setup.store.acquire(&profile.id).is_err());
+    let signed_out = setup.store.get(&profile.id).unwrap().unwrap();
+    assert_eq!(signed_out.model_ids, profile.model_ids);
+    assert_eq!(
+        setup.store.selected_connection().unwrap(),
+        Some(profile.id.clone())
+    );
+    relogin(signed_out).await.unwrap();
+    assert_eq!(
+        setup.store.acquire(&profile.id).unwrap().secret().expose(),
+        ROTATED
+    );
+    setup.store.delete(&profile.id).unwrap();
+    assert!(relogin(current).await.is_err());
+    assert!(setup.store.get(&profile.id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn openrouter_connection_stores_key_only_in_vault_and_pins_api_base() {
+    let setup = Setup::new(
+        "http://127.0.0.1:1".into(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let saved = accordcode_gateway::OpenRouterOAuth::create_connection(
+        setup.store.clone(),
+        "router".into(),
+        vec!["mock/model".into()],
+        SecretValue::from_bytes(ROTATED.to_vec()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.profile.base_url, "https://openrouter.ai/api/v1");
+    assert_eq!(saved.profile.protocol, ApiProtocol::OpenAiChatCompletions);
+    assert_eq!(
+        setup
+            .store
+            .acquire(&saved.profile.id)
+            .unwrap()
+            .secret()
+            .expose(),
+        ROTATED
+    );
+    assert_eq!(
+        setup
+            .store
+            .acquire(&setup.profile.id)
+            .unwrap()
+            .secret()
+            .expose(),
+        KEY
+    );
+    assert!(
+        !fs::read_to_string(setup.directory.join("storage/connections.json"))
+            .unwrap()
+            .contains("dummy-rotated-key")
+    );
+}
+
+#[tokio::test]
+async fn model_overrides_limit_generation_and_reject_unsupported_inputs_before_http() {
+    use accordcode_domain::ModelMetadata;
+    let server = MockServer::new(vec![Reply::sse(CHAT)]).await;
+    let setup = Setup::new(
+        server.url.clone(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let request = setup.request();
+    let set = |settings| {
+        setup
+            .store
+            .set_model_override(&setup.profile.id, "dummy-model", Some(settings))
+            .unwrap()
+    };
+    set(ModelMetadata {
+        tools: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(
+        setup
+            .run(&request, Cancellation::default())
+            .await
+            .1
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    set(ModelMetadata {
+        vision: Some(false),
+        max_output: Some(42),
+        ..Default::default()
+    });
+    let mut image = request.clone();
+    image.messages[0].content.push(ContentBlock::Image {
+        media_type: "image/png".into(),
+        data: "YWJj".into(),
+    });
+    assert_eq!(
+        setup
+            .run(&image, Cancellation::default())
+            .await
+            .1
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    assert!(server.requests().is_empty());
+    setup
+        .run(&request, Cancellation::default())
+        .await
+        .1
+        .unwrap();
+    assert_eq!(server.requests()[0].body["max_completion_tokens"], 42);
+    assert_eq!(request.limits.max_output_tokens, 100);
 }
 
 #[tokio::test]

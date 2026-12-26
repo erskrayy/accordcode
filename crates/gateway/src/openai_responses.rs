@@ -58,9 +58,24 @@ struct Part {
     ended: bool,
 }
 
+#[derive(Default)]
+struct Summary {
+    text: String,
+    wrapped: bool,
+    text_done: bool,
+    closed: bool,
+}
+
 enum ItemContent {
     Message(BTreeMap<u32, Part>),
-    Tool { block_index: u32, tool: ToolCall },
+    Reasoning {
+        block_index: u32,
+        parts: Vec<Summary>,
+    },
+    Tool {
+        block_index: u32,
+        tool: ToolCall,
+    },
 }
 
 struct Item {
@@ -85,6 +100,23 @@ impl Item {
                     || text(value, "name")? != tool.name
                 {
                     return Err(invalid_stream());
+                }
+            }
+            ItemContent::Reasoning { parts, .. } => {
+                if text(value, "type")? != "reasoning" {
+                    return Err(invalid_stream());
+                }
+                let summary = value["summary"].as_array().ok_or_else(invalid_stream)?;
+                if summary.len() != parts.len() {
+                    return Err(invalid_stream());
+                }
+                for (entry, part) in summary.iter().zip(parts) {
+                    if !part.closed
+                        || text(entry, "type")? != "summary_text"
+                        || text(entry, "text")? != part.text
+                    {
+                        return Err(invalid_stream());
+                    }
                 }
             }
             ItemContent::Message(parts) => {
@@ -199,6 +231,18 @@ impl Decoder {
                         }
                         ItemContent::Tool { block_index, tool }
                     }
+                    "reasoning" => {
+                        if item["summary"]
+                            .as_array()
+                            .is_none_or(|parts| !parts.is_empty())
+                        {
+                            return Err(unsupported());
+                        }
+                        ItemContent::Reasoning {
+                            block_index: self.block()?,
+                            parts: Vec::new(),
+                        }
+                    }
                     _ => return Err(unsupported()),
                 };
                 self.items.insert(
@@ -282,6 +326,63 @@ impl Decoder {
                         return Err(invalid_stream());
                     }
                     events.extend(tool.end(*block_index)?);
+                }
+            }
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done" => {
+                let item = self.item(&value)?;
+                let ItemContent::Reasoning { block_index, parts } = &mut item.content else {
+                    return Err(invalid_stream());
+                };
+                let i = index(&value, "summary_index")? as usize;
+                let added = kind == "response.reasoning_summary_part.added";
+                if i == parts.len() && i < 1024 && parts.last().is_none_or(|p| p.closed) {
+                    parts.push(Summary {
+                        wrapped: added,
+                        ..Default::default()
+                    });
+                } else if added {
+                    return Err(invalid_stream());
+                }
+                let part = parts
+                    .get_mut(i)
+                    .filter(|p| !p.closed)
+                    .ok_or_else(invalid_stream)?;
+                if added || kind == "response.reasoning_summary_part.done" {
+                    if !part.wrapped
+                        || part.text_done == added
+                        || text(&value["part"], "type")? != "summary_text"
+                        || text(&value["part"], "text")? != part.text
+                    {
+                        return Err(invalid_stream());
+                    }
+                    part.closed = !added;
+                    return Ok(events);
+                }
+                if part.text_done {
+                    return Err(invalid_stream());
+                }
+                if kind == "response.reasoning_summary_text.done" {
+                    if text(&value, "text")? != part.text {
+                        return Err(invalid_stream());
+                    }
+                    part.text_done = true;
+                    part.closed = !part.wrapped;
+                    return Ok(events);
+                }
+                let accumulated = &mut part.text;
+                let delta = text(&value, "delta")?;
+                if accumulated.len() + delta.len() > 8 * 1024 * 1024 {
+                    return Err(invalid_stream());
+                }
+                accumulated.push_str(delta);
+                if !delta.is_empty() {
+                    events.push(StreamEvent::ReasoningDelta {
+                        block_index: *block_index,
+                        text: delta.to_owned(),
+                    });
                 }
             }
             "response.content_part.done" => {

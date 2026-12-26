@@ -81,6 +81,8 @@ version = "0.1.2"
 dependencies = [
  "accordcode-connections",
  "accordcode-domain",
+ "aws-lc-rs",
+ "base64 0.23.1",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -122,6 +122,186 @@ fn create(store: &FileConnectionStore<FakeSecretStore>, value: &[u8]) -> Connect
 }
 
 #[test]
+fn catalog_is_atomic_survives_restart_and_invalidates_on_endpoint_change() {
+    use accordcode_domain::{ModelCache, ModelInfo, ModelMetadata};
+    let dir = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(dir.data(), secrets.clone()).unwrap();
+    let p = create(&store, FIRST);
+    let model = &p.model_ids[0];
+    let cache = ModelCache {
+        fetched_at: 5,
+        models: vec![ModelInfo {
+            id: model.clone(),
+            context_window: None,
+            price_in: None,
+            price_out: None,
+            free: false,
+        }],
+    };
+    let catalog = std::collections::BTreeMap::from([(
+        model.clone(),
+        ModelMetadata {
+            tools: Some(true),
+            max_output: Some(512),
+            ..Default::default()
+        },
+    )]);
+    store
+        .set_model_override(
+            &p.id,
+            model,
+            Some(ModelMetadata {
+                tools: Some(false),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    store
+        .save_catalog(&p, cache.clone(), catalog.clone())
+        .unwrap();
+    assert!(
+        store
+            .save_catalog(&p, cache.clone(), catalog.clone())
+            .is_err()
+    );
+    drop(store);
+    let store = FileConnectionStore::open(dir.data(), secrets).unwrap();
+    let current = store.get(&p.id).unwrap().unwrap();
+    assert_eq!(current.model_cache.as_ref(), Some(&cache));
+    let path = dir.data().join("connections.json");
+    let before = fs::read(&path).unwrap();
+    let mut wrong = cache.clone();
+    wrong.models[0].id = "unrelated".into();
+    assert!(
+        store
+            .save_catalog(&current, wrong, catalog.clone())
+            .is_err()
+    );
+    let mut older = cache.clone();
+    older.fetched_at -= 1;
+    assert!(
+        store
+            .save_catalog(&current, older, catalog.clone())
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let effective = store.effective_catalog(&p.id).unwrap();
+    assert_eq!(
+        (effective[model].tools, effective[model].max_output),
+        (Some(false), Some(512))
+    );
+    store.set_model_override(&p.id, model, None).unwrap();
+    assert_eq!(store.effective_catalog(&p.id).unwrap(), catalog);
+    let backup = dir.0.join("backup");
+    store.backup(&backup).unwrap();
+    let target =
+        FileConnectionStore::open(dir.0.join("target"), FakeSecretStore::default()).unwrap();
+    target.restore(&backup).unwrap();
+    assert_eq!(target.effective_catalog(&p.id).unwrap(), catalog);
+    target
+        .set_model_override(
+            &p.id,
+            model,
+            Some(ModelMetadata {
+                tools: Some(false),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    target.clear_catalog(&p.id).unwrap();
+    let cleared = target.effective_catalog(&p.id).unwrap();
+    assert_eq!(
+        (cleared[model].tools, cleared[model].max_output),
+        (Some(false), None)
+    );
+    assert!(target.get(&p.id).unwrap().unwrap().model_cache.is_none());
+    let mut changed = current.clone();
+    changed.base_url = "https://other.example.test/v1".into();
+    store.save(&changed, None).unwrap();
+    assert!(store.save_catalog(&current, cache, catalog).is_err());
+    assert!(store.effective_catalog(&p.id).unwrap().is_empty());
+    assert!(store.get(&p.id).unwrap().unwrap().model_cache.is_none());
+}
+
+#[test]
+fn overrides_survive_restart_and_merge_without_crossing_connections() {
+    use accordcode_domain::ModelMetadata;
+    let a = TestDirectory::new();
+    let b = TestDirectory::new();
+    let vault = FakeSecretStore::default();
+    let source = FileConnectionStore::open(a.data(), vault.clone()).unwrap();
+    let first = create(&source, FIRST);
+    let other = create(&source, SECOND);
+    let model = &first.model_ids[0];
+    let settings = ModelMetadata {
+        tools: Some(false),
+        input: Some(0.),
+        max_output: Some(512),
+        ..Default::default()
+    };
+    source
+        .set_model_override(&first.id, model, Some(settings.clone()))
+        .unwrap();
+    assert!(
+        source
+            .set_model_override(
+                &first.id,
+                model,
+                Some(ModelMetadata {
+                    input: Some(f64::NAN),
+                    ..Default::default()
+                })
+            )
+            .is_err()
+    );
+    drop(source);
+    let source = FileConnectionStore::open(a.data(), vault.clone()).unwrap();
+    assert!(source.model_overrides(&other.id).unwrap().is_empty());
+    assert_eq!(source.model_overrides(&first.id).unwrap()[model], settings);
+    let file = a.0.join("export");
+    source.backup(&file).unwrap();
+    let target = FileConnectionStore::open(b.data(), vault).unwrap();
+    let preview = target.preview_import(&file).unwrap();
+    assert_eq!(
+        preview.incoming_overrides(&first.id).unwrap()[model],
+        settings
+    );
+    target.import_missing(preview).unwrap();
+    assert_eq!(target.model_overrides(&first.id).unwrap()[model], settings);
+    target.set_model_override(&first.id, model, None).unwrap();
+    target
+        .import_missing(target.preview_import(&file).unwrap())
+        .unwrap();
+    assert!(target.model_overrides(&first.id).unwrap().is_empty());
+    source.delete(&first.id).unwrap();
+    assert!(source.model_overrides(&first.id).is_err());
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(a.data().join("connections.json")).unwrap()).unwrap();
+    assert_eq!(json["version"], 1);
+    assert!(json.get("model_overrides").is_none());
+}
+
+#[test]
+fn sign_out_detaches_key_before_failed_cleanup_and_keeps_inflight_snapshot() {
+    let dir = TestDirectory::new();
+    let vault = FakeSecretStore::default();
+    let store = FileConnectionStore::open(dir.data(), vault.clone()).unwrap();
+    let profile = create(&store, FIRST);
+    let lease = store.acquire(&profile.id).unwrap();
+    vault.0.fail_delete.store(true, Ordering::Relaxed);
+    assert!(store.sign_out(&profile).is_err());
+    assert!(store.cleanup_pending().unwrap());
+    assert!(store.acquire(&profile.id).is_err());
+    assert_eq!(lease.secret().expose(), FIRST);
+    drop(lease);
+    vault.0.fail_delete.store(false, Ordering::Relaxed);
+    store.retry_cleanup().unwrap();
+    assert!(vault.0.values.lock().unwrap().is_empty());
+    assert!(store.get(&profile.id).unwrap().is_some());
+}
+
+#[test]
 fn independent_connections_restart_defaults_and_redaction() {
     let directory = TestDirectory::new();
     let secrets = FakeSecretStore::default();
@@ -546,7 +726,15 @@ fn metadata_backup_round_trip_needs_rekey() {
     let target_secrets = FakeSecretStore::default();
     let target = FileConnectionStore::open(target_directory.data(), target_secrets).unwrap();
     target.restore(&backup).unwrap();
-    assert_eq!(target.list().unwrap(), vec![profile.clone()]);
+    let restored = target.get(&profile.id).unwrap().unwrap();
+    assert_ne!(restored.auth, profile.auth);
+    assert_eq!(
+        restored,
+        ConnectionProfile {
+            auth: restored.auth.clone(),
+            ..profile.clone()
+        }
+    );
     assert_eq!(
         target.selected_connection().unwrap(),
         Some(profile.id.clone())
@@ -718,4 +906,37 @@ fn backup_rejects_fifo_parent_without_blocking() {
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
 
     assert!(store.backup(fifo.join("connections-backup.json")).is_err());
+}
+
+#[test]
+fn preview_skips_conflicts_rejects_stale_targets_and_isolates_shared_vault() {
+    let a = TestDirectory::new();
+    let b = TestDirectory::new();
+    let vault = FakeSecretStore::default();
+    let source = FileConnectionStore::open(a.data(), vault.clone()).unwrap();
+    let target = FileConnectionStore::open(b.data(), vault).unwrap();
+    let first = create(&source, FIRST);
+    let file = a.0.join("export");
+    source.backup(&file).unwrap();
+    let plan = target.preview_import(&file).unwrap();
+    assert_eq!(plan.additions(), std::slice::from_ref(&first.id));
+    let local = create(&target, SECOND);
+    target.select_connection(&local.id).unwrap();
+    assert!(target.import_missing(plan).is_err());
+    assert_eq!(target.list().unwrap(), vec![local.clone()]);
+    target
+        .import_missing(target.preview_import(&file).unwrap())
+        .unwrap();
+    assert_eq!(
+        target.selected_connection().unwrap(),
+        Some(local.id.clone())
+    );
+    assert!(target.acquire(&first.id).is_err());
+    let again = target.preview_import(&file).unwrap();
+    assert_eq!(again.conflicts(), std::slice::from_ref(&first.id));
+    assert!(again.additions().is_empty());
+    target.import_missing(again).unwrap();
+    target.delete(&first.id).unwrap();
+    assert_eq!(source.acquire(&first.id).unwrap().secret().expose(), FIRST);
+    assert_eq!(target.acquire(&local.id).unwrap().secret().expose(), SECOND);
 }

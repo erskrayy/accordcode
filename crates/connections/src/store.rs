@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -9,7 +9,8 @@ use std::{
 
 use accordcode_domain::{
     AccordError, ApiProtocol, Auth, ClientProfile, ConnectionId, ConnectionProfile,
-    ConnectionStore, ErrorKind, Result, SecretRef, SecretStore, SecretValue,
+    ConnectionStore, ErrorKind, ModelCache, ModelMetadata, Result, SecretRef, SecretStore,
+    SecretValue,
 };
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,9 @@ use url::{Host, Url};
 use crate::secrets::validate_key;
 
 const FORMAT_VERSION: u16 = 1;
+const OVERRIDES_VERSION: u16 = 2;
+const CATALOG_VERSION: u16 = 3;
+type Catalog = BTreeMap<String, ModelMetadata>;
 const LEASE_LOCK_FILE: &str = ".connections-leases.lock";
 
 pub(crate) fn storage_error(message: &'static str) -> AccordError {
@@ -128,14 +132,19 @@ fn validate_backup_headers(document: &Document) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u16,
     connections: Vec<ConnectionProfile>,
+    #[serde(default)]
     pending_cleanup: Vec<SecretRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_connection: Option<ConnectionId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_overrides: BTreeMap<ConnectionId, Catalog>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    catalogs: BTreeMap<ConnectionId, Catalog>,
 }
 
 impl Default for Document {
@@ -145,13 +154,36 @@ impl Default for Document {
             connections: Vec::new(),
             pending_cleanup: Vec::new(),
             selected_connection: None,
+            model_overrides: BTreeMap::new(),
+            catalogs: BTreeMap::new(),
         }
     }
 }
 
 impl Document {
+    fn required_version(&self) -> u16 {
+        if !self.catalogs.is_empty() {
+            CATALOG_VERSION
+        } else if self.model_overrides.is_empty() {
+            FORMAT_VERSION
+        } else {
+            OVERRIDES_VERSION
+        }
+    }
+
+    fn require_connection(&self, id: &ConnectionId) -> Result<()> {
+        if self.connections.iter().any(|p| p.id == *id) {
+            Ok(())
+        } else {
+            Err(AccordError {
+                kind: ErrorKind::NotFound,
+                message: "Connection not found".into(),
+            })
+        }
+    }
+
     fn validate(&self) -> Result<()> {
-        if self.version != FORMAT_VERSION {
+        if self.version != self.required_version() {
             return Err(storage_error("Unsupported connections format version"));
         }
         let mut identifiers = HashSet::new();
@@ -162,6 +194,25 @@ impl Document {
             if !identifiers.insert(&profile.id) || !references.insert(secret_ref(profile)?) {
                 return Err(storage_error("Duplicate connection ID or secret reference"));
             }
+            if let Some(catalog) = self.catalogs.get(&profile.id) {
+                let cache = profile
+                    .model_cache
+                    .as_ref()
+                    .ok_or_else(|| storage_error("Missing model cache"))?;
+                let ids: HashSet<_> = cache.models.iter().map(|m| &m.id).collect();
+                if ids.len() != cache.models.len()
+                    || ids.len() != catalog.len()
+                    || catalog.keys().any(|id| !ids.contains(id))
+                    || cache.models.iter().any(|m| {
+                        [m.price_in, m.price_out]
+                            .into_iter()
+                            .flatten()
+                            .any(|p| !p.is_finite() || p < 0.0)
+                    })
+                {
+                    return Err(storage_error("Invalid model catalog snapshot"));
+                }
+            }
         }
         if self
             .selected_connection
@@ -169,6 +220,20 @@ impl Document {
             .is_some_and(|id| !identifiers.contains(id))
         {
             return Err(storage_error("Selected connection does not exist"));
+        }
+        for (id, models) in self.model_overrides.iter().chain(&self.catalogs) {
+            if !identifiers.contains(id) || models.is_empty() {
+                return Err(storage_error("Invalid model metadata owner"));
+            }
+            for (model, settings) in models {
+                if model.is_empty()
+                    || model.trim() != model
+                    || model.chars().any(char::is_control)
+                    || settings.validate().is_err()
+                {
+                    return Err(storage_error("Invalid model metadata"));
+                }
+            }
         }
         for reference in &self.pending_cleanup {
             if !references.insert(reference) {
@@ -179,6 +244,42 @@ impl Document {
         }
         Ok(())
     }
+}
+
+/// Immutable snapshot of a validated backup and its intended destination.
+pub struct ImportPreview {
+    directory: PathBuf,
+    before: Document,
+    after: Document,
+    additions: Vec<ConnectionId>,
+    conflicts: Vec<ConnectionId>,
+}
+
+impl ImportPreview {
+    pub fn incoming_overrides(
+        &self,
+        id: &ConnectionId,
+    ) -> Option<&BTreeMap<String, ModelMetadata>> {
+        if self.before.model_overrides.contains_key(id) {
+            return None;
+        }
+        self.after.model_overrides.get(id)
+    }
+    pub fn additions(&self) -> &[ConnectionId] {
+        &self.additions
+    }
+    pub fn conflicts(&self) -> &[ConnectionId] {
+        &self.conflicts
+    }
+    pub fn incoming(&self) -> &[ConnectionProfile] {
+        &self.after.connections[self.before.connections.len()..]
+    }
+}
+
+/// Provider data captured with the credentials before starting discovery.
+pub struct CatalogSnapshot {
+    profile: ConnectionProfile,
+    catalog: Option<Catalog>,
 }
 
 struct State {
@@ -204,6 +305,7 @@ pub struct SaveOutcome {
 
 pub struct ConnectionLease<S: SecretStore> {
     inner: Arc<Inner<S>>,
+    overrides: BTreeMap<String, ModelMetadata>,
     profile: ConnectionProfile,
     secret: SecretValue,
     lease_lock: File,
@@ -211,6 +313,11 @@ pub struct ConnectionLease<S: SecretStore> {
 }
 
 impl<S: SecretStore> ConnectionLease<S> {
+    /// Snapshot taken under the same lock as the profile and secret.
+    pub fn model_override(&self, model: &str) -> Option<&ModelMetadata> {
+        self.overrides.get(model)
+    }
+
     pub fn profile(&self) -> &ConnectionProfile {
         &self.profile
     }
@@ -398,8 +505,14 @@ fn read_private_backup_with<F: FnOnce()>(path: &Path, after_open: F) -> Result<V
     let (mut file, _) = open_nofollow(path, &mut options, false)?;
     after_open();
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    const MAX_BACKUP: u64 = 32 * 1024 * 1024;
+    (&mut file)
+        .take(MAX_BACKUP + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| storage_error("Cannot read connection backup"))?;
+    if bytes.len() as u64 > MAX_BACKUP {
+        return Err(storage_error("Connection backup exceeds 32 MiB"));
+    }
     // Revalidate every component after reading. The final inode check alone
     // follows an intermediate symlink and can otherwise accept a replaced parent.
     reject_symlink_components(path, false)?;
@@ -642,7 +755,8 @@ impl<S: SecretStore> FileConnectionStore<S> {
         Ok((state, lock))
     }
 
-    fn persist(&self, state: &mut State, next: Document) -> Result<()> {
+    fn persist(&self, state: &mut State, mut next: Document) -> Result<()> {
+        next.version = next.required_version();
         next.validate()?;
         let bytes = serde_json::to_vec_pretty(&next)
             .map_err(|_| storage_error("Cannot serialize connection metadata"))?;
@@ -706,15 +820,28 @@ impl<S: SecretStore> FileConnectionStore<S> {
         validate_backup_headers(&state.document)?;
         let bytes = serde_json::to_vec_pretty(&state.document)
             .map_err(|_| storage_error("Cannot serialize connection metadata backup"))?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err(storage_error("Connection backup exceeds 32 MiB"));
+        }
         write_private_backup(destination.as_ref(), &bytes)
     }
 
     /// Restore metadata into an empty store. Secret values are deliberately
     /// left to the existing rekey flow.
     pub fn restore(&self, source: impl AsRef<Path>) -> Result<()> {
+        let plan = self.preview_import(source)?;
+        if !plan.before.connections.is_empty() {
+            return Err(storage_error(
+                "Restore requires an empty connections store with no pending cleanup",
+            ));
+        }
+        self.import_missing(plan)
+    }
+
+    pub fn preview_import(&self, source: impl AsRef<Path>) -> Result<ImportPreview> {
         let source = source.as_ref();
         let bytes = read_private_backup(source)?;
-        let document: Document = serde_json::from_slice(&bytes)
+        let mut document: Document = serde_json::from_slice(&bytes)
             .map_err(|_| storage_error("Invalid connection backup JSON; target unchanged"))?;
         document.validate()?;
         validate_backup_headers(&document)?;
@@ -723,11 +850,48 @@ impl<S: SecretStore> FileConnectionStore<S> {
                 "Backup contains a pending cleanup journal; target unchanged",
             ));
         }
+        let (state, _lock) = self.locked_state()?;
+        if !state.document.pending_cleanup.is_empty() {
+            return Err(storage_error("Complete pending cleanup before importing"));
+        }
+        let mut after = state.document.clone();
+        if after.connections.is_empty() {
+            after.selected_connection = document.selected_connection;
+        }
+        let existing: HashSet<_> = state.document.connections.iter().map(|p| &p.id).collect();
+        let mut additions = Vec::new();
+        let mut conflicts = Vec::new();
+        for mut profile in document.connections {
+            if existing.contains(&profile.id) {
+                conflicts.push(profile.id);
+                continue;
+            }
+            // A backup must never choose which key to read or delete on this host.
+            profile.auth = Auth::ApiKey(SecretRef::try_from(random_id()?)?);
+            if let Some(settings) = document.model_overrides.remove(&profile.id) {
+                after.model_overrides.insert(profile.id.clone(), settings);
+            }
+            if let Some(catalog) = document.catalogs.remove(&profile.id) {
+                after.catalogs.insert(profile.id.clone(), catalog);
+            }
+            additions.push(profile.id.clone());
+            after.connections.push(profile);
+        }
+        after.version = after.required_version();
+        after.validate()?;
+        Ok(ImportPreview {
+            directory: self.inner.directory.clone(),
+            before: state.document.clone(),
+            after,
+            additions,
+            conflicts,
+        })
+    }
+
+    pub fn import_missing(&self, plan: ImportPreview) -> Result<()> {
         let (mut state, _lock) = self.locked_state()?;
-        if !state.document.connections.is_empty() || !state.document.pending_cleanup.is_empty() {
-            return Err(storage_error(
-                "Restore requires an empty connections store with no pending cleanup",
-            ));
+        if plan.directory != self.inner.directory || plan.before != state.document {
+            return Err(storage_error("Import destination changed; preview again"));
         }
         self.ensure_no_active_leases()?;
         if !state.active.is_empty() {
@@ -735,7 +899,129 @@ impl<S: SecretStore> FileConnectionStore<S> {
                 "Restore requires an empty connections store with no active leases",
             ));
         }
-        self.persist(&mut state, document)
+        if plan.additions.is_empty() {
+            return Ok(());
+        }
+        self.persist(&mut state, plan.after)
+    }
+
+    /// For network refreshes use `commit_discovery` to check extended fields too.
+    pub fn save_catalog(
+        &self,
+        expected: &ConnectionProfile,
+        cache: ModelCache,
+        catalog: Catalog,
+    ) -> Result<()> {
+        self.write_catalog(expected, None, cache, catalog)
+    }
+
+    pub fn commit_discovery(
+        &self,
+        snapshot: CatalogSnapshot,
+        cache: ModelCache,
+        catalog: Catalog,
+    ) -> Result<()> {
+        self.write_catalog(&snapshot.profile, Some(&snapshot), cache, catalog)
+    }
+
+    fn write_catalog(
+        &self,
+        expected: &ConnectionProfile,
+        prior: Option<&CatalogSnapshot>,
+        cache: ModelCache,
+        catalog: Catalog,
+    ) -> Result<()> {
+        let (mut state, _lock) = self.locked_state()?;
+        if prior.is_some_and(|previous| {
+            previous.catalog.as_ref() != state.document.catalogs.get(&expected.id)
+        }) {
+            return Err(storage_error(
+                "Model catalog changed during discovery; refresh again",
+            ));
+        }
+        let mut next = state.document.clone();
+        let profile = next
+            .connections
+            .iter_mut()
+            .find(|p| *p == expected)
+            .ok_or_else(|| storage_error("Connection changed during discovery; refresh again"))?;
+        if profile
+            .model_cache
+            .as_ref()
+            .is_some_and(|old| old.fetched_at > cache.fetched_at)
+        {
+            return Err(storage_error(
+                "Catalog snapshot is older than current cache",
+            ));
+        }
+        profile.model_cache = Some(cache);
+        next.catalogs.insert(expected.id.clone(), catalog);
+        self.persist(&mut state, next)
+    }
+
+    pub fn clear_catalog(&self, id: &ConnectionId) -> Result<()> {
+        let (mut state, _lock) = self.locked_state()?;
+        let mut next = state.document.clone();
+        next.require_connection(id)?;
+        next.catalogs.remove(id);
+        for profile in &mut next.connections {
+            if &profile.id == id {
+                profile.model_cache = None;
+            }
+        }
+        self.persist(&mut state, next)
+    }
+
+    /// Manual fields take precedence without modifying the provider snapshot.
+    pub fn effective_catalog(&self, id: &ConnectionId) -> Result<Catalog> {
+        let (state, _lock) = self.locked_state()?;
+        state.document.require_connection(id)?;
+        let mut catalog = state.document.catalogs.get(id).cloned().unwrap_or_default();
+        if let Some(overrides) = state.document.model_overrides.get(id) {
+            for (model, settings) in overrides {
+                catalog
+                    .entry(model.clone())
+                    .or_default()
+                    .apply_overrides(settings)?;
+            }
+        }
+        Ok(catalog)
+    }
+
+    pub fn model_overrides(&self, id: &ConnectionId) -> Result<BTreeMap<String, ModelMetadata>> {
+        let (state, _lock) = self.locked_state()?;
+        state.document.require_connection(id)?;
+        Ok(state
+            .document
+            .model_overrides
+            .get(id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Replace one manual override. None restores provider defaults for the model.
+    pub fn set_model_override(
+        &self,
+        id: &ConnectionId,
+        model: &str,
+        settings: Option<ModelMetadata>,
+    ) -> Result<()> {
+        let (mut state, _lock) = self.locked_state()?;
+        state.document.require_connection(id)?;
+        let mut next = state.document.clone();
+        if let Some(value) = settings.filter(|v| v != &ModelMetadata::default()) {
+            value.validate()?;
+            next.model_overrides
+                .entry(id.clone())
+                .or_default()
+                .insert(model.to_owned(), value);
+        } else if let Some(models) = next.model_overrides.get_mut(id) {
+            models.remove(model);
+            if models.is_empty() {
+                next.model_overrides.remove(id);
+            }
+        }
+        self.persist(&mut state, next)
     }
 
     pub fn selected_connection(&self) -> Result<Option<ConnectionId>> {
@@ -785,6 +1071,42 @@ impl<S: SecretStore> FileConnectionStore<S> {
         profile: &ConnectionProfile,
         key: Option<&SecretValue>,
     ) -> Result<SaveOutcome> {
+        self.save_checked(profile, key, false)
+    }
+
+    /// Replace a credential only if the profile shown at sign-in is still current.
+    pub fn rekey_if_current(
+        &self,
+        expected: &ConnectionProfile,
+        key: &SecretValue,
+    ) -> Result<SaveOutcome> {
+        self.save_checked(expected, Some(key), true)
+    }
+
+    /// Disconnect future leases before attempting vault cleanup. Existing leases
+    /// retain their own copy, just as during rotation. No remote revocation.
+    pub fn sign_out(&self, expected: &ConnectionProfile) -> Result<()> {
+        let (mut state, _lock) = self.locked_state()?;
+        let mut next = state.document.clone();
+        let profile = next
+            .connections
+            .iter_mut()
+            .find(|p| *p == expected)
+            .ok_or_else(|| storage_error("Connection changed; review before signing out"))?;
+        next.pending_cleanup.push(secret_ref(profile)?.clone());
+        profile.auth = Auth::ApiKey(SecretRef::try_from(random_id()?)?);
+        profile.model_cache = None;
+        next.catalogs.remove(&expected.id);
+        self.persist(&mut state, next)?;
+        self.clean_pending(&mut state).map_err(|_|storage_error("Signed out locally; secure-store cleanup remains pending; retry_cleanup is required"))
+    }
+
+    fn save_checked(
+        &self,
+        profile: &ConnectionProfile,
+        key: Option<&SecretValue>,
+        require_current: bool,
+    ) -> Result<SaveOutcome> {
         validate_profile(profile)?;
         if let Some(key) = key {
             validate_key(key)?;
@@ -796,6 +1118,11 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .iter()
             .find(|entry| entry.id == profile.id)
             .cloned();
+        if require_current && previous.as_ref() != Some(profile) {
+            return Err(storage_error(
+                "Connection changed during sign-in; review and sign in again",
+            ));
+        }
         let mut saved = profile.clone();
         if let Some(key) = key {
             let reference = SecretRef::try_from(random_id()?)?;
@@ -837,6 +1164,19 @@ impl<S: SecretStore> FileConnectionStore<S> {
             validate_key(&existing_key)?;
         }
         let mut next = state.document.clone();
+        if let Some(old) = &previous {
+            if old.base_url != saved.base_url
+                || old.protocol != saved.protocol
+                || old.client_profile != saved.client_profile
+                || old.headers != saved.headers
+                || old.auth != saved.auth
+            {
+                saved.model_cache = None;
+            }
+            if old.model_cache != saved.model_cache {
+                next.catalogs.remove(&saved.id);
+            }
+        }
         next.connections.retain(|entry| entry.id != saved.id);
         next.connections.push(saved.clone());
         next.pending_cleanup
@@ -856,6 +1196,27 @@ impl<S: SecretStore> FileConnectionStore<S> {
 
     pub fn acquire(&self, connection_id: &ConnectionId) -> Result<ConnectionLease<S>> {
         let (mut state, _lock) = self.locked_state()?;
+        self.acquire_locked(&mut state, connection_id)
+    }
+
+    pub fn begin_discovery(
+        &self,
+        id: &ConnectionId,
+    ) -> Result<(ConnectionLease<S>, CatalogSnapshot)> {
+        let (mut state, _lock) = self.locked_state()?;
+        let lease = self.acquire_locked(&mut state, id)?;
+        let snapshot = CatalogSnapshot {
+            profile: lease.profile.clone(),
+            catalog: state.document.catalogs.get(id).cloned(),
+        };
+        Ok((lease, snapshot))
+    }
+
+    fn acquire_locked(
+        &self,
+        state: &mut State,
+        connection_id: &ConnectionId,
+    ) -> Result<ConnectionLease<S>> {
         let profile = state
             .document
             .connections
@@ -877,6 +1238,12 @@ impl<S: SecretStore> FileConnectionStore<S> {
         let connection_lock = self.acquire_connection_lease_shared(connection_id)?;
         *state.active.entry(connection_id.clone()).or_default() += 1;
         Ok(ConnectionLease {
+            overrides: state
+                .document
+                .model_overrides
+                .get(connection_id)
+                .cloned()
+                .unwrap_or_default(),
             inner: self.inner.clone(),
             profile,
             secret,
@@ -926,6 +1293,8 @@ impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
             .position(|profile| &profile.id == connection_id)
         {
             let removed = next.connections.remove(index);
+            next.model_overrides.remove(connection_id);
+            next.catalogs.remove(connection_id);
             next.pending_cleanup.push(secret_ref(&removed)?.clone());
             if next.selected_connection.as_ref() == Some(connection_id) {
                 next.selected_connection = None;

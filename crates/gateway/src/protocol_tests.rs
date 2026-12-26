@@ -558,3 +558,104 @@ fn chat_and_responses_usage_preserve_cached_input_tokens_and_reasoning() {
         cache_write_tokens: 0,
     })));
 }
+
+#[test]
+fn responses_streams_reasoning_summary_without_exposing_encrypted_reasoning() {
+    let stream = concat!(
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"reasoning_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+        "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"reasoning_1\",\"summary_index\":0,\"delta\":\"brief thought\"}\n\n",
+        "event: response.reasoning_summary_text.done\ndata: {\"type\":\"response.reasoning_summary_text.done\",\"output_index\":0,\"item_id\":\"reasoning_1\",\"summary_index\":0,\"text\":\"brief thought\"}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"reasoning_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"brief thought\"}],\"encrypted_content\":\"private-ciphertext\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"reasoning_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"brief thought\"}],\"encrypted_content\":\"private-ciphertext\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+    );
+    let (events, result) = decode(ApiProtocol::OpenAiResponses, [stream.as_bytes()]);
+    let wrapped=stream.replace("event: response.reasoning_summary_text.delta", "data: {\"type\":\"response.reasoning_summary_part.added\",\"output_index\":0,\"item_id\":\"reasoning_1\",\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\nevent: response.reasoning_summary_text.delta").replace("event: response.output_item.done", "data: {\"type\":\"response.reasoning_summary_part.done\",\"output_index\":0,\"item_id\":\"reasoning_1\",\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"brief thought\"}}\n\nevent: response.output_item.done");
+    let (wrapped_events, wrapped_result) =
+        decode(ApiProtocol::OpenAiResponses, wrapped.as_bytes().chunks(1));
+    wrapped_result.unwrap();
+    assert_eq!(wrapped_events, events);
+    result.unwrap();
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::ReasoningDelta {
+                block_index: 0,
+                text: "brief thought".to_owned(),
+            },
+            StreamEvent::Usage(Usage {
+                input_tokens: 2,
+                output_tokens: 1,
+                cached_input_tokens: 0,
+                reasoning_tokens: None,
+                cache_write_tokens: 0,
+            }),
+            StreamEvent::Finished(FinishReason::Stop),
+        ]
+    );
+}
+
+#[test]
+fn streaming_read_deadline_separates_first_token_idle_and_request_limits() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let start = Instant::now();
+    let total = start + Duration::from_secs(90);
+    assert_eq!(
+        crate::transport::stream_read_deadline(total, start + Duration::from_secs(30), None),
+        (
+            start + Duration::from_secs(30),
+            "First provider token timed out"
+        )
+    );
+    assert_eq!(
+        crate::transport::stream_read_deadline(
+            total,
+            start + Duration::from_secs(30),
+            Some(start + Duration::from_secs(62)),
+        ),
+        (start + Duration::from_secs(62), "Provider stream stalled")
+    );
+    assert_eq!(
+        crate::transport::stream_read_deadline(
+            start + Duration::from_secs(10),
+            start + Duration::from_secs(30),
+            Some(start + Duration::from_secs(62)),
+        ),
+        (start + Duration::from_secs(10), "Model request timed out")
+    );
+}
+
+#[test]
+fn chat_tools_stream_before_finish_and_count_cache_writes() {
+    let partial = FIXTURES[1]
+        .1
+        .split("data: {\"choices\":[{\"index\":0,\"delta\":{},")
+        .next()
+        .unwrap();
+    let (events, result) = decode(FIXTURES[1].0, [partial.as_bytes()]);
+    assert!(result.is_err());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::ToolStart { .. }))
+            .count(),
+        2
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ToolEnd { .. }))
+    );
+    let fixture = FIXTURES[1].1.replace(
+        "\"prompt_tokens\":9",
+        "\"prompt_tokens\":9,\"prompt_tokens_details\":{\"cache_write_tokens\":2}",
+    );
+    let (events, result) = decode(FIXTURES[1].0, [fixture.as_bytes()]);
+    result.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,StreamEvent::Usage(u) if u.cache_write_tokens==2))
+    );
+}
