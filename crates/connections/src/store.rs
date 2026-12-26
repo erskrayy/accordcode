@@ -9,7 +9,8 @@ use std::{
 
 use accordcode_domain::{
     AccordError, ApiProtocol, Auth, ClientProfile, ConnectionId, ConnectionProfile,
-    ConnectionStore, ErrorKind, ModelMetadata, Result, SecretRef, SecretStore, SecretValue,
+    ConnectionStore, ErrorKind, ModelCache, ModelMetadata, Result, SecretRef, SecretStore,
+    SecretValue,
 };
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ use crate::secrets::validate_key;
 
 const FORMAT_VERSION: u16 = 1;
 const OVERRIDES_VERSION: u16 = 2;
+const CATALOG_VERSION: u16 = 3;
+type Catalog = BTreeMap<String, ModelMetadata>;
 const LEASE_LOCK_FILE: &str = ".connections-leases.lock";
 
 pub(crate) fn storage_error(message: &'static str) -> AccordError {
@@ -139,7 +142,9 @@ struct Document {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_connection: Option<ConnectionId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    model_overrides: BTreeMap<ConnectionId, BTreeMap<String, ModelMetadata>>,
+    model_overrides: BTreeMap<ConnectionId, Catalog>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    catalogs: BTreeMap<ConnectionId, Catalog>,
 }
 
 impl Default for Document {
@@ -150,13 +155,16 @@ impl Default for Document {
             pending_cleanup: Vec::new(),
             selected_connection: None,
             model_overrides: BTreeMap::new(),
+            catalogs: BTreeMap::new(),
         }
     }
 }
 
 impl Document {
     fn required_version(&self) -> u16 {
-        if self.model_overrides.is_empty() {
+        if !self.catalogs.is_empty() {
+            CATALOG_VERSION
+        } else if self.model_overrides.is_empty() {
             FORMAT_VERSION
         } else {
             OVERRIDES_VERSION
@@ -186,6 +194,25 @@ impl Document {
             if !identifiers.insert(&profile.id) || !references.insert(secret_ref(profile)?) {
                 return Err(storage_error("Duplicate connection ID or secret reference"));
             }
+            if let Some(catalog) = self.catalogs.get(&profile.id) {
+                let cache = profile
+                    .model_cache
+                    .as_ref()
+                    .ok_or_else(|| storage_error("Missing model cache"))?;
+                let ids: HashSet<_> = cache.models.iter().map(|m| &m.id).collect();
+                if ids.len() != cache.models.len()
+                    || ids.len() != catalog.len()
+                    || catalog.keys().any(|id| !ids.contains(id))
+                    || cache.models.iter().any(|m| {
+                        [m.price_in, m.price_out]
+                            .into_iter()
+                            .flatten()
+                            .any(|p| !p.is_finite() || p < 0.0)
+                    })
+                {
+                    return Err(storage_error("Invalid model catalog snapshot"));
+                }
+            }
         }
         if self
             .selected_connection
@@ -194,9 +221,9 @@ impl Document {
         {
             return Err(storage_error("Selected connection does not exist"));
         }
-        for (id, models) in &self.model_overrides {
+        for (id, models) in self.model_overrides.iter().chain(&self.catalogs) {
             if !identifiers.contains(id) || models.is_empty() {
-                return Err(storage_error("Invalid model override owner"));
+                return Err(storage_error("Invalid model metadata owner"));
             }
             for (model, settings) in models {
                 if model.is_empty()
@@ -204,7 +231,7 @@ impl Document {
                     || model.chars().any(char::is_control)
                     || settings.validate().is_err()
                 {
-                    return Err(storage_error("Invalid model override"));
+                    return Err(storage_error("Invalid model metadata"));
                 }
             }
         }
@@ -838,6 +865,9 @@ impl<S: SecretStore> FileConnectionStore<S> {
             if let Some(settings) = document.model_overrides.remove(&profile.id) {
                 after.model_overrides.insert(profile.id.clone(), settings);
             }
+            if let Some(catalog) = document.catalogs.remove(&profile.id) {
+                after.catalogs.insert(profile.id.clone(), catalog);
+            }
             additions.push(profile.id.clone());
             after.connections.push(profile);
         }
@@ -867,6 +897,64 @@ impl<S: SecretStore> FileConnectionStore<S> {
             return Ok(());
         }
         self.persist(&mut state, plan.after)
+    }
+
+    /// Commit discovery only if the profile used to fetch it is still current.
+    /// Configured model IDs remain under user control.
+    pub fn save_catalog(
+        &self,
+        expected: &ConnectionProfile,
+        cache: ModelCache,
+        catalog: Catalog,
+    ) -> Result<()> {
+        let (mut state, _lock) = self.locked_state()?;
+        let mut next = state.document.clone();
+        let profile = next
+            .connections
+            .iter_mut()
+            .find(|p| *p == expected)
+            .ok_or_else(|| storage_error("Connection changed during discovery; refresh again"))?;
+        if profile
+            .model_cache
+            .as_ref()
+            .is_some_and(|old| old.fetched_at > cache.fetched_at)
+        {
+            return Err(storage_error(
+                "Catalog snapshot is older than current cache",
+            ));
+        }
+        profile.model_cache = Some(cache);
+        next.catalogs.insert(expected.id.clone(), catalog);
+        self.persist(&mut state, next)
+    }
+
+    pub fn clear_catalog(&self, id: &ConnectionId) -> Result<()> {
+        let (mut state, _lock) = self.locked_state()?;
+        let mut next = state.document.clone();
+        next.require_connection(id)?;
+        next.catalogs.remove(id);
+        for profile in &mut next.connections {
+            if &profile.id == id {
+                profile.model_cache = None;
+            }
+        }
+        self.persist(&mut state, next)
+    }
+
+    /// Manual fields take precedence without modifying the provider snapshot.
+    pub fn effective_catalog(&self, id: &ConnectionId) -> Result<Catalog> {
+        let (state, _lock) = self.locked_state()?;
+        state.document.require_connection(id)?;
+        let mut catalog = state.document.catalogs.get(id).cloned().unwrap_or_default();
+        if let Some(overrides) = state.document.model_overrides.get(id) {
+            for (model, settings) in overrides {
+                catalog
+                    .entry(model.clone())
+                    .or_default()
+                    .apply_overrides(settings)?;
+            }
+        }
+        Ok(catalog)
     }
 
     pub fn model_overrides(&self, id: &ConnectionId) -> Result<BTreeMap<String, ModelMetadata>> {
@@ -1004,6 +1092,19 @@ impl<S: SecretStore> FileConnectionStore<S> {
             validate_key(&existing_key)?;
         }
         let mut next = state.document.clone();
+        if let Some(old) = &previous {
+            if old.base_url != saved.base_url
+                || old.protocol != saved.protocol
+                || old.client_profile != saved.client_profile
+                || old.headers != saved.headers
+                || old.auth != saved.auth
+            {
+                saved.model_cache = None;
+            }
+            if old.model_cache != saved.model_cache {
+                next.catalogs.remove(&saved.id);
+            }
+        }
         next.connections.retain(|entry| entry.id != saved.id);
         next.connections.push(saved.clone());
         next.pending_cleanup
@@ -1100,6 +1201,7 @@ impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
         {
             let removed = next.connections.remove(index);
             next.model_overrides.remove(connection_id);
+            next.catalogs.remove(connection_id);
             next.pending_cleanup.push(secret_ref(&removed)?.clone());
             if next.selected_connection.as_ref() == Some(connection_id) {
                 next.selected_connection = None;

@@ -856,6 +856,37 @@ async fn blocking_secret_read_does_not_block_request_timeout_or_cancellation() {
 }
 
 #[tokio::test]
+async fn refresh_catalog_updates_metadata_without_replacing_manual_models() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let setup = Setup::new(
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![];
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(socket.read_u8().await.unwrap());
+        }
+        assert!(bytes.starts_with(b"GET /v1/models HTTP/1.1"));
+        socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"new-model\",\"max_output_tokens\":512}]}").await.unwrap();
+    });
+    let id = &setup.profile.id;
+    let fetch = accordcode_gateway::refresh_catalog(setup.store.clone(), id)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    let updated = setup.store.get(id).unwrap().unwrap();
+    assert_eq!(updated.model_ids, setup.profile.model_ids);
+    assert_eq!(updated.model_cache.unwrap().models, fetch.models);
+    assert_eq!(
+        setup.store.effective_catalog(id).unwrap()["new-model"].max_output,
+        Some(512)
+    );
+}
+
+#[tokio::test]
 async fn openrouter_connection_stores_key_only_in_vault_and_pins_api_base() {
     let setup = Setup::new(
         "http://127.0.0.1:1".into(),

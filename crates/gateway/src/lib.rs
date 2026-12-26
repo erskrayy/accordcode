@@ -20,5 +20,5 @@ pub use transport::HttpModelTransport;
 
 pub use probe::{
     ModelFetch, ModelMetadata, check_connection, check_connection_detailed, fetch_catalog_with_key,
-    fetch_models_with_key, parse_catalog, parse_models,
+    fetch_models_with_key, parse_catalog, parse_models, refresh_catalog,
 };

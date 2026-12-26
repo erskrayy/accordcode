@@ -1,9 +1,13 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use accordcode_connections::{ConnectionLease, validate_profile};
+use accordcode_connections::{ConnectionLease, FileConnectionStore, validate_profile};
 use accordcode_domain::{
-    AccordError, ApiProtocol, ClientAdapter, ClientProfile, ErrorKind, ModelInfo, Result,
-    SecretStore, SecretValue,
+    AccordError, ApiProtocol, ClientAdapter, ClientProfile, ConnectionId, ErrorKind, ModelCache,
+    ModelInfo, Result, SecretStore, SecretValue,
 };
 use reqwest::{Client, StatusCode, header::HeaderValue};
 use serde_json::Value;
@@ -374,6 +378,40 @@ fn first_price(
         }
     }
     None
+}
+
+/// Refresh both cache representations atomically without selecting new models.
+pub async fn refresh_catalog<S: SecretStore + 'static>(
+    store: Arc<FileConnectionStore<S>>,
+    id: &ConnectionId,
+) -> Result<ModelFetch> {
+    let reader = store.clone();
+    let id = id.clone();
+    let lease = tokio::task::spawn_blocking(move || reader.acquire(&id))
+        .await
+        .map_err(|_| failure("Cannot acquire model discovery credentials"))??;
+    let profile = lease.profile().clone();
+    let fetched_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| failure("Invalid system time"))?
+        .as_secs();
+    let (fetch, catalog) = fetch_catalog_with_key(
+        &profile.base_url,
+        profile.protocol,
+        profile.client_profile,
+        &profile.headers,
+        lease.secret(),
+    )
+    .await?;
+    drop(lease);
+    let cache = ModelCache {
+        models: fetch.models.clone(),
+        fetched_at,
+    };
+    tokio::task::spawn_blocking(move || store.save_catalog(&profile, cache, catalog))
+        .await
+        .map_err(|_| failure("Model catalog write interrupted"))??;
+    Ok(fetch)
 }
 
 /// Check the configured API via its model-list endpoint without running inference.

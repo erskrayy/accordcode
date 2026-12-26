@@ -122,6 +122,109 @@ fn create(store: &FileConnectionStore<FakeSecretStore>, value: &[u8]) -> Connect
 }
 
 #[test]
+fn catalog_is_atomic_survives_restart_and_invalidates_on_endpoint_change() {
+    use accordcode_domain::{ModelCache, ModelInfo, ModelMetadata};
+    let dir = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(dir.data(), secrets.clone()).unwrap();
+    let p = create(&store, FIRST);
+    let model = &p.model_ids[0];
+    let cache = ModelCache {
+        fetched_at: 5,
+        models: vec![ModelInfo {
+            id: model.clone(),
+            context_window: None,
+            price_in: None,
+            price_out: None,
+            free: false,
+        }],
+    };
+    let catalog = std::collections::BTreeMap::from([(
+        model.clone(),
+        ModelMetadata {
+            tools: Some(true),
+            max_output: Some(512),
+            ..Default::default()
+        },
+    )]);
+    store
+        .set_model_override(
+            &p.id,
+            model,
+            Some(ModelMetadata {
+                tools: Some(false),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    store
+        .save_catalog(&p, cache.clone(), catalog.clone())
+        .unwrap();
+    assert!(
+        store
+            .save_catalog(&p, cache.clone(), catalog.clone())
+            .is_err()
+    );
+    drop(store);
+    let store = FileConnectionStore::open(dir.data(), secrets).unwrap();
+    let current = store.get(&p.id).unwrap().unwrap();
+    assert_eq!(current.model_cache.as_ref(), Some(&cache));
+    let path = dir.data().join("connections.json");
+    let before = fs::read(&path).unwrap();
+    let mut wrong = cache.clone();
+    wrong.models[0].id = "unrelated".into();
+    assert!(
+        store
+            .save_catalog(&current, wrong, catalog.clone())
+            .is_err()
+    );
+    let mut older = cache.clone();
+    older.fetched_at -= 1;
+    assert!(
+        store
+            .save_catalog(&current, older, catalog.clone())
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let effective = store.effective_catalog(&p.id).unwrap();
+    assert_eq!(
+        (effective[model].tools, effective[model].max_output),
+        (Some(false), Some(512))
+    );
+    store.set_model_override(&p.id, model, None).unwrap();
+    assert_eq!(store.effective_catalog(&p.id).unwrap(), catalog);
+    let backup = dir.0.join("backup");
+    store.backup(&backup).unwrap();
+    let target =
+        FileConnectionStore::open(dir.0.join("target"), FakeSecretStore::default()).unwrap();
+    target.restore(&backup).unwrap();
+    assert_eq!(target.effective_catalog(&p.id).unwrap(), catalog);
+    target
+        .set_model_override(
+            &p.id,
+            model,
+            Some(ModelMetadata {
+                tools: Some(false),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    target.clear_catalog(&p.id).unwrap();
+    let cleared = target.effective_catalog(&p.id).unwrap();
+    assert_eq!(
+        (cleared[model].tools, cleared[model].max_output),
+        (Some(false), None)
+    );
+    assert!(target.get(&p.id).unwrap().unwrap().model_cache.is_none());
+    let mut changed = current.clone();
+    changed.base_url = "https://other.example.test/v1".into();
+    store.save(&changed, None).unwrap();
+    assert!(store.save_catalog(&current, cache, catalog).is_err());
+    assert!(store.effective_catalog(&p.id).unwrap().is_empty());
+    assert!(store.get(&p.id).unwrap().unwrap().model_cache.is_none());
+}
+
+#[test]
 fn overrides_survive_restart_and_merge_without_crossing_connections() {
     use accordcode_domain::ModelMetadata;
     let a = TestDirectory::new();
