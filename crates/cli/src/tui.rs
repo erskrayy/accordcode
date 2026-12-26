@@ -1174,7 +1174,7 @@ impl App {
                 }
             }
             ClickAction::QueueRemove(index) => {
-                if self.input.text().starts_with("/queue") {
+                if self.editing_queue() {
                     self.set_notice("Finish editing the queue first", Tone::Warning);
                 } else if self.queued_messages.remove(index).is_some() {
                     self.set_notice("Removed queued message", Tone::Success);
@@ -3624,8 +3624,10 @@ impl App {
                 }
             }
             KeyCode::Esc => {
-                if self.input.text().starts_with("/queue ") {
+                if self.editing_queue() {
                     self.input.clear();
+                    self.command_index = 0;
+                    self.reset_history_nav();
                     self.set_notice("Queue edit cancelled", Tone::Info);
                 } else if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
@@ -3824,7 +3826,18 @@ impl App {
         Ok(())
     }
 
+    fn editing_queue(&self) -> bool {
+        self.input.text().split_whitespace().next() == Some("/queue")
+    }
+
     fn send(&mut self) -> Result<()> {
+        self.send_with_draft(true)
+    }
+
+    fn send_with_draft(&mut self, submit_draft: bool) -> Result<()> {
+        if !submit_draft && (self.pending.is_some() || self.queued_messages.is_empty()) {
+            return Ok(());
+        }
         if self.pending.is_some() {
             if self.input.text().trim().is_empty() {
                 return Ok(());
@@ -3873,17 +3886,20 @@ impl App {
         let request = if self.queued_messages.is_empty() {
             self.input.take()
         } else {
-            if !self.input.text().trim().is_empty() {
+            if submit_draft && !self.input.text().trim().is_empty() {
                 self.queued_messages.push_back(self.input.take());
             }
             self.queued_messages.pop_front().unwrap_or_default()
         };
-        self.reset_history_nav();
-        self.command_index = 0;
+        if submit_draft {
+            self.reset_history_nav();
+            self.command_index = 0;
+        }
         if self.input_history.last().map(String::as_str) != Some(outgoing.as_str()) {
             self.input_history.push(outgoing.clone());
             if self.input_history.len() > MAX_INPUT_HISTORY {
                 self.input_history.remove(0);
+                self.history_index = self.history_index.map(|index| index.saturating_sub(1));
             }
         }
         self.turn += 1;
@@ -4482,18 +4498,16 @@ impl App {
             self.pending = Some(pending);
         } else if run_queued && !self.queued_messages.is_empty() {
             self.pending_click = None;
-            if self.input.text().starts_with("/queue") {
+            if self.editing_queue() {
                 self.set_notice(
                     "Queue paused · finish edit, then Enter to continue",
                     Tone::Info,
                 );
                 return true;
             }
-            let draft = std::mem::take(&mut self.input);
-            if let Err(error) = self.send() {
+            if let Err(error) = self.send_with_draft(false) {
                 self.set_notice(clean_text(&error.message), Tone::Error);
             }
-            self.input = draft;
         }
         changed
     }
@@ -10680,10 +10694,7 @@ mod tests {
         assert!(app.input.is_empty());
     }
 
-    #[tokio::test]
-    async fn queued_autocontinuation_preserves_a_regular_draft() {
-        let mut app = test_app().await;
-        install_test_connection(&app);
+    fn finish_with_queued_message(app: &mut App) {
         let (sender, replies) = mpsc::unbounded_channel();
         app.pending = Some(Pending {
             request: "first".into(),
@@ -10698,7 +10709,6 @@ mod tests {
             metrics: None,
         });
         app.queued_messages.push_back("queued next".into());
-        app.input.set("draft for later".into());
         sender
             .send(Reply::Done(Ok(agent::AgentResult {
                 messages: Vec::new(),
@@ -10710,6 +10720,30 @@ mod tests {
             .unwrap();
 
         assert!(app.collect());
+    }
+
+    #[tokio::test]
+    async fn queued_autocontinuation_preserves_history_draft() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        app.input_history = (0..MAX_INPUT_HISTORY).map(|i| format!("old {i}")).collect();
+        app.input.set("черновик 👩‍💻".into());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.chat_key(key(KeyCode::Up)).unwrap();
+        finish_with_queued_message(&mut app);
+        assert_eq!(app.input.text(), format!("old {}", MAX_INPUT_HISTORY - 1));
+        app.chat_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.input.text(), "queued next");
+        app.chat_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.input.text(), "черновик 👩‍💻");
+    }
+
+    #[tokio::test]
+    async fn queued_autocontinuation_preserves_a_regular_draft() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        app.input.set("draft for later".into());
+        finish_with_queued_message(&mut app);
         assert_eq!(app.input.text(), "draft for later");
         assert!(app.queued_messages.is_empty());
         assert_eq!(app.pending.as_ref().unwrap().request, "queued next");
@@ -10718,40 +10752,21 @@ mod tests {
     #[tokio::test]
     async fn queued_autocontinuation_pauses_when_queue_command_is_being_edited() {
         let mut app = test_app().await;
-        let (sender, replies) = mpsc::unbounded_channel();
-        app.pending = Some(Pending {
-            request: "first".into(),
-            text: String::new(),
-            reasoning: String::new(),
-            cancel: Cancellation::default(),
-            replies,
-            started: Instant::now(),
-            tokens_estimate: 0,
-            generated_chars: 0,
-            chunks: VecDeque::new(),
-            metrics: None,
-        });
-        app.queued_messages.push_back("queued next".into());
-        app.input.set("/queue replace 1 corrected".into());
-        sender
-            .send(Reply::Done(Ok(agent::AgentResult {
-                messages: Vec::new(),
-                text: "done".into(),
-                reasoning: String::new(),
-                interrupted: false,
-                total_metrics: Vec::new(),
-            })))
-            .unwrap();
-
-        assert!(app.collect());
+        let edit = "  /queue replace 1 corrected";
+        app.input.set(edit.into());
+        finish_with_queued_message(&mut app);
         assert!(app.pending.is_none());
         assert_eq!(app.queued_messages.front().unwrap(), "queued next");
-        assert_eq!(app.input.text(), "/queue replace 1 corrected");
+        assert_eq!(app.input.text(), edit);
         assert!(
             app.notice
                 .as_ref()
                 .is_some_and(|notice| notice.text.contains("Queue paused"))
         );
+        app.chat_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.input.is_empty());
+        assert_eq!(app.queued_messages.front().unwrap(), "queued next");
     }
 
     #[test]
