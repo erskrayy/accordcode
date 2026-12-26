@@ -4466,9 +4466,13 @@ impl App {
                             }
                         }
                         Err(error) => {
-                            if self.input.is_empty() && self.queued_messages.is_empty() {
-                                let request = std::mem::take(&mut pending.request);
-                                self.input.set(request);
+                            if !pending.request.is_empty() {
+                                if self.input.is_empty() && self.queued_messages.is_empty() {
+                                    let request = std::mem::take(&mut pending.request);
+                                    self.input.set(request);
+                                } else {
+                                    self.queued_messages.push_front(pending.request.clone());
+                                }
                             }
                             self.notice = Some(Notice {
                                 text: if error.kind == ErrorKind::Cancelled {
@@ -10686,12 +10690,51 @@ mod tests {
             .unwrap();
         assert!(app.collect());
         assert!(app.pending.is_none());
-        assert_eq!(app.queued_messages.len(), 2);
+        assert_eq!(
+            app.queued_messages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
         assert!(app.input.is_empty());
         app.chat_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
         assert!(app.queued_messages.is_empty());
         assert!(app.input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_queued_request_returns_ahead_of_remaining_queue_and_preserves_draft() {
+        let mut app = test_app().await;
+        let (sender, replies) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: "in flight".into(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            generated_chars: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        app.queued_messages.push_back("later queued".into());
+        app.input.set("draft stays here".into());
+        sender
+            .send(Reply::Done(Err(AccordError::invalid("mock failure"))))
+            .unwrap();
+
+        assert!(app.collect());
+        assert_eq!(app.input.text(), "draft stays here");
+        assert_eq!(
+            app.queued_messages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["in flight", "later queued"]
+        );
     }
 
     fn finish_with_queued_message(app: &mut App) {
