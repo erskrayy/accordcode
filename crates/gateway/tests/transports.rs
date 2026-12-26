@@ -886,6 +886,43 @@ async fn refresh_catalog_updates_metadata_without_replacing_manual_models() {
     );
 }
 
+#[test]
+fn catalog_commit_rejects_profile_model_selection_changed_during_fetch() {
+    let setup = Setup::new(
+        "http://127.0.0.1:1/v1".into(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let original = setup.store.get(&setup.profile.id).unwrap().unwrap();
+    let mut changed = original.clone();
+    changed.model_ids = vec!["user-selected-model".into()];
+    setup.store.save(&changed, None).unwrap();
+    let cache = accordcode_domain::ModelCache {
+        models: vec![accordcode_domain::ModelInfo {
+            id: "provider-model".into(),
+            context_window: None,
+            price_in: None,
+            price_out: None,
+            free: false,
+        }],
+        fetched_at: 10,
+    };
+    let catalog = std::collections::BTreeMap::from([(
+        "provider-model".into(),
+        accordcode_domain::ModelMetadata::default(),
+    )]);
+    assert!(setup.store.save_catalog(&original, cache, catalog).is_err());
+    assert_eq!(
+        setup
+            .store
+            .get(&setup.profile.id)
+            .unwrap()
+            .unwrap()
+            .model_ids,
+        vec!["user-selected-model"]
+    );
+}
+
 #[tokio::test]
 async fn openrouter_connection_stores_key_only_in_vault_and_pins_api_base() {
     let setup = Setup::new(
