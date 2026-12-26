@@ -47,7 +47,7 @@ use crate::{
     },
     tools::TodoItem,
     tui_connections::{Settings, profile_name},
-    tui_input::{Editor, INPUT_LIMIT},
+    tui_input::{Editor, INPUT_LIMIT, graphemes},
     tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, TEXT, Tone, WARNING},
 };
 
@@ -7852,14 +7852,16 @@ fn line_plain(line: &Line<'static>) -> String {
 
 fn visual_column_to_char(line: &str, target: usize) -> usize {
     let mut visual = 0usize;
-    for (index, ch) in line.chars().enumerate() {
-        let width = display_width(ch).max(1);
+    let mut index = 0;
+    for ch in graphemes(line) {
+        let width = Span::raw(ch).width();
         if target < visual.saturating_add(width) {
             return index;
         }
         visual = visual.saturating_add(width);
+        index += ch.chars().count();
     }
-    line.chars().count()
+    index
 }
 
 fn extract_screen_lines(buffer: &Buffer, area: Rect) -> Vec<String> {
@@ -7925,9 +7927,12 @@ fn apply_selection_to_buffer(
             chars.len()
         };
         let mut visual = 0usize;
-        for (index, ch) in chars.iter().enumerate() {
-            let width = display_width(*ch).max(1);
-            if index >= from && index < to {
+        let mut index = 0;
+        for ch in graphemes(line) {
+            let width = Span::raw(ch).width();
+            let selected = index >= from && index < to;
+            index += ch.chars().count();
+            if selected {
                 let start_x = area
                     .x
                     .saturating_add(u16::try_from(visual).unwrap_or(u16::MAX));
@@ -8717,8 +8722,12 @@ fn wrap_styled_chars(tokens: &[(char, Style)], width: usize) -> Vec<Vec<(char, S
     let mut current: Vec<(char, Style)> = Vec::new();
     let mut current_width = 0usize;
     let mut last_space: Option<usize> = None;
-    for &(ch, style) in tokens {
-        let char_width = display_width(ch);
+    let text: String = tokens.iter().map(|t| t.0).collect();
+    let mut rest_tokens = tokens;
+    for ch in graphemes(&text) {
+        let (cluster, tail) = rest_tokens.split_at(ch.chars().count());
+        rest_tokens = tail;
+        let char_width = Span::raw(ch).width();
         while current_width + char_width > width && !current.is_empty() {
             if let Some(space_index) = last_space.filter(|index| *index > 0) {
                 let mut rest = current.split_off(space_index + 1);
@@ -8731,20 +8740,17 @@ fn wrap_styled_chars(tokens: &[(char, Style)], width: usize) -> Vec<Vec<(char, S
             } else {
                 rows.push(std::mem::take(&mut current));
             }
-            current_width = current
-                .iter()
-                .map(|(ch, _)| display_width(*ch))
-                .sum::<usize>();
+            current_width = Span::raw(current.iter().map(|t| t.0).collect::<String>()).width();
             last_space = current.iter().rposition(|(ch, _)| *ch == ' ');
         }
-        if ch == ' ' && current.is_empty() && !rows.is_empty() {
+        if ch == " " && current.is_empty() && !rows.is_empty() {
             continue;
         }
-        if ch == ' ' {
+        if ch == " " {
             last_space = Some(current.len());
         }
         current_width += char_width;
-        current.push((ch, style));
+        current.extend_from_slice(cluster);
     }
     if !current.is_empty() || rows.is_empty() {
         rows.push(current);
@@ -8785,6 +8791,13 @@ fn terminal_error(_: io::Error) -> AccordError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn graphemes_preserve_mouse_and_wrap_positions() {
+        assert_eq!(visual_column_to_char("я👩‍💻X", 3), 4);
+        let rows = wrap_line_to_width(Line::from("я👩‍💻X"), 3);
+        assert_eq!(rows[0].to_string(), "я👩‍💻");
+        assert_eq!(truncate_to_width("я👩‍💻XYZ", 4), "я👩‍💻…");
+    }
     #[test]
     fn wraps_text_at_words_and_keeps_prefix_space() {
         let rows = wrap_styled_chars(

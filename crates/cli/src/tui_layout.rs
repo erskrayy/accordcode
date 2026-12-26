@@ -12,12 +12,13 @@ pub fn truncate_display_width(text: &str, max_width: usize) -> String {
     }
     let budget = max_width - 1;
     let mut result = String::new();
-    for ch in text.chars() {
-        let next_width = Span::raw(format!("{result}{ch}")).width();
-        if next_width > budget {
+    let mut used = 0;
+    for g in Span::raw(text).styled_graphemes(ratatui::style::Style::default()) {
+        used += Span::raw(g.symbol).width();
+        if used > budget {
             break;
         }
-        result.push(ch);
+        result.push_str(g.symbol);
     }
     result.push('…');
     result
