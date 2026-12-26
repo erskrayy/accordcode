@@ -546,7 +546,15 @@ fn metadata_backup_round_trip_needs_rekey() {
     let target_secrets = FakeSecretStore::default();
     let target = FileConnectionStore::open(target_directory.data(), target_secrets).unwrap();
     target.restore(&backup).unwrap();
-    assert_eq!(target.list().unwrap(), vec![profile.clone()]);
+    let restored = target.get(&profile.id).unwrap().unwrap();
+    assert_ne!(restored.auth, profile.auth);
+    assert_eq!(
+        restored,
+        ConnectionProfile {
+            auth: restored.auth.clone(),
+            ..profile.clone()
+        }
+    );
     assert_eq!(
         target.selected_connection().unwrap(),
         Some(profile.id.clone())
@@ -718,4 +726,37 @@ fn backup_rejects_fifo_parent_without_blocking() {
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
 
     assert!(store.backup(fifo.join("connections-backup.json")).is_err());
+}
+
+#[test]
+fn preview_skips_conflicts_rejects_stale_targets_and_isolates_shared_vault() {
+    let a = TestDirectory::new();
+    let b = TestDirectory::new();
+    let vault = FakeSecretStore::default();
+    let source = FileConnectionStore::open(a.data(), vault.clone()).unwrap();
+    let target = FileConnectionStore::open(b.data(), vault).unwrap();
+    let first = create(&source, FIRST);
+    let file = a.0.join("export");
+    source.backup(&file).unwrap();
+    let plan = target.preview_import(&file).unwrap();
+    assert_eq!(plan.additions(), std::slice::from_ref(&first.id));
+    let local = create(&target, SECOND);
+    target.select_connection(&local.id).unwrap();
+    assert!(target.import_missing(plan).is_err());
+    assert_eq!(target.list().unwrap(), vec![local.clone()]);
+    target
+        .import_missing(target.preview_import(&file).unwrap())
+        .unwrap();
+    assert_eq!(
+        target.selected_connection().unwrap(),
+        Some(local.id.clone())
+    );
+    assert!(target.acquire(&first.id).is_err());
+    let again = target.preview_import(&file).unwrap();
+    assert_eq!(again.conflicts(), std::slice::from_ref(&first.id));
+    assert!(again.additions().is_empty());
+    target.import_missing(again).unwrap();
+    target.delete(&first.id).unwrap();
+    assert_eq!(source.acquire(&first.id).unwrap().secret().expose(), FIRST);
+    assert_eq!(target.acquire(&local.id).unwrap().secret().expose(), SECOND);
 }

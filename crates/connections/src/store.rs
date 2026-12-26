@@ -128,11 +128,12 @@ fn validate_backup_headers(document: &Document) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u16,
     connections: Vec<ConnectionProfile>,
+    #[serde(default)]
     pending_cleanup: Vec<SecretRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_connection: Option<ConnectionId>,
@@ -178,6 +179,27 @@ impl Document {
             }
         }
         Ok(())
+    }
+}
+
+/// Immutable snapshot of a validated backup and its intended destination.
+pub struct ImportPreview {
+    directory: PathBuf,
+    before: Document,
+    after: Document,
+    additions: Vec<ConnectionId>,
+    conflicts: Vec<ConnectionId>,
+}
+
+impl ImportPreview {
+    pub fn additions(&self) -> &[ConnectionId] {
+        &self.additions
+    }
+    pub fn conflicts(&self) -> &[ConnectionId] {
+        &self.conflicts
+    }
+    pub fn incoming(&self) -> &[ConnectionProfile] {
+        &self.after.connections[self.before.connections.len()..]
     }
 }
 
@@ -398,8 +420,14 @@ fn read_private_backup_with<F: FnOnce()>(path: &Path, after_open: F) -> Result<V
     let (mut file, _) = open_nofollow(path, &mut options, false)?;
     after_open();
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    const MAX_BACKUP: u64 = 32 * 1024 * 1024;
+    (&mut file)
+        .take(MAX_BACKUP + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| storage_error("Cannot read connection backup"))?;
+    if bytes.len() as u64 > MAX_BACKUP {
+        return Err(storage_error("Connection backup exceeds 32 MiB"));
+    }
     // Revalidate every component after reading. The final inode check alone
     // follows an intermediate symlink and can otherwise accept a replaced parent.
     reject_symlink_components(path, false)?;
@@ -706,12 +734,25 @@ impl<S: SecretStore> FileConnectionStore<S> {
         validate_backup_headers(&state.document)?;
         let bytes = serde_json::to_vec_pretty(&state.document)
             .map_err(|_| storage_error("Cannot serialize connection metadata backup"))?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err(storage_error("Connection backup exceeds 32 MiB"));
+        }
         write_private_backup(destination.as_ref(), &bytes)
     }
 
     /// Restore metadata into an empty store. Secret values are deliberately
     /// left to the existing rekey flow.
     pub fn restore(&self, source: impl AsRef<Path>) -> Result<()> {
+        let plan = self.preview_import(source)?;
+        if !plan.before.connections.is_empty() {
+            return Err(storage_error(
+                "Restore requires an empty connections store with no pending cleanup",
+            ));
+        }
+        self.import_missing(plan)
+    }
+
+    pub fn preview_import(&self, source: impl AsRef<Path>) -> Result<ImportPreview> {
         let source = source.as_ref();
         let bytes = read_private_backup(source)?;
         let document: Document = serde_json::from_slice(&bytes)
@@ -723,11 +764,41 @@ impl<S: SecretStore> FileConnectionStore<S> {
                 "Backup contains a pending cleanup journal; target unchanged",
             ));
         }
+        let (state, _lock) = self.locked_state()?;
+        if !state.document.pending_cleanup.is_empty() {
+            return Err(storage_error("Complete pending cleanup before importing"));
+        }
+        let mut after = state.document.clone();
+        if after.connections.is_empty() {
+            after.selected_connection = document.selected_connection;
+        }
+        let existing: HashSet<_> = state.document.connections.iter().map(|p| &p.id).collect();
+        let mut additions = Vec::new();
+        let mut conflicts = Vec::new();
+        for mut profile in document.connections {
+            if existing.contains(&profile.id) {
+                conflicts.push(profile.id);
+                continue;
+            }
+            // A backup must never choose which key to read or delete on this host.
+            profile.auth = Auth::ApiKey(SecretRef::try_from(random_id()?)?);
+            additions.push(profile.id.clone());
+            after.connections.push(profile);
+        }
+        after.validate()?;
+        Ok(ImportPreview {
+            directory: self.inner.directory.clone(),
+            before: state.document.clone(),
+            after,
+            additions,
+            conflicts,
+        })
+    }
+
+    pub fn import_missing(&self, plan: ImportPreview) -> Result<()> {
         let (mut state, _lock) = self.locked_state()?;
-        if !state.document.connections.is_empty() || !state.document.pending_cleanup.is_empty() {
-            return Err(storage_error(
-                "Restore requires an empty connections store with no pending cleanup",
-            ));
+        if plan.directory != self.inner.directory || plan.before != state.document {
+            return Err(storage_error("Import destination changed; preview again"));
         }
         self.ensure_no_active_leases()?;
         if !state.active.is_empty() {
@@ -735,7 +806,10 @@ impl<S: SecretStore> FileConnectionStore<S> {
                 "Restore requires an empty connections store with no active leases",
             ));
         }
-        self.persist(&mut state, document)
+        if plan.additions.is_empty() {
+            return Ok(());
+        }
+        self.persist(&mut state, plan.after)
     }
 
     pub fn selected_connection(&self) -> Result<Option<ConnectionId>> {
