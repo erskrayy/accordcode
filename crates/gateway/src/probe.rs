@@ -215,51 +215,7 @@ fn entries(value: &Value) -> Result<&Vec<Value>> {
     Ok(list)
 }
 
-/// Explicit prices in USD per million tokens. Missing fields stay unknown.
-#[derive(Clone, Default, Debug, PartialEq)]
-pub struct ModelMetadata {
-    pub context_window: Option<u64>,
-    pub max_output: Option<u64>,
-    pub reasoning: Option<bool>,
-    pub tools: Option<bool>,
-    pub vision: Option<bool>,
-    pub input: Option<f64>,
-    pub output: Option<f64>,
-    pub cache_read: Option<f64>,
-    pub cache_write: Option<f64>,
-}
-
-impl ModelMetadata {
-    pub fn apply_overrides(&mut self, overrides: &Self) -> Result<()> {
-        if [
-            overrides.input,
-            overrides.output,
-            overrides.cache_read,
-            overrides.cache_write,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|v| !v.is_finite() || v < 0.0)
-            || overrides.context_window == Some(0)
-            || overrides.max_output == Some(0)
-        {
-            return Err(AccordError::invalid("Invalid model limits or rates"));
-        }
-        macro_rules! overlay { ($($field:ident),*) => {$( self.$field=overrides.$field.or(self.$field); )*}; }
-        overlay!(
-            context_window,
-            max_output,
-            reasoning,
-            tools,
-            vision,
-            input,
-            output,
-            cache_read,
-            cache_write
-        );
-        Ok(())
-    }
-}
+pub use accordcode_domain::ModelMetadata;
 
 pub fn parse_catalog(value: &Value) -> Result<BTreeMap<String, ModelMetadata>> {
     let mut catalog = BTreeMap::new();

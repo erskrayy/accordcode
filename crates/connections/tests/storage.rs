@@ -122,6 +122,64 @@ fn create(store: &FileConnectionStore<FakeSecretStore>, value: &[u8]) -> Connect
 }
 
 #[test]
+fn overrides_survive_restart_and_merge_without_crossing_connections() {
+    use accordcode_domain::ModelMetadata;
+    let a = TestDirectory::new();
+    let b = TestDirectory::new();
+    let vault = FakeSecretStore::default();
+    let source = FileConnectionStore::open(a.data(), vault.clone()).unwrap();
+    let first = create(&source, FIRST);
+    let other = create(&source, SECOND);
+    let model = &first.model_ids[0];
+    let settings = ModelMetadata {
+        tools: Some(false),
+        input: Some(0.),
+        max_output: Some(512),
+        ..Default::default()
+    };
+    source
+        .set_model_override(&first.id, model, Some(settings.clone()))
+        .unwrap();
+    assert!(
+        source
+            .set_model_override(
+                &first.id,
+                model,
+                Some(ModelMetadata {
+                    input: Some(f64::NAN),
+                    ..Default::default()
+                })
+            )
+            .is_err()
+    );
+    drop(source);
+    let source = FileConnectionStore::open(a.data(), vault.clone()).unwrap();
+    assert!(source.model_overrides(&other.id).unwrap().is_empty());
+    assert_eq!(source.model_overrides(&first.id).unwrap()[model], settings);
+    let file = a.0.join("export");
+    source.backup(&file).unwrap();
+    let target = FileConnectionStore::open(b.data(), vault).unwrap();
+    let preview = target.preview_import(&file).unwrap();
+    assert_eq!(
+        preview.incoming_overrides(&first.id).unwrap()[model],
+        settings
+    );
+    target.import_missing(preview).unwrap();
+    assert_eq!(target.model_overrides(&first.id).unwrap()[model], settings);
+    target.set_model_override(&first.id, model, None).unwrap();
+    target
+        .import_missing(target.preview_import(&file).unwrap())
+        .unwrap();
+    assert!(target.model_overrides(&first.id).unwrap().is_empty());
+    source.delete(&first.id).unwrap();
+    assert!(source.model_overrides(&first.id).is_err());
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(a.data().join("connections.json")).unwrap()).unwrap();
+    assert_eq!(json["version"], 1);
+    assert!(json.get("model_overrides").is_none());
+}
+
+#[test]
 fn independent_connections_restart_defaults_and_redaction() {
     let directory = TestDirectory::new();
     let secrets = FakeSecretStore::default();

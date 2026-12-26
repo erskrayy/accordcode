@@ -19,7 +19,7 @@ fn identifier(value: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ConnectionId(String);
 
@@ -102,6 +102,53 @@ pub enum ClientProfile {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Auth {
     ApiKey(SecretRef),
+}
+
+/// Explicit prices in USD per million tokens. Missing fields stay unknown.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelMetadata {
+    pub context_window: Option<u64>,
+    pub max_output: Option<u64>,
+    pub reasoning: Option<bool>,
+    pub tools: Option<bool>,
+    pub vision: Option<bool>,
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+}
+
+impl ModelMetadata {
+    pub fn validate(&self) -> Result<()> {
+        if [self.input, self.output, self.cache_read, self.cache_write]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v < 0.0)
+            || self.context_window == Some(0)
+            || self.max_output == Some(0)
+        {
+            return Err(AccordError::invalid("Invalid model limits or rates"));
+        }
+        Ok(())
+    }
+
+    pub fn apply_overrides(&mut self, overrides: &Self) -> Result<()> {
+        overrides.validate()?;
+        macro_rules! overlay { ($($field:ident),*) => {$( self.$field=overrides.$field.or(self.$field); )*}; }
+        overlay!(
+            context_window,
+            max_output,
+            reasoning,
+            tools,
+            vision,
+            input,
+            output,
+            cache_read,
+            cache_write
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

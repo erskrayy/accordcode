@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -9,7 +9,7 @@ use std::{
 
 use accordcode_domain::{
     AccordError, ApiProtocol, Auth, ClientProfile, ConnectionId, ConnectionProfile,
-    ConnectionStore, ErrorKind, Result, SecretRef, SecretStore, SecretValue,
+    ConnectionStore, ErrorKind, ModelMetadata, Result, SecretRef, SecretStore, SecretValue,
 };
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ use url::{Host, Url};
 use crate::secrets::validate_key;
 
 const FORMAT_VERSION: u16 = 1;
+const OVERRIDES_VERSION: u16 = 2;
 const LEASE_LOCK_FILE: &str = ".connections-leases.lock";
 
 pub(crate) fn storage_error(message: &'static str) -> AccordError {
@@ -137,6 +138,8 @@ struct Document {
     pending_cleanup: Vec<SecretRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_connection: Option<ConnectionId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_overrides: BTreeMap<ConnectionId, BTreeMap<String, ModelMetadata>>,
 }
 
 impl Default for Document {
@@ -146,13 +149,33 @@ impl Default for Document {
             connections: Vec::new(),
             pending_cleanup: Vec::new(),
             selected_connection: None,
+            model_overrides: BTreeMap::new(),
         }
     }
 }
 
 impl Document {
+    fn required_version(&self) -> u16 {
+        if self.model_overrides.is_empty() {
+            FORMAT_VERSION
+        } else {
+            OVERRIDES_VERSION
+        }
+    }
+
+    fn require_connection(&self, id: &ConnectionId) -> Result<()> {
+        if self.connections.iter().any(|p| p.id == *id) {
+            Ok(())
+        } else {
+            Err(AccordError {
+                kind: ErrorKind::NotFound,
+                message: "Connection not found".into(),
+            })
+        }
+    }
+
     fn validate(&self) -> Result<()> {
-        if self.version != FORMAT_VERSION {
+        if self.version != self.required_version() {
             return Err(storage_error("Unsupported connections format version"));
         }
         let mut identifiers = HashSet::new();
@@ -170,6 +193,20 @@ impl Document {
             .is_some_and(|id| !identifiers.contains(id))
         {
             return Err(storage_error("Selected connection does not exist"));
+        }
+        for (id, models) in &self.model_overrides {
+            if !identifiers.contains(id) || models.is_empty() {
+                return Err(storage_error("Invalid model override owner"));
+            }
+            for (model, settings) in models {
+                if model.is_empty()
+                    || model.trim() != model
+                    || model.chars().any(char::is_control)
+                    || settings.validate().is_err()
+                {
+                    return Err(storage_error("Invalid model override"));
+                }
+            }
         }
         for reference in &self.pending_cleanup {
             if !references.insert(reference) {
@@ -192,6 +229,15 @@ pub struct ImportPreview {
 }
 
 impl ImportPreview {
+    pub fn incoming_overrides(
+        &self,
+        id: &ConnectionId,
+    ) -> Option<&BTreeMap<String, ModelMetadata>> {
+        if self.before.model_overrides.contains_key(id) {
+            return None;
+        }
+        self.after.model_overrides.get(id)
+    }
     pub fn additions(&self) -> &[ConnectionId] {
         &self.additions
     }
@@ -670,7 +716,8 @@ impl<S: SecretStore> FileConnectionStore<S> {
         Ok((state, lock))
     }
 
-    fn persist(&self, state: &mut State, next: Document) -> Result<()> {
+    fn persist(&self, state: &mut State, mut next: Document) -> Result<()> {
+        next.version = next.required_version();
         next.validate()?;
         let bytes = serde_json::to_vec_pretty(&next)
             .map_err(|_| storage_error("Cannot serialize connection metadata"))?;
@@ -755,7 +802,7 @@ impl<S: SecretStore> FileConnectionStore<S> {
     pub fn preview_import(&self, source: impl AsRef<Path>) -> Result<ImportPreview> {
         let source = source.as_ref();
         let bytes = read_private_backup(source)?;
-        let document: Document = serde_json::from_slice(&bytes)
+        let mut document: Document = serde_json::from_slice(&bytes)
             .map_err(|_| storage_error("Invalid connection backup JSON; target unchanged"))?;
         document.validate()?;
         validate_backup_headers(&document)?;
@@ -782,9 +829,13 @@ impl<S: SecretStore> FileConnectionStore<S> {
             }
             // A backup must never choose which key to read or delete on this host.
             profile.auth = Auth::ApiKey(SecretRef::try_from(random_id()?)?);
+            if let Some(settings) = document.model_overrides.remove(&profile.id) {
+                after.model_overrides.insert(profile.id.clone(), settings);
+            }
             additions.push(profile.id.clone());
             after.connections.push(profile);
         }
+        after.version = after.required_version();
         after.validate()?;
         Ok(ImportPreview {
             directory: self.inner.directory.clone(),
@@ -810,6 +861,42 @@ impl<S: SecretStore> FileConnectionStore<S> {
             return Ok(());
         }
         self.persist(&mut state, plan.after)
+    }
+
+    pub fn model_overrides(&self, id: &ConnectionId) -> Result<BTreeMap<String, ModelMetadata>> {
+        let (state, _lock) = self.locked_state()?;
+        state.document.require_connection(id)?;
+        Ok(state
+            .document
+            .model_overrides
+            .get(id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Replace one manual override. None restores provider defaults for the model.
+    pub fn set_model_override(
+        &self,
+        id: &ConnectionId,
+        model: &str,
+        settings: Option<ModelMetadata>,
+    ) -> Result<()> {
+        let (mut state, _lock) = self.locked_state()?;
+        state.document.require_connection(id)?;
+        let mut next = state.document.clone();
+        if let Some(value) = settings.filter(|v| v != &ModelMetadata::default()) {
+            value.validate()?;
+            next.model_overrides
+                .entry(id.clone())
+                .or_default()
+                .insert(model.to_owned(), value);
+        } else if let Some(models) = next.model_overrides.get_mut(id) {
+            models.remove(model);
+            if models.is_empty() {
+                next.model_overrides.remove(id);
+            }
+        }
+        self.persist(&mut state, next)
     }
 
     pub fn selected_connection(&self) -> Result<Option<ConnectionId>> {
@@ -1000,6 +1087,7 @@ impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
             .position(|profile| &profile.id == connection_id)
         {
             let removed = next.connections.remove(index);
+            next.model_overrides.remove(connection_id);
             next.pending_cleanup.push(secret_ref(&removed)?.clone());
             if next.selected_connection.as_ref() == Some(connection_id) {
                 next.selected_connection = None;
