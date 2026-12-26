@@ -856,6 +856,48 @@ async fn blocking_secret_read_does_not_block_request_timeout_or_cancellation() {
 }
 
 #[tokio::test]
+async fn openrouter_connection_stores_key_only_in_vault_and_pins_api_base() {
+    let setup = Setup::new(
+        "http://127.0.0.1:1".into(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let saved = accordcode_gateway::OpenRouterOAuth::create_connection(
+        setup.store.clone(),
+        "router".into(),
+        vec!["mock/model".into()],
+        SecretValue::from_bytes(ROTATED.to_vec()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.profile.base_url, "https://openrouter.ai/api/v1");
+    assert_eq!(saved.profile.protocol, ApiProtocol::OpenAiChatCompletions);
+    assert_eq!(
+        setup
+            .store
+            .acquire(&saved.profile.id)
+            .unwrap()
+            .secret()
+            .expose(),
+        ROTATED
+    );
+    assert_eq!(
+        setup
+            .store
+            .acquire(&setup.profile.id)
+            .unwrap()
+            .secret()
+            .expose(),
+        KEY
+    );
+    assert!(
+        !fs::read_to_string(setup.directory.join("storage/connections.json"))
+            .unwrap()
+            .contains("dummy-rotated-key")
+    );
+}
+
+#[tokio::test]
 async fn model_overrides_limit_generation_and_reject_unsupported_inputs_before_http() {
     use accordcode_domain::ModelMetadata;
     let server = MockServer::new(vec![Reply::sse(CHAT)]).await;

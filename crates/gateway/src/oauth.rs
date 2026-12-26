@@ -1,6 +1,7 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use accordcode_domain::{AccordError, Result, SecretValue};
+use accordcode_connections::{FileConnectionStore, SaveOutcome};
+use accordcode_domain::{AccordError, ApiProtocol, Result, SecretStore, SecretValue};
 use aws_lc_rs::{digest, rand};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use reqwest::Client;
@@ -16,6 +17,30 @@ use crate::transport::failure;
 
 const AUTHORIZE: &str = "https://openrouter.ai/auth";
 const EXCHANGE: &str = "https://openrouter.ai/api/v1/auth/keys";
+const API_BASE: &str = "https://openrouter.ai/api/v1";
+
+/// Single-use PKCE verifier for environments without browser callbacks.
+pub struct PendingHeadlessOpenRouterOAuth {
+    verifier: Zeroizing<String>,
+}
+
+impl PendingHeadlessOpenRouterOAuth {
+    /// Supply only the code shown by OpenRouter, collected via a hidden prompt.
+    pub async fn finish(self, oauth: &OpenRouterOAuth, code: SecretValue) -> Result<SecretValue> {
+        let code = std::str::from_utf8(code.expose())
+            .ok()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 4096
+                    && s.bytes().all(|b| b.is_ascii_graphic())
+                    && !s.contains("://")
+            })
+            .ok_or_else(|| {
+                AccordError::invalid("Expected a single OpenRouter authorization code")
+            })?;
+        oauth.exchange(code, &self.verifier).await
+    }
+}
 
 /// OpenRouter's documented OAuth PKCE grant returns an API key, not a
 /// refresh token. Store it with the regular SecretStore API-key workflow.
@@ -64,6 +89,45 @@ impl OpenRouterOAuth {
         Ok(Self { client, exchange })
     }
 
+    fn pkce_url(&self) -> Result<(Url, Zeroizing<String>)> {
+        let verifier = random_token()?;
+        let challenge =
+            BASE64_URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
+        let mut url = Url::parse(AUTHORIZE).map_err(|_| failure("Invalid OAuth authorize URL"))?;
+        url.query_pairs_mut()
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("key_label", "AccordCode");
+        Ok((url, verifier))
+    }
+
+    pub fn begin_headless(&self) -> Result<(String, PendingHeadlessOpenRouterOAuth)> {
+        let (url, verifier) = self.pkce_url()?;
+        Ok((url.into(), PendingHeadlessOpenRouterOAuth { verifier }))
+    }
+
+    /// Always create a fresh profile; never attach the key to an imported URL.
+    pub async fn create_connection<S: SecretStore + 'static>(
+        store: Arc<FileConnectionStore<S>>,
+        name: String,
+        models: Vec<String>,
+        key: SecretValue,
+    ) -> Result<SaveOutcome> {
+        tokio::task::spawn_blocking(move || {
+            store.create(
+                name,
+                API_BASE.into(),
+                ApiProtocol::OpenAiChatCompletions,
+                models,
+                &key,
+            )
+        })
+        .await
+        .map_err(|_| {
+            failure("OpenRouter connection save interrupted; inspect stored connections")
+        })?
+    }
+
     pub async fn begin_localhost(&self) -> Result<(OAuthAuthorization, PendingOpenRouterOAuth)> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -73,17 +137,11 @@ impl OpenRouterOAuth {
             .map_err(|_| failure("Cannot inspect OAuth callback address"))?
             .port();
         let callback_url = format!("http://localhost:{port}/callback");
-        let verifier = random_token()?;
+        let (mut url, verifier) = self.pkce_url()?;
         let state = random_token()?;
-        let challenge =
-            BASE64_URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
-        let mut url = Url::parse(AUTHORIZE).map_err(|_| failure("Invalid OAuth authorize URL"))?;
         url.query_pairs_mut()
             .append_pair("callback_url", &callback_url)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &state)
-            .append_pair("key_label", "AccordCode");
+            .append_pair("state", &state);
         Ok((
             OAuthAuthorization {
                 url: url.into(),
@@ -251,8 +309,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn localhost_pkce_callback_exchanges_only_with_the_mock_and_returns_secret() {
+    async fn mock_oauth() -> (OpenRouterOAuth, TcpListener) {
         let exchange_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -261,8 +318,13 @@ mod tests {
             exchange_listener.local_addr().unwrap()
         );
         let oauth = OpenRouterOAuth::with_endpoint(&endpoint).unwrap();
-        let (authorization, pending) = oauth.begin_localhost().await.unwrap();
-        let auth_url = url::Url::parse(&authorization.url).unwrap();
+        (oauth, exchange_listener)
+    }
+
+    fn mock_exchange(
+        exchange_listener: TcpListener,
+        auth_url: &Url,
+    ) -> tokio::task::JoinHandle<()> {
         let params: std::collections::BTreeMap<_, _> =
             auth_url.query_pairs().into_owned().collect();
         assert_eq!(auth_url.host_str(), Some("openrouter.ai"));
@@ -270,7 +332,7 @@ mod tests {
         assert!(!params.contains_key("code_verifier"));
 
         let challenge = params["code_challenge"].clone();
-        let exchange_server = tokio::spawn(async move {
+        tokio::spawn(async move {
             let (mut stream, _) = exchange_listener.accept().await.unwrap();
             let mut request = String::new();
             while !request.ends_with('}') {
@@ -297,8 +359,47 @@ mod tests {
                 )
                 .await
                 .unwrap();
-        });
+        })
+    }
 
+    #[tokio::test]
+    async fn headless_code_is_bound_to_verifier_and_invalid_input_stays_local() {
+        let (oauth, listener) = mock_oauth().await;
+        for invalid in [" ", "mock-code\nextra", "https://example.test/?code=fake"] {
+            let (_, pending) = oauth.begin_headless().unwrap();
+            let code = SecretValue::from_bytes(invalid.as_bytes().to_vec()).unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(1), pending.finish(&oauth, code))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(!error.message.contains("mock-code"));
+        }
+        let (url, pending) = oauth.begin_headless().unwrap();
+        let url = Url::parse(&url).unwrap();
+        assert!(
+            !url.query_pairs()
+                .any(|(k, _)| matches!(k.as_ref(), "callback_url" | "state"))
+        );
+        let server = mock_exchange(listener, &url);
+        let key = pending
+            .finish(
+                &oauth,
+                SecretValue::from_bytes(b"mock-code".to_vec()).unwrap(),
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(key.expose(), b"sk-or-v1-dummy-oauth");
+    }
+
+    #[tokio::test]
+    async fn localhost_pkce_callback_exchanges_only_with_the_mock_and_returns_secret() {
+        let (oauth, listener) = mock_oauth().await;
+        let (authorization, pending) = oauth.begin_localhost().await.unwrap();
+        let auth_url = Url::parse(&authorization.url).unwrap();
+        let params: std::collections::BTreeMap<_, _> =
+            auth_url.query_pairs().into_owned().collect();
+        let exchange_server = mock_exchange(listener, &auth_url);
         let callback_url = authorization.callback_url.clone();
         let callback_task = tokio::spawn(async move { pending.finish(&oauth).await });
         let callback = url::Url::parse(&callback_url).unwrap();
