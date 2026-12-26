@@ -49,6 +49,9 @@ pub fn spawn(args: &[OsString]) -> Result<()> {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct State {
     status: String,
+    #[serde(default)]
+    current: Option<String>,
+    #[serde(default)]
     queue: VecDeque<String>,
 }
 
@@ -124,6 +127,7 @@ pub async fn work(opts: LaunchOptions) -> Result<()> {
         &dir,
         &State {
             status: "running".into(),
+            current: None,
             queue: VecDeque::new(),
         },
     )?;
@@ -146,7 +150,7 @@ pub async fn work(opts: LaunchOptions) -> Result<()> {
         eprintln!("{e}");
         next(&dir, true)?;
     }
-    Ok(())
+    result.map_err(Into::into)
 }
 
 pub fn next(dir: &Path, failed: bool) -> Result<Option<String>> {
@@ -155,13 +159,34 @@ pub fn next(dir: &Path, failed: bool) -> Result<Option<String>> {
             state.status = "cancelled".into();
         } else if failed {
             state.status = "failed".into();
-        } else if let Some(prompt) = state.queue.pop_front() {
-            return Ok(Some(prompt));
         } else {
+            state.current = None;
+            if let Some(prompt) = state.queue.pop_front() {
+                state.current = Some(prompt.clone());
+                return Ok(Some(prompt));
+            }
             state.status = "done".into();
         }
-        state.queue.clear();
         Ok(None)
+    })
+}
+
+/// Reopen a failed or interrupted task and return its prompt for execution.
+#[allow(dead_code)]
+pub fn resume(dir: &Path) -> Result<Option<String>> {
+    update(dir, |state| {
+        if !matches!(state.status.as_str(), "failed" | "interrupted") {
+            return Err("Only failed or interrupted tasks can be resumed".into());
+        }
+        state.status = "running".into();
+        if let Some(prompt) = &state.current {
+            return Ok(Some(prompt.clone()));
+        }
+        if let Some(prompt) = state.queue.pop_front() {
+            state.current = Some(prompt.clone());
+            return Ok(Some(prompt));
+        }
+        Err("Task has no pending prompt to resume".into())
     })
 }
 
@@ -194,6 +219,7 @@ fn task_queue_and_worker_lifetime() -> Result<()> {
             dir,
             &State {
                 status: "running".into(),
+                current: None,
                 queue: VecDeque::new(),
             },
         )
@@ -215,6 +241,56 @@ fn task_queue_and_worker_lifetime() -> Result<()> {
     drop(alive);
     assert_eq!(read_state(dir)?.status, "interrupted");
     assert!(request(dir, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn failed_task_keeps_current_and_queued_prompts_for_resume() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let alive = File::create_new(dir.join("alive"))?;
+    alive.lock()?;
+    File::create_new(dir.join("lock"))?;
+    save(
+        dir,
+        &State {
+            status: "running".into(),
+            current: None,
+            queue: VecDeque::new(),
+        },
+    )?;
+
+    request(dir, Some("first".into()))?;
+    request(dir, Some("second".into()))?;
+    assert_eq!(next(dir, false)?.as_deref(), Some("first"));
+    assert!(next(dir, true)?.is_none());
+    assert_eq!(read_state(dir)?.status, "failed");
+    assert_eq!(resume(dir)?.as_deref(), Some("first"));
+    assert_eq!(next(dir, false)?.as_deref(), Some("second"));
+    assert!(next(dir, false)?.is_none());
+    assert_eq!(read_state(dir)?.status, "done");
+    Ok(())
+}
+
+#[test]
+fn interrupted_task_can_be_reopened_once() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let alive = File::create_new(dir.join("alive"))?;
+    alive.lock()?;
+    File::create_new(dir.join("lock"))?;
+    save(
+        dir,
+        &State {
+            status: "running".into(),
+            current: Some("retry me".into()),
+            queue: VecDeque::new(),
+        },
+    )?;
+    drop(alive);
+    assert_eq!(resume(dir)?.as_deref(), Some("retry me"));
+    assert!(next(dir, false)?.is_none());
+    assert!(resume(dir).is_err());
     Ok(())
 }
 
