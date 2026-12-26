@@ -15,3 +15,6 @@
 /.serena/
 /HANDOFF-next-session.md
 /docs/version-control.md
+
+__pycache__/
+*.pyc
