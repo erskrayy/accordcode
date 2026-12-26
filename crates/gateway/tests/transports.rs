@@ -856,6 +856,87 @@ async fn blocking_secret_read_does_not_block_request_timeout_or_cancellation() {
 }
 
 #[tokio::test]
+async fn delayed_discovery_cannot_replace_new_limits_or_rotated_credentials() {
+    use accordcode_domain::{ModelCache, ModelInfo, ModelMetadata};
+    for rotate in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let setup = Setup::new(
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+            ApiProtocol::OpenAiChatCompletions,
+            ClientProfile::Default,
+        );
+        let id = &setup.profile.id;
+        let cache = ModelCache {
+            fetched_at: 1,
+            models: vec![ModelInfo {
+                id: "model".into(),
+                context_window: None,
+                price_in: None,
+                price_out: None,
+                free: false,
+            }],
+        };
+        let catalog = |limit| {
+            BTreeMap::from([(
+                "model".into(),
+                ModelMetadata {
+                    max_output: Some(limit),
+                    ..Default::default()
+                },
+            )])
+        };
+        setup
+            .store
+            .save_catalog(&setup.profile, cache.clone(), catalog(128))
+            .unwrap();
+        let current = setup.store.get(id).unwrap().unwrap();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            assert!(
+                String::from_utf8(bytes)
+                    .unwrap()
+                    .contains("authorization: Bearer dummy-transport-key")
+            );
+            if rotate {
+                setup
+                    .store
+                    .save(
+                        &current,
+                        Some(&SecretValue::from_bytes(ROTATED.to_vec()).unwrap()),
+                    )
+                    .unwrap();
+            } else {
+                // Same second, identical basic cache; only the extended limit changes.
+                setup
+                    .store
+                    .save_catalog(&current, cache, catalog(512))
+                    .unwrap();
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"model\",\"max_output_tokens\":256}]}").await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                accordcode_gateway::refresh_catalog(setup.store.clone(), id),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Storage);
+        if rotate {
+            assert!(setup.store.effective_catalog(id).unwrap().is_empty());
+            assert_eq!(setup.store.acquire(id).unwrap().secret().expose(), ROTATED);
+        } else {
+            assert_eq!(setup.store.effective_catalog(id).unwrap(), catalog(512));
+        }
+    }
+}
+
+#[tokio::test]
 async fn refresh_catalog_updates_metadata_without_replacing_manual_models() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let setup = Setup::new(

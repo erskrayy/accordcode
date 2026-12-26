@@ -387,10 +387,10 @@ pub async fn refresh_catalog<S: SecretStore + 'static>(
 ) -> Result<ModelFetch> {
     let reader = store.clone();
     let id = id.clone();
-    let lease = tokio::task::spawn_blocking(move || reader.acquire(&id))
+    let (lease, snapshot) = tokio::task::spawn_blocking(move || reader.begin_discovery(&id))
         .await
         .map_err(|_| failure("Cannot acquire model discovery credentials"))??;
-    let profile = lease.profile().clone();
+    let profile = lease.profile();
     let fetched_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| failure("Invalid system time"))?
@@ -408,7 +408,7 @@ pub async fn refresh_catalog<S: SecretStore + 'static>(
         models: fetch.models.clone(),
         fetched_at,
     };
-    tokio::task::spawn_blocking(move || store.save_catalog(&profile, cache, catalog))
+    tokio::task::spawn_blocking(move || store.commit_discovery(snapshot, cache, catalog))
         .await
         .map_err(|_| failure("Model catalog write interrupted"))??;
     Ok(fetch)

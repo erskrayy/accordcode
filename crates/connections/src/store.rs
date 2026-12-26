@@ -276,6 +276,12 @@ impl ImportPreview {
     }
 }
 
+/// Provider data captured with the credentials before starting discovery.
+pub struct CatalogSnapshot {
+    profile: ConnectionProfile,
+    catalog: Option<Catalog>,
+}
+
 struct State {
     document: Document,
     active: HashMap<ConnectionId, usize>,
@@ -899,15 +905,40 @@ impl<S: SecretStore> FileConnectionStore<S> {
         self.persist(&mut state, plan.after)
     }
 
-    /// Commit discovery only if the profile used to fetch it is still current.
-    /// Configured model IDs remain under user control.
+    /// For network refreshes use `commit_discovery` to check extended fields too.
     pub fn save_catalog(
         &self,
         expected: &ConnectionProfile,
         cache: ModelCache,
         catalog: Catalog,
     ) -> Result<()> {
+        self.write_catalog(expected, None, cache, catalog)
+    }
+
+    pub fn commit_discovery(
+        &self,
+        snapshot: CatalogSnapshot,
+        cache: ModelCache,
+        catalog: Catalog,
+    ) -> Result<()> {
+        self.write_catalog(&snapshot.profile, Some(&snapshot), cache, catalog)
+    }
+
+    fn write_catalog(
+        &self,
+        expected: &ConnectionProfile,
+        prior: Option<&CatalogSnapshot>,
+        cache: ModelCache,
+        catalog: Catalog,
+    ) -> Result<()> {
         let (mut state, _lock) = self.locked_state()?;
+        if prior.is_some_and(|previous| {
+            previous.catalog.as_ref() != state.document.catalogs.get(&expected.id)
+        }) {
+            return Err(storage_error(
+                "Model catalog changed during discovery; refresh again",
+            ));
+        }
         let mut next = state.document.clone();
         let profile = next
             .connections
@@ -1124,6 +1155,27 @@ impl<S: SecretStore> FileConnectionStore<S> {
 
     pub fn acquire(&self, connection_id: &ConnectionId) -> Result<ConnectionLease<S>> {
         let (mut state, _lock) = self.locked_state()?;
+        self.acquire_locked(&mut state, connection_id)
+    }
+
+    pub fn begin_discovery(
+        &self,
+        id: &ConnectionId,
+    ) -> Result<(ConnectionLease<S>, CatalogSnapshot)> {
+        let (mut state, _lock) = self.locked_state()?;
+        let lease = self.acquire_locked(&mut state, id)?;
+        let snapshot = CatalogSnapshot {
+            profile: lease.profile.clone(),
+            catalog: state.document.catalogs.get(id).cloned(),
+        };
+        Ok((lease, snapshot))
+    }
+
+    fn acquire_locked(
+        &self,
+        state: &mut State,
+        connection_id: &ConnectionId,
+    ) -> Result<ConnectionLease<S>> {
         let profile = state
             .document
             .connections

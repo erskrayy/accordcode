@@ -3,7 +3,8 @@ mod store;
 
 pub use secrets::SecretToolStore;
 pub use store::{
-    ConnectionLease, FileConnectionStore, ImportPreview, SaveOutcome, validate_profile,
+    CatalogSnapshot, ConnectionLease, FileConnectionStore, ImportPreview, SaveOutcome,
+    validate_profile,
 };
 
 /// Optional, independently versioned session archive owned by the session subsystem.
