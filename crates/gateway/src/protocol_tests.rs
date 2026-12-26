@@ -588,3 +588,32 @@ fn responses_streams_reasoning_summary_without_exposing_encrypted_reasoning() {
         ]
     );
 }
+
+#[test]
+fn streaming_read_deadline_separates_first_token_idle_and_request_limits() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let start = Instant::now();
+    let total = start + Duration::from_secs(90);
+    assert_eq!(
+        crate::transport::stream_read_deadline(total, start + Duration::from_secs(30), None),
+        (start + Duration::from_secs(30), "First provider token timed out")
+    );
+    assert_eq!(
+        crate::transport::stream_read_deadline(
+            total,
+            start + Duration::from_secs(30),
+            Some(start + Duration::from_secs(62)),
+        ),
+        (start + Duration::from_secs(62), "Provider stream stalled")
+    );
+    assert_eq!(
+        crate::transport::stream_read_deadline(
+            start + Duration::from_secs(10),
+            start + Duration::from_secs(30),
+            Some(start + Duration::from_secs(62)),
+        ),
+        (start + Duration::from_secs(10), "Model request timed out")
+    );
+}

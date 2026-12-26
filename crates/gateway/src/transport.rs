@@ -231,6 +231,21 @@ pub(crate) async fn controlled<T>(
     }
 }
 
+fn stream_read_deadline(
+    request_deadline: tokio::time::Instant,
+    first_token_deadline: tokio::time::Instant,
+    idle_deadline: Option<tokio::time::Instant>,
+) -> (tokio::time::Instant, &'static str) {
+    let (stream_deadline, stream_message) = idle_deadline
+        .map(|deadline| (deadline, "Provider stream stalled"))
+        .unwrap_or((first_token_deadline, "First provider token timed out"));
+    if request_deadline <= stream_deadline {
+        (request_deadline, "Model request timed out")
+    } else {
+        (stream_deadline, stream_message)
+    }
+}
+
 impl<S: SecretStore + 'static> HttpModelTransport<S> {
     pub fn new(connections: Arc<FileConnectionStore<S>>) -> Result<Self> {
         let client = Client::builder()
@@ -321,6 +336,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             .map_err(|_| AccordError::invalid("Invalid API credential"))?;
         authorization.set_sensitive(true);
         let mut attempt = 0;
+        let first_token_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut response = loop {
             cancellation.check()?;
             let mut builder = self
@@ -425,7 +441,11 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         }
         let mut sse = SseDecoder::default();
         let mut decoder = Decoder::new(profile.protocol);
+        let mut received_first_token = false;
+        let mut idle_deadline = None;
         loop {
+            let (read_deadline, timeout_message) =
+                stream_read_deadline(deadline, first_token_deadline, idle_deadline);
             let chunk = controlled(
                 async {
                     response.chunk().await.map_err(|_| {
@@ -433,9 +453,16 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                     })
                 },
                 cancellation,
-                deadline,
+                read_deadline,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.message == "Model request timed out" && read_deadline < deadline {
+                    failure(timeout_message)
+                } else {
+                    error
+                }
+            })?;
             let Some(chunk) = chunk else {
                 sse.eof()?;
                 return Err(invalid_stream());
@@ -443,6 +470,15 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             for frame in sse.push(&chunk) {
                 for event in decoder.push(&frame?)? {
                     cancellation.check()?;
+                    if matches!(
+                        event,
+                        StreamEvent::TextDelta { .. }
+                            | StreamEvent::ReasoningDelta { .. }
+                            | StreamEvent::ToolStart { .. }
+                            | StreamEvent::ToolInputDelta { .. }
+                    ) {
+                        received_first_token = true;
+                    }
                     let done = matches!(event, StreamEvent::Finished(_));
                     if let Err(error) = emit(event) {
                         *sink_failed = true;
@@ -452,6 +488,9 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         return Ok(());
                     }
                 }
+            }
+            if received_first_token {
+                idle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
             }
         }
     }
