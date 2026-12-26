@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,37 @@ def main():
         assert "mock-model" in dom, "model select was not populated"
         assert token not in dom, "token must not remain in DOM after boot"
         assert "dummy-web-key" not in dom and secret_ref not in dom
+
+        # Interactive browser flow through Chrome DevTools Protocol (Node >= 22).
+        node = shutil.which("node")
+        if node:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                debug_port = probe.getsockname()[1]
+            chrome = subprocess.Popen(
+                [
+                    CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                    f"--remote-debugging-port={debug_port}", f"--user-data-dir={profile}-cdp",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                result = subprocess.run(
+                    [node, str(ROOT / "tests/platform/web_cdp.mjs"), base, token, str(debug_port)],
+                    capture_output=True, text=True, timeout=45,
+                )
+                assert result.returncode == 0, f"CDP failure:\nstdout={result.stdout}\nstderr={result.stderr}"
+                assert "WEB_CDP_OK" in result.stdout, result.stdout
+            finally:
+                chrome.terminate()
+                try:
+                    chrome.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    chrome.kill()
+            assert (work / "hello.txt").read_text() == "hello from tool"
+        else:
+            print("SKIP CDP interaction: node not available")
         print("Web UI headless browser test passed")
     finally:
         for process in (server, provider):

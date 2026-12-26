@@ -27,8 +27,9 @@ accordcode serve \
   everything else requires a valid token.
 - Request body limit is 1 MiB; bodies have a 20 s timeout; prompts are limited
   to 32 KiB; sessions only accept IDs matching `session::validate_id`.
-- Graceful shutdown on SIGINT/SIGTERM cancels active generations, denies pending
-  permissions and drains in-flight requests for up to 3 seconds.
+- Graceful shutdown on SIGINT/SIGTERM first cancels active generations and
+  denies pending permissions, lets SSE streams flush final events, then drains
+  in-flight requests for up to 3 seconds.
 
 Endpoints (all under `/api/v1`, versioned; full schema at
 `GET /api/v1/openapi.json`):
@@ -155,9 +156,10 @@ session list/create, model and mode selection, streamed assistant output,
 markdown/code/diff rendering (HTML-escaped), tool cards, permission
 allow/deny/always buttons, stop/cancel, cost and context stats, responsive
 sidebar on mobile. The provider API key never reaches the frontend: `/models`
-only returns connection metadata and model IDs. Browser smoke check:
-`python3 tests/platform/test_web.py` (headless Chromium loads the real UI
-with a connected model and session).
+only returns connection metadata and model IDs. Browser check: `python3 tests/platform/test_web.py` loads the real UI in
+headless Chromium and drives it through Chrome DevTools Protocol (create chat,
+stream reply, approve a tool permission, cancel a slow generation, check the
+mobile layout, verify no token/key appears in the DOM).
 
 ## 5. Desktop (`desktop/`)
 

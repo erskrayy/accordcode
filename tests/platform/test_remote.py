@@ -151,6 +151,16 @@ def main():
         run(url1, "revoke", device_id, token=admin1)
         revoked = run(url1, "sessions", token_file=token_file, check=False)
         assert revoked.returncode != 0 and "401" in revoked.stderr, revoked.stderr
+
+        # Graceful shutdown with an active generation cancels and drains it.
+        active = run(url1, "prompt", created, "SLOW shutdown", "--mode", "plan", token=admin1, background=True)
+        time.sleep(0.5)
+        started_shutdown = time.time()
+        process1.terminate()
+        assert process1.wait(timeout=5) == 0
+        assert time.time() - started_shutdown < 4.5
+        active_out, active_err = active.communicate(timeout=5)
+        assert active.returncode == 0, (active_out, active_err)
         subprocess.run(
             ["secret-tool", "clear", "application", "accordcode", "reference", secret_ref],
             check=False,
