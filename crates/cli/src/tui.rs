@@ -10680,6 +10680,80 @@ mod tests {
         assert!(app.input.is_empty());
     }
 
+    #[tokio::test]
+    async fn queued_autocontinuation_preserves_a_regular_draft() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        let (sender, replies) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: "first".into(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            generated_chars: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        app.queued_messages.push_back("queued next".into());
+        app.input.set("draft for later".into());
+        sender
+            .send(Reply::Done(Ok(agent::AgentResult {
+                messages: Vec::new(),
+                text: "done".into(),
+                reasoning: String::new(),
+                interrupted: false,
+                total_metrics: Vec::new(),
+            })))
+            .unwrap();
+
+        assert!(app.collect());
+        assert_eq!(app.input.text(), "draft for later");
+        assert!(app.queued_messages.is_empty());
+        assert_eq!(app.pending.as_ref().unwrap().request, "queued next");
+    }
+
+    #[tokio::test]
+    async fn queued_autocontinuation_pauses_when_queue_command_is_being_edited() {
+        let mut app = test_app().await;
+        let (sender, replies) = mpsc::unbounded_channel();
+        app.pending = Some(Pending {
+            request: "first".into(),
+            text: String::new(),
+            reasoning: String::new(),
+            cancel: Cancellation::default(),
+            replies,
+            started: Instant::now(),
+            tokens_estimate: 0,
+            generated_chars: 0,
+            chunks: VecDeque::new(),
+            metrics: None,
+        });
+        app.queued_messages.push_back("queued next".into());
+        app.input.set("/queue replace 1 corrected".into());
+        sender
+            .send(Reply::Done(Ok(agent::AgentResult {
+                messages: Vec::new(),
+                text: "done".into(),
+                reasoning: String::new(),
+                interrupted: false,
+                total_metrics: Vec::new(),
+            })))
+            .unwrap();
+
+        assert!(app.collect());
+        assert!(app.pending.is_none());
+        assert_eq!(app.queued_messages.front().unwrap(), "queued next");
+        assert_eq!(app.input.text(), "/queue replace 1 corrected");
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|notice| notice.text.contains("Queue paused"))
+        );
+    }
+
     #[test]
     fn streaming_token_estimate_is_cumulative_across_small_chunks() {
         let (_, replies) = mpsc::unbounded_channel();
