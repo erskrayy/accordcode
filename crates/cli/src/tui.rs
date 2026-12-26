@@ -6364,7 +6364,10 @@ impl App {
         push_line(Line::styled("Council", tui_theme::accent_bold()));
         push_line(Line::from(""));
         push_line(Line::styled(
-            "Type a task and press Enter. Shift+Tab switches auto / write / plan mode for Council.",
+            format!(
+                "Type a task and press Enter. {} switches auto / write / plan mode for Council.",
+                self.preferences.label("mode", "Shift+Tab")
+            ),
             tui_theme::text(),
         ));
         push_line(Line::styled(
@@ -7058,6 +7061,14 @@ impl App {
 
     fn render_help(&self, frame: &mut Frame, area: Rect) {
         let mut lines = help_lines(true);
+        for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+            for (action, default) in [("mode", "Shift+Tab"), ("actions", "Ctrl+O")] {
+                if let Some(rest) = span.content.strip_prefix(default) {
+                    span.content =
+                        format!("{}{rest}", self.preferences.label(action, default)).into();
+                }
+            }
+        }
         let shortcuts = [
             ("chat", "F1"),
             ("connections", "F2"),
@@ -8697,7 +8708,8 @@ fn help_lines(full: bool) -> Vec<Line<'static>> {
             (
                 "Chat",
                 &[
-                    "Enter Send · Ctrl+J New line · Esc Stop · Ctrl+L Clear",
+                    "Enter Send · Shift+Enter or Ctrl+J New line · Esc Stop · Ctrl+L Clear",
+                    "Queue: click to edit · [×] remove · Enter resume",
                     "Ctrl+O Expand or collapse the latest actions",
                     "↑/↓ History · PgUp/PgDn Scroll · ←/→ Edit",
                     "Ctrl+Shift+V Paste text/image · Ctrl+G Choose image",
