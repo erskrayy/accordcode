@@ -276,8 +276,8 @@ impl InputParser {
                 11..=15 => KeyCode::F((numbers[0] - 10) as u8),
                 17..=21 => KeyCode::F((numbers[0] - 11) as u8),
                 23..=26 => KeyCode::F((numbers[0] - 12) as u8),
-                28..=29 => KeyCode::F((numbers[0] - 15) as u8),
-                31..=34 => KeyCode::F((numbers[0] - 17) as u8),
+                28..=29 => KeyCode::F((numbers[0] - 13) as u8),
+                31..=34 => KeyCode::F((numbers[0] - 14) as u8),
                 _ => return ParseOutcome::Ignore(consumed),
             };
             return ParseOutcome::Event(InputEvent::Key(KeyEvent::new(key, modifiers)), consumed);

@@ -28,17 +28,93 @@ const INLINE_CODE: Color = Color::Rgb(229, 192, 124);
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Preferences {
     colors: Vec<(Color, Color)>,
     keys: Vec<(KeyEvent, KeyEvent)>,
+    labels: Vec<(String, String)>,
 }
 
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Document {
+    theme: Option<String>,
     colors: std::collections::BTreeMap<String, String>,
     keys: std::collections::BTreeMap<String, String>,
+}
+
+fn parse_key(value: &str) -> Result<KeyEvent, String> {
+    let invalid = || {
+        format!("Expected F4–F20, Alt+letter/digit or Ctrl+Shift+letter (except C, V, Q): {value}")
+    };
+    let mut modifiers = KeyModifiers::NONE;
+    let lower = value.to_ascii_lowercase();
+    let mut parts = lower.split('+');
+    let token = parts.next_back().ok_or_else(invalid)?;
+    for part in parts {
+        let flag = match part {
+            "ctrl" => KeyModifiers::CONTROL,
+            "alt" => KeyModifiers::ALT,
+            "shift" => KeyModifiers::SHIFT,
+            _ => return Err(invalid()),
+        };
+        if modifiers.contains(flag) {
+            return Err(invalid());
+        }
+        modifiers.insert(flag);
+    }
+    let code = if modifiers.is_empty() {
+        KeyCode::F(
+            token
+                .strip_prefix('f')
+                .and_then(|n| n.parse().ok())
+                .filter(|n| (4..=20).contains(n))
+                .ok_or_else(invalid)?,
+        )
+    } else {
+        let ch = token.chars().next().ok_or_else(invalid)?;
+        let allowed = modifiers == KeyModifiers::ALT && ch.is_ascii_alphanumeric()
+            || modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                && ch.is_ascii_alphabetic()
+                && !matches!(ch, 'c' | 'q' | 'v');
+        if token.len() != 1 || !allowed {
+            return Err(invalid());
+        }
+        KeyCode::Char(ch)
+    };
+    Ok(KeyEvent::new(code, modifiers))
+}
+
+pub fn shortcut_label(key: KeyEvent) -> String {
+    let mut label = String::new();
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        label.push_str("Ctrl+");
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        label.push_str("Alt+");
+    }
+    if key.modifiers.contains(KeyModifiers::SHIFT) {
+        label.push_str("Shift+");
+    }
+    label.push_str(match key.code {
+        KeyCode::F(number) => return format!("{label}F{number}"),
+        KeyCode::Esc => "Esc",
+        KeyCode::Enter => "Enter",
+        KeyCode::Tab => "Tab",
+        KeyCode::BackTab => "Tab",
+        KeyCode::Up => "↑",
+        KeyCode::Down => "↓",
+        KeyCode::Left => "←",
+        KeyCode::Right => "→",
+        KeyCode::Home => "Home",
+        KeyCode::End => "End",
+        KeyCode::PageUp => "PgUp",
+        KeyCode::PageDown => "PgDn",
+        KeyCode::Char(' ') => "Space",
+        KeyCode::Char(ch) => return format!("{label}{}", ch.to_ascii_uppercase()),
+        _ => "Key",
+    });
+    label
 }
 
 impl Preferences {
@@ -65,8 +141,39 @@ impl Preferences {
         let doc: Document =
             serde_json::from_slice(data).map_err(|e| format!("Invalid UI settings: {e}"))?;
         let mut prefs = Self::default();
+        let rgb = |v: u32| Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        match doc.theme.as_deref() {
+            Some("light") => prefs.colors.extend([
+                (Color::Reset, rgb(0xffffff)),
+                (TEXT, rgb(0x182230)),
+                (MUTED, rgb(0x475467)),
+                (ACCENT, rgb(0x12469b)),
+                (ACTIVE, rgb(0x006337)),
+                (ERROR, rgb(0xa51230)),
+                (WARNING, rgb(0x774500)),
+                (BORDER, rgb(0x8290a3)),
+                (INLINE_CODE, rgb(0x622884)),
+                (SELECTED_BG, rgb(0xdce8ff)),
+                (USER_BG, rgb(0xeaf1ff)),
+                (CODE_BG, rgb(0xf1f4f8)),
+                (Color::Rgb(24, 24, 28), rgb(0xffffff)),
+                (Color::Rgb(64, 76, 104), rgb(0xbcd5ff)),
+                (Color::Rgb(255, 166, 77), rgb(0x823700)),
+                (Color::Rgb(255, 153, 85), rgb(0x823700)),
+            ]),
+            Some("dark") => prefs.colors.extend([
+                (Color::Reset, rgb(0x12151c)),
+                (MUTED, rgb(0xa4aec1)),
+                (ERROR, rgb(0xff8590)),
+            ]),
+            None => {}
+            _ => return Err("Expected theme: light or dark".into()),
+        }
         for (role, value) in doc.colors {
             let from = match role.as_str() {
+                "background" => Color::Reset,
+                "selection" => Color::Rgb(64, 76, 104),
+                "on_accent" => Color::Rgb(24, 24, 28),
                 "accent" => ACCENT,
                 "active" => ACTIVE,
                 "warning" => WARNING,
@@ -85,18 +192,14 @@ impl Preferences {
                 .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 .and_then(|s| u32::from_str_radix(s, 16).ok())
                 .ok_or_else(|| format!("Expected #RRGGBB for {role}"))?;
+            prefs.colors.retain(|(old, _)| *old != from);
             prefs.colors.push((
                 from,
                 Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8),
             ));
         }
         for (action, value) in doc.keys {
-            let key = value
-                .strip_prefix('F')
-                .and_then(|v| v.parse::<u8>().ok())
-                .filter(|n| (4..=12).contains(n))
-                .ok_or("Use F4 through F12 for custom bindings")?;
-            let from = KeyEvent::new(KeyCode::F(key), KeyModifiers::NONE);
+            let from = parse_key(&value)?;
             if prefs.keys.iter().any(|(k, _)| *k == from) {
                 return Err(format!("Duplicate shortcut: {value}"));
             }
@@ -109,6 +212,7 @@ impl Preferences {
                 _ => return Err(format!("Unknown UI action: {action}")),
             };
             prefs.keys.push((from, to));
+            prefs.labels.push((action, shortcut_label(from)));
         }
         Ok(prefs)
     }
@@ -120,11 +224,26 @@ impl Preferences {
             .map_or(key, |(_, to)| *to)
     }
 
+    pub fn label(&self, action: &str, default: &str) -> String {
+        self.labels
+            .iter()
+            .find(|(name, _)| name == action)
+            .map_or_else(|| default.to_owned(), |(_, label)| label.clone())
+    }
+
     pub fn apply(&self, buffer: &mut ratatui::buffer::Buffer) {
         if self.colors.is_empty() {
             return;
         }
         for cell in &mut buffer.content {
+            if cell.fg == Color::Reset
+                && self
+                    .colors
+                    .iter()
+                    .any(|(old, _)| *old == Color::Reset || *old == TEXT)
+            {
+                cell.fg = TEXT;
+            }
             for color in [&mut cell.fg, &mut cell.bg] {
                 if let Some((_, new)) = self.colors.iter().find(|(old, _)| old == color) {
                     *color = *new;
@@ -156,6 +275,78 @@ fn custom_ui_maps_colors_and_preserves_interrupt() {
         r#"{"colors":{"accent":"bad"}}"#,
     ] {
         assert!(Preferences::parse(invalid.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn accepts_extended_shortcuts_and_formats_labels() {
+    let prefs =
+        Preferences::parse(br#"{"keys":{"actions":"Ctrl+Shift+O","mode":"F13","chat":"Alt+1"}}"#)
+            .unwrap();
+    assert_eq!(
+        prefs.key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )),
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)
+    );
+    assert_eq!(
+        shortcut_label(KeyEvent::new(KeyCode::F(13), KeyModifiers::NONE)),
+        "F13"
+    );
+    assert_eq!(
+        shortcut_label(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        "Ctrl+C"
+    );
+}
+
+#[test]
+fn rejects_reserved_and_conflicting_shortcuts() {
+    for invalid in [
+        r#"{"keys":{"mode":"x"}}"#,
+        r#"{"keys":{"mode":"Ctrl+Shift+C"}}"#,
+        r#"{"keys":{"mode":"F1"}}"#,
+        r#"{"keys":{"mode":"Ctrl+J"}}"#,
+        r#"{"keys":{"actions":"Ctrl+C"}}"#,
+        r#"{"keys":{"actions":"Esc"}}"#,
+        r#"{"keys":{"actions":"Ctrl+Q"}}"#,
+        r#"{"keys":{"actions":"F13","mode":"F13"}}"#,
+    ] {
+        assert!(Preferences::parse(invalid.as_bytes()).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn palettes_have_readable_surfaces() {
+    fn luminance(c: Color) -> f64 {
+        let Color::Rgb(r, g, b) = c else {
+            panic!("expected RGB")
+        };
+        let linear = |v: u8| {
+            let x = f64::from(v) / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+    for theme in ["light", "dark"] {
+        let p = Preferences::parse(format!(r#"{{"theme":"{theme}"}}"#).as_bytes()).unwrap();
+        for fg in [TEXT, MUTED, INLINE_CODE, ACTIVE, ERROR, WARNING, ACCENT] {
+            for bg in [Color::Reset, CODE_BG, USER_BG, SELECTED_BG] {
+                let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 1, 1));
+                buf.content[0].fg = fg;
+                buf.content[0].bg = bg;
+                p.apply(&mut buf);
+                let (a, b) = (luminance(buf.content[0].fg), luminance(buf.content[0].bg));
+                assert!(
+                    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                    "{theme} {fg:?} {bg:?}"
+                );
+            }
+        }
     }
 }
 

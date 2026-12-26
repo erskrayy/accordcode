@@ -72,7 +72,7 @@ impl AccessMode {
         }
     }
 
-    fn line(self) -> Line<'static> {
+    fn line(self, shortcut: &str) -> Line<'static> {
         let text = match self {
             Self::Auto => "auto mode on",
             Self::Write => "write mode on",
@@ -86,7 +86,7 @@ impl AccessMode {
                     .fg(tui_theme::TEXT)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" (shift+tab to cycle)", tui_theme::muted()),
+            Span::styled(format!(" ({shortcut} to cycle)"), tui_theme::muted()),
         ])
     }
 
@@ -517,6 +517,7 @@ struct RenderLine {
 }
 
 struct App {
+    preferences: tui_theme::Preferences,
     page: Page,
     settings: Settings,
     store: Arc<Store>,
@@ -634,6 +635,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     }
     let initial_turn = session_state.turn;
     let mut app = App {
+        preferences: preferences.clone(),
         page: if options.arena {
             Page::Council
         } else if active.is_some() {
@@ -765,7 +767,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     }
     let (input_sender, input_events) = mpsc::unbounded_channel();
     spawn_input_thread(input_sender);
-    let result = event_loop(&mut terminal, &mut app, input_events, &preferences).await;
+    let result = event_loop(&mut terminal, &mut app, input_events).await;
     drop(modes);
     let restored = ratatui::try_restore().map_err(terminal_error);
     result.and(restored)
@@ -775,7 +777,6 @@ async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     mut input_events: mpsc::UnboundedReceiver<InputEvent>,
-    preferences: &tui_theme::Preferences,
 ) -> Result<()> {
     let mut dirty = true;
     let mut deferred = VecDeque::new();
@@ -785,7 +786,7 @@ async fn event_loop(
             terminal
                 .draw(|frame| {
                     app.render(frame);
-                    preferences.apply(frame.buffer_mut());
+                    app.preferences.apply(frame.buffer_mut());
                 })
                 .map_err(terminal_error)?;
             dirty = false;
@@ -807,7 +808,7 @@ async fn event_loop(
                     let key = if app.trust_prompt || app.permission_prompt.is_some() {
                         key
                     } else {
-                        preferences.key(key)
+                        app.preferences.key(key)
                     };
                     let result =
                         interruptible_key(app.key(key), &mut input_events, &mut deferred).await;
@@ -5358,7 +5359,7 @@ impl App {
             );
             tui_theme::hint_bar(&items)
         } else {
-            self.mode.line()
+            self.mode.line(&self.preferences.label("mode", "Shift+Tab"))
         };
         let left_width = left.width();
         if matches!(self.page, Page::Chat | Page::Council | Page::ArenaView)
@@ -6806,7 +6807,19 @@ impl App {
     }
 
     fn render_help(&self, frame: &mut Frame, area: Rect) {
-        let lines = help_lines(true);
+        let mut lines = help_lines(true);
+        let shortcuts = [
+            ("chat", "F1"),
+            ("connections", "F2"),
+            ("council", "F3"),
+            ("actions", "Ctrl+O"),
+            ("mode", "Shift+Tab"),
+        ];
+        let bindings = shortcuts
+            .into_iter()
+            .map(|(action, key)| format!("{} {action}", self.preferences.label(action, key)))
+            .collect::<Vec<_>>();
+        lines.insert(0, Line::styled(bindings.join(" · "), tui_theme::label()));
         let longest = lines.iter().map(Line::width).max().unwrap_or(0);
         let max_width = area.width.saturating_sub(4).clamp(1, 82);
         let width = u16::try_from(longest + 4)
@@ -9018,6 +9031,7 @@ mod tests {
         );
         let session_state = SessionState::new(session_id);
         App {
+            preferences: tui_theme::Preferences::default(),
             page: Page::Chat,
             settings: Settings::new(),
             store,
