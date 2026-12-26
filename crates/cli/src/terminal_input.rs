@@ -54,7 +54,7 @@ impl InputParser {
 
     pub fn flush_escape(&mut self) -> Vec<InputEvent> {
         let mut events = Vec::new();
-        if self.buffer == [0x1b] {
+        if !self.paste && self.buffer == [0x1b] {
             self.buffer.clear();
             events.push(InputEvent::Key(KeyEvent::new(
                 KeyCode::Esc,
@@ -724,7 +724,14 @@ mod tests {
 
     #[test]
     fn interrupted_sequences_cannot_swallow_interrupt() {
-        for prefix in [b"\x1b[12".as_slice(), b"\x1b]", b"\x1bO", b"\xf0", b"\0"] {
+        for prefix in [
+            b"\x1b[12".as_slice(),
+            b"\x1b",
+            b"\x1b]",
+            b"\x1bO",
+            b"\xf0",
+            b"\0",
+        ] {
             let mut p = InputParser::default();
             p.push(prefix);
             assert!(
@@ -735,6 +742,13 @@ mod tests {
                 "{prefix:?}"
             );
         }
+    }
+    #[test]
+    fn paste_preserves_split_escape_after_timeout() {
+        let mut p = InputParser::default();
+        assert!(p.push(b"\x1b[200~\x1b").is_empty());
+        assert!(p.flush_escape().is_empty());
+        assert_eq!(p.push(b"[201~"), [InputEvent::Paste(String::new())]);
     }
     #[test]
     fn parses_bracketed_paste_and_sgr_mouse() {
