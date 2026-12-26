@@ -1072,14 +1072,14 @@ pub(crate) fn safe_workspace(root: &Path) -> bool {
         .any(|path| root.starts_with(path))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sandbox {
     ReadOnly,
     WorkspaceWrite,
 }
 
 /// Process limits are independent of the mode selected in the chat.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolAccess {
     pub sandbox: Option<Sandbox>,
     pub no_network: bool,

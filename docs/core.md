@@ -31,15 +31,19 @@ and holds the worker lease until the value is dropped. A successful `next`
 clears the current prompt and advances exactly one queued prompt. A worker
 error is returned to the process supervisor after the state is marked `failed`.
 
-`resume` is intentionally a core API in this branch. Command registration is
-outside the permitted files and must be wired by the CLI command layer before
-users can invoke it from `tasks`. The caller must retain the `ResumedTask`
-while executing its prompt under the original access restrictions, then call
-`next` only after that execution completes.
+`accordcode tasks resume ID [--storage DIR]` starts a detached worker and prints
+the same ID. It retries the in-flight prompt, then processes queued messages.
+It reuses the original workspace, sandbox, additional directories, network
+policy, tool filter, plan mode, fallback, output format and JSON schema.
+Older tasks without launch settings cannot be retried. Each retry starts a fresh
+session with the configured budget and the currently selected connection/model.
+Review the log and workspace before retrying: prior tool effects can repeat.
 
-`tasks clean` removes only task directories whose state is `done`, `failed`,
+`tasks clean` permanently deletes logs and pending prompts for `done`, `failed`,
 `cancelled` or `interrupted`. Running and stopping tasks remain on disk so
 their logs and queue state stay available.
+
+## PDF reads
 
 PDF reads accept `page` and optional inclusive `end_page`. The range is limited
 to 100 pages and extracted text to 1 MiB.
