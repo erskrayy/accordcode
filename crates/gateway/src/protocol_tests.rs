@@ -558,3 +558,33 @@ fn chat_and_responses_usage_preserve_cached_input_tokens_and_reasoning() {
         cache_write_tokens: 0,
     })));
 }
+
+#[test]
+fn responses_streams_reasoning_summary_without_exposing_encrypted_reasoning() {
+    let stream = concat!(
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"reasoning_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+        "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"reasoning_1\",\"summary_index\":0,\"delta\":\"brief thought\"}\n\n",
+        "event: response.reasoning_summary_text.done\ndata: {\"type\":\"response.reasoning_summary_text.done\",\"output_index\":0,\"item_id\":\"reasoning_1\",\"summary_index\":0,\"text\":\"brief thought\"}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"reasoning_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"brief thought\"}],\"encrypted_content\":\"private-ciphertext\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"reasoning_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"brief thought\"}],\"encrypted_content\":\"private-ciphertext\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+    );
+    let (events, result) = decode(ApiProtocol::OpenAiResponses, [stream.as_bytes()]);
+    result.unwrap();
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::ReasoningDelta {
+                block_index: 0,
+                text: "brief thought".to_owned(),
+            },
+            StreamEvent::Usage(Usage {
+                input_tokens: 2,
+                output_tokens: 1,
+                cached_input_tokens: 0,
+                reasoning_tokens: None,
+                cache_write_tokens: 0,
+            }),
+            StreamEvent::Finished(FinishReason::Stop),
+        ]
+    );
+}

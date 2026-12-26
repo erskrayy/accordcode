@@ -60,6 +60,12 @@ struct Part {
 
 enum ItemContent {
     Message(BTreeMap<u32, Part>),
+    Reasoning {
+        block_index: u32,
+        summary_index: u32,
+        text: String,
+        ended: bool,
+    },
     Tool { block_index: u32, tool: ToolCall },
 }
 
@@ -83,6 +89,24 @@ impl Item {
                     || text(value, "arguments")? != tool.arguments
                     || text(value, "call_id")? != tool.id
                     || text(value, "name")? != tool.name
+                {
+                    return Err(invalid_stream());
+                }
+            }
+            ItemContent::Reasoning {
+                summary_index,
+                text: expected,
+                ended,
+                ..
+            } => {
+                if text(value, "type")? != "reasoning" || !ended {
+                    return Err(invalid_stream());
+                }
+                let summary = value["summary"].as_array().ok_or_else(invalid_stream)?;
+                if summary.len() != 1
+                    || *summary_index != 0
+                    || text(&summary[0], "type")? != "summary_text"
+                    || text(&summary[0], "text")? != expected
                 {
                     return Err(invalid_stream());
                 }
@@ -199,6 +223,17 @@ impl Decoder {
                         }
                         ItemContent::Tool { block_index, tool }
                     }
+                    "reasoning" => {
+                        if item["summary"].as_array().is_none_or(|parts| !parts.is_empty()) {
+                            return Err(unsupported());
+                        }
+                        ItemContent::Reasoning {
+                            block_index: self.block()?,
+                            summary_index: 0,
+                            text: String::new(),
+                            ended: false,
+                        }
+                    }
                     _ => return Err(unsupported()),
                 };
                 self.items.insert(
@@ -284,6 +319,52 @@ impl Decoder {
                     events.extend(tool.end(*block_index)?);
                 }
             }
+            "response.reasoning_summary_text.delta" => {
+                let item = self.item(&value)?;
+                let ItemContent::Reasoning {
+                    block_index,
+                    summary_index,
+                    text: accumulated,
+                    ended,
+                } = &mut item.content
+                else {
+                    return Err(invalid_stream());
+                };
+                let incoming_index = index(&value, "summary_index")?;
+                if *ended || incoming_index != *summary_index {
+                    return Err(invalid_stream());
+                }
+                let delta = text(&value, "delta")?;
+                if accumulated.len() + delta.len() > 8 * 1024 * 1024 {
+                    return Err(invalid_stream());
+                }
+                accumulated.push_str(delta);
+                if !delta.is_empty() {
+                    events.push(StreamEvent::ReasoningDelta {
+                        block_index: *block_index,
+                        text: delta.to_owned(),
+                    });
+                }
+            }
+            "response.reasoning_summary_text.done" => {
+                let item = self.item(&value)?;
+                let ItemContent::Reasoning {
+                    summary_index,
+                    text: accumulated,
+                    ended,
+                    ..
+                } = &mut item.content
+                else {
+                    return Err(invalid_stream());
+                };
+                if *ended
+                    || index(&value, "summary_index")? != *summary_index
+                    || text(&value, "text")? != accumulated
+                {
+                    return Err(invalid_stream());
+                }
+                *ended = true;
+            }
             "response.content_part.done" => {
                 let content_index = index(&value, "content_index")?;
                 let ItemContent::Message(parts) = &mut self.item(&value)?.content else {
@@ -306,6 +387,11 @@ impl Decoder {
                     .get_mut(&index(&value, "output_index")?)
                     .ok_or_else(invalid_stream)?;
                 if item.ended {
+                    return Err(invalid_stream());
+                }
+                if let ItemContent::Reasoning { ended, .. } = &item.content
+                    && !ended
+                {
                     return Err(invalid_stream());
                 }
                 item.validate(&value["item"])?;
