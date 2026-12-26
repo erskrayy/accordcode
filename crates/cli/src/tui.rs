@@ -51,6 +51,9 @@ use crate::{
     tui_theme::{self, ACCENT, ACTIVE, ERROR, MUTED, TEXT, Tone, WARNING},
 };
 
+#[path = "tui_layout.rs"]
+mod tui_layout;
+
 const MAX_INPUT_HISTORY: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5344,12 +5347,16 @@ impl App {
                 self.settings.hints(area.width)
             }
         } else if self.page == Page::Sessions {
-            tui_theme::hint_bar(&[
-                ("↑↓", "select"),
-                ("Enter", "resume"),
-                ("type", "search"),
-                ("Esc", "cancel"),
-            ])
+            let items = tui_layout::responsive_hint_items(
+                area.width,
+                &[
+                    ("↑↓", "select"),
+                    ("Enter", "resume"),
+                    ("type", "search"),
+                    ("Esc", "cancel"),
+                ],
+            );
+            tui_theme::hint_bar(&items)
         } else {
             self.mode.line()
         };
@@ -6928,24 +6935,7 @@ fn push_indented_wrapped(
 }
 
 fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if Span::raw(text).width() <= max_width {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let width = display_width(ch);
-        if used.saturating_add(width).saturating_add(1) > max_width {
-            break;
-        }
-        out.push(ch);
-        used += width;
-    }
-    out.push('…');
-    out
+    tui_layout::truncate_display_width(text, max_width)
 }
 
 fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<'static>> {

@@ -1,0 +1,66 @@
+use ratatui::text::Span;
+
+pub fn truncate_display_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if Span::raw(text).width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_width - 1;
+    let mut result = String::new();
+    for ch in text.chars() {
+        let next_width = Span::raw(format!("{result}{ch}")).width();
+        if next_width > budget {
+            break;
+        }
+        result.push(ch);
+    }
+    result.push('…');
+    result
+}
+
+pub fn responsive_hint_items<'a>(
+    width: u16,
+    items: &'a [(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    let keep = if width < 40 {
+        1
+    } else if width < 52 {
+        2
+    } else {
+        items.len()
+    };
+    items.iter().copied().take(keep).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_by_display_width_without_splitting_utf8() {
+        assert_eq!(truncate_display_width("Привет 👋", 4), "При…");
+        assert_eq!(truncate_display_width("abc", 2), "a…");
+        assert_eq!(truncate_display_width("abc", 0), "");
+    }
+
+    #[test]
+    fn keeps_short_text_and_handles_long_paths() {
+        assert_eq!(truncate_display_width("模型 🚀", 8), "模型 🚀");
+        assert_eq!(
+            truncate_display_width("/very/long/project/path", 10),
+            "/very/lon…"
+        );
+    }
+
+    #[test]
+    fn responsive_hints_drop_low_priority_items_at_narrow_widths() {
+        let items = [("Enter", "send"), ("Esc", "stop"), ("↑↓", "scroll")];
+        assert_eq!(responsive_hint_items(32, &items), vec![items[0]]);
+        assert_eq!(responsive_hint_items(60, &items), items.to_vec());
+    }
+}
