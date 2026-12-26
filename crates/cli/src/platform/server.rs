@@ -411,6 +411,22 @@ fn sse_response(
             }
             tokio::select! {
                 _ = shutdown.changed() => {
+                    for event in hub.since(last) {
+                        if event.id <= last {
+                            continue;
+                        }
+                        last = event.id;
+                        let kind = event
+                            .value
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("message");
+                        let payload = format!(
+                            "id: {}\nevent: {}\ndata: {}\n\n",
+                            event.id, kind, event.value
+                        );
+                        let _ = tx.send(Ok(Frame::data(Bytes::from(payload)))).await;
+                    }
                     return;
                 }
                 _ = tick.tick() => {
@@ -1400,8 +1416,8 @@ pub async fn run(options: ServerOptions) -> Result<()> {
             }
         }
     }
-    let _ = state.shutdown.send(true);
     state.platform.shutdown().await;
+    let _ = state.shutdown.send(true);
     let deadline = Instant::now() + Duration::from_secs(3);
     while state.active_requests.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
         let notified = state.drained.notified();
