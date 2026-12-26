@@ -278,6 +278,7 @@ enum ClickAction {
     CycleReasoning,
     OpenConnections,
     OpenContext,
+    OpenCost,
     CloseHelp,
     TrustAccept,
     TrustDecline,
@@ -635,7 +636,7 @@ pub async fn run(storage: &Path, options: crate::LaunchOptions) -> Result<()> {
     }
     let initial_turn = session_state.turn;
     let mut app = App {
-        preferences: preferences.clone(),
+        preferences,
         page: if options.arena {
             Page::Council
         } else if active.is_some() {
@@ -1143,10 +1144,17 @@ impl App {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
             }
-            ClickAction::OpenContext => {
-                if let Err(error) = self.execute_chat_command_args("/context", "") {
+            ClickAction::OpenContext | ClickAction::OpenCost => {
+                let command = if matches!(action, ClickAction::OpenContext) {
+                    "/context"
+                } else {
+                    "/cost"
+                };
+                let draft = std::mem::take(&mut self.input);
+                if let Err(error) = self.execute_chat_command_args(command, "") {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
+                self.input = draft;
             }
             ClickAction::OpenConnections => {
                 if let Err(error) = self.open(Page::Connections) {
@@ -2389,11 +2397,35 @@ impl App {
                         if let Some(tokens) = metric.reasoning_tokens {
                             usage.push_str(&format!("\nreasoning {tokens} (included in output)"));
                         }
+                        usage.push_str(&format!(
+                            "\nProvider reported · {} · request cost {}",
+                            metric.tps_text(),
+                            metric_cost(metric, Some(&self.config.prices))
+                                .map_or_else(|| "$?".into(), crate::pricing::format_usd)
+                        ));
                         usage
                     }
                     None => "Context: unavailable — provider usage not reported for this request."
                         .to_owned(),
                 };
+                if let Some(profile) = &profile
+                    && let Some(model) = profile.model_ids.first()
+                    && let Some((total, true)) =
+                        self.session_state.context_usage(profile.id.as_str(), model)
+                {
+                    text = format!("Estimated context: ~{total} tokens (no provider usage)");
+                    if known {
+                        text.push_str(&format!(
+                            " / {window} (~{:.1}%)",
+                            total as f64 * 100. / window as f64
+                        ));
+                    }
+                }
+                if !known {
+                    text.push_str(&format!(
+                        "\nConfigured fallback: {window} tokens (unverified)"
+                    ));
+                }
                 text.push_str("\nNext request may differ. Provider does not report exact per-category usage for system instructions, tools, images, or conversation.");
                 self.output(text);
             }
@@ -2455,16 +2487,16 @@ impl App {
                 let mut by_role: std::collections::BTreeMap<String, (u64, u64)> =
                     std::collections::BTreeMap::new();
                 for metric in metrics {
-                    total_in += metric.input_tokens;
-                    total_out += metric.output_tokens;
+                    total_in = total_in.saturating_add(metric.input_tokens);
+                    total_out = total_out.saturating_add(metric.output_tokens);
                     if metric_cost(metric, Some(&self.config.prices)).is_none() {
                         cost_known = false;
                     }
                     let entry = by_model
                         .entry(metric.model.clone())
                         .or_insert((0, 0, Some(0.0)));
-                    entry.0 += metric.input_tokens;
-                    entry.1 += metric.output_tokens;
+                    entry.0 = entry.0.saturating_add(metric.input_tokens);
+                    entry.1 = entry.1.saturating_add(metric.output_tokens);
                     if let Some(cost) = metric_cost(metric, Some(&self.config.prices)) {
                         if let Some(existing) = &mut entry.2 {
                             *existing += cost;
@@ -2473,8 +2505,8 @@ impl App {
                         entry.2 = None;
                     }
                     let role = by_role.entry(metric.role.clone()).or_default();
-                    role.0 += metric.input_tokens;
-                    role.1 += metric.output_tokens;
+                    role.0 = role.0.saturating_add(metric.input_tokens);
+                    role.1 = role.1.saturating_add(metric.output_tokens);
                 }
                 let summary = summarize_costs_with(metrics, Some(&self.config.prices));
                 let reported: Vec<_> = metrics.iter().filter(|metric| !metric.estimated).collect();
@@ -2494,8 +2526,14 @@ impl App {
                 );
                 for (label, group) in [("Provider reported", reported), ("Estimated", estimated)] {
                     if !group.is_empty() {
-                        let input = group.iter().map(|metric| metric.input_tokens).sum::<u64>();
-                        let output = group.iter().map(|metric| metric.output_tokens).sum::<u64>();
+                        let input = group
+                            .iter()
+                            .map(|metric| metric.input_tokens)
+                            .fold(0, u64::saturating_add);
+                        let output = group
+                            .iter()
+                            .map(|metric| metric.output_tokens)
+                            .fold(0, u64::saturating_add);
                         text.push_str(&format!(
                             "{label}: {} requests · in {} · out {} tokens\n",
                             group.len(),
@@ -2541,6 +2579,27 @@ impl App {
                         human_tokens(input),
                         human_tokens(output)
                     ));
+                }
+                if !metrics.is_empty() {
+                    text.push_str("Requests (latest 10, costs calculated from rates):\n");
+                    for (index, m) in metrics.iter().enumerate().rev().take(10) {
+                        let source = if m.estimated {
+                            "Estimated"
+                        } else {
+                            "Provider reported"
+                        };
+                        let price = metric_cost(m, Some(&self.config.prices))
+                            .map_or_else(|| "$?".into(), crate::pricing::format_usd);
+                        text.push_str(&format!(
+                            "  #{} {} · {source} · in {} · out {} · {} · {}\n",
+                            index + 1,
+                            clean_text(&m.model),
+                            m.input_tokens,
+                            m.output_tokens,
+                            m.tps_text(),
+                            price
+                        ));
+                    }
                 }
                 if metrics.is_empty() {
                     text.push_str("  (no model requests recorded yet)");
@@ -5421,9 +5480,31 @@ impl App {
                 ],
             );
             tui_theme::hint_bar(&items)
+        } else if area.width < 64 {
+            Line::styled(
+                format!(
+                    " {}",
+                    self.mode
+                        .label()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                ),
+                tui_theme::accent_bold(),
+            )
         } else {
             self.mode.line(&self.preferences.label("mode", "Shift+Tab"))
         };
+        if left.width() > usize::from(area.width) {
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    truncate_to_width(&left.to_string(), usize::from(area.width)),
+                    left.spans.first().map_or_else(Style::default, |s| s.style),
+                )),
+                area,
+            );
+            return;
+        }
         let left_width = left.width();
         if matches!(self.page, Page::Chat | Page::Council | Page::ArenaView)
             && self.notice.is_none()
@@ -5443,7 +5524,7 @@ impl App {
             let reasoning = format!(" · reasoning {}", self.reasoning_label());
             let reasoning_width = Span::raw(reasoning.as_str()).width();
             let remaining = usize::from(area.width).saturating_sub(left_width);
-            if reasoning_width <= remaining {
+            if reasoning_width + 16 <= remaining {
                 self.add_hit(
                     Rect {
                         x: area.x.saturating_add(width),
@@ -5480,8 +5561,14 @@ impl App {
                                         .min(area.width.saturating_sub(x)),
                                     height: 1,
                                 },
-                                if span.content.contains(" · ctx ") {
+                                if span.content.starts_with("ctx ")
+                                    || span.content.starts_with(" · ctx ")
+                                {
                                     ClickAction::OpenContext
+                                } else if span.content.starts_with(" · $")
+                                    || span.content.starts_with(" · ~$")
+                                {
+                                    ClickAction::OpenCost
                                 } else {
                                     ClickAction::OpenConnections
                                 },
@@ -5539,36 +5626,62 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            let detail = match &cost {
-                Some(cost) => format!("  {model} · {cost}"),
-                None => format!("  {model}"),
-            };
             let mut full = head.clone();
-            full.push(Span::styled(detail, tui_theme::muted()));
+            full.push(Span::styled(format!("  {model}"), tui_theme::muted()));
+            if let Some(cost) = &cost {
+                full.push(Span::styled(format!(" · {cost}"), tui_theme::muted()));
+            }
             let (window, provider_limit) =
                 crate::models::context_window(&profile, &model, self.config.context_window);
-            let context_label = match self
+            let usage = self
                 .session_state
-                .reported_context_usage(profile.id.as_str(), &model)
+                .context_usage(profile.id.as_str(), &model);
+            let compact_label = usage.map_or_else(
+                || "ctx —".into(),
+                |(n, estimated)| format!("ctx {}{n}", if estimated { "~" } else { "" }),
+            );
+            let context_label = if let Some((n, estimated)) = usage
+                && provider_limit
             {
-                Some(context) if provider_limit => format!(
-                    " · ctx {context} ({:.1}%)",
-                    context as f64 / window as f64 * 100.0
-                ),
-                Some(context) => format!(" · ctx {context}"),
-                None => " · ctx —".to_owned(),
+                format!(
+                    "{compact_label}/{} ({}{:.1}%)",
+                    human_tokens(window),
+                    if estimated { "~" } else { "" },
+                    n as f64 * 100. / window as f64
+                )
+            } else {
+                compact_label.clone()
             };
             let mut with_context = full.clone();
-            with_context.push(Span::styled(context_label, tui_theme::muted()));
+            with_context.push(Span::styled(
+                format!(" · {context_label}"),
+                tui_theme::muted(),
+            ));
             with_context.extend(suffixes.iter().cloned());
             with_context.push(Span::raw(" "));
             lines.push(Line::from(with_context));
+            if self.page == Page::Chat {
+                let mut short = vec![Span::styled(
+                    format!("● {}", tui_layout::tail(&model, 16)),
+                    tui_theme::label(),
+                )];
+                if let Some(cost) = &cost {
+                    short.push(Span::styled(format!(" · {cost}"), tui_theme::muted()));
+                }
+                short.push(Span::styled(
+                    format!(" · {context_label}"),
+                    tui_theme::muted(),
+                ));
+                lines.push(Line::from(short));
+                lines.push(Line::styled(context_label, tui_theme::muted()));
+                lines.push(Line::styled(compact_label, tui_theme::muted()));
+            }
             full.extend(suffixes.iter().cloned());
             full.push(Span::raw(" "));
             lines.push(Line::from(full));
             let mut compact = head;
             if let Some(cost) = cost {
-                compact.push(Span::styled(format!("  {cost}"), tui_theme::muted()));
+                compact.push(Span::styled(format!(" · {cost}"), tui_theme::muted()));
             }
             compact.extend(suffixes.iter().cloned());
             compact.push(Span::raw(" "));
@@ -5884,8 +5997,23 @@ impl App {
         render_chat_transcript(&mut lines, &self.session_state.transcript, width, &expanded);
         if let Some(pending) = &self.pending {
             let elapsed = pending.started.elapsed();
+            let rate = pending
+                .chunks
+                .front()
+                .and_then(|(first, _)| {
+                    let seconds = first.elapsed().as_secs_f64();
+                    (seconds >= 0.2 && pending.chunks.len() > 1).then(|| {
+                        format!(
+                            " · ~{:.1} t/s",
+                            pending.chunks.iter().skip(1).map(|c| c.1).sum::<usize>() as f64
+                                / 4.
+                                / seconds
+                        )
+                    })
+                })
+                .unwrap_or_default();
             let label = format!(
-                "{} responding · {:.1}s · token usage pending",
+                "{} responding {:.1}s{rate}",
                 tui_theme::spinner(elapsed.as_millis() as u64 / 80),
                 elapsed.as_secs_f32()
             );
@@ -7732,7 +7860,7 @@ fn render_transcript_entry(
                 let is_expanded = block_expanded_in(expanded, &key);
                 let tokens = human_tokens(reasoning.chars().count().div_ceil(4) as u64);
                 let header = format!(
-                    "{} thinking · {tokens} tok",
+                    "{} thinking · ~{tokens} tok",
                     if is_expanded { "▾" } else { "▸" }
                 );
                 lines.push(RenderLine {
@@ -10794,13 +10922,17 @@ mod tests {
                 ..Default::default()
             },
         });
-        render_test_app(&app, 160, 30);
-        assert!(
-            app.hit_regions
-                .borrow()
-                .iter()
-                .any(|region| matches!(region.action, ClickAction::OpenContext))
-        );
+        app.input.set("черновик".into());
+        for width in [32, 40, 60, 80, 120, 160] {
+            let screen = rendered_screen(&app, width, 30);
+            assert!(screen.contains("ctx 1290"), "{screen}");
+            assert!(
+                app.hit_regions
+                    .borrow()
+                    .iter()
+                    .any(|r| matches!(r.action, ClickAction::OpenContext))
+            );
+        }
         click_action(&mut app, |action| {
             matches!(action, ClickAction::OpenContext)
         });
@@ -10810,6 +10942,23 @@ mod tests {
         assert!(text.contains("output 56"), "{text}");
         assert!(text.contains("reasoning 21 (included in output)"), "{text}");
         assert!(text.contains("cache read 500"), "{text}");
+        assert!(text.contains("TTFT"), "{text}");
+        assert_eq!(app.input.text(), "черновик");
+        app.session_state.apply(&SessionEvent::UsageRecord {
+            turn: 2,
+            metrics: ResponseMetrics {
+                connection_id: Some("test".into()),
+                model: "test-model".into(),
+                role: "assistant".into(),
+                estimated: true,
+                input_tokens: 100,
+                output_tokens: 12,
+                ..Default::default()
+            },
+        });
+        assert!(rendered_screen(&app, 40, 24).contains("ctx ~112"));
+        app.execute_chat_command_args("/context", "").unwrap();
+        assert!(rendered_text(&app, 120).contains("Estimated context: ~112"));
     }
 
     #[tokio::test]
