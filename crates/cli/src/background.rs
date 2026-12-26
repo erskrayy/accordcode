@@ -215,6 +215,13 @@ fn clean_tasks(root: &Path) -> Result<usize> {
         if !entry.file_type()?.is_dir() {
             continue;
         }
+        let guard = match open(path.join("lock")) {
+            Ok(guard) => guard,
+            Err(_) => continue,
+        };
+        if guard.lock().is_err() {
+            continue;
+        }
         let state = match read_state(&path) {
             Ok(state) => state,
             Err(_) => continue,
