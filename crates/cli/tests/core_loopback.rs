@@ -80,8 +80,72 @@ fn tools(req: &Value) -> Vec<&str> {
         .collect()
 }
 
+fn call(name: &str, input: Value) -> Value {
+    json!({"tool_calls":[{"index":0,"id":format!("call_{name}"),"type":"function","function":{"name":name,"arguments":input.to_string()}}]})
+}
+
+fn check_workspace(listener: TcpListener, cwd: &std::path::Path, cli: &impl Fn(&[&str]) -> String) {
+    let shared = cwd.parent().unwrap().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let notebook = shared.join("example.ipynb");
+    fs::write(&notebook,json!({"cells":[{"cell_type":"code","source":["print(","42)"],"outputs":[{"text":"hidden output"}]}]}).to_string()).unwrap();
+    for path in ["a.py", "b.py"] {
+        fs::write(cwd.join(path), "old = 0").unwrap();
+    }
+    let server = std::thread::spawn(move || {
+        let first = respond(&listener, call("read_file", json!({"path":notebook})));
+        let second = respond(
+            &listener,
+            call(
+                "apply_patch",
+                json!({"edits":[
+                    {"path":"a.py","old_string":"old = 0","new_string":"a = 1"},
+                    {"path":"b.py","old_string":"old = 0","new_string":"b = 2"}
+                ]}),
+            ),
+        );
+        let third = respond(&listener, json!({"content":"checked"}));
+        (first, second, third)
+    });
+    let output = cli(&[
+        "--print",
+        "check workspace",
+        "--permission-mode",
+        "auto",
+        "--sandbox",
+        "workspace-write",
+        "--add-dir",
+        shared.to_str().unwrap(),
+        "--allowed-tools",
+        "read_file,apply_patch,lsp,bash",
+        "--disallowed-tools",
+        "bash",
+    ]);
+    assert!(output.contains("checked"));
+    let (first, second, third) = server.join().unwrap();
+    let names = tools(&first);
+    assert!(!names.contains(&"bash") && names.contains(&"lsp") && names.contains(&"apply_patch"));
+    let view = second["messages"].to_string();
+    assert!(
+        view.contains("print(42)") && !view.contains("hidden output"),
+        "{view}"
+    );
+    assert_eq!(fs::read_to_string(cwd.join("a.py")).unwrap(), "a = 1");
+    assert_eq!(fs::read_to_string(cwd.join("b.py")).unwrap(), "b = 2");
+    let result = third["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        result.contains("LSP (b.py)") && result.contains("checked b = 2"),
+        "{result}"
+    );
+}
+
 #[test]
-#[ignore = "requires Linux bubblewrap, timeout and /usr/bin/secret-tool mount point"]
+#[ignore = "requires Linux bubblewrap, python3, timeout and /usr/bin/secret-tool mount point"]
 fn detached_retry_scout_and_council() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -92,11 +156,35 @@ fn detached_retry_scout_and_council() {
     let helper = root.join("fake");
     fs::write(&helper, "#!/bin/sh\nprintf dummy-test-key\n").unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let lsp = root.join("mock-lsp");
+    fs::write(
+        &lsp,
+        r#"#!/usr/bin/python3
+import sys,json
+def read():
+    size=int(sys.stdin.buffer.readline().split(b':')[1])
+    sys.stdin.buffer.readline()
+    return json.loads(sys.stdin.buffer.read(size))
+def send(**data):
+    payload=json.dumps(dict(jsonrpc='2.0',**data)).encode()
+    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n'%len(payload)+payload)
+    sys.stdout.buffer.flush()
+read()
+send(id=1,result=dict(capabilities={}))
+read()
+doc=read()['params']['textDocument']
+diag=dict(range=dict(start=dict(line=0,character=0)),message='checked '+doc['text'])
+send(method='textDocument/publishDiagnostics',params=dict(uri=doc['uri'],diagnostics=[diag]))
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lsp, fs::Permissions::from_mode(0o700)).unwrap();
     let cli = |args: &[&str]| {
         let out = Command::new("/usr/bin/timeout")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", root)
+            .env("ACCORDCODE_LSP", &lsp)
             .args([
                 "15",
                 "/usr/bin/bwrap",
@@ -173,6 +261,7 @@ fn detached_retry_scout_and_council() {
         )
         .unwrap();
     store.select_connection(&saved.profile.id).unwrap();
+    check_workspace(listener.try_clone().unwrap(), &cwd, &cli);
     assert_eq!(cli(&["tasks", "resume", &stopped]), stopped);
     let (pending, request) = receive(&listener);
     assert!(request.to_string().contains("stop during retry"));
