@@ -382,8 +382,7 @@ pub async fn run_chat(
     let Some(command) = agent_command else {
         return run(transport, request, cancellation, events).await;
     };
-    request.read_only = true;
-    request.allowed_tools = Some(LOCAL_READS.into_iter().map(String::from).collect());
+    restrict_to_local_reads(&mut request);
     let task = request
         .messages
         .pop()
@@ -402,6 +401,17 @@ pub async fn run_chat(
     Ok(result)
 }
 
+fn restrict_to_local_reads(request: &mut AgentRun) {
+    request.read_only = true;
+    request.allowed_tools = Some(
+        LOCAL_READS
+            .into_iter()
+            .filter(|name| tool_enabled(request, name))
+            .map(String::from)
+            .collect(),
+    );
+}
+
 async fn run_scout(
     transport: &HttpModelTransport<SecretToolStore>,
     run: &AgentRun,
@@ -412,15 +422,8 @@ async fn run_scout(
 ) -> tools::ToolOutcome {
     let mut child = run.clone();
     child.role = "scout".into();
-    child.read_only = true;
+    restrict_to_local_reads(&mut child);
     child.session = None;
-    child.allowed_tools = Some(
-        LOCAL_READS
-            .into_iter()
-            .filter(|n| tool_enabled(run, n))
-            .map(String::from)
-            .collect(),
-    );
     child.system.push_str("\nYou are a read-only scout. Search local code, then return concise findings with file paths and line numbers. Finish within four model requests.");
     child.messages = vec![Message {
         role: MessageRole::User,
@@ -1671,6 +1674,61 @@ mod tests {
         assert!(unavailable_tool_message("bash", true).contains("Write or Auto"));
         assert!(unavailable_tool_message("read_file", true).contains("allowed tools list"));
         assert!(unavailable_tool_message("bash", false).contains("allowed tools list"));
+    }
+
+    #[test]
+    fn manual_agent_keeps_parent_allowlist_and_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = ConfigStore::open(tmp.path()).unwrap();
+        store.access.no_network = true;
+        store.access.extra_dirs.push(tmp.path().join("shared"));
+        store.access.sandbox = Some(tools::Sandbox::WorkspaceWrite);
+        store.tool_limit = Some(vec![
+            "read_file".into(),
+            "grep".into(),
+            "bash".into(),
+            "web_fetch".into(),
+            "edit_file".into(),
+        ]);
+        let mut run = AgentRun {
+            fallback_model: None,
+            model: ModelRef {
+                connection_id: "test".to_owned().try_into().unwrap(),
+                model_id: "test".into(),
+            },
+            connection_id: "test".into(),
+            system: String::new(),
+            messages: vec![],
+            cwd: tmp.path().join("repo"),
+            role: "implementer".into(),
+            turn: 1,
+            read_only: false,
+            allowed_tools: None,
+            permission_policy: PermissionPolicy::Auto,
+            session: None,
+            config: AppConfig::default(),
+            config_store: Some(Arc::new(store)),
+            todos: Default::default(),
+            budget: Arc::new(Mutex::new(Budget::empty())),
+            max_output_tokens: 4096,
+            timeout_ms: 1000,
+            max_iterations: 10,
+            temperature: None,
+        };
+        assert!(tool_enabled(&run, "bash"));
+        assert!(!tool_enabled(&run, "web_fetch"));
+        run.allowed_tools = Some(crate::council_engine::write_mode_tools());
+        assert!(tool_enabled(&run, "edit_file"));
+        assert!(!tool_enabled(&run, "bash"));
+        assert!(!tool_enabled(&run, "glob"));
+        run.allowed_tools = Some(vec!["grep".into(), "glob".into()]);
+        restrict_to_local_reads(&mut run);
+        assert!(tool_enabled(&run, "grep"));
+        assert!(!tool_enabled(&run, "read_file"));
+        assert!(!tool_enabled(&run, "edit_file"));
+        let runtime = tool_runtime(&run);
+        assert!(runtime.read_only && runtime.access.no_network);
+        assert_eq!(runtime.access.extra_dirs, [tmp.path().join("shared")]);
     }
 
     #[test]

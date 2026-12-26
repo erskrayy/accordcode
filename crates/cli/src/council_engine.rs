@@ -388,7 +388,7 @@ pub async fn run_council(
     })
 }
 
-fn write_mode_tools() -> Vec<String> {
+pub(crate) fn write_mode_tools() -> Vec<String> {
     [
         "read_file",
         "edit_file",
