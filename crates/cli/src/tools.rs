@@ -106,7 +106,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "read_file".to_owned(),
-            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line. For .ipynb, lines refer to the cell source view without outputs. Use raw=true for original JSON. Workspace PNG/JPEG/GIF/WebP: sends image to vision models (10 MiB max, two per batch). PDF: text of one page (page defaults to 1), lines within that page.".to_owned(),
+            description: "Read a text file or a line range (1-based inclusive). Defaults to 200 lines. Continue with start_line or set an explicit end_line. For .ipynb, lines refer to the cell source view without outputs. Use raw=true for original JSON. Workspace PNG/JPEG/GIF/WebP: sends image to vision models (10 MiB max, two per batch). PDF: text from page through end_page inclusive (at most 100 pages); page defaults to 1.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -114,6 +114,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     "start_line": {"type": "integer"},
                     "end_line": {"type": "integer"},
                     "page": {"type":"integer","minimum":1},
+                    "end_page": {"type":"integer","minimum":1},
                     "raw": {"type":"boolean"}
                 },
                 "required": ["path"]
@@ -849,7 +850,7 @@ fn notebook_source(content: &str) -> serde_json::Result<String> {
     Ok(view)
 }
 
-fn pdf_text(path: &Path, page: u32) -> Result<String, String> {
+fn pdf_text(path: &Path, page: u32, end_page: u32) -> Result<String, String> {
     use std::{
         io::Read,
         process::{Command, Stdio},
@@ -859,6 +860,7 @@ fn pdf_text(path: &Path, page: u32) -> Result<String, String> {
     }
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let page = page.to_string();
+    let end_page = end_page.to_string();
     let mut child = Command::new("/usr/bin/timeout")
         .env_clear()
         .args([
@@ -892,7 +894,7 @@ fn pdf_text(path: &Path, page: u32) -> Result<String, String> {
             "-f",
             &page,
             "-l",
-            &page,
+            &end_page,
             "-",
             "-",
         ])
@@ -916,7 +918,7 @@ fn pdf_text(path: &Path, page: u32) -> Result<String, String> {
     }
     if !status.success() {
         return Err(format!(
-            "Cannot extract PDF page {page}. Check page number, file, sandbox and pdftotext availability."
+            "Cannot extract PDF pages {page}-{end_page}. Check page range, file, sandbox and pdftotext availability."
         ));
     }
     String::from_utf8(bytes).map_err(|e| e.to_string())
@@ -974,11 +976,23 @@ fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
                 _ => return ToolOutcome::error("PDF page must be a positive integer"),
             },
         };
-        return match pdf_text(&path, page) {
+        let end_page = match input.get("end_page") {
+            None => page,
+            Some(v) => match v.as_u64() {
+                Some(n @ 1..=2147483647) => n as u32,
+                _ => return ToolOutcome::error("PDF end_page must be a positive integer"),
+            },
+        };
+        if end_page < page || end_page.saturating_sub(page) >= 100 {
+            return ToolOutcome::error(
+                "PDF page range must be ordered and contain at most 100 pages",
+            );
+        }
+        return match pdf_text(&path, page, end_page) {
             Ok(text) if text.trim().is_empty() => ToolOutcome::ok(format!(
-                "{raw}: page {page} has no extractable text (no OCR)"
+                "{raw}: pages {page}-{end_page} have no extractable text (no OCR)"
             )),
-            Ok(text) => line_range(input, raw, &format!(" (page {page})"), &text),
+            Ok(text) => line_range(input, raw, &format!(" (pages {page}-{end_page})"), &text),
             Err(error) => ToolOutcome::error(error),
         };
     }
@@ -2586,6 +2600,10 @@ mod tests {
                 .contains("positive")
         );
         assert!(read(json!({"path":"demo.PDF"})).is_error);
+        for end in [json!(0), json!(1), json!(102), json!(2.5), json!(null)] {
+            let invalid = read(json!({"path":"demo.PDF","page":2,"end_page":end}));
+            assert!(invalid.is_error, "{}", invalid.output);
+        }
         if Path::new("/usr/bin/pdftotext").exists() {
             let mut pdf = String::from("%PDF-1.4\n");
             let mut offsets = Vec::new();
@@ -2616,6 +2634,12 @@ mod tests {
             );
             let second = read(json!({"path":"demo.PDF","page":2}));
             assert!(second.output.contains("1 | hello"), "{}", second.output);
+            let both = read(json!({"path":"demo.PDF","end_page":2}));
+            assert!(
+                both.output.contains("pages 1-2") && both.output.contains("hello"),
+                "{}",
+                both.output
+            );
             assert!(read(json!({"path":"demo.PDF","page":3})).is_error);
         }
         fs::remove_dir_all(dir).unwrap();
