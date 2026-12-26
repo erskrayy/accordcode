@@ -64,6 +64,30 @@ impl Editor {
         std::mem::take(&mut self.text)
     }
 
+    /// Keep an in-progress edit attached to its row when a retry is prepended.
+    pub fn shift_queue_target(&mut self, queue_len: usize) {
+        let Some(("/queue", args)) = self.text.trim_start().split_once(char::is_whitespace) else {
+            return;
+        };
+        let Some(("replace" | "remove", rest)) = args.trim_start().split_once(char::is_whitespace)
+        else {
+            return;
+        };
+        let rest = rest.trim_start();
+        let Some(number) = rest.split_whitespace().next() else {
+            return;
+        };
+        let Ok(index) = number.parse::<usize>() else {
+            return;
+        };
+        if (1..=queue_len).contains(&index) && index < 9 {
+            // Only the final digit changes, so the cursor and input limit stay intact.
+            let end = self.text.len() - rest.len() + number.len();
+            self.text
+                .replace_range(end - 1..end, &(index + 1).to_string());
+        }
+    }
+
     /// Inserts text at the cursor, normalizing line endings and dropping other controls.
     /// Returns true when at least one character was inserted.
     pub fn insert_str(&mut self, text: &str, limit: usize) -> bool {

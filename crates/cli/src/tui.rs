@@ -55,6 +55,7 @@ use crate::{
 pub(crate) mod tui_layout;
 
 const MAX_INPUT_HISTORY: usize = 50;
+const MAX_QUEUED_MESSAGES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccessMode {
@@ -3842,7 +3843,7 @@ impl App {
             if self.input.text().trim().is_empty() {
                 return Ok(());
             }
-            if self.queued_messages.len() >= 8 {
+            if self.queued_messages.len() >= MAX_QUEUED_MESSAGES {
                 self.set_notice("Queue is full (8 messages)", Tone::Warning);
                 return Ok(());
             }
@@ -3883,6 +3884,9 @@ impl App {
         } else {
             outgoing.clone()
         };
+        // A failed request may occupy one extra slot ahead of a full queue.
+        let keep_draft = self.queued_messages.len() > MAX_QUEUED_MESSAGES;
+        let submit_draft = submit_draft && !keep_draft;
         let request = if self.queued_messages.is_empty() {
             self.input.take()
         } else {
@@ -4013,7 +4017,11 @@ impl App {
             metrics: None,
         });
         self.anim_poll = Instant::now();
-        self.clear_notice();
+        if keep_draft && !self.input.is_empty() {
+            self.set_notice("Queue full · draft kept in editor", Tone::Warning);
+        } else {
+            self.clear_notice();
+        }
         self.scroll = 0;
         Ok(())
     }
@@ -4471,7 +4479,10 @@ impl App {
                                     let request = std::mem::take(&mut pending.request);
                                     self.input.set(request);
                                 } else {
-                                    self.queued_messages.push_front(pending.request.clone());
+                                    self.pending_click = None;
+                                    self.input.shift_queue_target(self.queued_messages.len());
+                                    self.queued_messages
+                                        .push_front(std::mem::take(&mut pending.request));
                                 }
                             }
                             self.notice = Some(Notice {
@@ -10704,9 +10715,7 @@ mod tests {
         assert!(app.input.is_empty());
     }
 
-    #[tokio::test]
-    async fn failed_queued_request_returns_ahead_of_remaining_queue_and_preserves_draft() {
-        let mut app = test_app().await;
+    fn fail_pending_request(app: &mut App) {
         let (sender, replies) = mpsc::unbounded_channel();
         app.pending = Some(Pending {
             request: "in flight".into(),
@@ -10720,13 +10729,52 @@ mod tests {
             chunks: VecDeque::new(),
             metrics: None,
         });
-        app.queued_messages.push_back("later queued".into());
-        app.input.set("draft stays here".into());
         sender
             .send(Reply::Done(Err(AccordError::invalid("mock failure"))))
             .unwrap();
 
         assert!(app.collect());
+        assert!(app.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_request_keeps_queue_edit_target() {
+        for (edit, expected) in [
+            (
+                "  /queue replace 1 новый\nтекст",
+                vec!["in flight", "новый\nтекст", "two"],
+            ),
+            ("/queue remove 2", vec!["in flight", "one"]),
+        ] {
+            let mut app = test_app().await;
+            app.queued_messages.extend(["one".into(), "two".into()]);
+            app.input.set(edit.into());
+            fail_pending_request(&mut app);
+            app.chat_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            assert_eq!(app.queued_messages, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_request_does_not_grow_full_queue_on_repeated_retry() {
+        let mut app = test_app().await;
+        install_test_connection(&app);
+        app.queued_messages.extend((1..=8).map(|i| i.to_string()));
+        app.input.set("unsent".into());
+        fail_pending_request(&mut app);
+        app.send().unwrap();
+        assert_eq!(app.pending.as_ref().unwrap().request, "in flight");
+        assert_eq!(app.queued_messages.len(), 8);
+        assert_eq!(app.input.text(), "unsent");
+    }
+
+    #[tokio::test]
+    async fn failed_queued_request_returns_ahead_of_remaining_queue_and_preserves_draft() {
+        let mut app = test_app().await;
+        app.queued_messages.push_back("later queued".into());
+        app.input.set("draft stays here".into());
+        fail_pending_request(&mut app);
         assert_eq!(app.input.text(), "draft stays here");
         assert_eq!(
             app.queued_messages
