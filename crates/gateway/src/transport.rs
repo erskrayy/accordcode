@@ -2,9 +2,8 @@ use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use accordcode_connections::{ConnectionLease, FileConnectionStore};
 use accordcode_domain::{
-    AccordError, ApiProtocol, Cancellation, ClientAdapter, ContentBlock, ErrorKind, EventSink,
-    FinishReason, MessageRole, ModelTransport, NormalizedRequest, Result, SecretStore, StreamEvent,
-    Task,
+    AccordError, ApiProtocol, Cancellation, ContentBlock, ErrorKind, EventSink, FinishReason,
+    MessageRole, ModelTransport, NormalizedRequest, Result, SecretStore, StreamEvent, Task,
 };
 use reqwest::{
     Client, StatusCode,
@@ -327,7 +326,11 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         )
         .await?;
         let profile = lease.profile();
-        let adapted = ClientAdapters.adapt(profile, request)?;
+        let adapted = ClientAdapters.adapt_with_override(
+            profile,
+            request,
+            lease.model_override(&request.model.model_id),
+        )?;
         crate::headers::record_request(profile, lease.secret().expose());
         let mut url = Url::parse(&profile.base_url)
             .map_err(|_| AccordError::invalid("Invalid connection URL"))?;

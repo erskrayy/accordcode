@@ -272,6 +272,7 @@ pub struct SaveOutcome {
 
 pub struct ConnectionLease<S: SecretStore> {
     inner: Arc<Inner<S>>,
+    overrides: BTreeMap<String, ModelMetadata>,
     profile: ConnectionProfile,
     secret: SecretValue,
     lease_lock: File,
@@ -279,6 +280,11 @@ pub struct ConnectionLease<S: SecretStore> {
 }
 
 impl<S: SecretStore> ConnectionLease<S> {
+    /// Snapshot taken under the same lock as the profile and secret.
+    pub fn model_override(&self, model: &str) -> Option<&ModelMetadata> {
+        self.overrides.get(model)
+    }
+
     pub fn profile(&self) -> &ConnectionProfile {
         &self.profile
     }
@@ -1038,6 +1044,12 @@ impl<S: SecretStore> FileConnectionStore<S> {
         let connection_lock = self.acquire_connection_lease_shared(connection_id)?;
         *state.active.entry(connection_id.clone()).or_default() += 1;
         Ok(ConnectionLease {
+            overrides: state
+                .document
+                .model_overrides
+                .get(connection_id)
+                .cloned()
+                .unwrap_or_default(),
             inner: self.inner.clone(),
             profile,
             secret,

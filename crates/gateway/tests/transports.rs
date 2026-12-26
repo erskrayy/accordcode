@@ -856,6 +856,64 @@ async fn blocking_secret_read_does_not_block_request_timeout_or_cancellation() {
 }
 
 #[tokio::test]
+async fn model_overrides_limit_generation_and_reject_unsupported_inputs_before_http() {
+    use accordcode_domain::ModelMetadata;
+    let server = MockServer::new(vec![Reply::sse(CHAT)]).await;
+    let setup = Setup::new(
+        server.url.clone(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let request = setup.request();
+    let set = |settings| {
+        setup
+            .store
+            .set_model_override(&setup.profile.id, "dummy-model", Some(settings))
+            .unwrap()
+    };
+    set(ModelMetadata {
+        tools: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(
+        setup
+            .run(&request, Cancellation::default())
+            .await
+            .1
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    set(ModelMetadata {
+        vision: Some(false),
+        max_output: Some(42),
+        ..Default::default()
+    });
+    let mut image = request.clone();
+    image.messages[0].content.push(ContentBlock::Image {
+        media_type: "image/png".into(),
+        data: "YWJj".into(),
+    });
+    assert_eq!(
+        setup
+            .run(&image, Cancellation::default())
+            .await
+            .1
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    assert!(server.requests().is_empty());
+    setup
+        .run(&request, Cancellation::default())
+        .await
+        .1
+        .unwrap();
+    assert_eq!(server.requests()[0].body["max_completion_tokens"], 42);
+    assert_eq!(request.limits.max_output_tokens, 100);
+}
+
+#[tokio::test]
 async fn interrupted_tool_only_output_is_never_replayed() {
     // A tool call is observable output even when no text has arrived yet.
     let body = CHAT
