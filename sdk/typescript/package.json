@@ -1,0 +1,21 @@
+{
+  "name": "accordcode-sdk",
+  "version": "0.1.2",
+  "private": true,
+  "description": "TypeScript SDK for the AccordCode local HTTP API (not published).",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/sdk.test.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

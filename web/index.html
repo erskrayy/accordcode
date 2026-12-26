@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AccordCode</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="auth-screen" class="auth-screen" hidden>
+    <form id="auth-form" class="auth-card">
+      <h1>AccordCode</h1>
+      <p>Local API token is required. The token is stored only in this tab's sessionStorage; provider API keys never reach the browser.</p>
+      <label for="token-input">API token</label>
+      <input id="token-input" type="password" autocomplete="off" required placeholder="ACCORDCODE_SERVER_TOKEN">
+      <button type="submit">Connect</button>
+      <p id="auth-error" class="error-text" role="alert"></p>
+    </form>
+  </div>
+
+  <div id="app-shell" class="app-shell" hidden>
+    <aside id="sidebar" class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">A</span>
+        <div>
+          <strong>AccordCode</strong>
+          <small>Local Web UI</small>
+        </div>
+        <button id="close-sidebar" class="icon-btn mobile-only" aria-label="Close sessions">✕</button>
+      </div>
+      <button id="new-chat" class="primary-btn">+ New chat</button>
+      <div class="sidebar-section-title">Sessions</div>
+      <div id="session-list" class="session-list" role="list"></div>
+      <div class="sidebar-footer">
+        <span id="connection-summary">No connection</span>
+        <button id="logout" class="link-btn">Disconnect</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button id="open-sidebar" class="icon-btn mobile-only" aria-label="Open sessions">☰</button>
+        <div class="topbar-title">
+          <strong id="session-title">New chat</strong>
+          <span id="session-meta" class="muted"></span>
+        </div>
+        <div class="topbar-controls">
+          <select id="model-select" aria-label="Model" title="Model"></select>
+          <select id="mode-select" aria-label="Mode" title="Mode">
+            <option value="plan">plan (read-only)</option>
+            <option value="write" selected>write (confirm edits)</option>
+            <option value="auto">auto</option>
+          </select>
+        </div>
+      </header>
+
+      <section id="messages" class="messages" aria-live="polite"></section>
+
+      <div id="stats-bar" class="stats-bar">
+        <span id="cost-stat">Cost: —</span>
+        <span id="context-stat">Context: —</span>
+        <span id="status-stat">Ready</span>
+      </div>
+
+      <form id="composer" class="composer">
+        <textarea id="prompt-input" rows="2" placeholder="Send a message… (Enter to send, Shift+Enter for newline)" required></textarea>
+        <div class="composer-actions">
+          <button type="submit" id="send-btn" class="primary-btn">Send</button>
+          <button type="button" id="stop-btn" class="danger-btn" hidden>Stop</button>
+        </div>
+      </form>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

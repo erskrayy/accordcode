@@ -1,0 +1,997 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use accordcode_connections::SecretToolStore;
+use accordcode_domain::{
+    AccordError, Cancellation, ConnectionProfile, ConnectionStore, ContentBlock, ErrorKind,
+    Message, MessageRole, ModelRef, Result,
+};
+use accordcode_gateway::HttpModelTransport;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, broadcast, oneshot};
+
+use crate::{
+    agent::{self, AgentEvent, AgentRun, Budget, PermissionPolicy, PermissionReply},
+    config::{AppConfig, ConfigStore},
+    connections::{self, Store},
+    models,
+    session::{SessionEvent, SessionLog, SessionMeta, SessionState, SessionStore, unix_seconds},
+    terminal::clean_text,
+    tools,
+};
+
+pub const API_VERSION: &str = "v1";
+pub const SERVER_NAME: &str = "accordcode";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    Plan,
+    Write,
+    Auto,
+}
+
+impl RunMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "plan" => Ok(Self::Plan),
+            "write" => Ok(Self::Write),
+            "auto" => Ok(Self::Auto),
+            other => Err(AccordError::invalid(format!(
+                "Unknown mode '{other}'; expected plan, write or auto"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Write => "write",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// A retained event with a monotonically increasing per-session sequence id.
+#[derive(Clone, Debug)]
+pub struct SequencedEvent {
+    pub id: u64,
+    pub value: Value,
+}
+
+struct HubInner {
+    next_id: u64,
+    buffer: VecDeque<SequencedEvent>,
+}
+
+const EVENT_BUFFER_LIMIT: usize = 2000;
+
+#[derive(Clone)]
+pub struct EventHub {
+    inner: Arc<Mutex<HubInner>>,
+    sender: broadcast::Sender<SequencedEvent>,
+    notify: Arc<Notify>,
+}
+
+impl Default for EventHub {
+    fn default() -> Self {
+        let (sender, _) = broadcast::channel(512);
+        Self {
+            inner: Arc::new(Mutex::new(HubInner {
+                next_id: 1,
+                buffer: VecDeque::new(),
+            })),
+            sender,
+            notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl EventHub {
+    pub fn publish(&self, event: Value) {
+        let sequenced = {
+            let mut inner = self.inner.lock().unwrap();
+            let id = inner.next_id;
+            inner.next_id += 1;
+            inner.buffer.push_back(SequencedEvent {
+                id,
+                value: event.clone(),
+            });
+            while inner.buffer.len() > EVENT_BUFFER_LIMIT {
+                inner.buffer.pop_front();
+            }
+            SequencedEvent { id, value: event }
+        };
+        let _ = self.sender.send(sequenced);
+        self.notify.notify_waiters();
+    }
+
+    pub fn since(&self, since: u64) -> Vec<SequencedEvent> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .buffer
+            .iter()
+            .filter(|event| event.id > since)
+            .cloned()
+            .collect()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<SequencedEvent> {
+        self.sender.subscribe()
+    }
+
+    pub fn notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+}
+
+pub struct PendingPermission {
+    pub sender: Option<oneshot::Sender<PermissionReply>>,
+}
+
+#[derive(Default)]
+pub struct ToolState {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub is_error: bool,
+    pub duration_ms: Option<u64>,
+}
+
+pub struct RunState {
+    pub prompt_id: String,
+    pub cancel: Cancellation,
+    pub done: Arc<AtomicBool>,
+    pub pending: Mutex<HashMap<String, PendingPermission>>,
+    pub tools: Mutex<Vec<ToolState>>,
+    pub started_at: u64,
+    pub mode: RunMode,
+}
+
+impl RunState {
+    pub fn resolve_permission(&self, request_id: &str, reply: PermissionReply) -> bool {
+        let sender = {
+            let mut pending = self.pending.lock().unwrap();
+            pending
+                .remove(request_id)
+                .and_then(|mut entry| entry.sender.take())
+        };
+        match sender {
+            Some(sender) => sender.send(reply).is_ok(),
+            None => false,
+        }
+    }
+}
+
+pub struct Platform {
+    pub storage: PathBuf,
+    pub cwd: PathBuf,
+    pub config: Arc<ConfigStore>,
+    pub store: Arc<Store>,
+    pub sessions: SessionStore,
+    pub transport: Arc<HttpModelTransport<SecretToolStore>>,
+    hubs: Mutex<HashMap<String, EventHub>>,
+    runs: Mutex<HashMap<String, Arc<RunState>>>,
+    started: Instant,
+}
+
+/// Information about the authenticated caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    Device {
+        id: String,
+        name: String,
+        file_access: bool,
+    },
+}
+
+impl Platform {
+    pub async fn open(storage: PathBuf, cwd: PathBuf, access: tools::ToolAccess) -> Result<Self> {
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&storage)
+                .map_err(|_| AccordError::invalid("Cannot create storage directory"))?;
+        }
+        let storage = std::fs::canonicalize(&storage)
+            .map_err(|_| AccordError::invalid("Cannot resolve storage directory"))?;
+        let cwd = std::fs::canonicalize(&cwd)
+            .map_err(|_| AccordError::invalid("Workspace directory does not exist"))?;
+        if !cwd.is_dir() {
+            return Err(AccordError::invalid("Workspace must be a directory"));
+        }
+        std::env::set_current_dir(&cwd)
+            .map_err(|_| AccordError::invalid("Cannot enter workspace directory"))?;
+        let mut config = ConfigStore::open(&storage)?;
+        config.access = access;
+        config.access.prepare()?;
+        let store = Arc::new(connections::Store::open(
+            &storage,
+            SecretToolStore::default(),
+        )?);
+        let transport = Arc::new(HttpModelTransport::new(Arc::clone(&store))?);
+        let sessions = SessionStore::open(&storage)?;
+        Ok(Self {
+            storage,
+            cwd,
+            config: Arc::new(config),
+            store,
+            sessions,
+            transport,
+            hubs: Mutex::new(HashMap::new()),
+            runs: Mutex::new(HashMap::new()),
+            started: Instant::now(),
+        })
+    }
+
+    pub fn uptime_seconds(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    pub fn load_config(&self) -> Result<AppConfig> {
+        self.config.load_for(&self.cwd)
+    }
+
+    pub fn hub(&self, session_id: &str) -> EventHub {
+        let mut hubs = self.hubs.lock().unwrap();
+        hubs.entry(session_id.to_owned()).or_default().clone()
+    }
+
+    pub fn running(&self, session_id: &str) -> Option<Arc<RunState>> {
+        self.runs.lock().unwrap().get(session_id).cloned()
+    }
+
+    pub async fn shutdown(&self) {
+        let runs: Vec<_> = self.runs.lock().unwrap().values().cloned().collect();
+        for run in runs {
+            run.cancel.cancel();
+            let pending = std::mem::take(&mut *run.pending.lock().unwrap());
+            for (_, mut entry) in pending {
+                if let Some(sender) = entry.sender.take() {
+                    let _ = sender.send(PermissionReply::Deny);
+                }
+            }
+        }
+        for _ in 0..200 {
+            if self.runs.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    fn selected_profile(&self) -> Result<ConnectionProfile> {
+        let id = self
+            .store
+            .selected_connection()?
+            .ok_or_else(|| AccordError {
+                kind: ErrorKind::NotFound,
+                message: "Select a connection first".to_owned(),
+            })?;
+        self.store
+            .get(&id)?
+            .ok_or_else(|| AccordError::invalid("The selected connection no longer exists"))
+    }
+
+    pub fn connections_snapshot(&self) -> Result<Value> {
+        let active = self.store.selected_connection()?;
+        let list = self.store.list()?;
+        let mut connections = Vec::new();
+        for profile in list {
+            let mut models = Vec::new();
+            for model in models::cache_models(&profile) {
+                models.push(json!({
+                    "id": model.id,
+                    "context_window": model.context_window,
+                    "free": model.free,
+                }));
+            }
+            if models.is_empty() {
+                for id in &profile.model_ids {
+                    models.push(json!({"id": id}));
+                }
+            }
+            connections.push(json!({
+                "id": profile.id.as_str(),
+                "name": profile.name,
+                "protocol": profile.protocol,
+                "active": active.as_ref() == Some(&profile.id),
+                "default_model": profile.model_ids.first(),
+                "model_ids": profile.model_ids,
+                "models": models,
+            }));
+        }
+        Ok(
+            json!({"connections": connections, "active_connection": active.map(|id| id.as_str().to_owned())}),
+        )
+    }
+
+    pub fn list_sessions(&self, archived: bool) -> Result<Vec<SessionMeta>> {
+        let mut sessions = self.sessions.list_by_archive(archived)?;
+        sessions.sort_by_key(|meta| std::cmp::Reverse(meta.updated_at));
+        Ok(sessions)
+    }
+
+    pub fn create_session(
+        &self,
+        name: Option<&str>,
+        connection_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(String, SessionMeta)> {
+        let profile = match connection_id {
+            Some(id) => {
+                let id = accordcode_domain::ConnectionId::try_from(id.to_owned())?;
+                self.store
+                    .get(&id)?
+                    .ok_or_else(|| AccordError::invalid("Unknown connection ID"))?
+            }
+            None => self.selected_profile()?,
+        };
+        let model_id = match model {
+            Some(model) => {
+                if profile.model_ids.contains(&model.to_owned())
+                    || profile
+                        .model_cache
+                        .as_ref()
+                        .is_some_and(|cache| cache.models.iter().any(|entry| entry.id == model))
+                {
+                    model.to_owned()
+                } else {
+                    return Err(AccordError::invalid("Unknown model for connection"));
+                }
+            }
+            None => profile
+                .model_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| AccordError::invalid("The connection has no models"))?,
+        };
+        let id = crate::session::new_session_id();
+        let log = self.sessions.create(
+            &id,
+            &self.cwd.to_string_lossy(),
+            profile.id.as_str(),
+            &model_id,
+        )?;
+        drop(log);
+        if let Some(name) = name {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+                return Err(AccordError::invalid(
+                    "Session name must contain 1–120 printable characters",
+                ));
+            }
+            self.sessions
+                .update_preferences(&id, Some(Some(name.to_owned())), None)?;
+        }
+        let meta = self
+            .sessions
+            .list_by_archive(false)?
+            .into_iter()
+            .find(|meta| meta.id == id)
+            .ok_or_else(|| AccordError::invalid("Created session is not visible"))?;
+        Ok((id, meta))
+    }
+
+    pub fn session_detail(&self, id: &str) -> Result<Value> {
+        let (_, state) = self.sessions.load(id)?;
+        let meta = self
+            .sessions
+            .list_by_archive(false)?
+            .into_iter()
+            .find(|meta| meta.id == id);
+        let running = self.running(id);
+        let messages = transcript_messages(&state);
+        let cost = crate::session::summarize_costs(&state.metrics);
+        let context = self.context_info(&state);
+        Ok(json!({
+            "session": meta,
+            "id": state.id,
+            "cwd": state.cwd,
+            "connection_id": state.connection_id,
+            "model": state.model,
+            "turn": state.turn,
+            "messages": messages,
+            "todos": state.todos,
+            "cost": {
+                "input_tokens": cost.input_tokens,
+                "output_tokens": cost.output_tokens,
+                "cached_input_tokens": cost.cached_input_tokens,
+                "total_usd": cost.total_usd,
+                "known": cost.known,
+            },
+            "context": context,
+            "running": running.as_ref().map(|run| json!({
+                "prompt_id": run.prompt_id,
+                "mode": run.mode.as_str(),
+                "started_at": run.started_at,
+            })),
+        }))
+    }
+
+    fn context_info(&self, state: &SessionState) -> Value {
+        let connection =
+            accordcode_domain::ConnectionId::try_from(state.connection_id.clone()).ok();
+        let profile = connection.and_then(|id| self.store.get(&id).ok().flatten());
+        let usage = profile
+            .as_ref()
+            .and_then(|profile| state.reported_context_usage(profile.id.as_str(), &state.model));
+        let limit = profile.as_ref().and_then(|profile| {
+            let (window, known) = models::context_window(profile, &state.model, 128_000);
+            known.then_some(window)
+        });
+        json!({
+            "used_tokens": usage,
+            "limit_tokens": limit,
+            "estimated": usage.is_none(),
+        })
+    }
+
+    pub fn messages(&self, id: &str) -> Result<Value> {
+        let (_, state) = self.sessions.load(id)?;
+        Ok(json!({"session_id": id, "messages": transcript_messages(&state)}))
+    }
+
+    pub fn tools_status(&self, id: &str) -> Result<Value> {
+        let config = self.load_config()?;
+        let run = self.running(id);
+        let (running, tools) = match &run {
+            Some(run) => {
+                let tools: Vec<Value> = run
+                    .tools
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|tool| {
+                        json!({
+                            "id": tool.id,
+                            "name": tool.name,
+                            "status": tool.status,
+                            "started_at": tool.started_at,
+                            "finished_at": tool.finished_at,
+                            "is_error": tool.is_error,
+                            "duration_ms": tool.duration_ms,
+                        })
+                    })
+                    .collect();
+                (
+                    json!({
+                        "prompt_id": run.prompt_id,
+                        "mode": run.mode.as_str(),
+                        "started_at": run.started_at,
+                    }),
+                    tools,
+                )
+            }
+            None => (Value::Null, Vec::new()),
+        };
+        Ok(json!({
+            "session_id": id,
+            "running": running,
+            "tools": tools,
+            "permissions": {
+                "allow": config.permissions.allow,
+                "deny": config.permissions.deny,
+            },
+            "available_tools": tools::TOOL_NAMES,
+            "access": {
+                "sandbox": self.config.access.sandbox.map(|sandbox| match sandbox {
+                    tools::Sandbox::ReadOnly => "read-only",
+                    tools::Sandbox::WorkspaceWrite => "workspace-write",
+                }),
+                "no_network": self.config.access.no_network,
+            },
+        }))
+    }
+
+    pub fn set_session_model(
+        &self,
+        id: &str,
+        connection_id: Option<&str>,
+        model: &str,
+    ) -> Result<Value> {
+        let (log, state) = self.sessions.load(id)?;
+        let connection_id = connection_id.unwrap_or(&state.connection_id);
+        let cid = accordcode_domain::ConnectionId::try_from(connection_id.to_owned())?;
+        let profile = self
+            .store
+            .get(&cid)?
+            .ok_or_else(|| AccordError::invalid("Unknown connection ID"))?;
+        if !(profile.model_ids.iter().any(|entry| entry == model)
+            || profile
+                .model_cache
+                .as_ref()
+                .is_some_and(|cache| cache.models.iter().any(|entry| entry.id == model)))
+        {
+            return Err(AccordError::invalid("Unknown model for connection"));
+        }
+        log.append(&SessionEvent::SessionStart {
+            cwd: state.cwd.clone(),
+            connection_id: connection_id.to_owned(),
+            model: model.to_owned(),
+            timestamp: state.created_at,
+        })?;
+        Ok(json!({"session_id": id, "connection_id": connection_id, "model": model}))
+    }
+
+    pub async fn start_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt: String,
+        mode: RunMode,
+        model: Option<String>,
+        connection_id: Option<String>,
+        role: Role,
+    ) -> Result<Value> {
+        if prompt.trim().is_empty() {
+            return Err(AccordError::invalid("Prompt must not be empty"));
+        }
+        if prompt.len() > 32 * 1024 {
+            return Err(AccordError::invalid("Prompt exceeds 32 KiB"));
+        }
+        if mode != RunMode::Plan
+            && matches!(
+                role,
+                Role::Device {
+                    file_access: false,
+                    ..
+                }
+            )
+        {
+            return Err(AccordError {
+                kind: ErrorKind::Unsupported,
+                message: "This device has no file access consent; only plan mode is allowed"
+                    .to_owned(),
+            });
+        }
+        let (log, state) = self.sessions.load(session_id)?;
+        let mut state = state;
+        if let Some(model) = model {
+            let connection = connection_id.as_deref().unwrap_or(&state.connection_id);
+            self.set_session_model(session_id, Some(connection), &model)?;
+            let (_, refreshed) = self.sessions.load(session_id)?;
+            state = refreshed;
+        } else if let Some(connection) = connection_id {
+            self.set_session_model(session_id, Some(&connection), &state.model)?;
+            let (_, refreshed) = self.sessions.load(session_id)?;
+            state = refreshed;
+        }
+        let profile = self
+            .store
+            .get(&accordcode_domain::ConnectionId::try_from(
+                state.connection_id.clone(),
+            )?)?
+            .ok_or_else(|| AccordError::invalid("The session connection no longer exists"))?;
+        if !(profile.model_ids.iter().any(|entry| entry == &state.model)
+            || profile
+                .model_cache
+                .as_ref()
+                .is_some_and(|cache| cache.models.iter().any(|entry| entry.id == state.model)))
+        {
+            return Err(AccordError::invalid(
+                "The session model is not configured for its connection",
+            ));
+        }
+        let run_state = Arc::new(RunState {
+            prompt_id: format!("prompt-{}", random_hex()),
+            cancel: Cancellation::default(),
+            done: Arc::new(AtomicBool::new(false)),
+            pending: Mutex::new(HashMap::new()),
+            tools: Mutex::new(Vec::new()),
+            started_at: unix_seconds(),
+            mode,
+        });
+        {
+            let mut runs = self.runs.lock().unwrap();
+            if runs.contains_key(session_id) {
+                return Err(AccordError::invalid(
+                    "A generation is already running for this session",
+                ));
+            }
+            runs.insert(session_id.to_owned(), Arc::clone(&run_state));
+        }
+        let prompt_id = run_state.prompt_id.clone();
+        let platform = Arc::clone(self);
+        let session_key = session_id.to_owned();
+        let hub = self.hub(&session_key);
+        tokio::spawn(async move {
+            let _ = log;
+            let result = platform
+                .run_prompt(
+                    &session_key,
+                    &prompt,
+                    mode,
+                    Arc::clone(&run_state),
+                    hub.clone(),
+                    state,
+                    profile,
+                )
+                .await;
+            match result {
+                Ok(outcome) => {
+                    hub.publish(json!({
+                        "type": "finished",
+                        "prompt_id": run_state.prompt_id,
+                        "session_id": &session_key,
+                        "interrupted": outcome.interrupted,
+                        "ok": !outcome.interrupted,
+                        "text": outcome.text,
+                    }));
+                }
+                Err(error) => {
+                    let cancelled = error.kind == ErrorKind::Cancelled;
+                    hub.publish(json!({
+                        "type": "error",
+                        "prompt_id": run_state.prompt_id,
+                        "session_id": &session_key,
+                        "kind": error.kind,
+                        "message": clean_text(&error.message),
+                        "cancelled": cancelled,
+                    }));
+                    hub.publish(json!({
+                        "type": "finished",
+                        "prompt_id": run_state.prompt_id,
+                        "session_id": &session_key,
+                        "interrupted": cancelled,
+                        "ok": false,
+                        "text": "",
+                    }));
+                }
+            }
+            run_state.done.store(true, Ordering::Release);
+            platform.runs.lock().unwrap().remove(&session_key);
+            let pending = std::mem::take(&mut *run_state.pending.lock().unwrap());
+            drop(pending);
+        });
+        Ok(json!({
+            "session_id": session_id,
+            "prompt_id": prompt_id,
+            "events_url": format!("/api/v1/sessions/{session_id}/events"),
+            "mode": mode.as_str(),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_prompt(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        mode: RunMode,
+        run_state: Arc<RunState>,
+        hub: EventHub,
+        mut state: SessionState,
+        profile: ConnectionProfile,
+    ) -> Result<agent::AgentResult> {
+        let turn = state.turn + 1;
+        let log: Arc<SessionLog> = Arc::new(self.sessions.open_existing(session_id)?);
+        let event = SessionEvent::UserMessage {
+            turn,
+            text: prompt.to_owned(),
+            timestamp: unix_seconds(),
+        };
+        log.append(&event)?;
+        state.apply(&event);
+        let mut messages = state.history.clone();
+        messages.push(Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: prompt.to_owned(),
+            }],
+        });
+        let mut config = self.config.load_for(&self.cwd)?;
+        let (window, _) = models::context_window(&profile, &state.model, config.context_window);
+        config.context_window = window;
+        let extra = (mode == RunMode::Plan).then(|| {
+            "Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()
+        });
+        let permission_policy = match mode {
+            RunMode::Write => PermissionPolicy::ConfirmWrites,
+            RunMode::Auto | RunMode::Plan => PermissionPolicy::AllowAll,
+        };
+        let read_only = mode == RunMode::Plan;
+        let model = ModelRef {
+            connection_id: profile.id.clone(),
+            model_id: state.model.clone(),
+        };
+        let todos = Arc::new(Mutex::new(state.todos.clone()));
+        let budget = Arc::new(Mutex::new(Budget::empty()));
+        let cancellation = run_state.cancel.clone();
+        let permission_timeout = std::time::Duration::from_secs(self.permission_timeout_seconds());
+        let request = AgentRun {
+            fallback_model: None,
+            model,
+            connection_id: profile.id.as_str().to_owned(),
+            system: agent::base_system_prompt(&self.cwd.to_string_lossy(), extra.as_deref()),
+            messages,
+            cwd: self.cwd.clone(),
+            role: "assistant".to_owned(),
+            turn,
+            read_only,
+            allowed_tools: None,
+            permission_policy,
+            session: Some(Arc::clone(&log)),
+            config,
+            config_store: Some(Arc::clone(&self.config)),
+            todos: Arc::clone(&todos),
+            budget,
+            max_output_tokens: 8192,
+            timeout_ms: 180_000,
+            max_iterations: 50,
+            temperature: None,
+        };
+        let prompt_id = run_state.prompt_id.clone();
+        let session_owned = session_id.to_owned();
+        let hub_for_cb = hub.clone();
+        let run_for_cb = Arc::clone(&run_state);
+        let mut callback = move |event: AgentEvent| -> Result<()> {
+            match event {
+                AgentEvent::TextDelta(text) => {
+                    hub_for_cb.publish(json!({
+                        "type": "text_delta",
+                        "prompt_id": prompt_id,
+                        "text": text,
+                    }));
+                }
+                AgentEvent::ReasoningDelta(text) => {
+                    hub_for_cb.publish(json!({
+                        "type": "reasoning_delta",
+                        "prompt_id": prompt_id,
+                        "text": text,
+                    }));
+                }
+                AgentEvent::ToolStart {
+                    id,
+                    name,
+                    description,
+                    input,
+                } => {
+                    run_for_cb.tools.lock().unwrap().push(ToolState {
+                        id: id.clone(),
+                        name: name.clone(),
+                        status: "running".to_owned(),
+                        started_at: unix_seconds(),
+                        finished_at: None,
+                        is_error: false,
+                        duration_ms: None,
+                    });
+                    hub_for_cb.publish(json!({
+                        "type": "tool_start",
+                        "prompt_id": prompt_id,
+                        "id": id,
+                        "name": name,
+                        "description": description,
+                        "input": input,
+                    }));
+                }
+                AgentEvent::ToolResult {
+                    id,
+                    name,
+                    output,
+                    is_error,
+                    diff,
+                    duration_ms,
+                } => {
+                    {
+                        let mut tools = run_for_cb.tools.lock().unwrap();
+                        if let Some(tool) = tools.iter_mut().rev().find(|tool| tool.id == id) {
+                            tool.status = if is_error { "error" } else { "done" }.to_owned();
+                            tool.finished_at = Some(unix_seconds());
+                            tool.is_error = is_error;
+                            tool.duration_ms = duration_ms;
+                        }
+                    }
+                    hub_for_cb.publish(json!({
+                        "type": "tool_result",
+                        "prompt_id": prompt_id,
+                        "id": id,
+                        "name": name,
+                        "output": output,
+                        "is_error": is_error,
+                        "diff": diff,
+                        "duration_ms": duration_ms,
+                    }));
+                }
+                AgentEvent::PermissionRequest {
+                    tool,
+                    description,
+                    pattern,
+                    reply,
+                } => {
+                    let request_id = format!("perm-{}", random_hex());
+                    run_for_cb.pending.lock().unwrap().insert(
+                        request_id.clone(),
+                        PendingPermission {
+                            sender: Some(reply),
+                        },
+                    );
+                    hub_for_cb.publish(json!({
+                        "type": "permission_request",
+                        "prompt_id": prompt_id,
+                        "session_id": session_owned,
+                        "request_id": request_id,
+                        "tool": tool,
+                        "description": description,
+                        "pattern": pattern,
+                    }));
+                    let pending = Arc::clone(&run_for_cb);
+                    let request_id_for_timeout = request_id.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(permission_timeout).await;
+                        pending.resolve_permission(&request_id_for_timeout, PermissionReply::Deny);
+                    });
+                }
+                AgentEvent::Metrics(metrics) => {
+                    let value = serde_json::to_value(&metrics).unwrap_or_else(|_| json!({}));
+                    hub_for_cb.publish(json!({
+                        "type": "metrics",
+                        "prompt_id": prompt_id,
+                        "metrics": value,
+                    }));
+                }
+                AgentEvent::MessageComplete {
+                    message,
+                    reasoning,
+                    interrupted,
+                } => {
+                    let mut text = String::new();
+                    for block in &message.content {
+                        if let ContentBlock::Text { text: part } = block {
+                            text.push_str(part);
+                        }
+                    }
+                    hub_for_cb.publish(json!({
+                        "type": "message_complete",
+                        "prompt_id": prompt_id,
+                        "text": text,
+                        "reasoning": reasoning,
+                        "interrupted": interrupted,
+                    }));
+                }
+                AgentEvent::Notice { text, .. } => {
+                    hub_for_cb.publish(json!({
+                        "type": "notice",
+                        "prompt_id": prompt_id,
+                        "text": text,
+                    }));
+                }
+                AgentEvent::Finished { interrupted, ok } => {
+                    hub_for_cb.publish(json!({
+                        "type": "agent_finished",
+                        "prompt_id": prompt_id,
+                        "interrupted": interrupted,
+                        "ok": ok,
+                    }));
+                }
+            }
+            Ok(())
+        };
+        let result = agent::run_chat(
+            &self.transport,
+            request,
+            None,
+            cancellation.clone(),
+            &mut callback,
+        )
+        .await;
+        match result {
+            Ok(result) => {
+                if result.interrupted || cancellation.is_cancelled() {
+                    Err(AccordError {
+                        kind: ErrorKind::Cancelled,
+                        message: "Response stopped.".to_owned(),
+                    })
+                } else {
+                    Ok(result)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn permission_timeout_seconds(&self) -> u64 {
+        std::env::var("ACCORDCODE_PERMISSION_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| (1..=3600).contains(value))
+            .unwrap_or(300)
+    }
+}
+
+pub fn random_hex() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
+        && file.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("{now:032x}")
+}
+
+pub fn transcript_messages(state: &SessionState) -> Vec<Value> {
+    let mut messages = Vec::new();
+    for entry in &state.transcript {
+        let value = match &entry.kind {
+            crate::session::TranscriptKind::User(text) => json!({
+                "turn": entry.turn,
+                "role": "user",
+                "content": text,
+            }),
+            crate::session::TranscriptKind::Assistant {
+                text,
+                reasoning,
+                tool_calls,
+                interrupted,
+                metrics,
+            } => {
+                let mut value = json!({
+                    "turn": entry.turn,
+                    "role": "assistant",
+                    "content": text,
+                    "reasoning": reasoning,
+                    "interrupted": interrupted,
+                    "metrics": metrics,
+                    "tool_calls": tool_calls.iter().map(|(id, name, input)| json!({
+                        "id": id,
+                        "name": name,
+                        "input": input,
+                    })).collect::<Vec<_>>(),
+                });
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("type".into(), json!("assistant"));
+                }
+                value
+            }
+            crate::session::TranscriptKind::ToolResult {
+                name,
+                output,
+                is_error,
+                diff,
+                duration_ms,
+            } => json!({
+                "turn": entry.turn,
+                "role": "tool",
+                "name": name,
+                "content": output,
+                "is_error": is_error,
+                "diff": diff,
+                "duration_ms": duration_ms,
+            }),
+            crate::session::TranscriptKind::Council {
+                role,
+                phase,
+                status,
+                text,
+                ..
+            } => json!({
+                "turn": entry.turn,
+                "role": "council",
+                "council_role": role,
+                "phase": phase,
+                "status": status,
+                "content": text,
+            }),
+            crate::session::TranscriptKind::Notice(text) => json!({
+                "turn": entry.turn,
+                "role": "notice",
+                "content": text,
+            }),
+        };
+        messages.push(value);
+    }
+    messages
+}
