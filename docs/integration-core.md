@@ -1,7 +1,7 @@
 # Core integration points
 
 The core branch adds `background::resume(dir: &Path) -> Result<Option<String>>`.
-Register a `tasks resume <task-id>` command in the command dispatch layer when
+Register `tasks resume <task-id>` and `tasks clean` commands in the command dispatch layer when
 integrating this branch. The handler should:
 
 1. Resolve and validate the task directory using the existing task storage
@@ -12,6 +12,9 @@ integrating this branch. The handler should:
 3. Feed the returned prompt to the worker. On successful completion call
    `background::next(dir, false)`; on failure call `background::next(dir, true)`.
 4. Preserve the existing task log and process-tree cancellation behavior.
+
+`tasks clean` should call the core cleanup operation and print its count. It
+must not remove running or stopping tasks.
 
 Do not resume a task by constructing a new unrestricted `LaunchOptions`.
 Registration belongs in `crates/cli/src/main.rs` or `commands.rs`, which this

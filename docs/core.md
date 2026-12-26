@@ -36,3 +36,7 @@ outside the permitted files and must be wired by the CLI command layer before
 users can invoke it from `tasks`. The caller must launch the worker with the
 original access restrictions, execute the returned prompt, and call `next`
 only after that execution completes.
+
+`tasks clean` removes only task directories whose state is `done`, `failed`,
+`cancelled` or `interrupted`. Running and stopping tasks remain on disk so
+their logs and queue state stay available.

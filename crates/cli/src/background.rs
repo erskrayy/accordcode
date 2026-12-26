@@ -207,6 +207,29 @@ fn request(dir: &Path, text: Option<String>) -> Result<()> {
     })
 }
 
+fn clean_tasks(root: &Path) -> Result<usize> {
+    let mut removed = 0;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let state = match read_state(&path) {
+            Ok(state) => state,
+            Err(_) => continue,
+        };
+        if matches!(
+            state.status.as_str(),
+            "done" | "failed" | "cancelled" | "interrupted"
+        ) {
+            fs::remove_dir_all(path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[test]
 fn task_queue_and_worker_lifetime() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -294,6 +317,40 @@ fn interrupted_task_can_be_reopened_once() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn clean_tasks_removes_terminal_tasks_and_keeps_running_tasks() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut leases = Vec::new();
+    for (name, status) in [
+        ("done", "done"),
+        ("failed", "failed"),
+        ("running", "running"),
+    ] {
+        let dir = root.join(format!("task-{name}"));
+        fs::create_dir(&dir)?;
+        let alive = File::create(dir.join("alive"))?;
+        if status == "running" {
+            alive.lock()?;
+            leases.push(alive);
+        }
+        File::create(dir.join("lock"))?;
+        save(
+            &dir,
+            &State {
+                status: status.into(),
+                current: None,
+                queue: VecDeque::new(),
+            },
+        )?;
+    }
+    assert_eq!(clean_tasks(root)?, 2);
+    assert!(!root.join("task-done").exists());
+    assert!(!root.join("task-failed").exists());
+    assert!(root.join("task-running").exists());
+    Ok(())
+}
+
 pub async fn manage(args: &[OsString]) -> Result<()> {
     let (args, storage) = match args {
         [args @ .., flag, path] if flag == "--storage" => (args, PathBuf::from(path)),
@@ -318,6 +375,10 @@ pub async fn manage(args: &[OsString]) -> Result<()> {
                 );
             }
         }
+        return Ok(());
+    }
+    if args.as_slice() == ["clean"] {
+        println!("Removed {} completed tasks", clean_tasks(&root)?);
         return Ok(());
     }
     let [op, id, rest @ ..] = args.as_slice() else {
