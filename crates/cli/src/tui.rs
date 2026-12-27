@@ -1153,11 +1153,9 @@ impl App {
                 } else {
                     "/cost"
                 };
-                let draft = std::mem::take(&mut self.input);
-                if let Err(error) = self.execute_chat_command_args(command, "") {
+                if let Err(error) = self.command_outside_chat_editor(command, "") {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
-                self.input = draft;
             }
             ClickAction::OpenConnections => {
                 if let Err(error) = self.open(Page::Connections) {
@@ -1487,7 +1485,9 @@ impl App {
                 };
                 if editor.insert_str(&normalized, INPUT_LIMIT) {
                     self.command_index = 0;
-                    self.reset_history_nav();
+                    if self.page == Page::Chat {
+                        self.reset_history_nav();
+                    }
                 }
             }
         }
@@ -1743,7 +1743,7 @@ impl App {
     }
 
     fn reset_session(&mut self) -> Result<()> {
-        self.queued_messages.clear();
+        self.ensure_session_switch_allowed()?;
         let id = new_session_id();
         let connection_id = self
             .profile
@@ -1772,7 +1772,6 @@ impl App {
         self.council_workspace.set(false);
         self.council_input.clear();
         self.command_index = 0;
-        self.reset_history_nav();
         self.selection = None;
         self.dragging = false;
         self.pending_click = None;
@@ -2008,6 +2007,22 @@ impl App {
         }
         self.set_notice(format!("Reasoning: {}", self.reasoning_label()), Tone::Info);
         Ok(())
+    }
+
+    fn command_outside_chat_editor(&mut self, command: &str, args: &str) -> Result<()> {
+        // Shared commands consume the chat editor. Isolate it unless the
+        // command deliberately switched or cleared the session.
+        let session = self.session.id.clone();
+        let draft = std::mem::take(&mut self.input);
+        let index = self.history_index.take();
+        let saved = std::mem::take(&mut self.history_draft);
+        let result = self.execute_chat_command_args(command, args);
+        if self.session.id == session {
+            self.input = draft;
+            self.history_index = index;
+            self.history_draft = saved;
+        }
+        result
     }
 
     fn execute_chat_command_args(&mut self, command: &str, args: &str) -> Result<()> {
@@ -2666,19 +2681,9 @@ impl App {
                 self.set_notice("Session exported", Tone::Success);
             }
             "/clear" => {
-                if self.pending.is_some() || self.council_run.is_some() {
-                    self.set_notice(
-                        "Stop the current response before clearing history.",
-                        Tone::Warning,
-                    );
-                } else {
-                    self.input.clear();
-                    self.command_index = 0;
-                    self.reset_history_nav();
-                    self.reset_session()?;
-                    self.output(format!("Started new session {}", self.session.id));
-                    self.set_notice("Context cleared; new session started.", Tone::Success);
-                }
+                self.reset_session()?;
+                self.output(format!("Started new session {}", self.session.id));
+                self.set_notice("Context cleared; new session started.", Tone::Success);
             }
             "/hooks" => {
                 let output = commands::handle_hooks(&mut self.config, args)?;
@@ -3186,7 +3191,7 @@ impl App {
         Ok(())
     }
 
-    fn resume_session(&mut self, id: &str) -> Result<()> {
+    fn ensure_session_switch_allowed(&self) -> Result<()> {
         if !self.queued_messages.is_empty() {
             return Err(AccordError::invalid(
                 "Send or discard queued messages before switching sessions.",
@@ -3194,9 +3199,14 @@ impl App {
         }
         if self.pending.is_some() || self.council_run.is_some() {
             return Err(AccordError::invalid(
-                "Stop the current response/Council before resuming a session.",
+                "Stop the current response/Council before switching sessions.",
             ));
         }
+        Ok(())
+    }
+
+    fn resume_session(&mut self, id: &str) -> Result<()> {
+        self.ensure_session_switch_allowed()?;
         let (log, state) = self.session_store.load(id)?;
         self.session = Arc::new(log);
         self.history = state.history.clone();
@@ -3556,12 +3566,8 @@ impl App {
             self.command_model("refresh")?;
             return Ok(());
         }
-        if key.code == KeyCode::Char('l')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && self.pending.is_none()
-        {
+        if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.reset_session()?;
-            self.scroll = 0;
             self.set_notice("Chat history cleared.", Tone::Success);
             return Ok(());
         }
@@ -3681,7 +3687,6 @@ impl App {
         if command == "/arena-view" {
             self.council_input.clear();
             self.command_index = 0;
-            self.reset_history_nav();
             return self.open(Page::ArenaView);
         }
         if command == "/chat" || command == "/council" || command == "/arena" {
@@ -3696,7 +3701,6 @@ impl App {
             }
             self.council_input.clear();
             self.command_index = 0;
-            self.reset_history_nav();
             return self.open(Page::Chat);
         }
         if self.council_run.is_some() {
@@ -3707,33 +3711,25 @@ impl App {
             return Ok(());
         }
         if command.starts_with('/') {
-            self.council_input.clear();
-            self.command_index = 0;
-            self.reset_history_nav();
             let (name, args) = command
                 .split_once(char::is_whitespace)
                 .unwrap_or((command, ""));
             match name {
-                "/chat" => return self.open(Page::Chat),
-                "/connections" => return self.open(Page::Connections),
-                "/arena-view" => return self.open(Page::ArenaView),
+                "/chat" => self.open(Page::Chat)?,
+                "/connections" => self.open(Page::Connections)?,
+                "/arena-view" => self.open(Page::ArenaView)?,
                 "/arena" | "/council" => {
-                    if args.trim().is_empty() {
-                        return Ok(());
-                    }
                     let (task, budget, no_review) = parse_arena_args(args)?;
-                    return self.start_council(task, budget, no_review);
+                    self.start_council(task, budget, no_review)?;
                 }
-                _ => {
-                    self.execute_chat_command_args(name, args.trim())?;
-                    return Ok(());
-                }
+                _ => self.command_outside_chat_editor(name, args.trim())?,
             }
+        } else {
+            self.start_council(command.to_owned(), None, false)?;
         }
         self.council_input.clear();
         self.command_index = 0;
-        self.reset_history_nav();
-        self.start_council(command.to_owned(), None, false)
+        Ok(())
     }
 
     fn council_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -3753,13 +3749,11 @@ impl App {
             {
                 if self.council_input.newline(INPUT_LIMIT) {
                     self.command_index = 0;
-                    self.reset_history_nav();
                 }
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if self.council_input.newline(INPUT_LIMIT) {
                     self.command_index = 0;
-                    self.reset_history_nav();
                 }
             }
             KeyCode::Enter => {
@@ -3788,19 +3782,18 @@ impl App {
                 } else if !self.council_palette().is_empty() {
                     self.council_input.clear();
                     self.command_index = 0;
-                    self.reset_history_nav();
                 } else {
                     return self.open(Page::Chat);
                 }
             }
             KeyCode::Up => {
-                if !self.council_palette_step(-1) && !self.council_input.move_up_line() {
-                    self.history_previous();
+                if !self.council_palette_step(-1) {
+                    self.council_input.move_up_line();
                 }
             }
             KeyCode::Down => {
-                if !self.council_palette_step(1) && !self.council_input.move_down_line() {
-                    self.history_next();
+                if !self.council_palette_step(1) {
+                    self.council_input.move_down_line();
                 }
             }
             KeyCode::PageUp => {
@@ -3820,7 +3813,6 @@ impl App {
             _ => {
                 if self.council_input.apply_key(key, INPUT_LIMIT) {
                     self.command_index = 0;
-                    self.reset_history_nav();
                 }
             }
         }
@@ -9748,6 +9740,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clear_shortcut_preserves_paused_queue_until_explicit_discard() {
+        let mut app = test_app().await;
+        let id = app.session.id.clone();
+        app.queued_messages.push_back("retry".into());
+        app.input.set("черновик".into());
+        let clear = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert!(app.chat_key(clear).is_err());
+        assert_eq!(app.session.id, id);
+        assert_eq!(app.queued_messages, ["retry"]);
+        assert_eq!(app.input.text(), "черновик");
+        app.chat_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        app.chat_key(clear).unwrap();
+        assert_ne!(app.session.id, id);
+        assert_eq!(app.input.text(), "черновик");
+    }
+
+    #[tokio::test]
+    async fn clear_command_preserves_paused_queue_from_chat_and_council() {
+        let mut app = test_app().await;
+        let id = app.session.id.clone();
+        app.queued_messages.extend(["retry".into(), "next".into()]);
+        app.input.set("/clear".into());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.chat_key(enter).is_err());
+        app.open(Page::Council).unwrap();
+        app.council_input.set("/clear".into());
+        assert!(app.council_key(enter).is_err());
+        assert_eq!(app.session.id, id);
+        assert_eq!(app.queued_messages, ["retry", "next"]);
+        assert_eq!(app.council_input.text(), "/clear");
+    }
+
+    #[tokio::test]
     async fn resumed_session_restores_its_prompt_history() {
         let mut app = test_app().await;
         let id = app.session.id.clone();
@@ -10179,6 +10205,41 @@ mod tests {
             .await;
         assert_eq!(app.input.text(), "[image:/tmp/first.png]");
         assert_eq!(app.input.visual_lines(80).lines, vec!["@image1.png"]);
+    }
+
+    #[tokio::test]
+    async fn council_keys_leave_chat_history_and_draft_intact() {
+        let mut app = test_app().await;
+        app.input_history = vec!["older".into(), "latest".into()];
+        app.input.set("черновик 👩‍💻".into());
+        app.history_previous();
+        app.open(Page::Council).unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.council_key(key(KeyCode::Up)).unwrap();
+        assert_eq!(app.input.text(), "latest");
+        app.council_key(key(KeyCode::Down)).unwrap();
+        app.paste("/help");
+        app.council_key(key(KeyCode::Enter)).unwrap();
+        assert!(app.help_open);
+        app.open(Page::Chat).unwrap();
+        assert_eq!(app.input.text(), "latest");
+        app.chat_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.input.text(), "черновик 👩‍💻");
+    }
+
+    #[tokio::test]
+    async fn council_failed_start_preserves_both_editors() {
+        let mut app = test_app().await;
+        app.input.set("chat".into());
+        app.open(Page::Council).unwrap();
+        app.paste("task\nsecond line");
+        assert!(
+            app.council_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_err()
+        );
+        assert_eq!(app.page, Page::Connections);
+        assert_eq!(app.council_input.text(), "task\nsecond line");
+        assert_eq!(app.input.text(), "chat");
     }
 
     #[tokio::test]
@@ -11338,6 +11399,19 @@ mod tests {
             assert_eq!(app.input.text(), "draft");
             assert!(app.input_history.is_empty());
             assert!(app.pending.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_click_preserves_draft_behind_history() {
+        let mut app = test_app().await;
+        for action in [ClickAction::OpenContext, ClickAction::OpenCost] {
+            app.input_history = vec!["previous".into()];
+            app.input.set("saved draft".into());
+            app.history_previous();
+            app.handle_click(action);
+            app.history_next();
+            assert_eq!(app.input.text(), "saved draft");
         }
     }
 
