@@ -510,8 +510,23 @@ fn clean_tasks_removes_terminal_tasks_and_keeps_running_tasks() -> Result<()> {
 
 pub async fn manage(args: &[OsString]) -> Result<()> {
     let (args, storage) = match args {
-        [args @ .., flag, path] if flag == "--storage" => (args, PathBuf::from(path)),
-        _ => (args, terminal::default_storage()?),
+        [rest @ .., flag, path] if flag == "--storage" => (rest, Some(PathBuf::from(path))),
+        _ => (args, None),
+    };
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        println!("Usage: accordcode tasks [COMMAND] [--storage DIR]
+  list           List tasks and queue lengths (default)
+  logs ID        Print the task log
+  attach ID      Follow the log; Ctrl+C requests cancellation
+  queue ID TEXT  Add a message to a running task
+  stop ID        Request cancellation
+  resume ID      Retry a failed or interrupted task in a fresh session; tool effects may repeat
+  clean          Permanently delete all completed, failed, interrupted and cancelled tasks, including logs and pending prompts");
+        return Ok(());
+    }
+    let storage = match storage {
+        Some(path) => path,
+        None => terminal::default_storage()?,
     };
     let root = root(&storage)?;
     let args = args

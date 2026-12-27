@@ -20,6 +20,27 @@ fn cli(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn task_help_lists_public_operations_without_creating_storage() {
+    let tmp = tempfile::tempdir().unwrap();
+    for flag in ["--help", "-h"] {
+        let text = cli(tmp.path(), &["tasks", flag]);
+        for op in [
+            "list",
+            "logs ID",
+            "attach ID",
+            "queue ID TEXT",
+            "stop ID",
+            "resume ID",
+            "clean",
+        ] {
+            assert!(text.contains(op), "missing {op}: {text}");
+        }
+        assert!(!text.contains("__resume"));
+        assert!(!tmp.path().join("profile").exists());
+    }
+}
+
+#[test]
 fn retry_without_a_connection_keeps_prompt_workspace_and_log() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
