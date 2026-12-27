@@ -1,7 +1,15 @@
 #compdef accordcode
 
 case "$words[2]" in
-    tasks) compadd list logs attach queue stop; return ;;
+    tasks)
+        if (( CURRENT == 3 )); then
+            compadd -- list logs attach queue stop resume clean --help --storage
+        elif [[ $words[CURRENT-1] == --storage ]]; then
+            _directories
+        elif [[ $PREFIX == -* ]]; then
+            compadd -- --storage
+        fi
+        return ;;
     connections|claude)
         if (( CURRENT == 3 )); then
             _directories

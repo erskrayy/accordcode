@@ -3,8 +3,14 @@ _accordcode() {
     COMPREPLY=()
     if (( COMP_CWORD == 1 )); then
         choices='agent resume tasks connections claude '
-    elif [[ ${COMP_WORDS[1]} == tasks && $COMP_CWORD == 2 ]]; then
-        COMPREPLY=( $(compgen -W 'list logs attach queue stop' -- "$cur") )
+    elif [[ ${COMP_WORDS[1]} == tasks ]]; then
+        if (( COMP_CWORD == 2 )); then
+            COMPREPLY=( $(compgen -W 'list logs attach queue stop resume clean --help --storage' -- "$cur") )
+        elif [[ $prev == --storage ]]; then
+            compopt -o dirnames
+        elif [[ $cur == -* ]]; then
+            COMPREPLY=( $(compgen -W '--storage' -- "$cur") )
+        fi
         return
     elif [[ ${COMP_WORDS[1]} == connections || ${COMP_WORDS[1]} == claude ]]; then
         if (( COMP_CWORD == 2 )); then
