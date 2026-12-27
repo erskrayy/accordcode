@@ -1743,7 +1743,7 @@ impl App {
     }
 
     fn reset_session(&mut self) -> Result<()> {
-        self.queued_messages.clear();
+        self.ensure_session_switch_allowed()?;
         let id = new_session_id();
         let connection_id = self
             .profile
@@ -1772,7 +1772,6 @@ impl App {
         self.council_workspace.set(false);
         self.council_input.clear();
         self.command_index = 0;
-        self.reset_history_nav();
         self.selection = None;
         self.dragging = false;
         self.pending_click = None;
@@ -2682,19 +2681,9 @@ impl App {
                 self.set_notice("Session exported", Tone::Success);
             }
             "/clear" => {
-                if self.pending.is_some() || self.council_run.is_some() {
-                    self.set_notice(
-                        "Stop the current response before clearing history.",
-                        Tone::Warning,
-                    );
-                } else {
-                    self.input.clear();
-                    self.command_index = 0;
-                    self.reset_history_nav();
-                    self.reset_session()?;
-                    self.output(format!("Started new session {}", self.session.id));
-                    self.set_notice("Context cleared; new session started.", Tone::Success);
-                }
+                self.reset_session()?;
+                self.output(format!("Started new session {}", self.session.id));
+                self.set_notice("Context cleared; new session started.", Tone::Success);
             }
             "/hooks" => {
                 let output = commands::handle_hooks(&mut self.config, args)?;
@@ -3202,7 +3191,7 @@ impl App {
         Ok(())
     }
 
-    fn resume_session(&mut self, id: &str) -> Result<()> {
+    fn ensure_session_switch_allowed(&self) -> Result<()> {
         if !self.queued_messages.is_empty() {
             return Err(AccordError::invalid(
                 "Send or discard queued messages before switching sessions.",
@@ -3210,9 +3199,14 @@ impl App {
         }
         if self.pending.is_some() || self.council_run.is_some() {
             return Err(AccordError::invalid(
-                "Stop the current response/Council before resuming a session.",
+                "Stop the current response/Council before switching sessions.",
             ));
         }
+        Ok(())
+    }
+
+    fn resume_session(&mut self, id: &str) -> Result<()> {
+        self.ensure_session_switch_allowed()?;
         let (log, state) = self.session_store.load(id)?;
         self.session = Arc::new(log);
         self.history = state.history.clone();
@@ -3572,12 +3566,8 @@ impl App {
             self.command_model("refresh")?;
             return Ok(());
         }
-        if key.code == KeyCode::Char('l')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && self.pending.is_none()
-        {
+        if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.reset_session()?;
-            self.scroll = 0;
             self.set_notice("Chat history cleared.", Tone::Success);
             return Ok(());
         }
@@ -9747,6 +9737,40 @@ mod tests {
             .await;
         app.execute_chat_command_args("/help", "").unwrap();
         assert_eq!(app.help_scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn clear_shortcut_preserves_paused_queue_until_explicit_discard() {
+        let mut app = test_app().await;
+        let id = app.session.id.clone();
+        app.queued_messages.push_back("retry".into());
+        app.input.set("черновик".into());
+        let clear = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert!(app.chat_key(clear).is_err());
+        assert_eq!(app.session.id, id);
+        assert_eq!(app.queued_messages, ["retry"]);
+        assert_eq!(app.input.text(), "черновик");
+        app.chat_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        app.chat_key(clear).unwrap();
+        assert_ne!(app.session.id, id);
+        assert_eq!(app.input.text(), "черновик");
+    }
+
+    #[tokio::test]
+    async fn clear_command_preserves_paused_queue_from_chat_and_council() {
+        let mut app = test_app().await;
+        let id = app.session.id.clone();
+        app.queued_messages.extend(["retry".into(), "next".into()]);
+        app.input.set("/clear".into());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.chat_key(enter).is_err());
+        app.open(Page::Council).unwrap();
+        app.council_input.set("/clear".into());
+        assert!(app.council_key(enter).is_err());
+        assert_eq!(app.session.id, id);
+        assert_eq!(app.queued_messages, ["retry", "next"]);
+        assert_eq!(app.council_input.text(), "/clear");
     }
 
     #[tokio::test]
