@@ -129,7 +129,7 @@ Usage:
   accordcode --plain [options]                line-mode REPL without mouse capture
   accordcode --bg PROMPT                      run a detached task
   accordcode --worktree NAME [--tmux]          start in a new sibling checkout at HEAD
-  accordcode tasks [list|logs ID|attach ID|queue ID TEXT|stop ID] [--storage DIR]
+  accordcode tasks [list|logs ID|attach ID|queue ID TEXT|stop ID|resume ID|clean|--help] [--storage DIR]
   accordcode --storage <directory> [options]
   accordcode --help | --version
   accordcode claude <storage-directory> [connection-id] [-- <Claude arguments>]
