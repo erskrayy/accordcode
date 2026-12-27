@@ -1173,7 +1173,10 @@ impl<S: SecretStore> FileConnectionStore<S> {
             {
                 saved.model_cache = None;
             }
-            if old.model_cache != saved.model_cache {
+            // A basic refresh can advance fetched_at without changing any models.
+            if old.model_cache.as_ref().map(|cache| &cache.models)
+                != saved.model_cache.as_ref().map(|cache| &cache.models)
+            {
                 next.catalogs.remove(&saved.id);
             }
         }

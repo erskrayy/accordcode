@@ -122,6 +122,40 @@ fn create(store: &FileConnectionStore<FakeSecretStore>, value: &[u8]) -> Connect
 }
 
 #[test]
+fn basic_refresh_keeps_extended_metadata_only_for_unchanged_models() {
+    use accordcode_domain::{ModelCache, ModelInfo, ModelMetadata};
+    let dir = TestDirectory::new();
+    let store = FileConnectionStore::open(dir.data(), FakeSecretStore::default()).unwrap();
+    let p = create(&store, FIRST);
+    let cache = ModelCache {
+        fetched_at: 5,
+        models: vec![ModelInfo {
+            id: "fixture".into(),
+            context_window: None,
+            price_in: None,
+            price_out: None,
+            free: false,
+        }],
+    };
+    let catalog = std::collections::BTreeMap::from([(
+        "fixture".into(),
+        ModelMetadata {
+            max_output: Some(512),
+            ..Default::default()
+        },
+    )]);
+    store.save_catalog(&p, cache, catalog.clone()).unwrap();
+    let mut updated = store.get(&p.id).unwrap().unwrap();
+    updated.model_cache.as_mut().unwrap().fetched_at = 6;
+    store.save(&updated, None).unwrap();
+    assert_eq!(store.effective_catalog(&p.id).unwrap(), catalog);
+    assert_eq!(store.get(&p.id).unwrap().unwrap(), updated);
+    updated.model_cache.as_mut().unwrap().models[0].context_window = Some(4096);
+    store.save(&updated, None).unwrap();
+    assert!(store.effective_catalog(&p.id).unwrap().is_empty());
+}
+
+#[test]
 fn catalog_is_atomic_survives_restart_and_invalidates_on_endpoint_change() {
     use accordcode_domain::{ModelCache, ModelInfo, ModelMetadata};
     let dir = TestDirectory::new();
