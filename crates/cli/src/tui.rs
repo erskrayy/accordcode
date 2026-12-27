@@ -1153,11 +1153,9 @@ impl App {
                 } else {
                     "/cost"
                 };
-                let draft = std::mem::take(&mut self.input);
-                if let Err(error) = self.execute_chat_command_args(command, "") {
+                if let Err(error) = self.command_outside_chat_editor(command, "") {
                     self.set_notice(clean_text(&error.message), Tone::Error);
                 }
-                self.input = draft;
             }
             ClickAction::OpenConnections => {
                 if let Err(error) = self.open(Page::Connections) {
@@ -1487,7 +1485,9 @@ impl App {
                 };
                 if editor.insert_str(&normalized, INPUT_LIMIT) {
                     self.command_index = 0;
-                    self.reset_history_nav();
+                    if self.page == Page::Chat {
+                        self.reset_history_nav();
+                    }
                 }
             }
         }
@@ -2008,6 +2008,22 @@ impl App {
         }
         self.set_notice(format!("Reasoning: {}", self.reasoning_label()), Tone::Info);
         Ok(())
+    }
+
+    fn command_outside_chat_editor(&mut self, command: &str, args: &str) -> Result<()> {
+        // Shared commands consume the chat editor. Isolate it unless the
+        // command deliberately switched or cleared the session.
+        let session = self.session.id.clone();
+        let draft = std::mem::take(&mut self.input);
+        let index = self.history_index.take();
+        let saved = std::mem::take(&mut self.history_draft);
+        let result = self.execute_chat_command_args(command, args);
+        if self.session.id == session {
+            self.input = draft;
+            self.history_index = index;
+            self.history_draft = saved;
+        }
+        result
     }
 
     fn execute_chat_command_args(&mut self, command: &str, args: &str) -> Result<()> {
@@ -3681,7 +3697,6 @@ impl App {
         if command == "/arena-view" {
             self.council_input.clear();
             self.command_index = 0;
-            self.reset_history_nav();
             return self.open(Page::ArenaView);
         }
         if command == "/chat" || command == "/council" || command == "/arena" {
@@ -3696,7 +3711,6 @@ impl App {
             }
             self.council_input.clear();
             self.command_index = 0;
-            self.reset_history_nav();
             return self.open(Page::Chat);
         }
         if self.council_run.is_some() {
@@ -3707,33 +3721,25 @@ impl App {
             return Ok(());
         }
         if command.starts_with('/') {
-            self.council_input.clear();
-            self.command_index = 0;
-            self.reset_history_nav();
             let (name, args) = command
                 .split_once(char::is_whitespace)
                 .unwrap_or((command, ""));
             match name {
-                "/chat" => return self.open(Page::Chat),
-                "/connections" => return self.open(Page::Connections),
-                "/arena-view" => return self.open(Page::ArenaView),
+                "/chat" => self.open(Page::Chat)?,
+                "/connections" => self.open(Page::Connections)?,
+                "/arena-view" => self.open(Page::ArenaView)?,
                 "/arena" | "/council" => {
-                    if args.trim().is_empty() {
-                        return Ok(());
-                    }
                     let (task, budget, no_review) = parse_arena_args(args)?;
-                    return self.start_council(task, budget, no_review);
+                    self.start_council(task, budget, no_review)?;
                 }
-                _ => {
-                    self.execute_chat_command_args(name, args.trim())?;
-                    return Ok(());
-                }
+                _ => self.command_outside_chat_editor(name, args.trim())?,
             }
+        } else {
+            self.start_council(command.to_owned(), None, false)?;
         }
         self.council_input.clear();
         self.command_index = 0;
-        self.reset_history_nav();
-        self.start_council(command.to_owned(), None, false)
+        Ok(())
     }
 
     fn council_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -3753,13 +3759,11 @@ impl App {
             {
                 if self.council_input.newline(INPUT_LIMIT) {
                     self.command_index = 0;
-                    self.reset_history_nav();
                 }
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if self.council_input.newline(INPUT_LIMIT) {
                     self.command_index = 0;
-                    self.reset_history_nav();
                 }
             }
             KeyCode::Enter => {
@@ -3788,19 +3792,18 @@ impl App {
                 } else if !self.council_palette().is_empty() {
                     self.council_input.clear();
                     self.command_index = 0;
-                    self.reset_history_nav();
                 } else {
                     return self.open(Page::Chat);
                 }
             }
             KeyCode::Up => {
-                if !self.council_palette_step(-1) && !self.council_input.move_up_line() {
-                    self.history_previous();
+                if !self.council_palette_step(-1) {
+                    self.council_input.move_up_line();
                 }
             }
             KeyCode::Down => {
-                if !self.council_palette_step(1) && !self.council_input.move_down_line() {
-                    self.history_next();
+                if !self.council_palette_step(1) {
+                    self.council_input.move_down_line();
                 }
             }
             KeyCode::PageUp => {
@@ -3820,7 +3823,6 @@ impl App {
             _ => {
                 if self.council_input.apply_key(key, INPUT_LIMIT) {
                     self.command_index = 0;
-                    self.reset_history_nav();
                 }
             }
         }
@@ -10182,6 +10184,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn council_keys_leave_chat_history_and_draft_intact() {
+        let mut app = test_app().await;
+        app.input_history = vec!["older".into(), "latest".into()];
+        app.input.set("черновик 👩‍💻".into());
+        app.history_previous();
+        app.open(Page::Council).unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.council_key(key(KeyCode::Up)).unwrap();
+        assert_eq!(app.input.text(), "latest");
+        app.council_key(key(KeyCode::Down)).unwrap();
+        app.paste("/help");
+        app.council_key(key(KeyCode::Enter)).unwrap();
+        assert!(app.help_open);
+        app.open(Page::Chat).unwrap();
+        assert_eq!(app.input.text(), "latest");
+        app.chat_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.input.text(), "черновик 👩‍💻");
+    }
+
+    #[tokio::test]
+    async fn council_failed_start_preserves_both_editors() {
+        let mut app = test_app().await;
+        app.input.set("chat".into());
+        app.open(Page::Council).unwrap();
+        app.paste("task\nsecond line");
+        assert!(
+            app.council_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_err()
+        );
+        assert_eq!(app.page, Page::Connections);
+        assert_eq!(app.council_input.text(), "task\nsecond line");
+        assert_eq!(app.input.text(), "chat");
+    }
+
+    #[tokio::test]
     async fn council_multiline_input_preserves_pasted_lines() {
         let mut app = test_app().await;
         app.open(Page::Council).unwrap();
@@ -11338,6 +11375,19 @@ mod tests {
             assert_eq!(app.input.text(), "draft");
             assert!(app.input_history.is_empty());
             assert!(app.pending.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_click_preserves_draft_behind_history() {
+        let mut app = test_app().await;
+        for action in [ClickAction::OpenContext, ClickAction::OpenCost] {
+            app.input_history = vec!["previous".into()];
+            app.input.set("saved draft".into());
+            app.history_previous();
+            app.handle_click(action);
+            app.history_next();
+            assert_eq!(app.input.text(), "saved draft");
         }
     }
 
