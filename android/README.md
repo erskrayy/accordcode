@@ -1,5 +1,5 @@
 # AccordCode Work — Android 1.0.0
-> Standalone preview: see [EMBEDDED-LINUX.md](EMBEDDED-LINUX.md). The instructions below describe the legacy 1.0.0 remote/manual-Termux launcher.
+> Standalone Linux: see [EMBEDDED-LINUX.md](EMBEDDED-LINUX.md). The instructions below describe the legacy 1.0.0 remote/manual-Termux launcher.
 
 The Android app is a compact native workspace launcher for the same Work
 frontend and Rust engine used by the desktop. It is **not** an Android API

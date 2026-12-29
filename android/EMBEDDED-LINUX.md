@@ -1,64 +1,70 @@
-# Standalone Linux preview (Android 1.0.2-preview)
+# Standalone Linux (Android 1.0.2)
 
-This app can boot a real Debian 13 ARM64 VM using QEMU TCG from an Android
-application-private directory. It does not need root, Termux, broad filesystem
-permissions, or the Termux RUN_COMMAND permission. Remote pairing and a distinct
-optional manual Termux workflow remain available.
+AccordCode runs a real Debian 13 ARM64 VM through QEMU TCG in private Android
+app storage. No Termux, root, additional APK, broad storage permission or
+Termux RUN_COMMAND permission is needed. Remote pairing and a distinct optional
+manual Termux workflow remain available.
 
-1. Tap **This phone → Install Linux**. Confirm the download once.
-2. Debian and the engine are verified cryptographically against official
-   published checksums over HTTPS. Where present, an immutable signed-APK
-   engine asset and its SHA-256 replace the engine download. Debian installs
-   required packages during first boot and therefore still needs Internet.
-   Interrupted or failed package provisioning retries on the next VM launch.
-3. The private VM disk grows up to 8 GiB. At least 2 GiB host free space is
-   required for initial setup (Debian download, seed and temporary disk).
-4. When the guest passes its authenticated health check, the launcher opens
-   its workspace automatically. The foreground service has a stop action.
-   A stop normally requests guest poweroff via an app-private QMP socket;
-   forcibly terminating an unresponsive VM can risk uncommitted guest writes.
-5. The saved guest disk is not overwritten on retries or subsequent launches.
-   Removing a connection from the list does not remove its project files.
-   Android uninstall / clearing app storage DOES remove the private VM disk.
+1. Tap **This phone → Install Linux**. The confirmation gives the exact
+   download size. Wi-Fi is recommended. You need at least 2 GiB free for the
+   initial install; the private disk can grow to 8 GiB.
+2. The APK includes a fixed official Debian cloud image URI, size and SHA-512
+   together with the ARM64 package closure derived from Debian's signed APT
+   indexes. The image and each dependency are downloaded over HTTPS, checked
+   byte-for-byte against the packaged manifest, then assembled into a verified
+   FAT16 NoCloud seed. The bundled AccordCode engine is also checked against
+   the immutable APK checksum. Missing files or checksum mismatches fail
+   closed. Direct Debian pool files unavailable on the mirror can use their
+   pinned official snapshot URLs, still checked by SHA-256 and size.
+3. Cancelled/interrupted downloads retain private partial files. Retrying
+   resumes via HTTP Range when available; a server that ignores Range safely
+   restarts that file. Nothing is used until the entire artifact digest
+   matches. First boot installs dependencies **offline** from verified local
+   packages; there is no second guest package download. Provider connections
+   still require the intended network access when used.
+4. When the guest passes authenticated health checks, the launcher opens
+   its workspace automatically. A native model connection form handles the
+   API key without forwarding it to the web UI.
+5. On Android 13+, choose whether to allow notifications. With permission,
+   the Android notification shade shows ongoing Linux status and a
+   **Stop Linux** action; tapping the notification opens the local workspace.
+   Declining permission does not block Linux: stop it from **This phone** or
+   enable notifications in Android settings. Android OS policies may still
+   restrict background operation. Linux stops via guest poweroff where
+   possible; forced shutdown of an unresponsive VM can risk dirty guest data.
 
-The host executable and its dependencies must be built for Android/Bionic,
-signed as APK native library entries in `app/src/main/jniLibs/{arm64-v8a,x86_64}/`,
-and paired with firmware assets `app/src/main/assets/qemu-data/`. Without this
-bundle the standalone path is explicitly unavailable; no fallback is presented
-as a working standalone runtime. Android 8+ and the matching ABI are required.
-First boot can take many minutes under CPU emulation. RAM allocation adapts to
-device total memory. Guest Internet and performance are device-specific.
+## Updates and existing projects
 
-Host forwarding listens only on 127.0.0.1:8787; guest bridge accepts the NAT
-interface and forwards to its own 127.0.0.1:8787. Guest API token is generated
-per boot; the persistent keyring password is encrypted with Android Keystore.
-Credentials are delivered solely through a private UNIX socket/virtio serial
-channel, never in QEMU arguments or the NoCloud seed. The guest API itself
-requires authentication, including on the local host port.
+Android 1.0.2 (versionCode 10003) upgrades the same prior signed package,
+including the 1.0.2 preview (versionCode 10002). **Stop Linux before
+installing an APK update**, including manually installing a downloaded APK.
+Android package replacement can kill active app processes.
 
-This is a preview: no guarantee of reliable boot on every Android phone,
-guaranteed battery use, background process survival, guest upgrade/migration,
-or production distribution until the bundled runner, actual guest VM, APK
-signing/upgrades and QEMU dependency licence/source obligations are verified.
+The VM's mutable `disk.qcow2`, seed identity, guest keyring password in
+Android Keystore, and project contents are **not replaced** on app updates.
+Previously installed preview guests keep their existing Linux engine and seed;
+the updated APK explicitly labels them as preserved environments, rather than
+rerunning cloud-init and risking guest state. The pinned/offline first-run
+workflow applies to fresh environments. No automatic in-place guest engine
+or distro migration is promised by this release.
 
-Build with official SDK and JDK as described in `build.sh`. Run deterministic
-host tests with `android/tests/host.sh`; a seed fixture can be generated with
-`RuntimeTest seed` using all exact NoCloud root filenames.
+Removing a connection from the list does not remove its project files.
+Android uninstall or clearing app storage **does** remove the private VM disk.
 
-The packaged libslirp resolver is relocated to the VM's private working
-directory. At each explicit VM launch Android writes the active network's
-advertised DNS server addresses to that private file; it never substitutes
-a random public resolver. Guest DNS operates through QEMU NAT and does not
-promise Android's Private DNS transport semantics. A physical-device
-network test is still needed. No broad storage permission is requested.
+The APK includes Android/Bionic QEMU executables, native dependency libraries
+and firmware assets for the supported host ABIs. Without this bundle an
+embedded VM is explicitly unavailable, not simulated. The ARM64 guest uses
+CPU emulation on compatible Android 8+ devices, allocating RAM based on
+device memory. First boot can take minutes; performance varies by phone.
 
-Standalone preview release builds also require the verified headless native
-payload (see [native packaging](native-qemu/README.md)). The optional JACK
-backend fails initialization intentionally; the guest has no audio device.
-A complete ARM64 Debian fixture test at 768 MiB verified automatic bootstrap,
-administrator API authentication, creation of a native model connection, a
-real approved workspace file write, and preservation of that file and the
-Secret Service provider credential across a full VM shutdown and reboot.
-A forced package-index failure was separately verified to recover on the next
-boot without deleting the project. These are actual guest integration tests,
-not a claim of successful download or first run on a physical Android device.
+The host forward binds only to `127.0.0.1:8787`; the guest bridge forwards
+to the guest's own loopback. The token is generated per boot; the persistent
+keyring password is encrypted using Android Keystore. Credentials cross an
+app-private UNIX socket and virtio serial channel, never QEMU arguments or seed
+files. The API requires authentication including for loopback requests.
+
+Release builds require `ACCORD_REQUIRE_EMBEDDED_LINUX=1`, the pinned manifest,
+engine asset and checksum, verified firmware/native payload and both host ABIs.
+Run deterministic tests with `android/tests/host.sh` and actual Android guest
+boot tests separately. Distribution must include the QEMU and dependency
+license/source obligations described in `android/native-qemu`.

@@ -16,3 +16,11 @@ else
 fi
 javac -d "$tmp" "$src/Cidata.java" "$src/RuntimeFiles.java" tests/RuntimeTest.java
 java -cp "$tmp" su.accordcode.work.RuntimeTest "$tmp"
+javac -cp "$tmp" -d "$tmp" "$src/PinnedDownload.java" "$src/PackageTar.java" tests/PinnedDownloadTest.java
+java -cp "$tmp" su.accordcode.work.PinnedDownloadTest "$tmp"
+if [ -n "${JSON_JAR:-}" ]; then
+  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/RuntimeManifest.java" tests/RuntimeManifestTest.java
+  manifest=app/src/main/assets/embedded-guest/runtime-manifest.json
+  args=(); if [ -f "$manifest" ]; then args+=("$manifest"); fi
+  java -cp "$JSON_JAR:$tmp" su.accordcode.work.RuntimeManifestTest "${args[@]}"
+fi

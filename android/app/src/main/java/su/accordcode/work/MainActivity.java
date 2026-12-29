@@ -40,7 +40,7 @@ public final class MainActivity extends Activity {
     private static final int BG = 0xff16181b, PANEL = 0xff1d2024, HIGH = 0xff292d32;
     private static final int TEXT = 0xffe4e6e9, MUTED = 0xffa4a9b1, BLUE = 0xffa8c7fa, ON_BLUE = 0xff062e6f;
     private static final int GREEN = 0xffa8d5b4, RED = 0xffffb4ab;
-    private static final int PICK_FILE = 101, RUN_TERMUX = 102;
+    private static final int PICK_FILE = 101, ENABLE_LINUX_NOTIFICATIONS = 103;
     private SharedPreferences prefs;
     private JSONArray entries = new JSONArray();
     private LinearLayout root;
@@ -69,6 +69,7 @@ public final class MainActivity extends Activity {
         try { entries = new JSONArray(prefs.getString("entries", "[]")); }
         catch (Exception ignored) { entries = new JSONArray(); }
         showWorkspaces("");
+        openNotificationTarget(getIntent());
         if(prefs.getBoolean("daily_update_check",true)&&System.currentTimeMillis()-prefs.getLong("last_update_check_ms",0)>=86400000L) checkUpdates(false);
     }
 
@@ -697,11 +698,14 @@ public final class MainActivity extends Activity {
         LinearLayout box=column();box.setPadding(dp(20),dp(12),dp(20),dp(10));
         box.addView(strong("Private Linux workspace",19,TEXT));
         spacer(box,6);box.addView(label("Debian ARM64 runs on this phone. AccordCode installs and starts automatically. No Termux, root or separate app needed.",13,MUTED));
+        if(vm.existingLegacy()){spacer(box,6);box.addView(label("Your existing preview Linux environment is preserved. Updating the Android app does not replace its Linux disk or installed engine.",12,MUTED));}
         spacer(box,14);linuxStatus=label(vm.available()?vm.status:"Embedded Linux is not available in this build or on this device.",13,vm.available()?TEXT:RED);box.addView(linuxStatus);
         ProgressBar progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);box.addView(progress,fill(8));
         spacer(box,12);
         Button primary=button(vm.installed()?"Start Linux":"Install Linux",true,v->{});
         box.addView(primary,fill(48));spacer(box,6);
+        Button stop=button("Stop Linux",false,v->new Thread(()->vm.stop(),"linux-stop-ui").start());box.addView(stop,fill(44));spacer(box,6);
+        Button notificationSettings=button("Enable status & Stop in notifications",false,v->openNotificationSettings());box.addView(notificationSettings,fill(44));spacer(box,6);
         Button fallback=button("Manual Termux setup (optional)",false,v->{linuxDialog.dismiss();showManualLinuxHelp();});box.addView(fallback,fill(44));
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("This phone").setView(box).setNegativeButton("Close",null).create();
         linuxDialog=dialog;final boolean[] autoOpen={false};
@@ -711,7 +715,7 @@ public final class MainActivity extends Activity {
             if(!vm.available())return;
             if(vm.installed()){autoOpen[0]=true;startEmbedded();return;}
             new AlertDialog.Builder(this).setTitle("Install Linux?")
-                .setMessage("Download verified Debian and AccordCode files over HTTPS (up to 900 MiB for Debian, up to 64 MiB for AccordCode, plus Linux packages on first boot). Wi-Fi recommended. Needs at least 2 GiB free and uses a growing 8 GiB virtual disk. Existing projects will not be replaced.")
+                .setMessage(vm.installSummary())
                 .setNegativeButton("Cancel",null).setPositiveButton("Install",(d,w)->{autoOpen[0]=true;startEmbedded();}).show();
         });
         final Runnable[] refresh={null};
@@ -719,16 +723,62 @@ public final class MainActivity extends Activity {
             if(!dialog.isShowing()||isFinishing()||isDestroyed())return;
             linuxStatus.setText(vm.available()?vm.status:"Embedded Linux is not available in this build or on this device.");
             progress.setVisibility(vm.busy?View.VISIBLE:View.GONE);progress.setIndeterminate(vm.percent<0);if(vm.percent>=0)progress.setProgress(vm.percent);
-            primary.setEnabled(vm.available());primary.setText(vm.ready?"Open workspace":vm.busy?"Cancel / stop":vm.installed()?"Start Linux":"Install Linux");
-            if(vm.ready&&autoOpen[0]){connectEmbedded(dialog);return;}
+            primary.setEnabled(vm.available()&&!vm.stopping);primary.setText(vm.stopping?"Stopping…":vm.ready?"Open workspace":vm.busy?"Cancel / stop":vm.installed()?"Start Linux":"Install Linux");
+            stop.setVisibility(vm.ready?View.VISIBLE:View.GONE);stop.setEnabled(!vm.stopping);
+            notificationSettings.setVisibility(notificationsEnabled()?View.GONE:View.VISIBLE);
+            if(vm.ready&&!vm.stopping&&autoOpen[0]){connectEmbedded(dialog);return;}
             ui.postDelayed(refresh[0],400);
         };
         dialog.setOnDismissListener(v->{ui.removeCallbacks(refresh[0]);if(linuxDialog==dialog){linuxDialog=null;linuxStatus=null;}});
         dialog.show();refresh[0].run();
     }
+    private boolean notificationsEnabled(){
+        android.app.NotificationManager nm=getSystemService(android.app.NotificationManager.class);
+        if(!nm.areNotificationsEnabled())return false;
+        android.app.NotificationChannel channel=nm.getNotificationChannel("accordcode-linux");
+        return channel==null||channel.getImportance()!=android.app.NotificationManager.IMPORTANCE_NONE;
+    }
+    private void openNotificationSettings(){
+        if(android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED
+            &&!prefs.getBoolean("linux_notification_prompted",false)){
+            prefs.edit().putBoolean("linux_notification_prompted",true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},ENABLE_LINUX_NOTIFICATIONS);
+        }else{
+            Intent intent=new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName());
+            try{startActivity(intent);}catch(Exception ignored){}
+        }
+    }
+    private boolean startAfterNotificationPrompt;
     private void startEmbedded(){
+        if(android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED
+           &&!prefs.getBoolean("linux_notification_prompted",false)){
+            new AlertDialog.Builder(this).setTitle("Linux in notifications")
+                .setMessage("Show a persistent Linux status and Stop Linux button in the Android notification shade. Linux can still run and be stopped inside AccordCode if you decline.")
+                .setNegativeButton("Continue without",(d,w)->{prefs.edit().putBoolean("linux_notification_prompted",true).apply();startEmbeddedService();})
+                .setPositiveButton("Allow notifications",(d,w)->{prefs.edit().putBoolean("linux_notification_prompted",true).apply();startAfterNotificationPrompt=true;requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},ENABLE_LINUX_NOTIFICATIONS);})
+                .show();
+            return;
+        }
+        startEmbeddedService();
+    }
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
+        super.onRequestPermissionsResult(code,permissions,grants);
+        if(code!=ENABLE_LINUX_NOTIFICATIONS)return;
+        if(!notificationsEnabled())Toast.makeText(this,"Notifications disabled. Stop Linux inside AccordCode, or enable notifications in Android Settings.",Toast.LENGTH_LONG).show();
+        if(startAfterNotificationPrompt){startAfterNotificationPrompt=false;startEmbeddedService();}
+    }
+    private void startEmbeddedService(){
         try{startForegroundService(new Intent(this,LinuxService.class));}
         catch(Exception e){if(linuxStatus!=null)linuxStatus.setText("Android refused Linux startup. Reopen the app and try again.");}
+    }
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);setIntent(intent);openNotificationTarget(intent);
+    }
+    private void openNotificationTarget(Intent intent){
+        if(intent==null||!LinuxService.OPEN_WORKSPACE.equals(intent.getAction()))return;
+        intent.setAction(null);
+        if(vm.ready){connectEmbedded(linuxDialog);return;}
+        if(vm.busy)showLinuxHelp();
     }
     private void connectEmbedded(AlertDialog dialog){
         try{
@@ -738,7 +788,7 @@ public final class MainActivity extends Activity {
             JSONObject saved=new JSONObject().put("id",EmbeddedLinux.LOCAL_ID).put("name","Phone Linux").put("origin",endpoint.origin)
                 .put("role","admin").put("status","approved").put("token",Vault.encrypt(EmbeddedLinux.LOCAL_ID,endpoint,token));
             if(!save(saved))throw new IOException("Cannot save workspace.");
-            dialog.dismiss();showWorkspaces("");openProject(saved);
+            if(dialog!=null)dialog.dismiss();showWorkspaces("");openProject(saved);
         }catch(Exception e){if(linuxStatus!=null){linuxStatus.setTextColor(RED);linuxStatus.setText("Could not open local workspace. Retry.");}}
     }
 

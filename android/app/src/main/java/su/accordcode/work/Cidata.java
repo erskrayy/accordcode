@@ -6,13 +6,15 @@ import java.util.*;
 
 /** Small FAT16 NoCloud seed writer. No host filesystems or external programs required. */
 final class Cidata {
-    static final int SECTOR=512, SPC=4, FAT_SECTORS=128, ROOT_ENTRIES=512;
+    static final int SECTOR=512, SPC=16, FAT_SECTORS=128, ROOT_ENTRIES=512;
     static final int ROOT=1+2*FAT_SECTORS, DATA=ROOT+ROOT_ENTRIES*32/SECTOR;
-    static final int SECTORS=131072; // 64 MiB
+    static final int SECTORS=524288; // 256 MiB sparse volume, 8 KiB clusters
     static void put16(byte[] b,int off,int n){b[off]=(byte)n;b[off+1]=(byte)(n>>8);}
     static void put32(byte[] b,int off,long n){put16(b,off,(int)n);put16(b,off+2,(int)(n>>16));}
     static void ascii(byte[] b,int off,String s){byte[] x=s.getBytes(StandardCharsets.US_ASCII);System.arraycopy(x,0,b,off,x.length);}
-    static void create(File out,Map<String,File> sources) throws IOException {
+    static void create(File out,Map<String,File> sources) throws IOException {create(out,sources,(a,b)->{});}
+    static void create(File out,Map<String,File> sources,RuntimeFiles.Progress progress) throws IOException {
+        long total=0,done=0;for(File f:sources.values())total+=f.length();
         byte[] boot=new byte[SECTOR], fat=new byte[FAT_SECTORS*SECTOR], root=new byte[ROOT_ENTRIES*32];
         boot[0]=(byte)0xeb;boot[1]=0x3c;boot[2]=(byte)0x90;ascii(boot,3,"MSDOS5.0");
         put16(boot,11,SECTOR);boot[13]=SPC;put16(boot,14,1);boot[16]=2;put16(boot,17,ROOT_ENTRIES);
@@ -44,7 +46,7 @@ final class Cidata {
                 put16(root,pos+26,count==0?0:cluster);put32(root,pos+28,length);
                 for(int i=0;i<count;i++)put16(fat,(cluster+i)*2,i==count-1?0xffff:cluster+i+1);
                 disk.seek((long)(DATA+(cluster-2)*SPC)*SECTOR);
-                try(InputStream in=new FileInputStream(input)){byte[] b=new byte[32768];for(int n;(n=in.read(b))!=-1;)disk.write(b,0,n);}
+                try(InputStream in=new FileInputStream(input)){byte[] b=new byte[32768];for(int n;(n=in.read(b))!=-1;){disk.write(b,0,n);done+=n;progress.report(done,total);}}
                 cluster+=count;
             }
             disk.seek(SECTOR);disk.write(fat);disk.write(fat);disk.write(root);disk.getFD().sync();

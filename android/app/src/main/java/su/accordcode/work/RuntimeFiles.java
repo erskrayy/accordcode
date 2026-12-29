@@ -10,11 +10,6 @@ import java.util.*;
 import java.util.zip.GZIPInputStream;
 
 final class RuntimeFiles {
-    static final String DEBIAN="https://cloud.debian.org/images/cloud/trixie/latest/";
-    static final String IMAGE="debian-13-genericcloud-arm64.qcow2";
-    static final String RELEASE="https://github.com/erskrayy/accordcode/releases/download/1.0.1/";
-    static final String MANIFEST="AccordCode-1.0.1-SHA256SUMS.txt";
-    static final String ENGINE="AccordCode-Linux-ARM64-0.1.6.tar.gz";
     interface Progress {void report(long bytes,long total) throws IOException;}
     static String hex(byte[] bytes){StringBuilder b=new StringBuilder();for(byte n:bytes)b.append(String.format(Locale.ROOT,"%02x",n&255));return b.toString();}
     static String digest(File f,String algorithm) throws Exception {

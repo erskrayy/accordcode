@@ -19,6 +19,7 @@ tmp="$(mktemp -d "$build/.compile.XXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/gen" "$tmp/classes" "$tmp/dex"
 if [ "${ACCORD_REQUIRE_EMBEDDED_LINUX:-0}" = "1" ]; then
+  [ -s app/src/main/assets/embedded-guest/runtime-manifest.json ] || { echo "Pinned Debian runtime manifest missing" >&2; exit 1; }
   [ -s app/src/main/assets/qemu-data/edk2-aarch64-code.fd ] || { echo "Embedded QEMU firmware missing" >&2; exit 1; }
   [ -s app/src/main/assets/embedded-guest/accordcode-linux-aarch64 ] && [ -s app/src/main/assets/embedded-guest/engine.sha256 ] || { echo "Embedded engine asset missing" >&2; exit 1; }
   (cd app/src/main/assets/embedded-guest && sha256sum -c engine.sha256)
