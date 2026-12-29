@@ -1,9 +1,9 @@
 (() => {
   const ru = new Map(Object.entries({
-    "Work": "Работа", "New": "Создать", "New task": "Новая задача", "New session": "Новый сеанс",
+    "New": "Создать", "New task": "Новая задача", "New session": "Новый сеанс",
     "Folders": "Папки", "Open folder": "Открыть папку", "Open project": "Открыть проект",
     "New window": "Новое окно", "Search": "Поиск", "Search sessions": "Поиск по сеансам",
-    "Search tasks": "Поиск задач", "No matches": "Ничего не найдено", "No sessions yet.": "Сеансов пока нет.",
+    "Search tasks": "Поиск задач", "No matches": "Ничего не найдено", "No sessions yet.": "Сеансов пока нет.", "No tasks yet": "Задач пока нет",
     "Settings": "Настройки", "Language": "Язык", "Setup": "Конфигурация", "Help": "Помощь",
     "Quit AccordCode": "Выйти из AccordCode", "Connections": "Подключения", "Disconnect": "Отключиться",
     "Model": "Модель", "Mode": "Режим", "Permissions": "Разрешения", "No models configured": "Нет моделей",
@@ -24,7 +24,7 @@
       "Пусто — без лимита. Расход проверяется после ответа. Сумма учитывается только для моделей с известной ценой.",
     "Environment": "Окружение", "Toggle environment": "Показать или скрыть окружение",
     "Open another project…": "Открыть другой проект…", "Manage connections…": "Управление подключениями…",
-    "Usage": "Расход", "Changes": "Изменения", "No diffs in this chat": "В этой задаче нет изменений",
+    "Usage": "Расход", "Changes": "Изменения", "No diffs in this task": "В этой задаче нет изменений",
     "Ready": "Готово", "Generating…": "Генерация…", "Stopping…": "Остановка…",
   }));
   const en = new Map([...ru].map(([key, value]) => [value, key]));
@@ -33,7 +33,7 @@
   // Only fixed controls. Never translate paths, session names, models or message contents.
   const controls = [
     "[data-ui]", ".rail button", "#new-chat", "#search", ".nav a", "#logout",
-    ".sidebar-footer button", ".sidebar-footer a", "#open-sidebar", "#fork", "#details",
+    "#account-menu button", "#account-menu a", "#account-menu button span", "#account-menu a span", "#sidebar h3", ".folders-title", "#open-sidebar", "#fork", "#details",
     ".controls a", "#advanced", ".limits label", "#budget", "#limit-help", "#resume",
     ".compose-area > h1", "#attach", "#prompt-input", "#send-btn", "#stop-btn",
     ".local", "#model-select", "#mode-select", "#mode-select option", ".suggestions button",
