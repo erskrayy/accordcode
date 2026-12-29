@@ -80,6 +80,18 @@ class Handler(BaseHTTPRequestHandler):
             for message in messages[last_user_index + 1 :]
             if message.get("role") == "tool"
         ]
+        if "VERIFY_PROMPT_ONCE" in user_text and not tool_results:
+            count = sum(
+                message.get("role") == "user" and flatten(message.get("content")) == user_text
+                for message in messages
+            )
+            self.send_sse([
+                {"choices": [{"index": 0, "delta": {"content": f"Prompt copies: {count}"}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+                "[DONE]",
+            ])
+            return
         if "METRICS_SAMPLE" in user_text and not tool_results:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -105,6 +117,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if "FAIL_500" in user_text and not tool_results:
             self.send_json(500, {"error": {"message": "mock server error"}})
+            return
+        if "USE_REPEAT_TOOL" in user_text and len(tool_results) < 2:
+            num = len(tool_results) + 1
+            args = json.dumps({"path": f"repeat-{num}.txt", "content": f"execution {num}", "overwrite": True})
+            self.send_sse([
+                {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "same_raw_id", "type": "function", "function": {"name": "write_file", "arguments": args}}]}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                {"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 6}},
+                "[DONE]",
+            ])
             return
         if "USE_WRITE_TOOL" in user_text and not tool_results:
             args = json.dumps({"path": "hello.txt", "content": "hello from tool", "overwrite": True})

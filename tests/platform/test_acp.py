@@ -165,7 +165,10 @@ def main():
                 break
         assert saw_permission, "expected session/request_permission"
         assert response and response["result"]["stopReason"] == "end_turn", response
-        assert any(update["sessionUpdate"] == "tool_call" for update in updates)
+        calls = [update for update in updates if update["sessionUpdate"] == "tool_call"]
+        assert len(calls) == 1, calls  # permission references this call, not a duplicate
+        assert all(update["toolCallId"] == calls[0]["toolCallId"] for update in updates
+                   if update["sessionUpdate"] == "tool_call_update"), updates
         assert any(
             update["sessionUpdate"] == "tool_call_update" and update["status"] == "completed"
             for update in updates
@@ -193,6 +196,54 @@ def main():
                 break
         assert sent_cancel
         assert response and response["result"]["stopReason"] == "cancelled", response
+
+        # A provider may reuse a raw call ID in a later model response.
+        client.request(54, "session/prompt", {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "USE_REPEAT_TOOL"}],
+        })
+        calls = []
+        approvals = []
+        response = None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            message = client.receive(timeout=max(0.1, deadline - time.time()))
+            if message.get("method") == "session/request_permission":
+                approvals.append(message["params"]["toolCall"]["toolCallId"])
+                client.send({"jsonrpc":"2.0","id":message["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+            elif message.get("method") == "session/update":
+                update = message["params"]["update"]
+                if update["sessionUpdate"] == "tool_call":
+                    calls.append(update["toolCallId"])
+            elif message.get("id") == 54 and "method" not in message:
+                response = message
+                break
+        assert response and response["result"]["stopReason"] == "end_turn", response
+        assert len(calls) == 2 and len(set(calls)) == 2 and calls == approvals, (calls, approvals)
+        assert all((work / f"repeat-{n}.txt").read_text() == f"execution {n}" for n in (1,2))
+
+        # Cancellation while an ACP permission request is unanswered must
+        # not wait for the 300-second response timeout.
+        (work / "hello.txt").unlink()
+        client.request(55, "session/prompt", {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "USE_WRITE_TOOL cancel pending acp"}],
+        })
+        late_id = None
+        response = None
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            message = client.receive(timeout=max(0.1, deadline - time.time()))
+            if message.get("method") == "session/request_permission":
+                late_id = message["id"]
+                client.notify("session/cancel", {"sessionId": session_id})
+                continue
+            if message.get("id") == 55 and "method" not in message:
+                response = message
+                break
+        assert late_id and response and response["result"]["stopReason"] == "cancelled", response
+        client.send({"jsonrpc":"2.0","id":late_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+        assert not (work / "hello.txt").exists(), "Late ACP approval created a file"
 
         # Session load replays history and returns success.
         client.request(6, "session/load", {"sessionId": session_id, "cwd": str(work), "mcpServers": []})

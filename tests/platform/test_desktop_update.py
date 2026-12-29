@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Pure update checker tests; no network or GUI required."""
+import io
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop"))
+import update_check
+
+class UpdateTest(unittest.TestCase):
+    def test_version_and_manifest(self):
+        text='[workspace]\n[workspace.package]\nversion = "0.1.10"\n[workspace.dependencies]\nversion = "99.0.0"'
+        self.assertEqual(update_check.source_version(text),"0.1.10")
+        self.assertGreater(update_check.version("0.1.10"), update_check.version("0.1.9"))
+        with self.assertRaises(ValueError):
+            update_check.source_version('[dependencies]\nversion = "99.0.0"')
+        with self.assertRaises(ValueError):
+            update_check.version("0.1.5-malicious")
+    def test_check(self):
+        response=MagicMock()
+        response.__enter__.return_value=io.BytesIO(b'[workspace.package]\nversion = "0.1.6"\n')
+        with patch.object(update_check.subprocess,"check_output",return_value="accordcode 0.1.5 (contract 1)"), patch.object(update_check,"build_opener") as opener:
+            opener.return_value.open.return_value=response
+            self.assertEqual(update_check.check("/test/bin"),("0.1.5","0.1.6",True))
+            request=opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url,update_check.SOURCE)
+            self.assertNotIn("Authorization",request.headers)
+    def test_redirect(self):
+        with self.assertRaises(OSError):
+            update_check.NoRedirect().redirect_request(None,None,302,"",{}, "https://evil.invalid/")
+if __name__=="__main__":
+    unittest.main()

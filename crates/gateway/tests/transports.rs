@@ -837,7 +837,25 @@ async fn blocking_secret_read_does_not_block_request_timeout_or_cancellation() {
         })
         .await
         .unwrap();
-        setup.store.delete(&setup.profile.id).unwrap();
+        // The fake backend sets read_finished immediately before returning.
+        // The detached worker still has to drop its acquired lease; avoid
+        // assuming that another thread has already run that destructor.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match setup.store.delete(&setup.profile.id) {
+                    Ok(()) => break,
+                    Err(error)
+                        if error.kind == ErrorKind::InvalidInput
+                            && error.message.contains("release all task leases") =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(error) => panic!("Unexpected delete error: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 

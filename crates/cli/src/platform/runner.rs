@@ -11,7 +11,7 @@ use std::{
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
     AccordError, Cancellation, ConnectionProfile, ConnectionStore, ContentBlock, ErrorKind,
-    Message, MessageRole, ModelRef, Result,
+    ModelRef, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 use serde_json::{Value, json};
@@ -112,20 +112,20 @@ impl Default for EventHub {
 
 impl EventHub {
     pub fn publish(&self, event: Value) {
-        let sequenced = {
-            let mut inner = self.inner.lock().unwrap();
-            let id = inner.next_id;
-            inner.next_id += 1;
-            inner.buffer.push_back(SequencedEvent {
-                id,
-                value: event.clone(),
-            });
-            while inner.buffer.len() > EVENT_BUFFER_LIMIT {
-                inner.buffer.pop_front();
-            }
-            SequencedEvent { id, value: event }
-        };
-        let _ = self.sender.send(sequenced);
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.buffer.push_back(SequencedEvent {
+            id,
+            value: event.clone(),
+        });
+        while inner.buffer.len() > EVENT_BUFFER_LIMIT {
+            inner.buffer.pop_front();
+        }
+        // ACP consumes broadcasts directly; keep sends ordered with the
+        // sequence allocation so a concurrent timeout cannot skip an event.
+        let _ = self.sender.send(SequencedEvent { id, value: event });
+        drop(inner);
         self.notify.notify_waiters();
     }
 
@@ -157,6 +157,7 @@ pub struct PendingPermission {
 #[derive(Default)]
 pub struct ToolState {
     pub id: String,
+    pub response_index: u64,
     pub name: String,
     pub status: String,
     pub started_at: u64,
@@ -173,19 +174,29 @@ pub struct RunState {
     pub pending: Mutex<HashMap<String, PendingPermission>>,
     pub tools: Mutex<Vec<ToolState>>,
     pub started_at: u64,
+    pub turn: u64,
     pub mode: RunMode,
 }
 
 impl RunState {
     pub fn resolve_permission(&self, request_id: &str, reply: PermissionReply) -> bool {
-        let entry = self.pending.lock().unwrap().remove(request_id);
-        let Some(mut entry) = entry else {
+        let mut pending = self.pending.lock().unwrap();
+        // A concurrent cancel must never authorize an untouched pending tool.
+        if self.cancel.is_cancelled() || self.done.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(mut entry) = pending.remove(request_id) else {
             return false;
         };
         let ok = entry
             .sender
             .take()
             .is_some_and(|sender| sender.send(reply).is_ok());
+        self.set_tool_status(
+            entry.response_index,
+            &entry.call_id,
+            if ok { "running" } else { "unconfirmed" },
+        );
         self.hub.publish(json!({
             "type": "permission_resolved",
             "prompt_id": self.prompt_id,
@@ -195,6 +206,47 @@ impl RunState {
             "accepted": ok,
         }));
         ok
+    }
+
+    pub fn cancel_and_deny(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        self.cancel.cancel();
+        self.dismiss_pending(&mut pending);
+    }
+
+    fn set_tool_status(&self, response_index: u64, id: &str, status: &str) {
+        if let Some(tool) = self.tools.lock().unwrap().iter_mut().rev().find(|tool| {
+            tool.id == id
+                && tool.response_index == response_index
+                && matches!(tool.status.as_str(), "running" | "pending")
+        }) {
+            tool.status = status.to_owned();
+        }
+    }
+
+    fn dismiss_pending(&self, pending: &mut HashMap<String, PendingPermission>) {
+        for (request_id, mut entry) in pending.drain() {
+            if let Some(sender) = entry.sender.take() {
+                let _ = sender.send(PermissionReply::Deny);
+            }
+            self.set_tool_status(
+                entry.response_index,
+                &entry.call_id,
+                if self.cancel.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "unconfirmed"
+                },
+            );
+            self.hub.publish(json!({
+                "type": "permission_resolved",
+                "prompt_id": self.prompt_id,
+                "request_id": request_id,
+                "call_id": entry.call_id,
+                "response_index": entry.response_index,
+                "accepted": false,
+            }));
+        }
     }
 }
 
@@ -292,13 +344,7 @@ impl Platform {
     pub async fn shutdown(&self) {
         let runs: Vec<_> = self.runs.lock().unwrap().values().cloned().collect();
         for run in runs {
-            run.cancel.cancel();
-            let pending = std::mem::take(&mut *run.pending.lock().unwrap());
-            for (_, mut entry) in pending {
-                if let Some(sender) = entry.sender.take() {
-                    let _ = sender.send(PermissionReply::Deny);
-                }
-            }
+            run.cancel_and_deny();
         }
         for _ in 0..200 {
             if self.runs.lock().unwrap().is_empty() {
@@ -422,6 +468,9 @@ impl Platform {
     }
 
     pub fn session_detail(&self, id: &str) -> Result<Value> {
+        // Match the transcript and run slot across prompt acceptance and completion.
+        let hub = self.hub(id);
+        let _mutation = hub.mutation.lock().unwrap();
         let (_, state) = self.sessions.load(id)?;
         let meta = self.sessions.metadata(&state)?;
         let running = self.running(id);
@@ -449,6 +498,7 @@ impl Platform {
                 "prompt_id": run.prompt_id,
                 "mode": run.mode.as_str(),
                 "started_at": run.started_at,
+                "turn": run.turn,
                 "pending_permissions": run.pending.lock().unwrap().keys().cloned().collect::<Vec<_>>(),
             })),
         }))
@@ -496,6 +546,7 @@ impl Platform {
                     .map(|tool| {
                         json!({
                             "id": tool.id,
+                            "response_index": tool.response_index,
                             "name": tool.name,
                             "status": tool.status,
                             "started_at": tool.started_at,
@@ -657,6 +708,17 @@ impl Platform {
                 "The session model is not configured for its connection",
             ));
         }
+        // Persist acceptance before publishing a run slot or returning HTTP 202.
+        // SessionState::apply already appends this user message to history.
+        let turn = state.turn + 1;
+        let event = SessionEvent::UserMessage {
+            turn,
+            text: prompt.clone(),
+            timestamp: unix_seconds(),
+        };
+        log.append(&event)?;
+        state.apply(&event);
+        let log = Arc::new(log);
         let hub = self.hub(session_id);
         let run_state = Arc::new(RunState {
             hub: hub.clone(),
@@ -666,6 +728,7 @@ impl Platform {
             pending: Mutex::new(HashMap::new()),
             tools: Mutex::new(Vec::new()),
             started_at: unix_seconds(),
+            turn,
             mode,
         });
         self.runs
@@ -676,7 +739,6 @@ impl Platform {
         let platform = Arc::clone(self);
         let session_key = session_id.to_owned();
         tokio::spawn(async move {
-            let _ = log;
             let result = platform
                 .run_prompt(
                     &session_key,
@@ -687,8 +749,16 @@ impl Platform {
                     state,
                     profile,
                     budget,
+                    log,
                 )
                 .await;
+            // An observer of the terminal event must be able to start the next
+            // prompt immediately; retire this run before publishing "finished".
+            // The mutation guard prevents a new run interleaving this cleanup.
+            let _mutation = hub.mutation.lock().unwrap();
+            run_state.done.store(true, Ordering::Release);
+            run_state.dismiss_pending(&mut run_state.pending.lock().unwrap());
+            platform.runs.lock().unwrap().remove(&session_key);
             match result {
                 Ok((interrupted, ok, text)) => {
                     hub.publish(json!({
@@ -720,16 +790,13 @@ impl Platform {
                     }));
                 }
             }
-            run_state.done.store(true, Ordering::Release);
-            platform.runs.lock().unwrap().remove(&session_key);
-            let pending = std::mem::take(&mut *run_state.pending.lock().unwrap());
-            drop(pending);
         });
         Ok(json!({
             "session_id": session_id,
             "prompt_id": prompt_id,
             "events_url": format!("/api/v1/sessions/{session_id}/events"),
             "mode": mode.as_str(),
+            "turn": turn,
         }))
     }
 
@@ -741,26 +808,13 @@ impl Platform {
         mode: RunMode,
         run_state: Arc<RunState>,
         hub: EventHub,
-        mut state: SessionState,
+        state: SessionState,
         profile: ConnectionProfile,
         budget: Budget,
+        log: Arc<SessionLog>,
     ) -> Result<(bool, bool, String)> {
-        let turn = state.turn + 1;
-        let log: Arc<SessionLog> = Arc::new(self.sessions.open_existing(session_id)?);
-        let event = SessionEvent::UserMessage {
-            turn,
-            text: prompt.to_owned(),
-            timestamp: unix_seconds(),
-        };
-        log.append(&event)?;
-        state.apply(&event);
-        let mut messages = state.history.clone();
-        messages.push(Message {
-            role: MessageRole::User,
-            content: vec![ContentBlock::Text {
-                text: prompt.to_owned(),
-            }],
-        });
+        let turn = state.turn;
+        let messages = state.history.clone();
         let mut config = self.config.load_for(&self.cwd)?;
         let (window, _) = models::context_window(&profile, &state.model, config.context_window);
         config.context_window = window;
@@ -816,6 +870,7 @@ impl Platform {
                 } => {
                     run_for_cb.tools.lock().unwrap().push(ToolState {
                         id: id.clone(),
+                        response_index: response_index.saturating_sub(1),
                         name: name.clone(),
                         status: "running".to_owned(),
                         started_at: unix_seconds(),
@@ -843,7 +898,9 @@ impl Platform {
                 } => {
                     {
                         let mut tools = run_for_cb.tools.lock().unwrap();
-                        if let Some(tool) = tools.iter_mut().rev().find(|tool| tool.id == id) {
+                        if let Some(tool) = tools.iter_mut().rev().find(|tool| {
+                            tool.id == id && tool.response_index == response_index.saturating_sub(1)
+                        }) {
                             tool.status = if is_error { "error" } else { "done" }.to_owned();
                             tool.finished_at = Some(unix_seconds());
                             tool.is_error = is_error;
@@ -870,13 +927,23 @@ impl Platform {
                     reply,
                 } => {
                     let request_id = format!("perm-{}", random_hex());
-                    run_for_cb.pending.lock().unwrap().insert(
+                    let mut pending = run_for_cb.pending.lock().unwrap();
+                    if run_for_cb.cancel.is_cancelled() || run_for_cb.done.load(Ordering::Acquire) {
+                        let _ = reply.send(PermissionReply::Deny);
+                        return Ok(());
+                    }
+                    pending.insert(
                         request_id.clone(),
                         PendingPermission {
                             call_id: call_id.clone(),
                             response_index: response_index.saturating_sub(1),
                             sender: Some(reply),
                         },
+                    );
+                    run_for_cb.set_tool_status(
+                        response_index.saturating_sub(1),
+                        &call_id,
+                        "pending",
                     );
                     hub_for_cb.publish(json!({
                         "type": "permission_request",
@@ -889,11 +956,14 @@ impl Platform {
                         "description": description,
                         "pattern": pattern,
                     }));
-                    let pending = Arc::clone(&run_for_cb);
+                    drop(pending);
+                    let pending = Arc::downgrade(&run_for_cb);
                     let request_id_for_timeout = request_id.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(permission_timeout).await;
-                        pending.resolve_permission(&request_id_for_timeout, PermissionReply::Deny);
+                        if let Some(run) = pending.upgrade() {
+                            run.resolve_permission(&request_id_for_timeout, PermissionReply::Deny);
+                        }
                     });
                 }
                 AgentEvent::Metrics(metrics) => {
@@ -1145,4 +1215,81 @@ pub fn transcript_messages(state: &SessionState) -> Vec<Value> {
         messages.push(value);
     }
     messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(hub: EventHub) -> RunState {
+        RunState {
+            hub,
+            prompt_id: "prompt-test".into(),
+            cancel: Cancellation::default(),
+            done: Arc::new(AtomicBool::new(false)),
+            pending: Mutex::new(HashMap::new()),
+            tools: Mutex::new(Vec::new()),
+            started_at: 0,
+            turn: 1,
+            mode: RunMode::Write,
+        }
+    }
+
+    fn pending(run: &RunState, id: &str) -> oneshot::Receiver<PermissionReply> {
+        let (sender, receiver) = oneshot::channel();
+        run.pending.lock().unwrap().insert(
+            id.into(),
+            PendingPermission {
+                call_id: "call-a".into(),
+                response_index: 2,
+                sender: Some(sender),
+            },
+        );
+        receiver
+    }
+
+    #[tokio::test]
+    async fn approval_is_exact_once_and_cancellation_rejects_late_reply() {
+        let hub = EventHub::default();
+        let run = run(hub.clone());
+        let allow = pending(&run, "first");
+        assert!(run.resolve_permission("first", PermissionReply::Allow));
+        assert!(!run.resolve_permission("first", PermissionReply::DenyAlways));
+        assert_eq!(allow.await.unwrap(), PermissionReply::Allow);
+
+        let cancelled = pending(&run, "second");
+        run.cancel_and_deny();
+        assert!(run.cancel.is_cancelled());
+        assert!(run.pending.lock().unwrap().is_empty());
+        assert!(!run.resolve_permission("second", PermissionReply::AllowAlways));
+        assert_eq!(cancelled.await.unwrap(), PermissionReply::Deny);
+        let events = hub.since(0);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].value["request_id"], "first");
+        assert_eq!(events[0].value["accepted"], true);
+        assert_eq!(events[1].value["request_id"], "second");
+        assert_eq!(events[1].value["accepted"], false);
+        assert_eq!(events[1].value["response_index"], 2);
+    }
+
+    #[test]
+    fn concurrent_broadcasts_follow_replay_sequence() {
+        let hub = EventHub::default();
+        let mut rx = hub.subscribe();
+        std::thread::scope(|scope| {
+            for publisher in 0..8 {
+                let hub = hub.clone();
+                scope.spawn(move || {
+                    for n in 0..32 {
+                        hub.publish(json!({"publisher":publisher,"n":n}));
+                    }
+                });
+            }
+        });
+        for replay in hub.since(0) {
+            let live = rx.try_recv().unwrap();
+            assert_eq!(live.id, replay.id);
+            assert_eq!(live.value, replay.value);
+        }
+    }
 }

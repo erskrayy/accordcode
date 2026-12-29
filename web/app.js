@@ -10,6 +10,7 @@
     currentMessages: [],
     streaming: false,
     streamAbort: null,
+    currentPrompt: null,
     admin: false,
     canWrite: false,
     pending: false,
@@ -1065,7 +1066,9 @@
       body.insertAdjacentHTML("beforeend", renderCodeBlock(tool.output,language,t("Output")));
     }
     if (tool.diff) body.insertAdjacentHTML("beforeend", renderDiff(tool.diff));
-    if (tool.permission && !card._permissionDialog?.isConnected) {
+    if (tool.permission && state.canWrite && (!tool.permission.council || state.admin) && !card._permissionDialog?.isConnected) {
+      const permissionSession = state.currentSession?.id;
+      const permissionPrompt = state.currentPrompt;
       const box = document.createElement("dialog");
       box.setAttribute("aria-label", "Tool approval");
       box.className = "permission-box";
@@ -1082,7 +1085,7 @@
           const requestId=box.dataset.requestId;
           box.querySelectorAll("button").forEach(b=>b.disabled=true);
           try {
-            await resolvePermission(requestId, button.dataset.decision);
+            await resolvePermission(permissionSession, permissionPrompt, requestId, button.dataset.decision);
             if(tool.permission?.request_id===requestId) {
               tool.permission=null;
               if(tool.status==="pending")tool.status="running";
@@ -1113,9 +1116,11 @@
     return card;
   }
 
-  async function resolvePermission(requestId, decision) {
-    if (!state.currentSession) return;
-    await api(`/sessions/${encodeURIComponent(state.currentSession.id)}/permissions/${encodeURIComponent(requestId)}`, {
+  async function resolvePermission(sessionId, promptId, requestId, decision) {
+    if (!state.streaming || state.currentSession?.id !== sessionId || state.currentPrompt !== promptId) {
+      throw Object.assign(new Error("Permission request is no longer current"), {status:404});
+    }
+    await api(`/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`, {
       method: "POST",
       body: { decision },
     });
@@ -1195,7 +1200,7 @@
     state.followOutput = true;
     updateStats(detail);
     renderModels();
-    renderMessages(detail.running, detail.turn);
+    renderMessages(detail.running, detail.running?.turn ?? detail.turn);
     layout(state.currentMessages.length > 0, true);
     renderSessions();
     const mode = keepComposer || id === oldId ? el.modeSelect.value : state.drafts.get(id)?.mode;
@@ -1282,6 +1287,8 @@
   function offerReconnect(sessionId, delivery = null) {
     if (!state.token || state.currentSession?.id !== sessionId) return;
     state.disconnected = {id: sessionId, delivery};
+    state.currentPrompt = null;
+    el.messages.querySelectorAll(".permission-box").forEach(box => box.remove());
     setBusy(false);
     el.statusStat.textContent = t("Disconnected");
     const feedback = $("feedback");
@@ -1305,6 +1312,7 @@
     const tools = new Map();
     const controller = new AbortController();
     state.streamAbort = controller;
+    state.currentPrompt = promptId;
     try {
       for (let attempt = 0; attempt < 5 && !finished; attempt++) {
         if (attempt) {
@@ -1342,7 +1350,10 @@
       }
       if (!finished && !controller.signal.aborted) offerReconnect(sessionId);
     } finally {
-      if (state.streamAbort === controller) state.streamAbort = null;
+      if (state.streamAbort === controller) {
+        state.streamAbort = null;
+        state.currentPrompt = null;
+      }
     }
   }
 
@@ -1396,6 +1407,9 @@
       view.next=Math.max(view.next,part.index+1);
       renderTurn(view);
     } else if (type === "metrics") {
+      // Scout usage belongs to its tool invocation; it must not replace the
+      // current assistant/phase's actual generation rate.
+      if (data.metrics?.role === "scout") return;
       if (currentPhase) {
         currentPhase._metric=data.metrics;
         currentPhase.closest(".council-agent").querySelector(".council-metrics").textContent=councilMetrics(data.metrics);
@@ -1430,15 +1444,15 @@
       if(["done","error"].includes(attach.status))return;
       callMap.set(keyFor(attach.id),attach);
       const show=()=>{
-        if(state.currentSession?.id!==sessionId||!state.streaming||["done","error"].includes(attach.status)||attach.resolvedRequests?.has(data.request_id))return;
-        attach.permission=data;attach.status="pending";upsertToolCard(attach,target);
+        if(state.currentSession?.id!==sessionId||state.currentPrompt!==promptId||!state.streaming||["done","error","cancelled"].includes(attach.status)||attach.resolvedRequests?.has(data.request_id))return;
+        attach.permission={...data,council};attach.status="pending";upsertToolCard(attach,target);
       };
       if(data.call_id) {
         // A reconnect may replay an already answered request. Check the
         // authenticated current pending list before creating the modal.
         api(`/sessions/${encodeURIComponent(sessionId)}`).then(detail=>{
           const pending=detail.running?.pending_permissions;
-          if(detail.running&&(!Array.isArray(pending)||pending.includes(data.request_id)))show();
+          if(detail.running?.prompt_id===promptId&&(!Array.isArray(pending)||pending.includes(data.request_id)))show();
         }).catch(reportError);
       } else show(); // compatibility with older, serial-tool servers
     } else if (type === "permission_resolved") {

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use tokio::sync::{mpsc, oneshot};
 
-use super::runner::{Platform, PromptOptions, Role, RunMode};
+use super::runner::{Platform, PromptOptions, Role, RunMode, RunState};
 use crate::tools::{Sandbox, ToolAccess};
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -65,19 +65,30 @@ fn known_session(state: &AcpState, session_id: &str) -> bool {
     state.sessions.lock().unwrap().contains(session_id)
 }
 
-async fn wait_for_response(state: Arc<AcpState>, request_id: String) -> Option<Value> {
-    let (tx, rx) = oneshot::channel();
-    state
-        .pending_responses
-        .lock()
-        .unwrap()
-        .insert(request_id.clone(), tx);
-    let result = tokio::time::timeout(Duration::from_secs(300), rx).await;
-    state.pending_responses.lock().unwrap().remove(&request_id);
-    match result {
-        Ok(Ok(value)) => Some(value),
-        _ => None,
-    }
+async fn wait_for_response(
+    state: &AcpState,
+    rpc_id: &str,
+    mut rx: oneshot::Receiver<Value>,
+    run: Option<&RunState>,
+    permission_id: &str,
+) -> Option<Value> {
+    let deadline = tokio::time::sleep(Duration::from_secs(300));
+    tokio::pin!(deadline);
+    let result = loop {
+        if run.is_none_or(|run| {
+            run.cancel.is_cancelled() || !run.pending.lock().unwrap().contains_key(permission_id)
+        }) {
+            break None;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut deadline => break None,
+            response = &mut rx => break response.ok(),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    };
+    state.pending_responses.lock().unwrap().remove(rpc_id);
+    result
 }
 
 fn handle_initialize(params: &Value) -> Value {
@@ -229,8 +240,7 @@ fn spawn_prompt(state: Arc<AcpState>, id: Value, session_id: String, text: Strin
                         );
                     }
                     "tool_start" => {
-                        let tool_call_id =
-                            value.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let tool_call_id = acp_tool_id(&prompt_id, value, "id");
                         let name = value.get("name").and_then(Value::as_str).unwrap_or("tool");
                         let description = value
                             .get("description")
@@ -252,8 +262,7 @@ fn spawn_prompt(state: Arc<AcpState>, id: Value, session_id: String, text: Strin
                         );
                     }
                     "tool_result" => {
-                        let tool_call_id =
-                            value.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let tool_call_id = acp_tool_id(&prompt_id, value, "id");
                         let is_error = value
                             .get("is_error")
                             .and_then(Value::as_bool)
@@ -294,21 +303,37 @@ fn spawn_prompt(state: Arc<AcpState>, id: Value, session_id: String, text: Strin
                             .get("description")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        let tool_call_id = format!("perm-{request_id}");
+                        // Update the original call rather than inventing a
+                        // second tool entry for its approval dialog.
+                        let tool_call_id = acp_tool_id(&prompt_id, value, "call_id");
                         state.notify(
                             "session/update",
                             json!({
                                 "sessionId": session_id,
                                 "update": {
-                                    "sessionUpdate": "tool_call",
+                                    "sessionUpdate": "tool_call_update",
                                     "toolCallId": tool_call_id,
-                                    "title": description,
-                                    "kind": tool_kind(tool),
                                     "status": "pending"
                                 }
                             }),
                         );
                         let rpc_id = state.next_request_id();
+                        // Register before publishing; an immediate client reply
+                        // must not be lost between send and receiver creation.
+                        let (tx, rx) = oneshot::channel();
+                        state
+                            .pending_responses
+                            .lock()
+                            .unwrap()
+                            .insert(rpc_id.clone(), tx);
+                        let mut options = vec![
+                            json!({"optionId": "allow", "name": "Allow", "kind": "allow_once"}),
+                            json!({"optionId": "deny", "name": "Deny", "kind": "reject_once"}),
+                        ];
+                        if !crate::tools::is_mcp_tool(tool) {
+                            options.insert(1, json!({"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"}));
+                            options.push(json!({"optionId": "deny_always", "name": "Always deny", "kind": "reject_always"}));
+                        }
                         state.send(json!({
                             "jsonrpc": "2.0",
                             "id": rpc_id,
@@ -321,30 +346,31 @@ fn spawn_prompt(state: Arc<AcpState>, id: Value, session_id: String, text: Strin
                                     "kind": tool_kind(tool),
                                     "status": "pending"
                                 },
-                                "options": [
-                                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-                                    {"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"},
-                                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
-                                    {"optionId": "deny_always", "name": "Always deny", "kind": "reject_always"}
-                                ]
+                                "options": options
                             }
                         }));
-                        let response = wait_for_response(Arc::clone(&state), rpc_id).await;
+                        let response = wait_for_response(
+                            &state,
+                            &rpc_id,
+                            rx,
+                            run_state.as_deref(),
+                            &request_id,
+                        )
+                        .await;
                         let reply = permission_reply(response.as_ref());
-                        if let Some(run) = &run_state {
-                            run.resolve_permission(&request_id, reply);
-                        }
+                        let accepted = run_state
+                            .as_ref()
+                            .is_some_and(|run| run.resolve_permission(&request_id, reply));
                         state.notify(
                             "session/update",
                             json!({
                                 "sessionId": session_id,
                                 "update": {
                                     "sessionUpdate": "tool_call_update",
-                                    "toolCallId": format!("perm-{request_id}"),
-                                    "status": match reply {
-                                        crate::agent::PermissionReply::Allow | crate::agent::PermissionReply::AllowAlways => "completed",
-                                        _ => "failed",
-                                    }
+                                    "toolCallId": tool_call_id,
+                                    "status": if accepted && matches!(reply, crate::agent::PermissionReply::Allow | crate::agent::PermissionReply::AllowAlways) {
+                                        "in_progress"
+                                    } else { "failed" }
                                 }
                             }),
                         );
@@ -391,6 +417,12 @@ fn permission_reply(response: Option<&Value>) -> crate::agent::PermissionReply {
         }
         _ => PermissionReply::Deny,
     }
+}
+
+fn acp_tool_id(prompt_id: &str, value: &Value, field: &str) -> String {
+    let response_index = value["response_index"].as_u64().unwrap_or(0);
+    let id = value[field].as_str().unwrap_or_default();
+    format!("{prompt_id}:{response_index}:{id}")
 }
 
 fn tool_kind(name: &str) -> &'static str {
@@ -515,7 +547,7 @@ async fn dispatch_request(state: Arc<AcpState>, id: Value, method: String, param
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if let Some(run) = state.platform.running(session_id) {
-                run.cancel.cancel();
+                run.cancel_and_deny();
             }
             state.respond(id, json!({}));
         }
@@ -526,7 +558,7 @@ async fn dispatch_request(state: Arc<AcpState>, id: Value, method: String, param
                 .unwrap_or_default();
             state.sessions.lock().unwrap().remove(session_id);
             if let Some(run) = state.platform.running(session_id) {
-                run.cancel.cancel();
+                run.cancel_and_deny();
             }
             state.respond(id, json!({}));
         }
@@ -565,13 +597,7 @@ fn handle_message(state: &Arc<AcpState>, line: &str) {
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     if let Some(run) = state.platform.running(session_id) {
-                        run.cancel.cancel();
-                        let pending = std::mem::take(&mut *run.pending.lock().unwrap());
-                        for (_, mut entry) in pending {
-                            if let Some(sender) = entry.sender.take() {
-                                let _ = sender.send(crate::agent::PermissionReply::Deny);
-                            }
-                        }
+                        run.cancel_and_deny();
                     }
                 } else if method == "initialized" || method == "session/set_mode" {
                     // accepted no-op notifications

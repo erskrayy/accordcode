@@ -1047,13 +1047,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             check_id(id)?;
             let cancelled = match state.platform.running(id) {
                 Some(run) => {
-                    run.cancel.cancel();
-                    let pending = std::mem::take(&mut *run.pending.lock().unwrap());
-                    for (_, mut entry) in pending {
-                        if let Some(sender) = entry.sender.take() {
-                            let _ = sender.send(PermissionReply::Deny);
-                        }
-                    }
+                    run.cancel_and_deny();
                     true
                 }
                 None => false,
@@ -1112,6 +1106,18 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             let run = state.platform.running(id).ok_or_else(|| {
                 error_response(StatusCode::NOT_FOUND, "not_found", "No active generation")
             })?;
+            if matches!(
+                &role,
+                Role::Device {
+                    file_access: false,
+                    ..
+                }
+            ) {
+                return Err(forbidden("This device has no file access consent"));
+            }
+            if matches!(run.mode, RunMode::Council | RunMode::CouncilWrite) {
+                caller.require_admin()?;
+            }
             let ok = run.resolve_permission(request_id, reply);
             if ok {
                 Ok(json_response(
@@ -1673,7 +1679,7 @@ fn openapi_spec() -> Value {
                         {"name": "request_id", "in": "path", "required": true, "schema": {"type": "string"}}
                     ],
                     "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PermissionDecision"}}}},
-                    "responses": {"200": {"description": "OK"}, "404": {"description": "Unknown request"}}
+                    "responses": {"200": {"description": "OK"}, "403": {"description": "Device lacks consent or administrator access"}, "404": {"description": "Unknown request"}}
                 }
             },
             "/tasks": {
