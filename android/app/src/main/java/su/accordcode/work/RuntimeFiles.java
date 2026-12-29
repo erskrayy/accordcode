@@ -42,7 +42,9 @@ final class RuntimeFiles {
                 if(origin.equals("cloud.debian.org")&&!host.equals("cloud.debian.org"))throw new IOException("Untrusted Debian manifest redirect.");
                 if(origin.equals("github.com")&&!Arrays.asList("github.com","release-assets.githubusercontent.com","objects.githubusercontent.com").contains(host))throw new IOException("Untrusted release manifest redirect.");
             }
-            HttpURLConnection c=(HttpURLConnection)url.openConnection(Proxy.NO_PROXY);c.setInstanceFollowRedirects(false);
+            // Public release artifacts carry no API key; honor the Android network
+            // proxy while retaining HTTPS certificate and checksum verification.
+            HttpURLConnection c=(HttpURLConnection)url.openConnection();c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(30000);c.setReadTimeout(30000);c.setUseCaches(false);
             int status;
             try{status=c.getResponseCode();}catch(IOException e){c.disconnect();throw e;}

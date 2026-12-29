@@ -64,6 +64,8 @@ final class EmbeddedLinux {
     }
     private static String safeError(Exception e){
         // Exception messages from filesystem/guest/HTTP may contain private paths or arbitrary text.
+        if(e instanceof UnknownHostException)return "Download failed: DNS could not resolve the Linux download server. Check Internet access and retry.";
+        if(e instanceof SocketTimeoutException)return "Download or Linux setup timed out. Check Internet access and retry.";
         String m=e.getMessage();
         if(m!=null&&(m.startsWith("Download ")||m.startsWith("Missing trusted")||m.startsWith("Ambiguous artifact")||m.startsWith("Linux needs")||m.startsWith("Linux failed")||m.startsWith("Guest did not")||m.startsWith("Local port")||m.startsWith("Secure Linux keyring")))return m;
         return "Linux setup failed ("+e.getClass().getSimpleName()+"). Retry without deleting projects.";
