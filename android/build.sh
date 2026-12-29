@@ -18,14 +18,28 @@ mkdir -p "$build"
 tmp="$(mktemp -d "$build/.compile.XXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/gen" "$tmp/classes" "$tmp/dex"
+if [ "${ACCORD_REQUIRE_EMBEDDED_LINUX:-0}" = "1" ]; then
+  [ -s app/src/main/assets/qemu-data/edk2-aarch64-code.fd ] || { echo "Embedded QEMU firmware missing" >&2; exit 1; }
+  [ -s app/src/main/assets/embedded-guest/accordcode-linux-aarch64 ] && [ -s app/src/main/assets/embedded-guest/engine.sha256 ] || { echo "Embedded engine asset missing" >&2; exit 1; }
+  (cd app/src/main/assets/embedded-guest && sha256sum -c engine.sha256)
+  for abi in arm64-v8a x86_64; do
+    [ -s "app/src/main/jniLibs/$abi/libaccordqemu.so" ] && [ -s "app/src/main/jniLibs/$abi/libaccordqemuimg.so" ] || { echo "Embedded QEMU missing for $abi" >&2; exit 1; }
+  done
+fi
 "$tools/aapt2" compile --dir app/src/main/res -o "$tmp/resources.zip"
 "$tools/aapt2" link --manifest app/src/main/AndroidManifest.xml -I "$platform" \
-  --java "$tmp/gen" -o "$tmp/resources.apk" "$tmp/resources.zip"
+  --java "$tmp/gen" -A app/src/main/assets -o "$tmp/resources.apk" "$tmp/resources.zip"
 mapfile -d '' sources < <(find app/src/main/java "$tmp/gen" -name '*.java' -print0)
 javac -encoding UTF-8 --release 8 -classpath "$platform" -d "$tmp/classes" "${sources[@]}"
 jar cf "$tmp/classes.jar" -C "$tmp/classes" .
 "$tools/d8" --min-api 26 --lib "$platform" --output "$tmp/dex" "$tmp/classes.jar"
 (cd "$tmp/dex" && zip -q -j "$tmp/resources.apk" classes*.dex)
+# Host binaries and shared libraries are immutable signed APK entries, extracted by PackageManager.
+if [ -d app/src/main/jniLibs ]; then
+  mkdir -p "$tmp/native/lib"
+  cp -R app/src/main/jniLibs/. "$tmp/native/lib/"
+  (cd "$tmp/native" && zip -q -0 -r "$tmp/resources.apk" lib)
+fi
 "$tools/zipalign" -f -p 4 "$tmp/resources.apk" "$tmp/aligned.apk"
 # A generated development key is not a production signing key. Retain it to update local test installs.
 if [ -n "${ACCORD_ANDROID_SIGNING_KEYSTORE:-}" ]; then

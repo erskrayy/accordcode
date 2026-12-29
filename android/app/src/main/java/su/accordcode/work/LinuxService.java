@@ -1,0 +1,40 @@
+package su.accordcode.work;
+
+import android.app.*;
+import android.content.Intent;
+import android.os.IBinder;
+import android.os.Handler;
+import android.os.Looper;
+
+/** User-initiated, visible VM service; never started at device boot. */
+public final class LinuxService extends Service {
+    private static final int NOTIFICATION=8787;
+    private static final String CHANNEL="accordcode-linux";
+    private final Handler handler=new Handler(Looper.getMainLooper());
+    private EmbeddedLinux vm;
+    private final Runnable ticker=new Runnable(){public void run(){
+        if(vm!=null&&(vm.busy||vm.ready)){
+            getSystemService(NotificationManager.class).notify(NOTIFICATION,notification());handler.postDelayed(this,1000);
+        }
+    }};
+    @Override public void onCreate(){
+        super.onCreate();vm=EmbeddedLinux.get(this);
+        getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(CHANNEL,"AccordCode Linux",NotificationManager.IMPORTANCE_LOW));
+    }
+    private Notification notification(){
+        PendingIntent open=PendingIntent.getActivity(this,10,new Intent(this,MainActivity.class),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent stop=PendingIntent.getService(this,11,new Intent(this,LinuxService.class).setAction("stop"),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder b=new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_accord).setContentTitle("AccordCode Linux")
+            .setContentText(vm.status).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).addAction(new Notification.Action.Builder(null,"Stop Linux",stop).build());
+        if(vm.busy)b.setProgress(100,Math.max(0,vm.percent),vm.percent<0);
+        return b.build();
+    }
+    @Override public int onStartCommand(Intent intent,int flags,int startId){
+        if(intent!=null&&"stop".equals(intent.getAction())){new Thread(()->vm.stop(),"linux-stop").start();return START_NOT_STICKY;}
+        startForeground(NOTIFICATION,notification());
+        if(!vm.busy&&!vm.ready&&!vm.start(()->handler.post(()->stopSelf()))){stopSelf();return START_NOT_STICKY;}
+        handler.removeCallbacks(ticker);handler.post(ticker);return START_NOT_STICKY;
+    }
+    @Override public void onDestroy(){handler.removeCallbacksAndMessages(null);if(vm.busy||vm.ready)new Thread(()->vm.stop(),"linux-destroy").start();super.onDestroy();}
+    @Override public IBinder onBind(Intent i){return null;}
+}

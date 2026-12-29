@@ -14,3 +14,5 @@ if [ -n "${JSON_JAR:-}" ]; then
 else
   echo "Optional API fixture: set JSON_JAR=/path/to/org.json.jar"
 fi
+javac -d "$tmp" "$src/Cidata.java" "$src/RuntimeFiles.java" tests/RuntimeTest.java
+java -cp "$tmp" su.accordcode.work.RuntimeTest "$tmp"

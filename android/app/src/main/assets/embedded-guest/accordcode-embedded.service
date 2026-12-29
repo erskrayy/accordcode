@@ -1,0 +1,27 @@
+[Unit]
+Description=AccordCode embedded Linux runtime
+After=network-online.target cloud-final.service
+Wants=network-online.target
+ConditionPathExists=/usr/local/bin/accordcode
+
+[Service]
+Type=simple
+User=accord
+Group=accord
+WorkingDirectory=/home/accord
+Environment=HOME=/home/accord
+Environment=XDG_RUNTIME_DIR=/run/accordcode-embedded
+RuntimeDirectory=accordcode-embedded
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/lib/accordcode-embedded/bootstrap.py
+# Do not log engine output: a provider may emit secrets in diagnostic messages.
+StandardOutput=null
+StandardError=null
+Restart=no
+KillMode=control-group
+TimeoutStopSec=15
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -52,7 +52,7 @@ public final class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private AlertDialog linuxDialog;
     private TextView linuxStatus;
-    private boolean launchingSetup;
+    private EmbeddedLinux vm;
     private final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
     private boolean updateChecking, updateManualRequested;
     private Updates.Release availableUpdate;
@@ -65,6 +65,7 @@ public final class MainActivity extends Activity {
         getWindow().setNavigationBarColor(BG);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         prefs = getSharedPreferences("workspaces", MODE_PRIVATE);
+        vm = EmbeddedLinux.get(this);
         try { entries = new JSONArray(prefs.getString("entries", "[]")); }
         catch (Exception ignored) { entries = new JSONArray(); }
         showWorkspaces("");
@@ -163,7 +164,7 @@ public final class MainActivity extends Activity {
             spacer(body,4);
         }
         sectionLabel(body,"CONNECT");
-        compactEntry(body,"▣","This phone",hasTermux()?"Linux runtime · set up or start":"Install Linux with Termux",v->showLinuxHelp());
+        compactEntry(body,"▣","This phone",vm.ready?"Linux running":vm.installed()?"Start local Linux":"Install Linux automatically",v->showLinuxHelp());
         spacer(body,5);
         compactEntry(body,"⇄","Pair with PC or VPS","Connect to your Linux engine",v->addProject(null,true));
         root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -316,7 +317,7 @@ public final class MainActivity extends Activity {
         if (error instanceof javax.net.ssl.SSLException) return "TLS certificate verification failed. Check the server certificate and address.";
         if (error instanceof java.net.ConnectException || error instanceof java.net.SocketTimeoutException
                 || error instanceof java.net.UnknownHostException) {
-            return endpoint.local ? "Phone Linux engine is not reachable. Start it in Termux and check the port."
+            return endpoint.local ? "Phone Linux engine is not reachable. Start local Linux from This phone."
                                   : "Remote engine is unreachable. Check the HTTPS address and connection.";
         }
         if (error instanceof IOException || error instanceof IllegalArgumentException) {
@@ -336,6 +337,7 @@ public final class MainActivity extends Activity {
     }
     private void openProject(JSONObject item) {
         if (busy) return;
+        if(EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))){if(!vm.ready){showLinuxHelp();return;}try{item.put("token",Vault.encrypt(EmbeddedLinux.LOCAL_ID,Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN),vm.token));}catch(Exception e){setStatus("Cannot access local keyring.",RED);return;}}
         busy = true; final int request = ++generation;
         setStatus("Opening " + item.optString("name", "workspace") + "…", MUTED);
         worker.execute(() -> {
@@ -356,19 +358,80 @@ public final class MainActivity extends Activity {
                     JSONObject workspaceInfo=api.get("/desktop/workspace",token);
                     workspace=workspaceInfo.optString("workspace","");sandbox=workspaceInfo.optString("sandbox","");
                 }
+                boolean firstConnection=false;
+                if(EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))&&endpoint.local&&role.equals("admin")&&state.equals("approved")){
+                    JSONArray models=api.get("/models",token).optJSONArray("connections");
+                    firstConnection=models!=null&&models.length()==0;
+                }
+                final boolean needsConnection=firstConnection;
                 String actualWorkspace=workspace, actualSandbox=sandbox;
                 runOnUiThread(()->{
                     if (request!=generation || isFinishing() || isDestroyed())return;
                     busy=false;
                     try { item.put("status",state).put("role",role).put("device_id",me.optString("device_id")); save(item); }catch(Exception ignored){}
                     if (state.equals("pending")) { showWorkspaces("");showPending(item); }
-                    else showWork(item,endpoint,token,actualWorkspace,role,me.optBoolean("file_access"),actualSandbox,engineVersion);
+                    else {
+                        showWork(item,endpoint,token,actualWorkspace,role,me.optBoolean("file_access"),actualSandbox,engineVersion);
+                        if(needsConnection)showConnectionForm(item,endpoint,token);
+                    }
                 });
             } catch(Exception ex) {
                 runOnUiThread(()->{if(request==generation&&!isFinishing()&&!isDestroyed()){busy=false;setStatus(explain(ex,endpoint),RED);}});
             }
         });
     }
+    private void showConnectionForm(JSONObject item,Endpoint endpoint,String token){
+        if(!EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))||!endpoint.local||!vm.ready||!token.equals(vm.token))return;
+        LinearLayout box=column();box.setPadding(dp(18),dp(12),dp(18),dp(8));
+        box.addView(label("Connect a model provider. The API key stays in the private Linux keyring and is not passed to the web interface.",13,MUTED));spacer(box,10);
+        EditText name=field("Connection name","",false),baseUrl=field("https://api.example.com/v1","",false);
+        EditText models=field("model-id, another-model","",false),key=field("API key","",true);
+        String[] labels={"OpenAI Chat Completions","OpenAI Responses","Anthropic Messages"};
+        String[] values={"open_ai_chat_completions","open_ai_responses","anthropic_messages"};
+        Spinner protocol=new Spinner(this);
+        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels);protocol.setAdapter(adapter);
+        box.addView(label("Name",12,MUTED));box.addView(name,fill(48));spacer(box,8);
+        box.addView(label("Protocol",12,MUTED));box.addView(protocol,fill(48));spacer(box,8);
+        box.addView(label("API endpoint",12,MUTED));box.addView(baseUrl,fill(48));spacer(box,8);
+        box.addView(label("Model IDs (comma-separated)",12,MUTED));box.addView(models,fill(48));spacer(box,8);
+        box.addView(label("API key",12,MUTED));box.addView(key,fill(48));spacer(box,8);
+        TextView error=label("",12,RED);box.addView(error,fill(-2));
+        ScrollView wrapper=new ScrollView(this);wrapper.addView(box);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Model connection").setView(wrapper).setNegativeButton("Later",null).setPositiveButton("Save & activate",null).create();
+        dialog.setOnDismissListener(v->key.setText(""));
+        dialog.show();dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            try{
+                String title=name.getText().toString().trim(),url=baseUrl.getText().toString().trim(),secret=key.getText().toString();
+                java.net.URI parsed=java.net.URI.create(url);
+                if(title.isEmpty()||title.length()>100||parsed.getHost()==null||parsed.getUserInfo()!=null||parsed.getFragment()!=null||parsed.getQuery()!=null||!("https".equalsIgnoreCase(parsed.getScheme())||"http".equalsIgnoreCase(parsed.getScheme()))||secret.isEmpty()||secret.length()>4096)
+                    throw new IllegalArgumentException();
+                if("http".equalsIgnoreCase(parsed.getScheme())){
+                    error.setText("Use HTTPS for provider keys. HTTP endpoints require a trusted loopback service inside Linux.");
+                    if(!"127.0.0.1".equals(parsed.getHost())&&!"localhost".equals(parsed.getHost())&&!"::1".equals(parsed.getHost()))return;
+                }
+                JSONArray ids=new JSONArray();
+                for(String id:models.getText().toString().split(",")){String model=id.trim();if(!model.isEmpty())ids.put(model);}
+                if(ids.length()==0||ids.length()>100)throw new IllegalArgumentException();
+                if(!vm.ready||!token.equals(vm.token))throw new IllegalStateException();
+                JSONObject body=new JSONObject().put("name",title).put("base_url",url).put("protocol",values[protocol.getSelectedItemPosition()]).put("model_ids",ids).put("api_key",secret);
+                dialog.setCancelable(false);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);error.setTextColor(MUTED);error.setText("Saving in Linux…");
+                worker.execute(()->{
+                    boolean saved=false;
+                    try{if(vm.ready&&token.equals(vm.token)){JSONObject response=new ApiClient(endpoint).post("/desktop/connections",token,body);saved=response.optBoolean("active")&&!response.optString("id").isEmpty();}}
+                    catch(Exception ignored){}
+                    finally{body.remove("api_key");}
+                    final boolean success=saved;
+                    runOnUiThread(()->{
+                        if(!dialog.isShowing()||isDestroyed())return;
+                        if(success){key.setText("");dialog.dismiss();showWorkspaces("");openProject(item);}
+                        else{dialog.setCancelable(true);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);error.setTextColor(RED);error.setText("Could not save connection. Check fields and whether Linux is running.");}
+                    });
+                });
+            }catch(Exception ex){error.setTextColor(RED);error.setText("Enter a name, valid API endpoint, model IDs and a key.");}
+        });
+    }
+
     private void showPending(JSONObject item) {
         LinearLayout content=column();content.setPadding(dp(18),dp(12),dp(18),dp(8));
         content.addView(strong(item.optString("name","Phone"),16,TEXT));spacer(content,6);
@@ -418,10 +481,15 @@ public final class MainActivity extends Activity {
         String permissions=sandbox.equals("read-only")?"Read-only":role.equals("admin")?"Admin":files?"Confirm edits":"Read-only";
         TextView metadata=label((endpoint.local?"Phone Linux":"Remote Linux")+"  ·  "+permissions,11,GREEN);
         metadata.setMaxLines(1);metadata.setEllipsize(TextUtils.TruncateAt.END);title.addView(metadata);workBar.addView(title,grow());
-        Button more=iconButton("⋮","Workspace details",v->new AlertDialog.Builder(this).setTitle("Workspace details")
-            .setMessage("Engine: "+engineVersion+" · "+endpoint.origin+"\nAndroid app: "+appVersion()+"\n"+(path.isEmpty()?"":("Folder: "+path+"\n"))+"Access: "+permissions
-              +"\n\nLeaving this screen does not stop running tasks. Stop them within Work when needed.")
-            .setNeutralButton("Check updates",(d,w)->checkUpdates(true)).setPositiveButton("Refresh",(d,w)->{showWorkspaces("");openProject(item);}).setNegativeButton("Close",null).show());
+        Button more=iconButton("⋮","Workspace details",v->{
+            AlertDialog.Builder details=new AlertDialog.Builder(this).setTitle("Workspace details")
+                .setMessage("Engine: "+engineVersion+" · "+endpoint.origin+"\nAndroid app: "+appVersion()+"\n"+(path.isEmpty()?"":("Folder: "+path+"\n"))+"Access: "+permissions
+                 +"\n\nLeaving this screen does not stop running tasks. Stop them within Work when needed.")
+                .setPositiveButton("Refresh",(d,w)->{showWorkspaces("");openProject(item);}).setNegativeButton("Close",null);
+            if(EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))&&endpoint.local&&role.equals("admin"))details.setNeutralButton("Add model connection",(d,w)->showConnectionForm(item,endpoint,token));
+            else details.setNeutralButton("Check updates",(d,w)->checkUpdates(true));
+            details.show();
+        });
         more.setContentDescription("Workspace details");workBar.addView(more,new LinearLayout.LayoutParams(dp(48),dp(44)));
         root.addView(workBar,fill(48));
 
@@ -582,44 +650,6 @@ public final class MainActivity extends Activity {
             Toast.makeText(this,"Setup command copied. Paste it in Termux.",Toast.LENGTH_LONG).show();}
         openTermux();
     }
-    private void autoSetupConsent(){
-        new AlertDialog.Builder(this).setTitle("Run Linux setup in Termux?")
-            .setMessage("Android will ask for broad Termux command permission. Grant it only if you trust AccordCode; we send only the fixed setup command to a visible terminal.\n\nTermux also requires you to set allow-external-apps = true in ~/.termux/termux.properties. Copy the command instead if you prefer not to grant permission.")
-            .setNegativeButton("Cancel",null).setNeutralButton("Copy instead",(d,w)->copySetupCommand())
-            .setPositiveButton("Run setup",(d,w)->{
-                if(!hasTermux()){openOfficialTermux();return;}
-                if(checkSelfPermission(LinuxSetup.PERMISSION)!=PackageManager.PERMISSION_GRANTED){
-                    launchingSetup=true;requestPermissions(new String[]{LinuxSetup.PERMISSION},RUN_TERMUX);
-                }else launchSetup();
-            }).show();
-    }
-    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
-        super.onRequestPermissionsResult(code,permissions,grants);
-        if(code!=RUN_TERMUX||!launchingSetup)return;
-        launchingSetup=false;
-        if(grants.length==1&&grants[0]==PackageManager.PERMISSION_GRANTED)launchSetup();
-        else if(linuxStatus!=null){
-            linuxStatus.setTextColor(MUTED);
-            linuxStatus.setText("Permission not granted. You can copy the setup command instead.");
-        }
-    }
-    private void launchSetup(){
-        if(!hasTermux()||checkSelfPermission(LinuxSetup.PERMISSION)!=PackageManager.PERMISSION_GRANTED)return;
-        Intent intent=new Intent("com.termux.RUN_COMMAND");
-        intent.setClassName(LinuxSetup.PACKAGE,"com.termux.app.RunCommandService");
-        intent.putExtra("com.termux.RUN_COMMAND_PATH",LinuxSetup.BASH);
-        intent.putExtra("com.termux.RUN_COMMAND_ARGUMENTS",LinuxSetup.arguments());
-        intent.putExtra("com.termux.RUN_COMMAND_WORKDIR",LinuxSetup.HOME);
-        intent.putExtra("com.termux.RUN_COMMAND_BACKGROUND",false);
-        intent.putExtra("com.termux.RUN_COMMAND_SESSION_ACTION","0");
-        intent.putExtra("com.termux.RUN_COMMAND_COMMAND_LABEL","AccordCode Linux setup");
-        try{
-            if(startService(intent)==null)throw new IllegalStateException();
-            if(linuxStatus!=null){linuxStatus.setTextColor(BLUE);linuxStatus.setText("Setup requested. Open the Termux terminal/notification, finish setup and the keyring prompt, then paste the server token.");}
-        }catch(Exception ex){
-            if(linuxStatus!=null){linuxStatus.setTextColor(RED);linuxStatus.setText("Termux did not accept the setup request. Check its external-apps setting or copy the command.");}
-        }
-    }
     private void checkPhoneEngine(){
         final TextView target=linuxStatus;if(target==null)return;
         target.setTextColor(MUTED);target.setText("Checking local engine…");
@@ -633,7 +663,7 @@ public final class MainActivity extends Activity {
             });
         });
     }
-    private void showLinuxHelp(){
+    private void showManualLinuxHelp(){
         if(linuxDialog!=null&&linuxDialog.isShowing())return;
         LinearLayout box=column();box.setPadding(dp(18),dp(10),dp(18),dp(8));
         boolean installed=hasTermux();
@@ -641,12 +671,12 @@ public final class MainActivity extends Activity {
         box.addView(strong(installed?"Installed":"Install Termux",15,TEXT));spacer(box,5);
         if(!installed){
             box.addView(button("Official installation",true,v->openOfficialTermux()),fill(46));spacer(box,5);
-            box.addView(button("I installed Termux",false,v->{linuxDialog.dismiss();showLinuxHelp();}),fill(44));
+            box.addView(button("I installed Termux",false,v->{linuxDialog.dismiss();showManualLinuxHelp();}),fill(44));
         }
         spacer(box,10);rule(box);spacer(box,10);
         box.addView(label("2  Linux runtime",12,MUTED));spacer(box,5);
         box.addView(label("Downloads verified Debian/AccordCode runtime into Termux private storage. Existing projects are retained.",13,MUTED));spacer(box,8);
-        Button run=button("Set up & start Linux",true,v->autoSetupConsent());run.setEnabled(installed);box.addView(run,fill(46));spacer(box,5);
+        
         Button copy=button("Copy command & open Termux",false,v->copySetupCommand());copy.setEnabled(installed);box.addView(copy,fill(44));spacer(box,5);
         TextView details=label("Fixed command · expand to review",12,BLUE);details.setClickable(true);details.setFocusable(true);box.addView(details,fill(38));
         TextView command=label(LinuxSetup.COMMAND,12,TEXT);command.setTypeface(Typeface.MONOSPACE);command.setTextIsSelectable(true);
@@ -662,8 +692,58 @@ public final class MainActivity extends Activity {
         dialog.show();if(installed)checkPhoneEngine();
     }
 
+    private void showLinuxHelp(){
+        if(linuxDialog!=null&&linuxDialog.isShowing())return;
+        LinearLayout box=column();box.setPadding(dp(20),dp(12),dp(20),dp(10));
+        box.addView(strong("Private Linux workspace",19,TEXT));
+        spacer(box,6);box.addView(label("Debian ARM64 runs on this phone. AccordCode installs and starts automatically. No Termux, root or separate app needed.",13,MUTED));
+        spacer(box,14);linuxStatus=label(vm.available()?vm.status:"Embedded Linux is not available in this build or on this device.",13,vm.available()?TEXT:RED);box.addView(linuxStatus);
+        ProgressBar progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);box.addView(progress,fill(8));
+        spacer(box,12);
+        Button primary=button(vm.installed()?"Start Linux":"Install Linux",true,v->{});
+        box.addView(primary,fill(48));spacer(box,6);
+        Button fallback=button("Manual Termux setup (optional)",false,v->{linuxDialog.dismiss();showManualLinuxHelp();});box.addView(fallback,fill(44));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("This phone").setView(box).setNegativeButton("Close",null).create();
+        linuxDialog=dialog;final boolean[] autoOpen={false};
+        primary.setOnClickListener(v->{
+            if(vm.ready){connectEmbedded(dialog);return;}
+            if(vm.busy){new Thread(()->vm.stop()).start();return;}
+            if(!vm.available())return;
+            if(vm.installed()){autoOpen[0]=true;startEmbedded();return;}
+            new AlertDialog.Builder(this).setTitle("Install Linux?")
+                .setMessage("Download verified Debian and AccordCode files over HTTPS (up to 900 MiB for Debian, up to 64 MiB for AccordCode, plus Linux packages on first boot). Wi-Fi recommended. Needs at least 2 GiB free and uses a growing 8 GiB virtual disk. Existing projects will not be replaced.")
+                .setNegativeButton("Cancel",null).setPositiveButton("Install",(d,w)->{autoOpen[0]=true;startEmbedded();}).show();
+        });
+        final Runnable[] refresh={null};
+        refresh[0]=()->{
+            if(!dialog.isShowing()||isFinishing()||isDestroyed())return;
+            linuxStatus.setText(vm.available()?vm.status:"Embedded Linux is not available in this build or on this device.");
+            progress.setVisibility(vm.busy?View.VISIBLE:View.GONE);progress.setIndeterminate(vm.percent<0);if(vm.percent>=0)progress.setProgress(vm.percent);
+            primary.setEnabled(vm.available());primary.setText(vm.ready?"Open workspace":vm.busy?"Cancel / stop":vm.installed()?"Start Linux":"Install Linux");
+            if(vm.ready&&autoOpen[0]){connectEmbedded(dialog);return;}
+            ui.postDelayed(refresh[0],400);
+        };
+        dialog.setOnDismissListener(v->{ui.removeCallbacks(refresh[0]);if(linuxDialog==dialog){linuxDialog=null;linuxStatus=null;}});
+        dialog.show();refresh[0].run();
+    }
+    private void startEmbedded(){
+        try{startForegroundService(new Intent(this,LinuxService.class));}
+        catch(Exception e){if(linuxStatus!=null)linuxStatus.setText("Android refused Linux startup. Reopen the app and try again.");}
+    }
+    private void connectEmbedded(AlertDialog dialog){
+        try{
+            String token=vm.token;
+            if(!vm.ready||token==null)return;
+            Endpoint endpoint=Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN);
+            JSONObject saved=new JSONObject().put("id",EmbeddedLinux.LOCAL_ID).put("name","Phone Linux").put("origin",endpoint.origin)
+                .put("role","admin").put("status","approved").put("token",Vault.encrypt(EmbeddedLinux.LOCAL_ID,endpoint,token));
+            if(!save(saved))throw new IOException("Cannot save workspace.");
+            dialog.dismiss();showWorkspaces("");openProject(saved);
+        }catch(Exception e){if(linuxStatus!=null){linuxStatus.setTextColor(RED);linuxStatus.setText("Could not open local workspace. Retry.");}}
+    }
+
     @Override protected void onResume(){
-        super.onResume();if(linuxDialog!=null&&linuxDialog.isShowing()&&!launchingSetup)checkPhoneEngine();
+        super.onResume();
     }
 
     @Override public void onBackPressed() {
