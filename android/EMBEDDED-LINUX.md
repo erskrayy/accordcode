@@ -10,6 +10,7 @@ optional manual Termux workflow remain available.
    published checksums over HTTPS. Where present, an immutable signed-APK
    engine asset and its SHA-256 replace the engine download. Debian installs
    required packages during first boot and therefore still needs Internet.
+   Interrupted or failed package provisioning retries on the next VM launch.
 3. The private VM disk grows up to 8 GiB. At least 2 GiB host free space is
    required for initial setup (Debian download, seed and temporary disk).
 4. When the guest passes its authenticated health check, the launcher opens
@@ -50,3 +51,14 @@ advertised DNS server addresses to that private file; it never substitutes
 a random public resolver. Guest DNS operates through QEMU NAT and does not
 promise Android's Private DNS transport semantics. A physical-device
 network test is still needed. No broad storage permission is requested.
+
+Standalone preview release builds also require the verified headless native
+payload (see [native packaging](native-qemu/README.md)). The optional JACK
+backend fails initialization intentionally; the guest has no audio device.
+A complete ARM64 Debian fixture test at 768 MiB verified automatic bootstrap,
+administrator API authentication, creation of a native model connection, a
+real approved workspace file write, and preservation of that file and the
+Secret Service provider credential across a full VM shutdown and reboot.
+A forced package-index failure was separately verified to recover on the next
+boot without deleting the project. These are actual guest integration tests,
+not a claim of successful download or first run on a physical Android device.

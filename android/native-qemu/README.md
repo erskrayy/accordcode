@@ -1,9 +1,11 @@
-# Standalone Android QEMU experiment (NOT APPROVED FOR DISTRIBUTION)
+# Standalone Android QEMU packaging (experimental)
 
 This packages QEMU's native Android/Bionic executables and their actual ELF closure from
 the upstream official Termux package repository, without installing the Termux app.
-The output is intentionally private until all licenses/corresponding sources are
-complete and device testing succeeds. It is **not** an attempt to execute downloaded
+The unmodified original native dependency closure is an internal experiment and is
+not the standalone preview payload. The preview uses the explicitly documented
+headless-only JACK unavailability shim below; it still requires corresponding
+source, notices and runtime verification. It is **not** an attempt to execute downloaded
 files inside writable application data. The installed APK must package files under
 `lib/arm64-v8a` and optionally `lib/x86_64`, with
 `android:extractNativeLibs="true"`. Use target SDK >= 34 and no root or security-policy changes.
@@ -34,7 +36,7 @@ Use:
   coordinator must write the current device resolver addresses to this file in its
   private VM working directory. Network functionality remains a release test.
 
-## Redistribution blocker
+## Original upstream closure and source obligations
 
 The closure includes about 61 upstream packages (including LGPL/GPL and AGPL
 components such as libdb). The owner map, shipped package metadata, verified
@@ -49,3 +51,26 @@ build/relink/install instructions. A list of URLs or the QEMU tarball alone is
 not enough. A minimal QEMU source build without audio/SPICE/USB/network-library
 features may drastically reduce both APK size and this legal burden. See the
 proof harness under proof/; it is not the product APK.
+
+## Standalone preview headless variant
+
+The Android app has no use for JACK audio. Set
+`ACCORD_HEADLESS_JACK_SHIM=1` when invoking `prepare.sh` and supply
+`ACCORD_SHIM_CC_ARM64` and `ACCORD_SHIM_CC_X86_64` as needed. The independent
+MIT-licensed, freestanding shim implements only the JACK C ABI imported by the
+bundled QEMU and explicitly fails client creation. It is not JACK and does not
+provide sound. The packaging script verifies each QEMU import, rebuilds the ELF
+dependency graph, removes unneeded Berkeley DB and libsamplerate binaries, and
+records the replacement's own hash, compiler and source. The resulting preview
+contains 69 native files per ABI; the original graph has 71. The complete
+corresponding-source archive may retain the original upstream source as a
+documented superset; its final binary manifest describes what is actually
+packaged. See `SOURCE-REBUILD.md` and the release's corresponding-source archive.
+
+For a release APK, copy the generated manifest and notices into
+`android/app/src/main/assets/third-party-licenses/` (manifest files in its
+`manifest/` subdirectory). Build with both
+`ACCORD_REQUIRE_EMBEDDED_LINUX=1 ACCORD_REQUIRE_HEADLESS_JACK_SHIM=1`.
+The Python 3.11+ verifier checks every native file and firmware/data asset,
+rejects any missing or extra files, and refuses the unmodified JACK/Berkeley DB
+closure. This is not an assertion of legal review or compatibility certification.
