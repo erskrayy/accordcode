@@ -12,9 +12,10 @@ import java.util.zip.GZIPInputStream;
 final class RuntimeFiles {
     interface Progress {void report(long bytes,long total) throws IOException;}
     static String hex(byte[] bytes){StringBuilder b=new StringBuilder();for(byte n:bytes)b.append(String.format(Locale.ROOT,"%02x",n&255));return b.toString();}
-    static String digest(File f,String algorithm) throws Exception {
-        MessageDigest md=MessageDigest.getInstance(algorithm);
-        try(InputStream in=new FileInputStream(f)){byte[] b=new byte[65536];for(int n;(n=in.read(b))!=-1;)md.update(b,0,n);}
+    static String digest(File f,String algorithm) throws Exception {return digest(f,algorithm,(a,b)->{});}
+    static String digest(File f,String algorithm,Progress progress) throws Exception {
+        MessageDigest md=MessageDigest.getInstance(algorithm);long total=f.length(),done=0;
+        try(InputStream in=new FileInputStream(f)){byte[] b=new byte[65536];for(int n;(n=in.read(b))!=-1;){md.update(b,0,n);done+=n;progress.report(done,total);}}
         return hex(md.digest());
     }
     static String checksum(String manifest,String file,int width) throws IOException{

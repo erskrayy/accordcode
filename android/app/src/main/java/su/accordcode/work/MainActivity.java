@@ -736,7 +736,7 @@ public final class MainActivity extends Activity {
         refresh[0]=()->{
             if(!dialog.isShowing()||isFinishing()||isDestroyed())return;
             linuxStatus.setText(vm.available()?vm.status:"Embedded Linux is not available in this build or on this device.");
-            progress.setVisibility(vm.busy?View.VISIBLE:View.GONE);progress.setIndeterminate(vm.percent<0);if(vm.percent>=0)progress.setProgress(vm.percent);
+            progress.setVisibility((vm.busy||vm.stopping)?View.VISIBLE:View.GONE);progress.setIndeterminate(vm.percent<0);if(vm.percent>=0)progress.setProgress(vm.percent);
             primary.setEnabled(vm.available()&&!vm.stopping);primary.setText(vm.stopping?"Stopping…":vm.ready?"Open workspace":vm.busy?"Cancel / stop":vm.installed()?"Start Linux":"Install Linux");
             stop.setVisibility(vm.ready?View.VISIBLE:View.GONE);stop.setEnabled(!vm.stopping);
             repair.setVisibility(vm.canRepair()?View.VISIBLE:View.GONE);

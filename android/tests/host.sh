@@ -33,3 +33,7 @@ fi
 
 javac -d "$tmp" "$src/GuestBootConsole.java" tests/GuestBootConsoleTest.java
 java -cp "$tmp" su.accordcode.work.GuestBootConsoleTest
+if [ -n "${JSON_JAR:-}" ]; then
+  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/PollingInputStream.java" "$src/LinuxFailure.java" tests/PollingInputTest.java
+  java -cp "$JSON_JAR:$tmp" su.accordcode.work.PollingInputTest
+fi

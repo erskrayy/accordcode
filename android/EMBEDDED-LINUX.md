@@ -110,3 +110,26 @@ are not eligible for this repair. Guest progress sent by older installed
 engines may be less detailed; the authenticated legacy startup protocol is
 still supported. The hotfix does not promise a particular boot speed on every
 Android phone or change the CPU emulation model.
+
+## Android local-socket and shutdown hotfix (1.0.4)
+
+Android's native `LocalSocket` implementation may report a receive timeout
+as a plain `IOException` (native `EAGAIN`) instead of
+`SocketTimeoutException`. That caused the 1.0.3 guest reader to abort on the
+first quiet boot interval on affected devices. Android 1.0.4 polls the actual
+private descriptor with `Os.poll`, generates an explicit idle timeout only
+when no data is ready, and preserves partially received protocol lines.
+EOF, closed descriptors and I/O errors remain errors; they are not swallowed
+as harmless timeouts.
+
+Failures report a fixed setup stage/code with no raw private paths or guest
+logs, and the latest safe failure is retained across an app restart. The VM
+worker is the sole QEMU shutdown owner. Stop requests cancel setup without
+holding the lifecycle monitor, the notification shows the remaining graceful
+shutdown time, and the original error remains visible after shutdown. The
+existing 60s grace period protects package-manager/filesystem writes; no
+second caller independently terminates the VM. If forced shutdown is necessary
+the notification stays present until the owned process actually exits.
+
+Version 1.0.4 (10005) is an in-place Android APK update: no project, disk,
+keyring, seed, package manifest or CPU-emulation model changes are required.

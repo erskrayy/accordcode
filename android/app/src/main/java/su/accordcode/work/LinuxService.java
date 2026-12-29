@@ -14,7 +14,7 @@ public final class LinuxService extends Service {
     private final Handler handler=new Handler(Looper.getMainLooper());
     private EmbeddedLinux vm;
     private final Runnable ticker=new Runnable(){public void run(){
-        if(vm!=null&&(vm.busy||vm.ready)){
+        if(vm!=null&&(vm.busy||vm.ready||vm.stopping)){
             getSystemService(NotificationManager.class).notify(NOTIFICATION,notification());handler.postDelayed(this,1000);
         }
     }};
@@ -27,18 +27,18 @@ public final class LinuxService extends Service {
         PendingIntent stop=PendingIntent.getService(this,11,new Intent(this,LinuxService.class).setAction("stop"),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b=new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_linux_status).setContentTitle("AccordCode Linux")
             .setContentText(vm.status).setStyle(new Notification.BigTextStyle().bigText(vm.status)).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_SERVICE).addAction(new Notification.Action.Builder(null,"Stop Linux",stop).build());
-        if(vm.busy)b.setProgress(100,Math.max(0,vm.percent),vm.percent<0);
+        if(vm.busy||vm.stopping)b.setProgress(100,Math.max(0,vm.percent),vm.percent<0);
         return b.build();
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
         if(intent!=null&&"stop".equals(intent.getAction())){
-            if(vm.busy||vm.ready)new Thread(()->vm.stop(),"linux-stop").start();else stopSelf();
+            if(vm.busy||vm.ready||vm.stopping)new Thread(()->vm.stop(),"linux-stop").start();else stopSelf();
             return START_NOT_STICKY;
         }
         startForeground(NOTIFICATION,notification());
         if(!vm.busy&&!vm.ready&&!vm.start(()->handler.post(()->{if(!vm.busy&&!vm.ready&&!vm.stopping)stopSelf();}))){stopSelf();return START_NOT_STICKY;}
         handler.removeCallbacks(ticker);handler.post(ticker);return START_NOT_STICKY;
     }
-    @Override public void onDestroy(){handler.removeCallbacksAndMessages(null);stopForeground(STOP_FOREGROUND_REMOVE);getSystemService(NotificationManager.class).cancel(NOTIFICATION);if(vm.busy||vm.ready)new Thread(()->vm.stop(),"linux-destroy").start();super.onDestroy();}
+    @Override public void onDestroy(){handler.removeCallbacksAndMessages(null);stopForeground(STOP_FOREGROUND_REMOVE);getSystemService(NotificationManager.class).cancel(NOTIFICATION);if(vm.busy||vm.ready||vm.stopping)new Thread(()->vm.stop(),"linux-destroy").start();super.onDestroy();}
     @Override public IBinder onBind(Intent i){return null;}
 }

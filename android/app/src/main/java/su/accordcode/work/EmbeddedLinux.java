@@ -37,6 +37,7 @@ final class EmbeddedLinux {
     volatile boolean busy,ready,stopping;
     volatile String token;
     private volatile Process qemu;
+    private volatile LinuxFailure.Stage stage=LinuxFailure.Stage.STORAGE;
     private volatile PinnedDownload.Transfer downloads;
     private boolean forcedStop;
     private volatile LocalSocket bootstrap;
@@ -84,6 +85,7 @@ final class EmbeddedLinux {
         context=c;root=new File(c.getFilesDir(),"linux");disk=new File(root,"disk.qcow2");seed=new File(root,"seed.img");
         nativeDir=new File(c.getApplicationInfo().nativeLibraryDir);data=new File(root,"qemu-data");
         socket=new File(c.getFilesDir(),"boot.sock");qmpSocket=new File(c.getFilesDir(),"qmp.sock");
+        String saved=c.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).getString("last-safe-failure",null);if(saved!=null&&!saved.isEmpty())status=saved;
     }
     boolean available(){
         if(!(Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a")||Arrays.asList(Build.SUPPORTED_ABIS).contains("x86_64"))||
@@ -107,6 +109,7 @@ final class EmbeddedLinux {
     static String secret(){byte[] b=new byte[32];RNG.nextBytes(b);return RuntimeFiles.hex(b);}
     private void cancelled()throws IOException{if(stopping||Thread.currentThread().isInterrupted())throw new IOException("Linux setup cancelled.");}
     private void report(String state,int amount){status=state;percent=amount;}
+    private void stage(LinuxFailure.Stage next){stage=next;}
     private RuntimeFiles.Progress progress(String label){
         return (done,total)->{cancelled();report(label+" · "+(done/1048576)+" MiB"+(total>0?" / "+(total/1048576)+" MiB":""),total>0?(int)(done*100/total):-1);};
     }
@@ -115,59 +118,81 @@ final class EmbeddedLinux {
         if(!available()){status="Embedded runtime is missing from this APK or unsupported by this phone.";return false;}
         busy=true;ready=false;stopping=false;forcedStop=false;token=null;downloads=new PinnedDownload.Transfer();
         initialSetup=!readyMarker().isFile()||repairRequested;guestPhaseReceived=false;bootConsolePhase=null;bootConsoleAt=0;bootConsoleError=null;keepSetupAwake();report("Preparing Linux…",-1);
-        Thread t=new Thread(()->{try{recoverPreviousVm();setup();boot();if(!stopping)report("Linux stopped.",-1);}
-            catch(Exception e){if(!stopping)report(safeError(e),-1);}
+        Thread t=new Thread(()->{
+            String failure=null;
+            try{stage(LinuxFailure.Stage.RECOVER);recoverPreviousVm();stage(LinuxFailure.Stage.STORAGE);setup();boot();}
+            catch(Exception e){if(!stopping){failure=LinuxFailure.safe(stage,e);context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putString("last-safe-failure",failure).apply();}}
             finally{
-                // stop() holds this same monitor until graceful shutdown (or
-                // its explicit forced-stop fallback) completes. The worker
-                // must not race that wait with an earlier unconditional kill.
+                // One owner (this worker) performs shutdown. Stop merely requests
+                // cancellation; it never holds a monitor while waiting for QEMU.
+                boolean userStopped=stopping;
+                Process p=qemu;boolean hadVm=p!=null;
                 synchronized(this){
-                    boolean stoppedDuringSetup=qemu==null;
-                    // A setup timeout/failure can interrupt dpkg or a filesystem
-                    // write. Ask the owned VM to power off before forced fallback.
-                    if(!stopping&&qemu!=null&&qemu.isAlive()){
-                        String failure=status;report(failure+" Shutting down Linux safely…",-1);
-                        try{requestPowerdown();qemu.waitFor(GRACEFUL_SHUTDOWN_SECONDS,TimeUnit.SECONDS);}catch(Exception ignored){}
-                        if(qemu.isAlive())report(failure+" Guest did not shut down; uncommitted writes may be lost.",-1);else report(failure,-1);
-                    }
-                    stopProcess();
-                    if(stopping)report(forcedStop?"Linux stopped after a forced shutdown. Uncommitted guest writes may have been lost.":stoppedDuringSetup?"Linux stopped. Setup can be resumed.":"Linux stopped.",-1);
+                    if(p!=null&&p.isAlive()){stopping=true;busy=true;}
+                    ready=false;token=null;releaseSetupWakeLock();
+                }
+                LocalSocket channel=bootstrap;
+                if(channel!=null)try{channel.close();}catch(IOException ignored){}
+                if(p!=null&&p.isAlive())shutdownOwnedVm(p,failure);
+                synchronized(this){
+                    if(failure!=null)report(failure+(forcedStop?" Guest was forcibly stopped; uncommitted writes may have been lost.":""),-1);
+                    else if(forcedStop)report("Linux stopped after a forced shutdown. Uncommitted guest writes may have been lost.",-1);
+                    else if(userStopped&&!hadVm)report("Linux setup stopped. Saved downloads and projects are preserved.",-1);
+                    else report("Linux stopped.",-1);
                     qemu=null;bootstrap=null;downloads=null;busy=false;ready=false;stopping=false;token=null;initialSetup=false;repairRequested=false;releaseSetupWakeLock();
                 }
                 ended.run();
-            }},"accordcode-linux");
+            }}, "accordcode-linux");
         try{t.start();return true;}
         catch(RuntimeException e){releaseSetupWakeLock();busy=false;initialSetup=false;repairRequested=false;downloads=null;report("Linux failed: Android could not start the VM worker.",-1);return false;}
     }
-    private static String safeError(Exception e){
-        // Exception messages from filesystem/guest/HTTP may contain private paths or arbitrary text.
-        if(e instanceof UnknownHostException)return "Download failed: DNS could not resolve the Linux download server. Check Internet access and retry.";
-        if(e instanceof SocketTimeoutException)return "Download timed out. Check Internet access and retry; existing files are preserved.";
-        String m=e.getMessage();
-        if(m!=null&&(m.startsWith("Download ")||m.startsWith("Missing trusted")||m.startsWith("Ambiguous artifact")||m.startsWith("Linux needs")||m.startsWith("Linux failed")||m.startsWith("Guest did not")||m.startsWith("Local port")||m.startsWith("Secure Linux keyring")))return m;
-        return "Linux setup failed ("+e.getClass().getSimpleName()+"). Retry without deleting projects.";
+    void stop(){
+        final PinnedDownload.Transfer transfer;
+        synchronized(this){
+            if(stopping||(!busy&&!ready&&qemu==null))return;
+            stopping=true;releaseSetupWakeLock();transfer=downloads;
+            report(qemu==null?"Cancelling Linux setup · saved files will be kept":"Stop requested · preparing graceful guest shutdown",-1);
+        }
+        if(transfer!=null)transfer.cancel();
+        // The bootstrap reader polls in bounded intervals, and the running VM
+        // loop observes this flag. Do not race the worker with socket close or
+        // a second QMP shutdown request here.
     }
-    synchronized void stop(){
-        if(stopping||(!busy&&!ready&&qemu==null))return;stopping=true;releaseSetupWakeLock();report("Stopping Linux safely…",-1);
-        PinnedDownload.Transfer transfer=downloads;if(transfer!=null)transfer.cancel();
-        LocalSocket s=bootstrap;if(s!=null){try{s.close();}catch(IOException ignored){}}
-        // The boot thread owns cleanup. Request ACPI powerdown while VM is still running.
-        Process p=qemu;
-        if(p!=null&&p.isAlive()){
-            // A newly spawned QEMU may not have opened QMP yet. Try briefly
-            // rather than forcing it down while it is opening the disk.
-            for(int attempt=0;attempt<4&&p.isAlive();attempt++){
-                try{requestPowerdown();break;}catch(Exception ignored){try{Thread.sleep(500);}catch(InterruptedException e){Thread.currentThread().interrupt();break;}}
-            }
-            try{p.waitFor(GRACEFUL_SHUTDOWN_SECONDS,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}
-            if(p.isAlive()){forcedStop=true;report("Linux did not respond to graceful shutdown; stopping VM may lose uncommitted writes.",-1);stopProcess();}
+    private void shutdownOwnedVm(Process p,String failure){
+        String prefix=failure==null?"":failure+" ";
+        boolean requested=false;
+        for(int attempt=0;attempt<4&&p.isAlive();attempt++){
+            report(prefix+"Requesting graceful Linux shutdown ("+(attempt+1)+"/4)…",-1);
+            try{requestPowerdown();requested=true;break;}
+            catch(Exception ignored){try{Thread.sleep(500);}catch(InterruptedException interrupted){/* complete cleanup */}}
+        }
+        // Keep the established 60-second budget even if the QMP request fails:
+        // a guest may still be committing dpkg changes or have accepted a
+        // powerdown that did not return a reply.
+        long deadline=SystemClock.elapsedRealtime()+GRACEFUL_SHUTDOWN_SECONDS*1000L;
+        while(p.isAlive()&&SystemClock.elapsedRealtime()<deadline){
+            long remaining=Math.max(0,(deadline-SystemClock.elapsedRealtime()+999)/1000);
+            report(prefix+(requested?"Graceful Linux shutdown":"Waiting for Linux shutdown")+" · "+remaining+"s remaining",-1);
+            try{p.waitFor(1,TimeUnit.SECONDS);}catch(InterruptedException ignored){}
+        }
+        if(p.isAlive()){
+            forcedStop=true;
+            report(prefix+"Guest did not shut down gracefully. Stopping the owned VM; uncommitted writes may be lost.",-1);
+            p.destroy();
+            try{p.waitFor(4,TimeUnit.SECONDS);}catch(InterruptedException ignored){}
+            if(p.isAlive())p.destroyForcibly();
+        }
+        // Do not clear the process reference or notification while Android
+        // still reports it as alive (for example, uninterruptible host I/O).
+        while(p.isAlive()){
+            report(prefix+"Android has not released the Linux process. Wait; if it stays stuck, use Android App info → Force stop (not Clear storage).",-1);
+            try{p.waitFor(1,TimeUnit.SECONDS);}catch(InterruptedException ignored){}
         }
     }
     private void requestPowerdown() throws Exception {
         try(LocalSocket qmp=new LocalSocket()){
             qmp.connect(new LocalSocketAddress(qmpSocket.getAbsolutePath(),LocalSocketAddress.Namespace.FILESYSTEM));
-            qmp.setSoTimeout(3000);
-            QmpProtocol.powerdown(qmp.getInputStream(),qmp.getOutputStream());
+            QmpProtocol.powerdown(LocalSocketPoll.input(qmp,3000,5000),qmp.getOutputStream());
         }
     }
     private boolean previousQmpListening(){
@@ -191,16 +216,11 @@ final class EmbeddedLinux {
         if(!sent)throw new IOException("Linux failed to stop a previous VM safely. Close AccordCode and retry; existing disk was preserved.");
         long deadline=android.os.SystemClock.elapsedRealtime()+GRACEFUL_SHUTDOWN_SECONDS*1000L;
         while(android.os.SystemClock.elapsedRealtime()<deadline){
-            cancelled();
+            cancelled();report("Stopping previous local Linux safely · "+Math.max(0,(deadline-SystemClock.elapsedRealtime()+999)/1000)+"s remaining",-1);
             if(!previousQmpListening())return;
             Thread.sleep(1000);
         }
         throw new IOException("Linux failed to stop a previous VM safely. Close AccordCode and retry; existing disk was preserved.");
-    }
-    private void stopProcess(){
-        LocalSocket s=bootstrap;if(s!=null){try{s.close();}catch(IOException ignored){}}
-        Process p=qemu;if(p!=null){p.destroy();try{if(!p.waitFor(4,TimeUnit.SECONDS))p.destroyForcibly();}catch(InterruptedException e){p.destroyForcibly();Thread.currentThread().interrupt();}}
-        ready=false;
     }
     private String keyring()throws Exception{
         SharedPreferences prefs=context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE);
@@ -252,8 +272,13 @@ final class EmbeddedLinux {
     }
     private void resize(File f)throws Exception{
         Process p=command("libaccordqemuimg.so","resize","-f","qcow2",f.getAbsolutePath(),"8G").start();drain(p);
-        if(!p.waitFor(60,TimeUnit.SECONDS)||p.exitValue()!=0){p.destroyForcibly();throw new IOException("Linux failed to prepare its virtual disk.");}
+        try{
+            long deadline=SystemClock.elapsedRealtime()+60000;
+            while(p.isAlive()&&SystemClock.elapsedRealtime()<deadline){cancelled();p.waitFor(1,TimeUnit.SECONDS);}
+            cancelled();if(p.isAlive()||p.exitValue()!=0)throw new IOException("Linux failed to prepare its virtual disk.");
+        }finally{if(p.isAlive()){p.destroyForcibly();try{p.waitFor(5,TimeUnit.SECONDS);}catch(InterruptedException ignored){}}}
     }
+    private String hash(File f,String algorithm)throws Exception{return RuntimeFiles.digest(f,algorithm,(a,b)->cancelled());}
     private void copyAsset(String src,File dst)throws IOException{
         String[] files=context.getAssets().list(src);
         if(files!=null&&files.length>0){mkdir(dst);for(String f:files){cancelled();copyAsset(src+"/"+f,new File(dst,f));}return;}
@@ -269,7 +294,7 @@ final class EmbeddedLinux {
         if(done!=total)throw new IOException("Linux failed to copy its verified disk.");cancelled();
     }
     private void repairSeed()throws Exception{
-        RuntimeManifest manifest=runtimeManifest();
+        stage(LinuxFailure.Stage.VERIFY_SEED);RuntimeManifest manifest=runtimeManifest();
         String imageMarker=new String(Files.readAllBytes(new File(root,"runtime-v2").toPath()),StandardCharsets.US_ASCII).trim();
         if(!manifest.image.hash.equals(imageMarker))throw new IOException("Linux failed: old Linux image version differs from this repair bundle. Existing environment preserved.");
         String id=context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).getString("instance-id",null);
@@ -293,19 +318,19 @@ final class EmbeddedLinux {
             SeedPackageVerifier.verify(extracts.get(RuntimeManifest.PACKAGE_TAR),manifest,progress("Checking all saved offline packages"));
             File existingEngine=extracts.get("accordcode-linux-aarch64");
             String oldHash=RuntimeFiles.checksum(new String(Files.readAllBytes(extracts.get("engine.sha256").toPath()),StandardCharsets.US_ASCII),existingEngine.getName(),64);
-            cancelled();if(!RuntimeFiles.digest(existingEngine,"SHA-256").equals(oldHash))throw new IOException("Linux failed: existing seed engine checksum mismatch; original disk preserved.");
+            cancelled();if(!hash(existingEngine,"SHA-256").equals(oldHash))throw new IOException("Linux failed: existing seed engine checksum mismatch; original disk preserved.");
             File packagedEngine=new File(stage,"packaged-engine"),packagedHash=new File(stage,"packaged-engine.sha256");
             copyAsset("embedded-guest/accordcode-linux-aarch64",packagedEngine);copyAsset("embedded-guest/engine.sha256",packagedHash);
             String trustedHash=RuntimeFiles.checksum(new String(Files.readAllBytes(packagedHash.toPath()),StandardCharsets.US_ASCII),existingEngine.getName(),64);
-            if(!RuntimeFiles.digest(packagedEngine,"SHA-256").equals(trustedHash)||!trustedHash.equals(oldHash))
+            if(!hash(packagedEngine,"SHA-256").equals(trustedHash)||!trustedHash.equals(oldHash))
                 throw new IOException("Linux failed: existing engine does not match this repair release; original disk and seed preserved.");
             Map<String,File> inputs=new LinkedHashMap<>();
             for(String name:GUEST){File f=new File(stage,name);copyAsset("embedded-guest/"+name,f);inputs.put(name,f);}
             inputs.putAll(extracts);
-            Cidata.create(replacement,inputs,progress("Rebuilding verified Linux bootstrap"));
+            stage(LinuxFailure.Stage.BUILD_SEED);Cidata.create(replacement,inputs,progress("Rebuilding verified Linux bootstrap"));
             cancelled();report("Checking repaired bootstrap image…",-1);
             SeedReader.extract(replacement,Collections.emptyMap(),limits,(a,b)->cancelled());
-            String sha=RuntimeFiles.digest(replacement,"SHA-256");cancelled();
+            String sha=hash(replacement,"SHA-256");cancelled();
             File backup=seedBackup();
             if(!backup.exists()){
                 try{Files.createLink(backup.toPath(),seed.toPath());}
@@ -314,7 +339,7 @@ final class EmbeddedLinux {
                         throw new IOException("Linux needs more free storage to preserve the old bootstrap seed safely.");
                     File copy=new File(root,"seed-backup.partial");
                     try{copyFile(seed,copy,"Backing up original bootstrap seed");
-                        if(!RuntimeFiles.digest(seed,"SHA-256").equals(RuntimeFiles.digest(copy,"SHA-256")))throw new IOException("Linux failed: bootstrap backup verification failed.");
+                        if(!hash(seed,"SHA-256").equals(hash(copy,"SHA-256")))throw new IOException("Linux failed: bootstrap backup verification failed.");
                         RuntimeFiles.replace(copy,backup);
                     }finally{copy.delete();}
                 }
@@ -354,10 +379,10 @@ final class EmbeddedLinux {
         long minimum=2L*1024*1024*1024;
         long required=Math.max(minimum-retained,manifest.image.size*2+manifest.packageBytes*3+256*RuntimeManifest.MIB-retained);
         if(new StatFs(root.getPath()).getAvailableBytes()<required)throw new IOException("Linux needs "+((required+RuntimeManifest.MIB-1)/RuntimeManifest.MIB)+" MiB free space to continue setup.");
-        report("Downloading verified Debian image…",-1);
+        stage(LinuxFailure.Stage.DOWNLOAD_IMAGE);report("Downloading verified Debian image…",-1);
         PinnedDownload.Transfer transfer=downloads;
         transfer.fetch(manifest.image.url,base,manifest.image.algorithm,manifest.image.hash,manifest.image.size,progress("Debian image"));
-        cancelled();report("Downloading verified offline dependencies…",-1);
+        cancelled();stage(LinuxFailure.Stage.DOWNLOAD_PACKAGES);report("Downloading verified offline dependencies…",-1);
         LinkedHashMap<String,File> packages=new LinkedHashMap<>();long complete=0;int index=0;
         for(RuntimeManifest.Artifact pkg:manifest.packages){
             cancelled();File file=new File(pkgDir,pkg.filename);final long prior=complete;final int number=++index;
@@ -367,7 +392,7 @@ final class EmbeddedLinux {
             catch(PinnedDownload.Unavailable unavailable){if(pkg.fallback==null)throw unavailable;transfer.fetch(pkg.fallback,file,pkg.algorithm,pkg.hash,pkg.size,packageProgress);}
             packages.put(pkg.filename,file);complete+=pkg.size;
         }
-        report("Preparing offline Linux packages…",-1);
+        stage(LinuxFailure.Stage.BUILD_SEED);report("Preparing offline Linux packages…",-1);
         File packageTar=new File(stage,RuntimeManifest.PACKAGE_TAR),tarPart=new File(stage,RuntimeManifest.PACKAGE_TAR+".partial");
         PackageTar.create(tarPart,packages,progress("Preparing offline packages"));RuntimeFiles.replace(tarPart,packageTar);
         File packageManifest=new File(stage,RuntimeManifest.PACKAGE_JSON);
@@ -376,7 +401,7 @@ final class EmbeddedLinux {
         File engine=new File(stage,"accordcode-linux-aarch64"),packagedSums=new File(stage,"packaged.sha256");
         copyAsset("embedded-guest/"+engine.getName(),engine);copyAsset("embedded-guest/engine.sha256",packagedSums);
         String expected=RuntimeFiles.checksum(new String(Files.readAllBytes(packagedSums.toPath()),StandardCharsets.US_ASCII),engine.getName(),64);
-        if(!RuntimeFiles.digest(engine,"SHA-256").equals(expected))throw new IOException("Linux failed: bundled engine checksum mismatch.");
+        if(!hash(engine,"SHA-256").equals(expected))throw new IOException("Linux failed: bundled engine checksum mismatch.");
         packagedSums.delete();
         cancelled();report("Preparing first boot…",-1);
         Map<String,File> inputs=new LinkedHashMap<>();
@@ -385,13 +410,13 @@ final class EmbeddedLinux {
         String id=prefs.getString("instance-id",null);
         if(id==null){id=UUID.randomUUID().toString();if(!prefs.edit().putString("instance-id",id).commit())throw new IOException("Cannot save VM identity.");}
         File metadata=new File(stage,"meta-data");write(metadata,"instance-id: "+id+"\nlocal-hostname: accordcode\n");inputs.put("meta-data",metadata);
-        File sums=new File(stage,"engine.sha256");write(sums,RuntimeFiles.digest(engine,"SHA-256")+"  accordcode-linux-aarch64\n");inputs.put("engine.sha256",sums);inputs.put(engine.getName(),engine);
+        File sums=new File(stage,"engine.sha256");write(sums,hash(engine,"SHA-256")+"  accordcode-linux-aarch64\n");inputs.put("engine.sha256",sums);inputs.put(engine.getName(),engine);
         inputs.put(RuntimeManifest.PACKAGE_JSON,packageManifest);inputs.put(RuntimeManifest.PACKAGE_TAR,packageTar);
         File tempSeed=new File(root,"seed.partial");Cidata.create(tempSeed,inputs,progress("Preparing verified Linux seed"));
-        String seedHash=RuntimeFiles.digest(tempSeed,"SHA-256");cancelled();
+        String seedHash=hash(tempSeed,"SHA-256");cancelled();
         File seedVersion=new File(root,"seed-v3.partial");write(seedVersion,seedHash+"\n");RuntimeFiles.replace(tempSeed,seed);RuntimeFiles.replace(seedVersion,seedMarker());
         cancelled();File tempDisk=new File(root,"disk.partial");
-        copyFile(base,tempDisk,"Preparing private virtual disk");
+        stage(LinuxFailure.Stage.COPY_DISK);copyFile(base,tempDisk,"Preparing private virtual disk");
         resize(tempDisk);cancelled();
         File marker=new File(root,"runtime-v2.partial");write(marker,manifest.image.hash+"\n");RuntimeFiles.replace(marker,new File(root,"runtime-v2"));
         RuntimeFiles.replace(tempDisk,disk);
@@ -450,7 +475,7 @@ final class EmbeddedLinux {
         write(new File(root,"resolv.conf"),text.toString());
     }
     private void boot()throws Exception{
-        cancelled();report("Starting Debian…",-1);
+        cancelled();stage(LinuxFailure.Stage.START_QEMU);report("Starting Debian…",-1);
         writeResolver();
         try(ServerSocket probe=new ServerSocket()){probe.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"),8787));}
         catch(IOException e){throw new IOException("Local port 8787 is already occupied. Stop the other Linux engine first.");}
@@ -471,31 +496,33 @@ final class EmbeddedLinux {
                 "-device","virtserialport,chardev=bootstrap,name=accordcode.bootstrap","-serial","stdio","-monitor","none","-qmp","unix:"+qmpSocket.getAbsolutePath()+",server=on,wait=off").start();
         }
         reportBootConsole("firmware");drainGuestBoot(qemu);
-        GuestWait wait=new GuestWait();long deadline=wait.began+60000;
+        stage(LinuxFailure.Stage.CONNECT_BOOTSTRAP);GuestWait wait=new GuestWait();long deadline=wait.began+60000;
         LocalSocket s=null;
         while(SystemClock.elapsedRealtime()<deadline){cancelled();if(!qemu.isAlive())throw new IOException("Linux failed: QEMU exited before opening its bootstrap socket.");
             report("Starting QEMU bootstrap socket · "+GuestProtocol.elapsed(SystemClock.elapsedRealtime()-wait.began),-1);
             try{s=new LocalSocket();s.connect(new LocalSocketAddress(socket.getAbsolutePath(),LocalSocketAddress.Namespace.FILESYSTEM));break;}catch(IOException e){if(s!=null)s.close();s=null;Thread.sleep(1000);}
         }
         if(s==null)throw new IOException("Linux failed: QEMU did not open its bootstrap socket within one minute.");
-        bootstrap=s;s.setSoTimeout(1000);InputStream in=s.getInputStream();OutputStream out=s.getOutputStream();
+        bootstrap=s;InputStream in=LocalSocketPoll.input(s,1000);OutputStream out=s.getOutputStream();
         GuestProtocol.Reader reader=new GuestProtocol.Reader();
-        awaitGuest(in,reader,wait,"ready",false);
-        cancelled();wait.phase="Debian guest ready · negotiating secure connection";wait.progress=-1;showGuestWait(wait);
+        stage(LinuxFailure.Stage.WAIT_GUEST);awaitGuest(in,reader,wait,"ready",false);
+        cancelled();stage(LinuxFailure.Stage.SEND_CREDENTIALS);wait.phase="Debian guest ready · negotiating secure connection";wait.progress=-1;showGuestWait(wait);
         JSONObject request=new JSONObject().put("version",1).put("token",bootToken).put("keyring",password).put("project",PROJECT);
         out.write((request.toString()+"\n").getBytes(StandardCharsets.UTF_8));out.flush();password=null;
         awaitGuest(in,reader,wait,"accepted",true);
         wait.phase="Starting secure keyring and AccordCode engine";wait.progress=-1;
-        awaitGuest(in,reader,wait,"running",false);
-        report("Checking local engine…",-1);
+        stage(LinuxFailure.Stage.WAIT_ENGINE);awaitGuest(in,reader,wait,"running",false);
+        stage(LinuxFailure.Stage.HEALTH);report("Checking local engine…",-1);
         ApiClient api=new ApiClient(Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN));boolean verified=false;
         for(int tries=0;tries<15&&!verified;tries++){cancelled();try{api.verifyServer();JSONObject me=api.get("/devices/me",bootToken);verified="approved".equals(me.optString("status"))&&"admin".equals(me.optString("role"));}catch(Exception ignored){}if(!verified)Thread.sleep(1000);}
         if(!verified)throw new IOException("Linux failed its authenticated health check.");
         synchronized(this){
             cancelled();if(!qemu.isAlive())throw new IOException("Linux stopped before it was ready.");
             try{write(readyMarker(),"authenticated-ready\n");seedBackup().delete();}catch(IOException ignored){/* Keep backup if readiness cannot be persisted. */}
+            context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().remove("last-safe-failure").apply();
             initialSetup=false;releaseSetupWakeLock();token=bootToken;ready=true;busy=false;report(existingLegacy()?"Linux is ready · existing preview environment preserved.":"Linux is ready.",100);
         }
-        while(qemu.isAlive())Thread.sleep(1000);
+        stage(LinuxFailure.Stage.RUNNING);while(qemu.isAlive()){cancelled();Thread.sleep(1000);}
+        if(!stopping&&qemu.exitValue()!=0)throw new IOException("Linux failed: QEMU exited unexpectedly while Linux was running.");
     }
 }
