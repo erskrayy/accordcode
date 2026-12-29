@@ -289,3 +289,16 @@ runnable without it.
   storage/workspace (and cannot switch workspace).
 - Real provider/SSE interoperability was not tested; all checks use a local
   mock provider and dummy credentials.
+
+### Local native connection configuration
+
+`POST /api/v1/desktop/connections` is an administrator-only endpoint for
+creating a model connection without a terminal (including a fresh embedded
+Android guest). Accepts exactly `name`, `base_url` (HTTPS or loopback HTTP),
+`protocol` (`open_ai_chat_completions`, `open_ai_responses`,
+`anthropic_messages`), `model_ids` (1–32 IDs) and nonempty `api_key`.
+The engine writes the credential only to its existing OS Secret Service,
+selects the created profile and returns 201 with ID/name/active and cleanup
+status. Credentials are never returned or placed in connection metadata.
+Paired devices cannot create connections. The Android native UI submits the
+masked field directly to its trusted authenticated loopback engine, not the WebView.

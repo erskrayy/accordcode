@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use accordcode_domain::{AccordError, ErrorKind, Result};
+use accordcode_domain::{AccordError, ApiProtocol, ErrorKind, Result, SecretValue};
 use hyper::{
     Request, Response, StatusCode,
     body::{Body, Bytes, Frame, Incoming},
@@ -469,6 +469,80 @@ impl Caller {
             Caller::PendingDevice(_) => Err(forbidden("Device authorization is pending approval")),
         }
     }
+}
+
+struct NewConnection {
+    name: String,
+    base_url: String,
+    protocol: ApiProtocol,
+    model_ids: Vec<String>,
+    key: SecretValue,
+}
+
+fn parse_new_connection(mut value: Value) -> std::result::Result<NewConnection, Resp> {
+    let fields = value
+        .as_object_mut()
+        .ok_or_else(|| bad_request("Expected connection fields"))?;
+    if fields.len() != 5
+        || fields.keys().any(|name| {
+            !matches!(
+                name.as_str(),
+                "name" | "base_url" | "protocol" | "model_ids" | "api_key"
+            )
+        })
+    {
+        return Err(bad_request(
+            "Expected name, base_url, protocol, model_ids and api_key",
+        ));
+    }
+    // Take ownership directly, avoiding an additional copy of the secret.
+    let secret = match fields.remove("api_key") {
+        Some(Value::String(key)) => SecretValue::from_bytes(key.into_bytes())
+            .map_err(|_| bad_request("API key must not be empty"))?,
+        _ => return Err(bad_request("Expected API key string")),
+    };
+    if secret.expose().len() > 4096 || secret.expose().iter().any(|b| b.is_ascii_control()) {
+        return Err(bad_request("Invalid API key format"));
+    }
+    let string = |key: &str, limit: usize| -> std::result::Result<String, Resp> {
+        let value = fields
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|x| !x.is_empty() && x.len() <= limit && !x.chars().any(char::is_control))
+            .ok_or_else(|| bad_request("Invalid connection name or endpoint"))?;
+        Ok(value.to_owned())
+    };
+    let name = string("name", 120)?;
+    let base_url = string("base_url", 2048)?;
+    let protocol = serde_json::from_value::<ApiProtocol>(
+        fields
+            .remove("protocol")
+            .ok_or_else(|| bad_request("Missing protocol"))?,
+    )
+    .map_err(|_| bad_request("Unsupported connection protocol"))?;
+    let model_ids = fields
+        .get("model_ids")
+        .and_then(Value::as_array)
+        .filter(|models| !models.is_empty() && models.len() <= 32)
+        .ok_or_else(|| bad_request("Provide 1–32 model IDs"))?
+        .iter()
+        .map(|model| {
+            model
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+                .map(str::to_owned)
+                .ok_or_else(|| bad_request("Invalid model ID"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(NewConnection {
+        name,
+        base_url,
+        protocol,
+        model_ids,
+        key: secret,
+    })
 }
 
 async fn read_json(req: Request<Incoming>, max: usize) -> std::result::Result<Value, Resp> {
@@ -958,6 +1032,35 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 StatusCode::OK,
                 json!({"id":id,"tools":result["tools"]}),
             ))
+        }
+        ["api", "v1", "desktop", "connections"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let input = parse_new_connection(read_json(req, 20 * 1024).await?)?;
+            let store = Arc::clone(&state.platform.store);
+            let output = tokio::task::spawn_blocking(move || {
+                let saved = store.create(
+                    input.name,
+                    input.base_url,
+                    input.protocol,
+                    input.model_ids,
+                    &input.key,
+                )?;
+                let selected = store.select_connection(&saved.profile.id).is_ok();
+                Ok::<Value, AccordError>(json!({
+                    "id": saved.profile.id.as_str(), "name": saved.profile.name,
+                    "active": selected, "cleanup_pending": saved.cleanup_pending
+                }))
+            })
+            .await
+            .map_err(|_| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage",
+                    "Could not save connection",
+                )
+            })?
+            .map_err(accord_error)?;
+            Ok(json_response(StatusCode::CREATED, output))
         }
         ["api", "v1", "models"] if method == hyper::Method::GET => state
             .platform
@@ -1687,6 +1790,7 @@ fn openapi_spec() -> Value {
             },
             "/desktop/mcp/test":{"post":{"summary":"Explicitly launch an installed MCP stdio server and list tools (admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
             "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
+            "/desktop/connections": {"post": {"summary": "Create API connection in secure local vault (administrator only; never returns credentials)", "responses": {"201": {"description":"Created"}, "400": {"description":"Invalid request"}, "403":{"description":"Administrator required"}}}},
             "/sessions": {
                 "get": {
                     "summary": "List sessions",

@@ -452,6 +452,28 @@ fn server_health_auth_web_devices_and_limits() {
             );
         }
     }
+    let add_connection = "/api/v1/desktop/connections";
+    let valid_form = r#"{"name":"fixture","base_url":"https://example.invalid/v1","protocol":"open_ai_chat_completions","model_ids":["model"],"api_key":"fixture-not-a-real-key"}"#;
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            add_connection,
+            Some(device_token),
+            Some(valid_form)
+        )
+        .0,
+        403
+    );
+    for invalid in [
+        "{}",
+        r#"{"name":"fixture","base_url":"https://example.invalid/v1","protocol":"open_ai_chat_completions","model_ids":["model"],"api_key":""}"#,
+        r#"{"name":"fixture","base_url":"https://example.invalid/v1","protocol":"invalid","model_ids":["model"],"api_key":"fixture-not-a-real-key"}"#,
+    ] {
+        let (status, body) = request(port, "POST", add_connection, Some(token), Some(invalid));
+        assert_eq!(status, 400);
+        assert!(!body.contains("fixture-not-a-real-key"));
+    }
     let (status, _) = request(port, "GET", "/api/v1/unknown", Some(token), None);
     assert_eq!(status, 404);
     drop(guard);
