@@ -338,7 +338,7 @@ public final class MainActivity extends Activity {
     }
     private void openProject(JSONObject item) {
         if (busy) return;
-        if(EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))){if(!vm.ready){showLinuxHelp();return;}try{item.put("token",Vault.encrypt(EmbeddedLinux.LOCAL_ID,Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN),vm.token));}catch(Exception e){setStatus("Cannot access local keyring.",RED);return;}}
+        if(EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))){if(vm.stopping||!vm.ready){showLinuxHelp();return;}try{item.put("token",Vault.encrypt(EmbeddedLinux.LOCAL_ID,Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN),vm.token));}catch(Exception e){setStatus("Cannot access local keyring.",RED);return;}}
         busy = true; final int request = ++generation;
         setStatus("Opening " + item.optString("name", "workspace") + "…", MUTED);
         worker.execute(() -> {
@@ -382,7 +382,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void showConnectionForm(JSONObject item,Endpoint endpoint,String token){
-        if(!EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))||!endpoint.local||!vm.ready||!token.equals(vm.token))return;
+        if(!EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))||!endpoint.local||vm.stopping||!vm.ready||!token.equals(vm.token))return;
         LinearLayout box=column();box.setPadding(dp(18),dp(12),dp(18),dp(8));
         box.addView(label("Connect a model provider. The API key stays in the private Linux keyring and is not passed to the web interface.",13,MUTED));spacer(box,10);
         EditText name=field("Connection name","",false),baseUrl=field("https://api.example.com/v1","",false);
@@ -787,13 +787,13 @@ public final class MainActivity extends Activity {
     private void openNotificationTarget(Intent intent){
         if(intent==null||!LinuxService.OPEN_WORKSPACE.equals(intent.getAction()))return;
         intent.setAction(null);
-        if(vm.ready){connectEmbedded(linuxDialog);return;}
-        if(vm.busy)showLinuxHelp();
+        if(vm.ready&&!vm.stopping){connectEmbedded(linuxDialog);return;}
+        if(vm.busy||vm.stopping)showLinuxHelp();
     }
     private void connectEmbedded(AlertDialog dialog){
         try{
             String token=vm.token;
-            if(!vm.ready||token==null)return;
+            if(vm.stopping||!vm.ready||token==null)return;
             Endpoint endpoint=Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN);
             JSONObject saved=new JSONObject().put("id",EmbeddedLinux.LOCAL_ID).put("name","Phone Linux").put("origin",endpoint.origin)
                 .put("role","admin").put("status","approved").put("token",Vault.encrypt(EmbeddedLinux.LOCAL_ID,endpoint,token));

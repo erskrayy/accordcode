@@ -320,7 +320,10 @@ final class EmbeddedLinux {
         ApiClient api=new ApiClient(Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN));boolean verified=false;
         for(int tries=0;tries<15&&!verified;tries++){cancelled();try{api.verifyServer();JSONObject me=api.get("/devices/me",bootToken);verified="approved".equals(me.optString("status"))&&"admin".equals(me.optString("role"));}catch(Exception ignored){}if(!verified)Thread.sleep(1000);}
         if(!verified)throw new IOException("Linux failed its authenticated health check.");
-        cancelled();token=bootToken;ready=true;busy=false;report(existingLegacy()?"Linux is ready · existing preview environment preserved.":"Linux is ready.",100);
+        synchronized(this){
+            cancelled();if(!qemu.isAlive())throw new IOException("Linux stopped before it was ready.");
+            token=bootToken;ready=true;busy=false;report(existingLegacy()?"Linux is ready · existing preview environment preserved.":"Linux is ready.",100);
+        }
         while(qemu.isAlive())Thread.sleep(1000);
     }
 }
