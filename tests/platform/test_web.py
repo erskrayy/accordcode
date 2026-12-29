@@ -82,10 +82,18 @@ def desktop_api(base, token, session, work):
     fork = api(base, token, "POST", path + "/fork", {})["id"]
     assert fork != session
     assert "partial finished" in json.dumps(api(base, token, "GET", "/sessions/" + fork)["messages"])
-    events = prompt("Review the design", "council")
+    api(base, token, "POST", path + "/messages", {"text": "SLOW review", "mode": "council"})
+    stopped = False
+    for event in stream():
+        if event["type"] == "council_start" and not stopped:
+            stopped = api(base, token, "POST", path + "/cancel", {})["cancelled"]
+        if event["type"] == "finished":
+            assert stopped and event["interrupted"], event
+            break
+    events = prompt("Continue the design review", "council")
     roles = {e["role"] for e in events if e["type"] == "council_done" and e["text"]}
     assert len(roles) >= 2, roles
-    print("Session fork and multi-agent Council passed")
+    print("Session fork, Council stop and multi-agent continuation passed")
 
 
 def main():
