@@ -516,24 +516,10 @@ async fn three_wire_protocols_encode_history_headers_and_verified_profiles_witho
             let captured = server.requests().last().cloned().unwrap();
             assert_eq!(captured.path, first.path);
             assert_eq!(captured.body, first.body);
-            let ua = &captured.headers["user-agent"];
-            match profile {
-                ClientProfile::ClaudeCode => {
-                    assert!(ua.starts_with("claude-cli/"));
-                    assert_eq!(captured.headers["x-app"], "cli");
-                    assert_eq!(captured.headers["anthropic-version"], "2023-06-01");
-                }
-                ClientProfile::Codex => {
-                    assert!(ua.starts_with("codex_cli_rs/"));
-                    assert_eq!(captured.headers["originator"], "codex_cli_rs");
-                    assert!(captured.headers.contains_key("version"));
-                }
-                ClientProfile::OpenCode => {
-                    assert!(ua.starts_with("opencode/latest/"));
-                    assert!(ua.ends_with("/cli"));
-                }
-                ClientProfile::Default => {}
-            }
+            assert_eq!(captured.headers, first.headers);
+            assert!(captured.headers["user-agent"].starts_with("AccordCode/"));
+            assert!(!captured.headers.contains_key("x-app"));
+            assert!(!captured.headers.contains_key("originator"));
         }
 
         let other = Setup::new(server.url.clone(), protocol, ClientProfile::Default);

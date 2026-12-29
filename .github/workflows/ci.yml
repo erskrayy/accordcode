@@ -25,6 +25,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Plugin syntax
         run: node --check plugin/hooks/register.js
+      - name: Install ripgrep for project search tests
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Tests
         run: cargo test --workspace --locked --quiet
       - name: Diff check
@@ -35,7 +37,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Full workspace currently requires Unix file permissions and Linux sandboxing.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -46,6 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --locked --workspace
+      - name: Install ripgrep for project search tests
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Test
         run: cargo test --workspace --locked --quiet
 

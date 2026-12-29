@@ -10,6 +10,7 @@ dependencies = [
  "accordcode-connections",
  "accordcode-domain",
  "accordcode-gateway",
+ "accordcode-providers",
  "aws-lc-rs",
  "base64 0.23.1",
  "flate2",
@@ -91,6 +92,20 @@ dependencies = [
  "tokio",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "accordcode-providers"
+version = "0.1.2"
+dependencies = [
+ "accordcode-connections",
+ "accordcode-domain",
+ "accordcode-gateway",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

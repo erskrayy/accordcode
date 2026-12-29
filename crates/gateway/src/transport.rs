@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     ClientAdapters, anthropic, openai_chat, openai_responses,
+    private::{Delivery, Guard, TransportUpdate},
     sse::{Frame, SseDecoder},
 };
 
@@ -282,16 +283,40 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
     ) -> (Result<()>, bool) {
         let mut rejected = false;
         let result = self
-            .run(request, cancellation, emit, &mut false, &mut rejected)
+            .run(
+                request,
+                cancellation,
+                Delivery::Normal(emit),
+                &mut false,
+                &mut rejected,
+            )
             .await;
         (result, rejected)
+    }
+
+    /// Private provider stream. Like stream_attempt, the return value carries
+    /// errors. Report retries explicitly and reject credential echoes.
+    pub async fn stream_private(
+        &self,
+        request: &NormalizedRequest,
+        cancellation: &Cancellation,
+        emit: EventSink<'_, TransportUpdate>,
+    ) -> Result<()> {
+        self.run(
+            request,
+            cancellation,
+            Delivery::Private(emit),
+            &mut false,
+            &mut false,
+        )
+        .await
     }
 
     async fn run(
         &self,
         request: &NormalizedRequest,
         cancellation: &Cancellation,
-        emit: EventSink<'_, StreamEvent>,
+        mut delivery: Delivery<'_>,
         sink_failed: &mut bool,
         rejected: &mut bool,
     ) -> Result<()> {
@@ -356,6 +381,9 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         let initial_limit = stream_read_deadline(deadline, first_token_deadline, None);
         let mut response = loop {
             cancellation.check()?;
+            if attempt > 0 {
+                delivery.retry()?;
+            }
             let mut builder = self
                 .client
                 .post(url.clone())
@@ -456,6 +484,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         {
             return Err(failure("Expected a provider SSE response"));
         }
+        let mut guard = Guard::default();
         let mut sse = SseDecoder::default();
         let mut decoder = Decoder::new(profile.protocol);
         let mut idle_deadline = None;
@@ -488,7 +517,8 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         idle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
                     }
                     let done = matches!(event, StreamEvent::Finished(_));
-                    if let Err(error) = emit(event) {
+                    if let Err(error) = guard.deliver(&mut delivery, lease.secret().expose(), event)
+                    {
                         *sink_failed = true;
                         return Err(error);
                     }
@@ -521,7 +551,13 @@ impl<S: SecretStore + 'static> ModelTransport for HttpModelTransport<S> {
         Box::pin(async move {
             let mut sink_failed = false;
             let result = self
-                .run(request, &cancellation, emit, &mut sink_failed, &mut false)
+                .run(
+                    request,
+                    &cancellation,
+                    Delivery::Normal(emit),
+                    &mut sink_failed,
+                    &mut false,
+                )
                 .await;
             if let Err(error) = &result
                 && !sink_failed

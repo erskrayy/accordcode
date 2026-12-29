@@ -11,6 +11,7 @@ mod memory;
 mod models;
 mod platform;
 mod pricing;
+mod providers;
 mod session;
 mod skills;
 mod terminal;
@@ -138,6 +139,7 @@ Usage:
   accordcode claude <storage-directory> [connection-id] [-- <Claude arguments>]
   accordcode connections <storage-directory> [operation]
   accordcode serve [--host 127.0.0.1] [--port PORT] [--token TOKEN] [--storage DIR] [--cwd DIR]
+  accordcode providers --stdio [--storage DIR]  private provider adapter RPC
   accordcode acp [--storage DIR] [--cwd DIR]   Agent Client Protocol over stdio
   accordcode remote <url> [--token TOKEN] <sessions|watch|prompt|cancel>
   accordcode update [--check|--apply] [--manifest URL] [--storage DIR]"
@@ -814,6 +816,9 @@ async fn launch_claude(storage: &Path, arguments: &[OsString]) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|arg| arg == "providers") {
+        return providers::command(&arguments[1..]).await;
+    }
     if arguments.first().and_then(|value| value.to_str()) == Some("claude") {
         if arguments.len() < 3 {
             eprintln!(

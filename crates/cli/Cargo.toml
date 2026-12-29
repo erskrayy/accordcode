@@ -8,6 +8,7 @@ license-file = "../../LICENSE"
 
 [dependencies]
 accordcode-domain.workspace = true
+accordcode-providers.workspace = true
 accordcode-connections.workspace = true
 accordcode-claude-bridge.workspace = true
 accordcode-gateway.workspace = true
