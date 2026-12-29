@@ -28,6 +28,18 @@ source_install() (
   if [ "$(id -u)" = 0 ]; then
     echo "Run as your normal desktop user, not root." >&2; exit 1
   fi
+  local pacman_managed=0
+  if [ -f /usr/lib/accordcode/install-method ] &&
+     [ "$(cat /usr/lib/accordcode/install-method)" = pacman ]; then
+    pacman_managed=1
+  elif command -v pacman >/dev/null && pacman -Q accordcode-desktop >/dev/null 2>&1; then
+    pacman_managed=1
+  fi
+  if [ "$pacman_managed" = 1 ] && [ "${ACCORDCODE_ALLOW_PARALLEL_INSTALL:-0}" != 1 ]; then
+    echo "AccordCode is managed by pacman. Update accordcode-desktop through your AUR helper or makepkg -si." >&2
+    echo "For an intentional separate per-user installation set ACCORDCODE_ALLOW_PARALLEL_INSTALL=1." >&2
+    exit 1
+  fi
   for cmd in python3 git cargo; do
     command -v "$cmd" >/dev/null || { echo "Required tool missing: $cmd" >&2; exit 1; }
   done
@@ -81,7 +93,7 @@ PYROOTS
     work="$(mktemp -d "$app_dir/.checkout.XXXXXX")"
     git -C "$source" archive --format=tar "$ref" | tar -xf - -C "$work"
   else
-    [[ "$ref" == main || "$ref" =~ ^[0-9a-fA-F]{40}$ || "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] ||
+    [[ "$ref" == main || "$ref" =~ ^[0-9a-fA-F]{40}$ || "$ref" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] ||
       { echo "Pass main, a full commit hash or a version tag as --ref" >&2; exit 2; }
     work="$(mktemp -d "$app_dir/.checkout.XXXXXX")"
     git -C "$work" init -q
@@ -238,7 +250,7 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
   cat <<'USAGE_SOURCE'
 AccordCode installer/updater (Linux desktop + CLI; no root)
 Default: build the official main branch from locked source and install both.
-  --ref COMMIT|main|vVERSION  Choose official Git revision (default main).
+  --ref COMMIT|main|VERSION  Choose official Git revision (default main).
   --source PATH               Build exact committed files from local checkout.
   --version VERSION           Require matching source version.
   --dir DIR                   Launcher directory (default ~/.local/bin).

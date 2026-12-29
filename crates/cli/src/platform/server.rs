@@ -1,12 +1,12 @@
 use std::{
     convert::Infallible,
     fs,
-    io::Write,
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -89,7 +89,6 @@ struct DeviceDocument {
 struct AppState {
     platform: Arc<Platform>,
     admin_token_hash: [u8; 32],
-    devices: Mutex<DeviceDocument>,
     devices_path: PathBuf,
     max_body: usize,
     shutdown: watch::Sender<bool>,
@@ -214,26 +213,80 @@ impl AppState {
         ))
     }
 
+    // Every request reloads the workspace registry while holding a per-workspace
+    // file lock, so a second server instance cannot resurrect stale approvals.
+    fn devices(&self, write: bool) -> Result<(fs::File, DeviceDocument)> {
+        let busy = || AccordError::invalid("Device registry is busy. Refresh and retry.");
+        let failure = || AccordError::invalid("Cannot read device registry");
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(self.devices_path.with_extension("lock"))
+            .map_err(|_| failure())?;
+        if !lock.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+            return Err(failure());
+        }
+        if write {
+            lock.try_lock().map_err(|_| busy())?;
+        } else {
+            lock.try_lock_shared().map_err(|_| busy())?;
+        }
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&self.devices_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((lock, DeviceDocument::default()));
+            }
+            Err(_) => return Err(failure()),
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+            return Err(failure());
+        }
+        let mut bytes = Vec::new();
+        file.take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| failure())?;
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(failure());
+        }
+        let document = serde_json::from_slice(&bytes).map_err(|_| failure())?;
+        Ok((lock, document))
+    }
+
+    // Caller must retain the registry lock for the entire read/modify/write.
     fn save_devices(&self, document: &DeviceDocument) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(document)
             .map_err(|_| AccordError::invalid("Cannot serialize device registry"))?;
-        let temporary = self.devices_path.with_extension("json.tmp");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|_| AccordError::invalid("Cannot write device registry"))?;
+        let failure = || AccordError::invalid("Cannot commit device registry");
+        let mut file =
+            tempfile::NamedTempFile::new_in(&self.platform.storage).map_err(|_| failure())?;
         file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&temporary, &self.devices_path))
-            .map_err(|_| AccordError::invalid("Cannot commit device registry"))?;
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|_| failure())?;
+        file.persist(&self.devices_path).map_err(|_| failure())?;
+        fs::File::open(&self.platform.storage)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| failure())?;
         Ok(())
+    }
+
+    fn device_still_approved(&self, id: &str) -> bool {
+        self.devices(false).is_ok_and(|(_lock, document)| {
+            document
+                .devices
+                .iter()
+                .any(|device| device.id == id && device.status == "approved")
+        })
     }
 }
 
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 struct ChannelBody {
     rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
@@ -381,7 +434,7 @@ fn authorize(headers: &hyper::HeaderMap, state: &AppState) -> std::result::Resul
     if constant_time_eq(&digest, &state.admin_token_hash) {
         return Ok(Caller::Admin);
     }
-    let document = state.devices.lock().unwrap();
+    let (_lock, document) = state.devices(false).map_err(accord_error)?;
     let token_hex = hex(&digest);
     if let Some(device) = document
         .devices
@@ -483,6 +536,7 @@ fn sse_response(
     mut shutdown: watch::Receiver<bool>,
     active: Arc<AtomicUsize>,
     drained: Arc<Notify>,
+    device: Option<(Arc<AppState>, String)>,
 ) -> Resp {
     let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(64);
     tokio::spawn(async move {
@@ -501,10 +555,21 @@ fn sse_response(
         // WebKitGTK can hold the last SSE chunk until another frame arrives.
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         tick.tick().await;
+        let still_approved = || {
+            device
+                .as_ref()
+                .is_none_or(|(state, id)| state.device_still_approved(id))
+        };
         loop {
+            if !still_approved() {
+                return;
+            }
             let events = hub.since(last);
             if !events.is_empty() {
                 for event in events {
+                    if !still_approved() {
+                        return;
+                    }
                     if event.id <= last {
                         continue;
                     }
@@ -531,6 +596,9 @@ fn sse_response(
             tokio::select! {
                 _ = shutdown.changed() => {
                     for event in hub.since(last) {
+                        if !still_approved() {
+                            return;
+                        }
                         if event.id <= last {
                             continue;
                         }
@@ -549,6 +617,7 @@ fn sse_response(
                     return;
                 }
                 _ = tick.tick() => {
+                    if !still_approved() { return; }
                     if tx.send(Ok(Frame::data(Bytes::from_static(b": keep-alive\n\n")))).await.is_err() {
                         return;
                     }
@@ -684,7 +753,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             )),
             Caller::PendingDevice(id) => {
                 let status = {
-                    let document = state.devices.lock().unwrap();
+                    let (_lock, document) = state.devices(false).map_err(accord_error)?;
                     document
                         .devices
                         .iter()
@@ -703,7 +772,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 file_access,
             }) => {
                 let status = {
-                    let document = state.devices.lock().unwrap();
+                    let (_lock, document) = state.devices(false).map_err(accord_error)?;
                     document
                         .devices
                         .iter()
@@ -726,6 +795,25 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
     }
 
     let role = caller.role()?;
+    // All session-ID routes (including future endpoints) must pass the same
+    // scope check before they can read data or obtain an event/run handle.
+    if matches!(&role, Role::Device { .. })
+        && let ["api", "v1", "sessions", id, ..] = segments.as_slice()
+    {
+        check_id(id)?;
+        let is_own_session = state
+            .platform
+            .sessions
+            .load(id)
+            .is_ok_and(|(_, session)| Path::new(&session.cwd) == state.platform.cwd);
+        if !is_own_session {
+            return Err(error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Unknown session",
+            ));
+        }
+    }
     match segments.as_slice() {
         ["api", "v1", "desktop", "usage"] if method == hyper::Method::GET => {
             caller.require_admin()?;
@@ -885,8 +973,13 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             };
             state
                 .platform
-                .list_sessions(archived, current)
-                .map(|sessions| {
+                .list_sessions(archived, current || matches!(&role, Role::Device { .. }))
+                .map(|mut sessions| {
+                    // Device scope is the canonical path recorded when the
+                    // session was created, not a mutable historical alias.
+                    if matches!(&role, Role::Device { .. }) {
+                        sessions.retain(|meta| Path::new(&meta.cwd) == state.platform.cwd);
+                    }
                     json_response(
                         StatusCode::OK,
                         json!({"sessions": sessions, "archived": archived}),
@@ -1079,6 +1172,10 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 state.shutdown.subscribe(),
                 Arc::clone(&state.active_requests),
                 Arc::clone(&state.drained),
+                match &role {
+                    Role::Device { id, .. } => Some((Arc::clone(&state), id.clone())),
+                    Role::Admin => None,
+                },
             ))
         }
         ["api", "v1", "sessions", id, "permissions", request_id]
@@ -1234,7 +1331,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         }
         ["api", "v1", "devices"] if method == hyper::Method::GET => {
             caller.require_admin()?;
-            let document = state.devices.lock().unwrap();
+            let (_lock, document) = state.devices(false).map_err(accord_error)?;
             let devices: Vec<_> = document
                 .devices
                 .iter()
@@ -1255,7 +1352,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             caller.require_admin()?;
             let code = random_hex()[..8].to_owned();
             let expires_at = unix_seconds() + PAIRING_TTL_SECONDS;
-            let mut document = state.devices.lock().unwrap();
+            let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
             let now = unix_seconds();
             document
                 .pairings
@@ -1278,7 +1375,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .get("allow_files")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut document = state.devices.lock().unwrap();
+            let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
             let device = document
                 .devices
                 .iter_mut()
@@ -1299,7 +1396,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         }
         ["api", "v1", "devices", id] if method == hyper::Method::DELETE => {
             caller.require_admin()?;
-            let mut document = state.devices.lock().unwrap();
+            let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
             let before = document.devices.len();
             document.devices.retain(|device| device.id != *id);
             if document.devices.len() == before {
@@ -1341,7 +1438,7 @@ fn handle_pair(body: Value, state: &Arc<AppState>) -> std::result::Result<Resp, 
         .filter(|code| !code.is_empty())
         .ok_or_else(|| bad_request("Expected pairing code"))?;
     let code_hash = hash_token_hex(code);
-    let mut document = state.devices.lock().unwrap();
+    let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
     let now = unix_seconds();
     let pairing = document
         .pairings
@@ -1766,16 +1863,20 @@ pub async fn run(options: ServerOptions) -> Result<()> {
     }
     let platform =
         Arc::new(Platform::open(options.storage.clone(), options.cwd, options.access).await?);
-    let devices_path = platform.storage.join("devices.json");
-    let document: DeviceDocument = fs::read(&devices_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    // The path is canonicalized by Platform::open. Never import the legacy
+    // global devices.json because its tokens/codes have no workspace consent.
+    let workspace = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        platform.cwd.as_os_str().as_encoded_bytes(),
+    );
+    let devices_path = platform.storage.join(format!(
+        "devices-workspace-{}.json",
+        hex(workspace.as_ref())
+    ));
     let (shutdown, _) = watch::channel(false);
     let state = Arc::new(AppState {
         platform,
         admin_token_hash: hash_token(&token),
-        devices: Mutex::new(document),
         devices_path,
         max_body: MAX_BODY_BYTES,
         shutdown,

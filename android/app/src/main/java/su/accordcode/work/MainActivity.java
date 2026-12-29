@@ -5,6 +5,12 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.ActivityNotFoundException;
 import android.content.SharedPreferences;
+import android.content.ClipboardManager;
+import android.content.ClipData;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -31,10 +37,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
-    private static final int BG = 0xff141619, PANEL = 0xff1d2023, HIGH = 0xff282b2e;
-    private static final int TEXT = 0xffe3e3e5, MUTED = 0xffbdc1c6, BLUE = 0xffa8c7fa, ON_BLUE = 0xff062e6f;
+    private static final int BG = 0xff16181b, PANEL = 0xff1d2024, HIGH = 0xff292d32;
+    private static final int TEXT = 0xffe4e6e9, MUTED = 0xffa4a9b1, BLUE = 0xffa8c7fa, ON_BLUE = 0xff062e6f;
     private static final int GREEN = 0xffa8d5b4, RED = 0xffffb4ab;
-    private static final int PICK_FILE = 101;
+    private static final int PICK_FILE = 101, RUN_TERMUX = 102;
     private SharedPreferences prefs;
     private JSONArray entries = new JSONArray();
     private LinearLayout root;
@@ -43,6 +49,10 @@ public final class MainActivity extends Activity {
     private Endpoint browserEndpoint;
     private ValueCallback<Uri[]> pendingFile;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private AlertDialog linuxDialog;
+    private TextView linuxStatus;
+    private boolean launchingSetup;
     private final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
     private boolean updateChecking, updateManualRequested;
     private Updates.Release availableUpdate;
@@ -82,10 +92,10 @@ public final class MainActivity extends Activity {
         return new RippleDrawable(ColorStateList.valueOf(0x28ffffff), shape(color,radius), shape(Color.WHITE,radius));
     }
     private Button button(String text, boolean accent, View.OnClickListener action) {
-        Button b = new Button(this); b.setText(text); b.setAllCaps(false); b.setTextSize(14);
+        Button b = new Button(this); b.setText(text); b.setAllCaps(false); b.setTextSize(14); b.setTypeface(Typeface.DEFAULT,Typeface.NORMAL);
         b.setMinHeight(dp(48)); b.setMinimumHeight(dp(48)); b.setMinWidth(dp(48)); b.setMinimumWidth(dp(48));
         b.setPadding(dp(12), dp(5), dp(12), dp(5)); b.setTextColor(accent ? ON_BLUE : TEXT);
-        b.setBackground(buttonBg(accent ? BLUE : HIGH, 10)); b.setOnClickListener(action); return b;
+        b.setBackground(buttonBg(accent ? BLUE : HIGH, 7)); b.setElevation(0); b.setStateListAnimator(null); b.setOnClickListener(action); return b;
     }
     private void spacer(LinearLayout parent, int height) { parent.addView(new View(this), fill(height)); }
     private void pad(LinearLayout l, int n) { l.setPadding(dp(n),dp(n),dp(n),dp(n)); }
@@ -108,85 +118,90 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private Button iconButton(String glyph, String description, View.OnClickListener action) {
+        Button b=button(glyph,false,action);b.setTextSize(20);b.setPadding(0,0,0,0);
+        b.setContentDescription(description);b.setBackground(buttonBg(Color.TRANSPARENT,6));return b;
+    }
+    private void rule(LinearLayout parent) {
+        View divider = new View(this); divider.setBackgroundColor(0xff30343a);
+        parent.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
+    }
+    private void sectionLabel(LinearLayout parent,String text) {
+        TextView title=label(text,12,MUTED);title.setPadding(dp(2),dp(12),0,dp(7));parent.addView(title);
+    }
+    private void compactEntry(LinearLayout parent,String mark,String title,String sub,View.OnClickListener action) {
+        LinearLayout line=row();line.setPadding(dp(12),dp(8),dp(12),dp(8));
+        line.setMinimumHeight(dp(58));line.setBackground(buttonBg(PANEL,7));
+        TextView symbol=label(mark,21,BLUE);symbol.setGravity(Gravity.CENTER);
+        line.addView(symbol,new LinearLayout.LayoutParams(dp(34),dp(36)));
+        LinearLayout words=column();words.setPadding(dp(10),0,0,0);
+        words.addView(strong(title,15,TEXT));words.addView(label(sub,12,MUTED));
+        line.addView(words,grow());TextView arrow=label("›",22,MUTED);line.addView(arrow);
+        line.setClickable(true);line.setFocusable(true);line.setContentDescription(title);line.setOnClickListener(action);
+        parent.addView(line,fill(-2));
+    }
     private void showWorkspaces(String message) {
-        generation++; busy = false;
-        destroyBrowser();
-        base();
-        LinearLayout bar = row();
-        bar.setPadding(dp(18), dp(10), dp(12), dp(10));
-        ImageView icon = new ImageView(this); icon.setImageResource(R.drawable.ic_accord);
-        bar.addView(icon, new LinearLayout.LayoutParams(dp(36),dp(36)));
-        LinearLayout name = column(); name.setPadding(dp(10), 0, 0, 0);
-        name.addView(strong("AccordCode", 20, TEXT));
-        name.addView(label("WORK  /  MOBILE", 10, MUTED));
-        bar.addView(name, grow());
-        Button help = button("Linux setup", false, v -> showLinuxHelp());
-        bar.addView(help);
-        Button menu = button("⋮",false,v->showAppMenu());menu.setContentDescription("AccordCode settings");
-        LinearLayout.LayoutParams menuLp=new LinearLayout.LayoutParams(dp(48),dp(48));menuLp.setMarginStart(dp(5));bar.addView(menu,menuLp);
-        root.addView(bar, fill(-2));
-
-        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(false);
-        LinearLayout body = column(); body.setPadding(dp(18),dp(16),dp(18),dp(22)); scroll.addView(body, fill(-2));
-        LinearLayout heading = row(); heading.addView(strong("Workspaces", 23, TEXT), grow());
-        Button add = button("+  Add", true, v -> addProject(null, false)); heading.addView(add);
-        body.addView(heading); spacer(body,8);
-        body.addView(label("Open a project running in Linux. Sessions, files, and model connections remain on that engine.", 14, MUTED));
-        spacer(body,12);
-        status = label(message, 13, message.isEmpty() ? MUTED : RED);
-        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        status.setVisibility(message.isEmpty()?View.GONE:View.VISIBLE);
-        body.addView(status, fill(-2)); spacer(body,10);
-        if(availableUpdate!=null) { body.addView(button("Android update · "+availableUpdate.tag,true,v->showUpdateResult(availableUpdate)),fill(48));spacer(body,10); }
-
-        if (entries.length() == 0) {
-            LinearLayout empty = column(); pad(empty, 16); empty.setBackground(shape(PANEL,12));
-            empty.addView(strong("Run projects on this phone", 17, TEXT)); spacer(empty,5);
-            empty.addView(label("Start the optional Linux runtime in Termux. It has its own disk and project folders.", 14, MUTED));
-            spacer(empty,12);
-            empty.addView(button("Add phone workspace", true, v -> addProject(null, false)), fill(48));
-            spacer(empty,8);
-            empty.addView(button("Pair with PC or VPS", false, v -> addProject(null, true)), fill(48));
-            body.addView(empty, fill(-2));
-        } else {
-            body.addView(strong("SAVED", 12, MUTED)); spacer(body,7);
-            for (int i=0; i<entries.length(); i++) {
-                JSONObject item = entries.optJSONObject(i); if (item == null) continue;
-                addWorkspaceRow(body, item); spacer(body,8);
-            }
-            spacer(body,8);
-            body.addView(button("Pair another device", false, v -> addProject(null, true)), fill(48));
+        generation++; busy=false;destroyBrowser();base();
+        LinearLayout bar=row();bar.setPadding(dp(14),dp(6),dp(6),dp(6));
+        ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_accord);
+        bar.addView(icon,new LinearLayout.LayoutParams(dp(26),dp(26)));
+        TextView name=strong("AccordCode",18,TEXT);name.setPadding(dp(9),0,0,0);bar.addView(name,grow());
+        Button menu=iconButton("⋮","AccordCode settings",v->showAppMenu());
+        bar.addView(menu,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        root.addView(bar,fill(52));rule(root);
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(false);
+        LinearLayout body=column();body.setPadding(dp(14),dp(14),dp(14),dp(20));scroll.addView(body,fill(-2));
+        LinearLayout heading=row();heading.addView(strong("Workspaces",20,TEXT),grow());
+        Button add=button("+ Add",false,v->showAddMenu());heading.addView(add,new LinearLayout.LayoutParams(dp(84),dp(44)));
+        body.addView(heading);spacer(body,8);
+        status=label(message,13,message.isEmpty()?MUTED:RED);status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        status.setVisibility(message.isEmpty()?View.GONE:View.VISIBLE);body.addView(status,fill(-2));
+        if(availableUpdate!=null){body.addView(button("Android update · "+availableUpdate.tag,false,v->showUpdateResult(availableUpdate)),fill(44));spacer(body,6);}
+        if(entries.length()>0){
+            sectionLabel(body,"RECENT");
+            for(int i=0;i<entries.length();i++){JSONObject item=entries.optJSONObject(i);if(item==null)continue;addWorkspaceRow(body,item);spacer(body,5);}
+            spacer(body,4);
         }
-        spacer(body,22);
-        TextView note = label("Work only · no ordinary chat list\nPhone files are not shared automatically. Remote pairing requires administrator approval.", 12, MUTED);
-        note.setLineSpacing(dp(3),1); body.addView(note);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1,0,1));
+        sectionLabel(body,"CONNECT");
+        compactEntry(body,"▣","This phone",hasTermux()?"Linux runtime · set up or start":"Install Linux with Termux",v->showLinuxHelp());
+        spacer(body,5);
+        compactEntry(body,"⇄","Pair with PC or VPS","Connect to your Linux engine",v->addProject(null,true));
+        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+    }
+
+    private void showAddMenu() {
+        new AlertDialog.Builder(this).setTitle("Add workspace").setItems(
+            new String[]{"Set up Linux on this phone","Connect running phone engine","Pair with PC or VPS"},
+            (d,which)->{if(which==0)showLinuxHelp();else addProject(null,which==2);})
+            .setNegativeButton("Cancel",null).show();
     }
 
     private void addWorkspaceRow(LinearLayout body, JSONObject item) {
-        String name = item.optString("name","Workspace");
-        String origin = item.optString("origin","");
-        LinearLayout card = row(); card.setBackground(buttonBg(PANEL, 12)); pad(card, 12);
-        LinearLayout words = column();
-        TextView title = strong(name, 17, TEXT);
-        title.setMaxLines(1); title.setEllipsize(TextUtils.TruncateAt.END); words.addView(title);
-        String where = origin.startsWith("http://127.0.0.1") || origin.startsWith("https://127.0.0.1") ? "This phone" : "Remote Linux";
-        String state = item.optString("status", "");
-        String description = where + "  ·  " + ("pending".equals(state) ? "Awaiting approval" : origin);
-        TextView detail = label(description,12,MUTED); detail.setMaxLines(2); words.addView(detail);
-        words.setFocusable(true); words.setClickable(true);
-        words.setOnClickListener(v -> openProject(item)); words.setContentDescription("Open " + name);
-        card.addView(words, grow());
-        Button open = button("Open",false,v -> openProject(item)); card.addView(open);
-        Button more = button("⋮",false, v -> workspaceOptions(item)); more.setContentDescription("Manage " + name);
-        LinearLayout.LayoutParams moreLp = new LinearLayout.LayoutParams(dp(48),dp(48)); moreLp.setMarginStart(dp(6)); card.addView(more,moreLp);
-        body.addView(card, fill(-2));
+        String name=item.optString("name","Workspace"),origin=item.optString("origin","");
+        boolean local=origin.startsWith("http://127.0.0.1")||origin.startsWith("https://127.0.0.1");
+        boolean pending="pending".equals(item.optString("status"));
+        LinearLayout card=row();card.setBackground(buttonBg(PANEL,7));card.setPadding(dp(10),dp(7),dp(3),dp(7));
+        TextView symbol=label(local?"▣":"⇄",20,pending?MUTED:BLUE);symbol.setGravity(Gravity.CENTER);
+        card.addView(symbol,new LinearLayout.LayoutParams(dp(32),dp(36)));
+        LinearLayout words=column();words.setPadding(dp(8),0,0,0);
+        TextView title=strong(name,15,TEXT);title.setMaxLines(1);title.setEllipsize(TextUtils.TruncateAt.END);words.addView(title);
+        TextView detail=label(pending?"Awaiting approval":local?"Phone Linux":origin,12,MUTED);
+        detail.setMaxLines(1);detail.setEllipsize(TextUtils.TruncateAt.END);words.addView(detail);
+        words.setFocusable(true);words.setClickable(true);words.setOnClickListener(v->openProject(item));words.setContentDescription("Open "+name);
+        words.setMinimumHeight(dp(44));words.setGravity(Gravity.CENTER_VERTICAL);card.addView(words,grow());
+        card.addView(iconButton("›","Open workspace "+name,v->openProject(item)),new LinearLayout.LayoutParams(dp(42),dp(44)));
+        card.addView(iconButton("⋮","Manage "+name,v->workspaceOptions(item)),new LinearLayout.LayoutParams(dp(42),dp(44)));
+        body.addView(card,fill(-2));
     }
 
     private void workspaceOptions(JSONObject item) {
         new AlertDialog.Builder(this).setTitle(item.optString("name","Workspace"))
             .setItems(new String[]{"Edit connection", "Forget workspace"}, (d, which) -> {
-                if (which == 0) addProject(item, false);
+                if (which == 0) {
+                    boolean pair = "device".equals(item.optString("role"));
+                    try{pair=pair||!Endpoint.parse(item.optString("origin")).local;}catch(Exception ignored){pair=true;}
+                    addProject(item,pair);
+                }
                 else new AlertDialog.Builder(this).setTitle("Forget this workspace?")
                     .setMessage("This removes the saved connection from this phone. It does not delete Linux projects or sessions. Revoke paired devices on the server separately.")
                     .setNegativeButton("Cancel", null)
@@ -203,82 +218,74 @@ public final class MainActivity extends Activity {
         return e;
     }
 
-    private void addProject(JSONObject existing, boolean pairFirst) {
-        LinearLayout fields = column(); pad(fields,18);
-        fields.addView(label("PROJECT LABEL",12,MUTED)); spacer(fields,5);
-        EditText name = field("e.g. MineFame", existing==null?"":existing.optString("name"),false);
-        fields.addView(name,fill(50)); spacer(fields,15);
-        fields.addView(label("ENGINE ADDRESS",12,MUTED)); spacer(fields,5);
-        EditText url = field("http://127.0.0.1:8787", existing!=null?existing.optString("origin"):(pairFirst?"":"http://127.0.0.1:8787"),false);
-        url.setSingleLine(true); url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        fields.addView(url,fill(50)); spacer(fields,6);
-        fields.addView(label("HTTP is allowed only for 127.0.0.1. Use trusted HTTPS for remote engines.",12,MUTED)); spacer(fields,12);
-        Switch pair = new Switch(this); pair.setText("Use one-time device pairing code"); pair.setTextColor(TEXT); pair.setChecked(pairFirst);
-        fields.addView(pair,fill(48)); spacer(fields,4);
-        EditText secret = field(pairFirst?"Pairing code":"Server token", "",true);
-        fields.addView(secret,fill(50)); spacer(fields,8);
-        TextView hint = label("",12,MUTED); fields.addView(hint);
-        Runnable updateHint = () -> {
-            secret.setHint(pair.isChecked()?"Pairing code":"Server token");
-            hint.setText(pair.isChecked()
-                ? "Create a pairing code on the server. An administrator must approve this phone; file access is a separate consent."
-                : "Use the token printed by your own engine. A server admin token gives full API access." + (existing != null ? " Leave blank to keep the saved token if the address does not change." : ""));
-        };
-        updateHint.run();
-        pair.setOnCheckedChangeListener((b,checked)->updateHint.run());
-        TextView error = label("",13,RED); error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE); spacer(fields,8); fields.addView(error);
-        ScrollView wrapper = new ScrollView(this); wrapper.addView(fields);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(existing==null?"Connect workspace":"Edit workspace")
-            .setView(wrapper).setNegativeButton("Cancel",null).setPositiveButton("Connect", null).create();
-        dialog.setOnShowListener(d -> {
-            if (dialog.getWindow()!=null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-                try {
-                    String projectName = name.getText().toString().trim();
-                    if (projectName.isEmpty() || projectName.length()>96 || projectName.chars().anyMatch(Character::isISOControl))
-                        throw new IllegalArgumentException("Enter a project label (1–96 printable characters).");
-                    Endpoint endpoint = Endpoint.parse(url.getText().toString());
-                    String entered = secret.getText().toString().trim(); String id = existing==null?UUID.randomUUID().toString():existing.getString("id");
-                    boolean pairing = pair.isChecked();
-                    if (entered.isEmpty() && (existing==null || pairing || !endpoint.origin.equals(existing.optString("origin"))))
-                        throw new IllegalArgumentException(pairing?"Enter the one-time pairing code.":"Enter the server token.");
-                    if (pairing && entered.length()>256) throw new IllegalArgumentException("Pairing code is too long.");
-                    if (!pairing && !entered.isEmpty()) ApiClient.requireToken(entered);
-                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
-                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
-                    dialog.setCancelable(false); error.setTextColor(MUTED); error.setText("Connecting…");
-                    worker.execute(() -> {
-                        String token; JSONObject item = null;
-                        try {
-                            ApiClient api = new ApiClient(endpoint);
-                            api.verifyServer();
-                            if (pairing) {
-                                JSONObject response = api.post("/devices/pair", null,new JSONObject().put("name", "AccordCode Android · "+projectName).put("code",entered));
-                                token = response.getString("token"); ApiClient.requireToken(token);
-                            } else token = entered.isEmpty()?Vault.decrypt(id,endpoint,existing.getJSONObject("token")):entered;
-                            JSONObject me = api.get("/devices/me",token);
-                            String state=me.optString("status"), role=me.optString("role");
-                            if (!"pending".equals(state)&&!"approved".equals(state)) throw new IOException("Device is not authorized.");
-                            item = new JSONObject().put("id",id).put("name",projectName).put("origin",endpoint.origin)
-                                .put("status",state).put("role",role).put("device_id",me.optString("device_id"))
-                                .put("token",Vault.encrypt(id,endpoint,token));
-                            JSONObject saved = item;
-                            runOnUiThread(() -> {
-                                if (isFinishing() || isDestroyed()) return;
+    private void addProject(JSONObject existing, boolean pairing) {
+        LinearLayout fields=column();fields.setPadding(dp(18),dp(12),dp(18),dp(8));
+        fields.addView(label("Workspace",12,MUTED));spacer(fields,4);
+        EditText name=field("e.g. MineFame",existing==null?(pairing?"":"Phone Linux"):existing.optString("name"),false);
+        fields.addView(name,fill(48));spacer(fields,11);
+        fields.addView(label(pairing?"Engine address (HTTPS)":"Local engine address",12,MUTED));spacer(fields,4);
+        EditText url=field(pairing?"https://your-engine.example":ConnectionPolicy.LOCAL_ORIGIN,
+            existing!=null?existing.optString("origin"):(pairing?"":ConnectionPolicy.LOCAL_ORIGIN),false);
+        url.setSingleLine(true);url.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);fields.addView(url,fill(48));spacer(fields,5);
+        fields.addView(label(pairing?"Use the trusted HTTPS address shown by your setup. Local forwarded 127.0.0.1 is also supported.":"Only the phone’s loopback engine is accepted.",12,MUTED));
+        spacer(fields,11);
+        fields.addView(label(pairing?"Pairing code":"Server token",12,MUTED));spacer(fields,4);
+        EditText secret=field(pairing?"8-character code":"Server token","",true);
+        if(pairing) secret.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fields.addView(secret,fill(48));spacer(fields,6);
+        String note=pairing?"On the PC/VPS, generate a code, then approve this phone in Devices.":"Paste the token printed by your own Linux terminal.";
+        if(existing!=null)note+=" Leave blank to keep a compatible saved credential at the same address.";
+        fields.addView(label(note,12,MUTED));
+        TextView error=label("",13,RED);error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);spacer(fields,4);fields.addView(error);
+        ScrollView wrapper=new ScrollView(this);wrapper.addView(fields);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(existing==null?(pairing?"Pair with PC or VPS":"Connect phone engine"):"Reconnect workspace")
+            .setView(wrapper).setNegativeButton("Cancel",null).setPositiveButton(pairing?"Pair":"Connect",null).create();
+        dialog.setOnShowListener(d->{
+            if(dialog.getWindow()!=null)dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                try{
+                    String projectName=name.getText().toString().trim();
+                    if(projectName.isEmpty()||projectName.length()>96||projectName.chars().anyMatch(Character::isISOControl))throw new IllegalArgumentException("Enter a project label (1–96 printable characters).");
+                    Endpoint endpoint=ConnectionPolicy.address(url.getText().toString(),pairing);
+                    String raw=secret.getText().toString().trim();
+                    String id=existing==null?UUID.randomUUID().toString():existing.getString("id");
+                    boolean reuse=raw.isEmpty()&&existing!=null&&endpoint.origin.equals(existing.optString("origin"))
+                        &&ConnectionPolicy.supportsRole(pairing,endpoint,existing.optString("role"));
+                    if(raw.isEmpty()&&!reuse)throw new IllegalArgumentException(pairing?"Enter the one-time pairing code.":"Enter the server token.");
+                    String entered=reuse?"":pairing?ConnectionPolicy.pairingCode(raw):raw;
+                    if(!pairing&&!reuse)ApiClient.requireToken(entered);
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+                    dialog.setCancelable(false);error.setTextColor(MUTED);error.setText(pairing?"Registering device…":"Connecting…");
+                    worker.execute(()->{
+                        try{
+                            ApiClient api=new ApiClient(endpoint);api.verifyServer();
+                            String token;
+                            if(reuse)token=Vault.decrypt(id,endpoint,existing.getJSONObject("token"));
+                            else if(pairing){
+                                JSONObject response=api.post("/devices/pair",null,new JSONObject().put("name","AccordCode Android · "+projectName).put("code",entered));
+                                token=response.getString("token");ApiClient.requireToken(token);
+                            }else token=entered;
+                            JSONObject me=api.get("/devices/me",token);
+                            String state=me.optString("status"),role=me.optString("role");
+                            if(!"pending".equals(state)&&!"approved".equals(state))throw new IOException("Device is not authorized.");
+                            if(!ConnectionPolicy.supportsRole(pairing,endpoint,role))throw new IOException("Remote administrator tokens are not accepted. Pair this device instead.");
+                            JSONObject saved=new JSONObject().put("id",id).put("name",projectName).put("origin",endpoint.origin)
+                                .put("status",state).put("role",role).put("device_id",me.optString("device_id")).put("token",Vault.encrypt(id,endpoint,token));
+                            runOnUiThread(()->{
+                                if(isFinishing()||isDestroyed())return;
                                 secret.setText("");
-                                if (!save(saved)) { error.setTextColor(RED);error.setText("Cannot save workspace.");enable(dialog);return;}
-                                dialog.dismiss(); showWorkspaces("");
-                                if ("pending".equals(state)) showPending(saved);
-                                else openProject(saved);
+                                if(!save(saved)){error.setTextColor(RED);error.setText("Cannot save workspace.");enable(dialog);return;}
+                                dialog.dismiss();showWorkspaces("");
+                                if("pending".equals(state))showPending(saved);else openProject(saved);
                             });
-                        } catch (Exception ex) {
-                            String explanation = explain(ex, endpoint);
-                            runOnUiThread(()->{if (isFinishing()||isDestroyed())return; error.setTextColor(RED); error.setText(explanation); enable(dialog);});
+                        }catch(Exception ex){
+                            String explanation=explain(ex,endpoint);
+                            runOnUiThread(()->{if(isFinishing()||isDestroyed())return;error.setTextColor(RED);error.setText(explanation);enable(dialog);});
                         }
                     });
-                } catch (Exception ex) { error.setTextColor(RED); error.setText(ex.getMessage()); }
+                }catch(Exception ex){error.setTextColor(RED);error.setText(ex.getMessage());}
             });
-        }); dialog.show();
+        });dialog.show();
     }
 
     private void enable(AlertDialog dialog) {
@@ -318,6 +325,7 @@ public final class MainActivity extends Activity {
             if (text != null && (text.startsWith("Server returned HTTP ") || text.startsWith("Authorization rejected.")
                 || text.equals("This endpoint is not a compatible AccordCode server.")
                 || text.equals("Server response is too large.") || text.equals("Device is not authorized.")
+                || text.equals("Remote administrator tokens are not accepted. Pair this device instead.")
                 || text.equals("Missing or invalid server token.") || text.equals("Server token must be printable ASCII without spaces."))) return text;
         }
         return "Connection or saved credential failed. Check the engine, then edit or reconnect the workspace.";
@@ -335,12 +343,14 @@ public final class MainActivity extends Activity {
             try { endpoint=Endpoint.parse(item.getString("origin")); }
             catch(Exception e) { runOnUiThread(()->{if(request==generation){busy=false;setStatus("Saved address is invalid.",RED);}});return; }
             try {
+                if(!endpoint.local && "admin".equals(item.optString("role"))) throw new IOException("Remote administrator tokens are not accepted. Pair this device instead.");
                 String token=Vault.decrypt(item.getString("id"),endpoint,item.getJSONObject("token"));
                 ApiClient api=new ApiClient(endpoint);
                 String engineVersion=api.verifyServer().optString("version","unknown");
                 JSONObject me=api.get("/devices/me",token);
                 String state=me.optString("status"),role=me.optString("role");
                 if (!state.equals("pending")&&!state.equals("approved")) throw new IOException("Device is not authorized.");
+                if(!ConnectionPolicy.supportsRole(!endpoint.local,endpoint,role))throw new IOException("Remote administrator tokens are not accepted. Pair this device instead.");
                 String workspace="", sandbox="";
                 if (role.equals("admin")&&state.equals("approved")) {
                     JSONObject workspaceInfo=api.get("/desktop/workspace",token);
@@ -360,23 +370,55 @@ public final class MainActivity extends Activity {
         });
     }
     private void showPending(JSONObject item) {
-        String id=item.optString("device_id");
-        new AlertDialog.Builder(this).setTitle("Waiting for device approval")
-            .setMessage("The device is registered, but cannot access tasks yet. Approve it on your own server, indicating whether it may modify files.\n\nDevice: "+id)
-            .setPositiveButton("Check again",(d,w)->openProject(item)).setNegativeButton("Later",null).show();
+        LinearLayout content=column();content.setPadding(dp(18),dp(12),dp(18),dp(8));
+        content.addView(strong(item.optString("name","Phone"),16,TEXT));spacer(content,6);
+        content.addView(label("Approve this device on the PC/VPS. File access is a separate choice.",13,MUTED));spacer(content,8);
+        content.addView(label("Device · "+item.optString("device_id"),12,MUTED));spacer(content,8);
+        TextView info=label("Waiting for approval…",13,BLUE);info.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);content.addView(info);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Waiting for device approval").setView(content)
+            .setPositiveButton("Check now",null).setNegativeButton("Later",null).create();
+        final boolean[] checking={false};
+        final int[] attempts={0};
+        final Runnable[] poll={null};
+        poll[0]=()->{
+            if(!dialog.isShowing()||isFinishing()||isDestroyed()||checking[0])return;
+            checking[0]=true;attempts[0]++;
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            info.setTextColor(MUTED);info.setText("Checking approval…");
+            worker.execute(()->{
+                try{
+                    Endpoint endpoint=Endpoint.parse(item.getString("origin"));
+                    ApiClient api=new ApiClient(endpoint);String token=Vault.decrypt(item.getString("id"),endpoint,item.getJSONObject("token"));
+                    JSONObject me=api.get("/devices/me",token);String state=me.optString("status");
+                    if(!"device".equals(me.optString("role")))throw new IOException("Device is not authorized.");
+                    runOnUiThread(()->{
+                        if(!dialog.isShowing()||isFinishing()||isDestroyed())return;
+                        checking[0]=false;dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                        if("approved".equals(state)){dialog.dismiss();openProject(item);return;}
+                        if(!"pending".equals(state)){info.setTextColor(RED);info.setText("Approval expired or was revoked. Pair again.");return;}
+                        info.setTextColor(BLUE);info.setText(attempts[0]<15?"Still waiting for approval…":"Still pending. Check now after approving.");
+                        if(attempts[0]<15)ui.postDelayed(poll[0],4000);
+                    });
+                }catch(Exception ex){
+                    runOnUiThread(()->{if(dialog.isShowing()){checking[0]=false;dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);info.setTextColor(RED);info.setText("Cannot check approval. Verify the engine, or pair again if access was revoked.");}});
+                }
+            });
+        };
+        dialog.setOnShowListener(d->{dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{ui.removeCallbacks(poll[0]);poll[0].run();});ui.postDelayed(poll[0],2500);});
+        dialog.setOnDismissListener(d->ui.removeCallbacks(poll[0]));dialog.show();
     }
 
     private void showWork(JSONObject item, Endpoint endpoint, String token, String path, String role, boolean files, String sandbox, String engineVersion) {
         destroyBrowser(); base();
         LinearLayout workBar=row(); workBar.setBackgroundColor(PANEL);workBar.setPadding(dp(6),0,dp(6),0);
-        Button back=button("‹",false,v->showWorkspaces("")); back.setContentDescription("Workspaces");
+        Button back=iconButton("‹","Workspaces",v->showWorkspaces(""));
         workBar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(44)));
         LinearLayout title=column(); title.setPadding(dp(10),0,dp(4),0);
         TextView name=strong(item.optString("name"),15,TEXT);name.setMaxLines(1);name.setEllipsize(TextUtils.TruncateAt.END);title.addView(name);
         String permissions=sandbox.equals("read-only")?"Read-only":role.equals("admin")?"Admin":files?"Confirm edits":"Read-only";
         TextView metadata=label((endpoint.local?"Phone Linux":"Remote Linux")+"  ·  "+permissions,11,GREEN);
         metadata.setMaxLines(1);metadata.setEllipsize(TextUtils.TruncateAt.END);title.addView(metadata);workBar.addView(title,grow());
-        Button more=button("⋮",false,v->new AlertDialog.Builder(this).setTitle("Workspace details")
+        Button more=iconButton("⋮","Workspace details",v->new AlertDialog.Builder(this).setTitle("Workspace details")
             .setMessage("Engine: "+engineVersion+" · "+endpoint.origin+"\nAndroid app: "+appVersion()+"\n"+(path.isEmpty()?"":("Folder: "+path+"\n"))+"Access: "+permissions
               +"\n\nLeaving this screen does not stop running tasks. Stop them within Work when needed.")
             .setNeutralButton("Check updates",(d,w)->checkUpdates(true)).setPositiveButton("Refresh",(d,w)->{showWorkspaces("");openProject(item);}).setNegativeButton("Close",null).show());
@@ -414,9 +456,24 @@ public final class MainActivity extends Activity {
                 if(endpoint.contains(url)&&browser==v) {
                     // Touch sizes + compact work surface; all actual Work state and actions remain in shared frontend.
                     v.evaluateJavascript("(function(){if(document.getElementById('accord-android-style'))return;const s=document.createElement('style');s.id='accord-android-style';s.textContent=" +
-                        JSONObject.quote("@media(max-width:760px){.topbar button,.rail button,.sidebar #new-chat,.sidebar .session-item{min-height:44px}.composer-actions button{min-width:44px;min-height:44px}.compose-area,.active-chat .compose-area{width:calc(100% - 16px)}.messages{padding-top:12px}.app-shell .permission-actions button{min-height:44px}.sidebar{width:min(90vw,300px)}.prompt-nav{width:26px}.app-shell .prompt-tick{min-height:30px}.task-intro .work-mascot{max-height:64px}.intro-body h1{font-size:24px}.council-run .council-grid{gap:6px}.native,.native.controls{display:none!important}}")+
+                        JSONObject.quote("@media(max-width:760px){.app-shell{font-size:14px}.main{grid-template-rows:44px minmax(0,1fr)}.topbar{gap:5px;padding-inline:6px}.topbar button,.rail button,.sidebar #new-chat,.sidebar .session-item{min-height:44px}.composer-actions button{min-width:44px;min-height:44px}.compose-area,.active-chat .compose-area{width:calc(100% - 16px);margin-bottom:8px}.app-shell:not(.active-chat) .compose-area{margin-bottom:12px}.app-shell .messages{padding:12px 12px 8px}.app-shell.has-prompt-nav .messages{padding-inline-end:36px}.message,.agents{margin-bottom:16px}.app-shell .permission-actions button{min-height:44px}.sidebar{width:min(86vw,288px);padding:6px}.prompt-nav{width:24px}.app-shell .prompt-tick{min-height:24px}.app-shell:not(.active-chat):not(.reviewing) .task-intro .work-mascot{width:56px;height:42px;max-height:46px}.app-shell:not(.active-chat):not(.reviewing) .intro-body h1{font-size:18px}.council-run .council-grid{gap:5px}.native,.native.controls{display:none!important}}")+
                         ";document.head.append(s);})()",null);
                 }
+            }
+            @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
+                // Renderer is already dead. Never send JS or callbacks to it; clear only this view.
+                boolean wasCurrent = browser == v;
+                if (wasCurrent) {
+                    pendingFile = null;
+                    browser = null;
+                    browserEndpoint = null;
+                }
+                if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
+                v.destroy();
+                if (wasCurrent && !isFinishing() && !isDestroyed()) {
+                    showWorkspaces("WebView renderer stopped. Reopen the workspace to reconnect.");
+                }
+                return true;
             }
             @Override public void onReceivedError(WebView v,WebResourceRequest request,WebResourceError error) {
                 if (request.isForMainFrame() && browser==v) showWorkspaces("Engine disconnected. Reopen the workspace after restarting or reconnecting Linux.");
@@ -510,29 +567,109 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
-    private void showLinuxHelp() {
-        LinearLayout help=column(); pad(help,18);
-        help.addView(strong("This phone",16,TEXT));spacer(help,6);
-        help.addView(label("The optional AccordCode Linux VM (mobile-linux/README.md) runs separately in Termux without Android root. It has a private virtual disk; no phone folders are mounted. Follow the build/install steps there, then run python vm.py serve and enter the printed loopback token in Add. Only connect to a server you started and trust.",14,MUTED));
-        spacer(help,10);
-        TextView commands=label("cd accordcode/mobile-linux\npython vm.py init\npython vm.py start\npython vm.py build-engine\npython vm.py serve",12,TEXT);commands.setTypeface(Typeface.MONOSPACE);commands.setTextIsSelectable(true);commands.setPadding(dp(10),dp(10),dp(10),dp(10));commands.setBackground(shape(HIGH,8));help.addView(commands,fill(-2));spacer(help,14);
-        help.addView(button("Open Termux",false,v->{
-            Intent launch=getPackageManager().getLaunchIntentForPackage("com.termux");
-            if(launch==null){Toast.makeText(this,"Install Termux from its official distribution first.",Toast.LENGTH_LONG).show();return;}
-            startActivity(launch);
-        }),fill(48));
-        spacer(help,18);help.addView(strong("PC / VPS",16,TEXT));spacer(help,6);
-        help.addView(label("Run accordcode serve for an explicit project on a trusted Linux machine. Access it over a trusted authenticated HTTPS transport (not public plain HTTP). Create a device pairing code on the engine, then approve this phone. Provider keys stay in Linux; this app only stores its server token in Android Keystore.",14,MUTED));
-        spacer(help,14);
-        help.addView(label("No Android all-files access or automatic provider login. Commands run on the connected engine and its existing permission and sandbox policies remain in effect.",12,MUTED));
-        ScrollView wrapper=new ScrollView(this);wrapper.addView(help);
-        new AlertDialog.Builder(this).setTitle("Linux runtime").setView(wrapper).setPositiveButton("Done",null).show();
+    private boolean hasTermux(){return getPackageManager().getLaunchIntentForPackage(LinuxSetup.PACKAGE)!=null;}
+    private void openOfficialTermux(){
+        try{startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(LinuxSetup.INSTALL_PAGE)));}
+        catch(ActivityNotFoundException e){Toast.makeText(this,"No browser available.",Toast.LENGTH_LONG).show();}
+    }
+    private void openTermux(){
+        Intent launch=getPackageManager().getLaunchIntentForPackage(LinuxSetup.PACKAGE);
+        if(launch==null){openOfficialTermux();return;}startActivity(launch);
+    }
+    private void copySetupCommand(){
+        ClipboardManager clip=(ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
+        if(clip!=null){clip.setPrimaryClip(ClipData.newPlainText("AccordCode Linux setup",LinuxSetup.COMMAND));
+            Toast.makeText(this,"Setup command copied. Paste it in Termux.",Toast.LENGTH_LONG).show();}
+        openTermux();
+    }
+    private void autoSetupConsent(){
+        new AlertDialog.Builder(this).setTitle("Run Linux setup in Termux?")
+            .setMessage("Android will ask for broad Termux command permission. Grant it only if you trust AccordCode; we send only the fixed setup command to a visible terminal.\n\nTermux also requires you to set allow-external-apps = true in ~/.termux/termux.properties. Copy the command instead if you prefer not to grant permission.")
+            .setNegativeButton("Cancel",null).setNeutralButton("Copy instead",(d,w)->copySetupCommand())
+            .setPositiveButton("Run setup",(d,w)->{
+                if(!hasTermux()){openOfficialTermux();return;}
+                if(checkSelfPermission(LinuxSetup.PERMISSION)!=PackageManager.PERMISSION_GRANTED){
+                    launchingSetup=true;requestPermissions(new String[]{LinuxSetup.PERMISSION},RUN_TERMUX);
+                }else launchSetup();
+            }).show();
+    }
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
+        super.onRequestPermissionsResult(code,permissions,grants);
+        if(code!=RUN_TERMUX||!launchingSetup)return;
+        launchingSetup=false;
+        if(grants.length==1&&grants[0]==PackageManager.PERMISSION_GRANTED)launchSetup();
+        else if(linuxStatus!=null){
+            linuxStatus.setTextColor(MUTED);
+            linuxStatus.setText("Permission not granted. You can copy the setup command instead.");
+        }
+    }
+    private void launchSetup(){
+        if(!hasTermux()||checkSelfPermission(LinuxSetup.PERMISSION)!=PackageManager.PERMISSION_GRANTED)return;
+        Intent intent=new Intent("com.termux.RUN_COMMAND");
+        intent.setClassName(LinuxSetup.PACKAGE,"com.termux.app.RunCommandService");
+        intent.putExtra("com.termux.RUN_COMMAND_PATH",LinuxSetup.BASH);
+        intent.putExtra("com.termux.RUN_COMMAND_ARGUMENTS",LinuxSetup.arguments());
+        intent.putExtra("com.termux.RUN_COMMAND_WORKDIR",LinuxSetup.HOME);
+        intent.putExtra("com.termux.RUN_COMMAND_BACKGROUND",false);
+        intent.putExtra("com.termux.RUN_COMMAND_SESSION_ACTION","0");
+        intent.putExtra("com.termux.RUN_COMMAND_COMMAND_LABEL","AccordCode Linux setup");
+        try{
+            if(startService(intent)==null)throw new IllegalStateException();
+            if(linuxStatus!=null){linuxStatus.setTextColor(BLUE);linuxStatus.setText("Setup requested. Open the Termux terminal/notification, finish setup and the keyring prompt, then paste the server token.");}
+        }catch(Exception ex){
+            if(linuxStatus!=null){linuxStatus.setTextColor(RED);linuxStatus.setText("Termux did not accept the setup request. Check its external-apps setting or copy the command.");}
+        }
+    }
+    private void checkPhoneEngine(){
+        final TextView target=linuxStatus;if(target==null)return;
+        target.setTextColor(MUTED);target.setText("Checking local engine…");
+        worker.execute(()->{
+            boolean ready=false;
+            try{new ApiClient(Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN)).verifyServer();ready=true;}catch(Exception ignored){}
+            final boolean running=ready;
+            runOnUiThread(()->{
+                if(target!=linuxStatus||linuxDialog==null||!linuxDialog.isShowing())return;
+                target.setTextColor(running?GREEN:MUTED);target.setText(running?"Engine is ready. Connect with the token printed in Termux.":"Engine not running yet. Finish setup in Termux.");
+            });
+        });
+    }
+    private void showLinuxHelp(){
+        if(linuxDialog!=null&&linuxDialog.isShowing())return;
+        LinearLayout box=column();box.setPadding(dp(18),dp(10),dp(18),dp(8));
+        boolean installed=hasTermux();
+        box.addView(label("1  Termux",12,MUTED));spacer(box,5);
+        box.addView(strong(installed?"Installed":"Install Termux",15,TEXT));spacer(box,5);
+        if(!installed){
+            box.addView(button("Official installation",true,v->openOfficialTermux()),fill(46));spacer(box,5);
+            box.addView(button("I installed Termux",false,v->{linuxDialog.dismiss();showLinuxHelp();}),fill(44));
+        }
+        spacer(box,10);rule(box);spacer(box,10);
+        box.addView(label("2  Linux runtime",12,MUTED));spacer(box,5);
+        box.addView(label("Downloads verified Debian/AccordCode runtime into Termux private storage. Existing projects are retained.",13,MUTED));spacer(box,8);
+        Button run=button("Set up & start Linux",true,v->autoSetupConsent());run.setEnabled(installed);box.addView(run,fill(46));spacer(box,5);
+        Button copy=button("Copy command & open Termux",false,v->copySetupCommand());copy.setEnabled(installed);box.addView(copy,fill(44));spacer(box,5);
+        TextView details=label("Fixed command · expand to review",12,BLUE);details.setClickable(true);details.setFocusable(true);box.addView(details,fill(38));
+        TextView command=label(LinuxSetup.COMMAND,12,TEXT);command.setTypeface(Typeface.MONOSPACE);command.setTextIsSelectable(true);
+        command.setVisibility(View.GONE);details.setOnClickListener(v->command.setVisibility(command.getVisibility()==View.GONE?View.VISIBLE:View.GONE));box.addView(command,fill(-2));
+        spacer(box,10);rule(box);spacer(box,10);
+        box.addView(label("3  Connect",12,MUTED));spacer(box,4);
+        linuxStatus=label(installed?"Start Linux, complete the keyring prompt, then return to AccordCode.":"Install Termux first.",13,MUTED);linuxStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);box.addView(linuxStatus);
+        spacer(box,7);box.addView(button("Check engine",false,v->checkPhoneEngine()),fill(44));spacer(box,5);
+        box.addView(button("Paste token & connect",true,v->{linuxDialog.dismiss();addProject(null,false);}),fill(46));
+        ScrollView wrapper=new ScrollView(this);wrapper.addView(box);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Linux on this phone").setView(wrapper).setNegativeButton("Close",null).create();
+        linuxDialog=dialog;dialog.setOnDismissListener(v->{if(linuxDialog==dialog){linuxDialog=null;linuxStatus=null;}});
+        dialog.show();if(installed)checkPhoneEngine();
+    }
+
+    @Override protected void onResume(){
+        super.onResume();if(linuxDialog!=null&&linuxDialog.isShowing()&&!launchingSetup)checkPhoneEngine();
     }
 
     @Override public void onBackPressed() {
         if(browser!=null)showWorkspaces("");else super.onBackPressed();
     }
     @Override protected void onDestroy() {
-        generation++;destroyBrowser();worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy();
+        generation++;ui.removeCallbacksAndMessages(null);destroyBrowser();worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy();
     }
 }

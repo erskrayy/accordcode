@@ -1,0 +1,67 @@
+diff --git a/desktop/accordcode.desktop b/desktop/accordcode.desktop
+index a5e5bbd..f9b5d4e 100644
+--- a/desktop/accordcode.desktop
++++ b/desktop/accordcode.desktop
+@@ -5 +5 @@ Comment=Local coding agent and Council
+-Exec=accordcode-desktop
++Exec=/usr/bin/accordcode-desktop
+diff --git a/desktop/desktop.py b/desktop/desktop.py
+index 0251063..4046d1f 100644
+--- a/desktop/desktop.py
++++ b/desktop/desktop.py
+@@ -28 +28 @@ from native_rpc import read_bootstrap, stop_process
+-from update_check import check as check_source_update, INSTALL_COMMAND
++from update_check import check as check_source_update, update_instructions
+@@ -359,0 +360 @@ class Desktop:
++            instructions, command = update_instructions(HOST_DIR.parent)
+@@ -361,2 +362,2 @@ class Desktop:
+-                ("\n\nUse the official installation command to update both CLI and Desktop." if available else ""))
+-            if available:
++                (f"\n\n{instructions}" if available else ""))
++            if available and command:
+@@ -364,2 +365,2 @@ class Desktop:
+-            if dialog.run() == Gtk.ResponseType.APPLY:
+-                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(INSTALL_COMMAND, -1)
++            if dialog.run() == Gtk.ResponseType.APPLY and command:
++                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(command, -1)
+diff --git a/desktop/update_check.py b/desktop/update_check.py
+index 1b60c1b..9fc1ee8 100644
+--- a/desktop/update_check.py
++++ b/desktop/update_check.py
+@@ -3,0 +4 @@ import subprocess
++from pathlib import Path
+@@ -9,0 +11,16 @@ INSTALL_COMMAND = "curl -fsSL https://raw.githubusercontent.com/erskrayy/accordc
++def update_instructions(root):
++    """Do not turn a pacman-managed installation into a per-user curl install."""
++    try:
++        method = (Path(root) / "install-method").read_text(encoding="utf-8").strip()
++    except OSError:
++        method = ""
++    if method == "pacman":
++        return (
++            "A newer upstream version exists. Update accordcode-desktop through "
++            "your AUR helper or the updated AUR checkout (makepkg -si) when the "
++            "package is available. Do not run the per-user curl installer.",
++            None,
++        )
++    return ("Use the official installation command to update both CLI and Desktop.", INSTALL_COMMAND)
++
++
+diff --git a/tests/platform/test_desktop_update.py b/tests/platform/test_desktop_update.py
+index 6a19e16..4e9b106 100644
+--- a/tests/platform/test_desktop_update.py
++++ b/tests/platform/test_desktop_update.py
+@@ -4,0 +5 @@ import sys
++import tempfile
+@@ -29,0 +31,11 @@ class UpdateTest(unittest.TestCase):
++    def test_package_manager_update(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            source_text, command = update_check.update_instructions(root)
++            self.assertEqual(command, update_check.INSTALL_COMMAND)
++            self.assertIn("CLI and Desktop", source_text)
++            (root / "install-method").write_text("pacman\n")
++            package_text, command = update_check.update_instructions(root)
++            self.assertIsNone(command)
++            self.assertIn("AUR", package_text)
++            self.assertIn("Do not run", package_text)

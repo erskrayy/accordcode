@@ -1,10 +1,27 @@
 """Check official AccordCode source updates without exposing workspace data."""
 import re
 import subprocess
+from pathlib import Path
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 SOURCE = "https://raw.githubusercontent.com/erskrayy/accordcode/main/Cargo.toml"
 INSTALL_COMMAND = "curl -fsSL https://raw.githubusercontent.com/erskrayy/accordcode/main/scripts/install.sh | bash"
+
+
+def update_instructions(root):
+    """Do not turn a pacman-managed installation into a per-user curl install."""
+    try:
+        method = (Path(root) / "install-method").read_text(encoding="utf-8").strip()
+    except OSError:
+        method = ""
+    if method == "pacman":
+        return (
+            "A newer upstream version exists. Update accordcode-desktop through "
+            "your AUR helper or the updated AUR checkout (makepkg -si) when the "
+            "package is available. Do not run the per-user curl installer.",
+            None,
+        )
+    return ("Use the official installation command to update both CLI and Desktop.", INSTALL_COMMAND)
 
 
 class NoRedirect(HTTPRedirectHandler):

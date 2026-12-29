@@ -439,9 +439,18 @@ fn server_health_auth_web_devices_and_limits() {
         ("messages", r#"{"text":"test","mode":"council"}"#),
         ("messages", r#"{"text":"test","mode":"council-write"}"#),
     ] {
-        let path = format!("/api/v1/sessions/example/{route}");
+        // Existing current-workspace session still enforces admin-only operations.
+        let path = format!("/api/v1/sessions/{id}/{route}");
         let (status, _) = request(port, "POST", &path, Some(device_token), Some(body));
         assert_eq!(status, 403, "{route}");
+        // An absent or foreign session is indistinguishable to a paired device.
+        for unavailable in ["example", "other-project"] {
+            let path = format!("/api/v1/sessions/{unavailable}/{route}");
+            assert_eq!(
+                request(port, "POST", &path, Some(device_token), Some(body)).0,
+                404
+            );
+        }
     }
     let (status, _) = request(port, "GET", "/api/v1/unknown", Some(token), None);
     assert_eq!(status, 404);

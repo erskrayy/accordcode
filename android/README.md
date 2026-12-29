@@ -182,3 +182,12 @@ AccordCode Linux/desktop engine is 0.1.5. The official repository release tag
 is exactly `1.0.0`, with `AccordCode-Android-1.0.0.apk`. Stable releases
 must reuse the original release signing certificate for Android in-place
 updates. The development key is intentionally not used for releases.
+
+## Native Linux setup and connection (1.0.1)
+The launcher exposes phone Linux and PC/VPS pairing as distinct entries rather than a shared token/pairing switch. Phone Linux accepts only loopback addresses (127.0.0.1); remote access uses scoped device pairing and a trusted HTTPS endpoint. Pairing accepts the server's eight-character hexadecimal code and normalizes capitalization. Pending approval stays in one dialog, checks periodically for a limited period, and allows manual retry.
+
+The Linux wizard checks for the official Termux app. If absent, it opens the official installation instructions; Android still requires an explicit app install. With Termux present, the user may copy a fixed setup command into an ordinary terminal without granting extra permissions, or explicitly approve foreground execution using Termux's documented RUN_COMMAND service. The automatic option requires Android's `com.termux.permission.RUN_COMMAND` permission and Termux's independently user-enabled `allow-external-apps = true` setting. The wizard never modifies that setting, requests root, requests shared storage, or requests overlay permission. Android may require tapping the Termux notification to open the terminal.
+
+The command is fixed in source, pinned to the `1.0.1` release tag, and sends no user/model/WebView data through the intent. It invokes the runtime bootstrap's `--setup-and-start` workflow, which downloads and verifies runtime assets, preserves the VM disk, and starts the Linux engine in a visible terminal. The keyring prompt remains interactive. The user returns to the wizard, checks the local engine and pastes its token manually; there is no transcript-returning PendingIntent or secret transfer between apps. The Android app cannot itself install Termux on a locked-down Android device. Granting broad Termux command permission is optional.
+
+Official Termux service requirements: [RUN_COMMAND Intent](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent). The setup flow requires tag 1.0.1 and its matching runtime/checksum assets to be published before users can run it.

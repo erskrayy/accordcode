@@ -64,8 +64,11 @@ def main():
             time.sleep(1)
         raise AssertionError("Android UI state did not arrive: "+repr([(n.get("text"),n.get("content-desc")) for n in nodes() if n.get("text") or n.get("content-desc")]))
 
-    def find(text):
-        return wait(lambda:next((n for n in nodes() if n.get("text")==text or n.get("content-desc")==text),None))
+    def find(text, clickable=False):
+        target=text.casefold()
+        return wait(lambda:next((n for n in nodes()
+            if (n.get("text","").casefold()==target or n.get("content-desc","").casefold()==target)
+            and (not clickable or n.get("clickable")=="true")),None))
 
     def tap(n):
         x1,y1,x2,y2=map(int,re.findall(r"\d+",n.get("bounds","")))
@@ -96,10 +99,13 @@ def main():
                 # Use only a dedicated emulator; clear test app data before test.
                 shell("pm","clear",PACKAGE);shell("input","keyevent","82")
                 shell("am","start","-n",PACKAGE+"/.MainActivity")
-                find("Add phone workspace");shot("01-workspaces.png")
-                tap(find("Add phone workspace"))
+                find("This phone");shot("01-workspaces.png")
+                tap(find("This phone",clickable=True));find("Linux on this phone");shot("01-linux-setup.png")
+                tap(find("Paste token & connect",clickable=True))
                 form=wait(lambda:(xs if len(xs:= [n for n in nodes() if n.get("class")=="android.widget.EditText"])>=3 else None))
-                enter(form[0],"TestProject")
+                tap(form[0]);shell("input","keyevent","KEYCODE_MOVE_END")
+                for _ in range(len("Phone Linux")):shell("input","keyevent","KEYCODE_DEL")
+                shell("input","text","TestProject")
                 # Existing fixed port in the form. If a different port was chosen, replace URL.
                 if args.port!=8787:
                     tap(form[1]);shell("input","keyevent","KEYCODE_MOVE_END")
@@ -108,33 +114,32 @@ def main():
                 # With the IME open the secret can move off-screen; get latest form.
                 secret=find("Server token")
                 enter(secret,DUMMY);shell("input","keyevent","4")
-                tap(find("Connect"))
+                tap(find("Connect",clickable=True))
                 find("Phone Linux  ·  Admin")
                 # Native toolbar and real shared frontend both loaded.
                 find("New task");shot("02-work.png")
-                tap(find("Show sidebar"))
-                tap(find("New task"))
+                tap(find("Show sidebar",clickable=True))
+                tap(find("New task",clickable=True))
                 wait(lambda:api("GET","/sessions").get("sessions"),seconds=30)
                 shot("02-task.png")
                 # Return to launcher; saved workspace token must reconnect (Keystore).
-                tap(find("Workspaces"));find("Open");shot("03-saved.png")
-                tap(find("Open"));find("Phone Linux  ·  Admin");find("New task")
-                tap(find("Workspaces"));find("Pair another device")
+                tap(find("Workspaces",clickable=True));find("Open TestProject");shot("03-saved.png")
+                tap(find("Open TestProject",clickable=True));find("Phone Linux  ·  Admin");find("New task")
+                tap(find("Workspaces",clickable=True));find("Pair with PC or VPS")
                 code=api("POST","/devices/pairing",{}).get("code")
                 assert code
-                tap(find("Pair another device"))
+                tap(find("Pair with PC or VPS",clickable=True))
                 form=wait(lambda:(xs if len(xs:= [n for n in nodes() if n.get("class")=="android.widget.EditText"])>=3 else None))
                 enter(form[0],"PairedPhone")
-                enter(find("http://127.0.0.1:8787"),base)
-                enter(find("Pairing code"),code);shell("input","keyevent","4")
-                tap(find("Connect"))
+                enter(find("https://your-engine.example"),base)
+                enter(find("8-character code"),code);shell("input","keyevent","4")
+                tap(find("Pair",clickable=True))
                 find("Waiting for device approval");shot("04-pending.png")
                 devices=api("GET","/devices")
                 rows=devices.get("devices",[]) if isinstance(devices,dict) else devices
                 target=next(d for d in rows if "PairedPhone" in d.get("name",""))
                 device_id=target["id"]
                 api("POST",f"/devices/{device_id}/approve",{"allow_files":False})
-                tap(find("Check again"))
                 find("Phone Linux  ·  Read-only");find("New task");shot("05-approved-readonly.png")
                 print("ANDROID_EMULATOR_OK real native app, loopback engine, saved token reconnect, pairing and separate read-only approval")
             finally:

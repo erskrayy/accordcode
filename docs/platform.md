@@ -92,7 +92,34 @@ unanswered permission request.
    `{"allow_files": true|false}`. Devices are limited to session operations;
    admin-only routes return 403.
 4. Without `allow_files`, a device may only send `plan` prompts; `write`/`auto`
-   are rejected with 415. Revoking a device invalidates the token immediately.
+   are rejected with 415. Revocation invalidates subsequent requests, and an
+   open device event stream closes at the next authorization check (including
+   the 300 ms keepalive). Frames already delivered or buffered and actions
+   already accepted are not undone by revocation.
+
+Device pairing and approval are scoped to the server's canonical workspace
+directory, independently of its shared account/session storage. A code issued
+in one project cannot be redeemed in another, and a scoped device token cannot
+authenticate to another project. The paired device can list only sessions
+recorded for that canonical workspace, including archived sessions; all
+session-ID endpoints apply the same scope check and return 404 for a foreign
+session. The administrator still sees retained history across workspaces.
+
+On upgrade from the older global `devices.json` registry, existing unscoped
+device tokens and pairing codes are rejected by the upgraded server. The old
+file is left untouched and is not imported: the owner must re-pair each device
+in the intended project. New scoped registries are private files keyed by the
+SHA-256 of the canonical workspace path. Same-workspace server processes
+reload the registry under a file lock on each authorization and mutation. A
+busy or invalid registry fails closed; refresh/retry if another server is
+updating it. Stop older unscoped server processes during the upgrade.
+
+Credential-free regression against three real HTTP server processes sharing one
+storage directory (two projects and a canonical-path alias):
+
+```sh
+ACCORDCODE_BIN="$PWD/target/debug/accordcode" python3 tests/platform/test_device_scope.py
+```
 
 ## 2. SDKs (not published)
 
