@@ -3,6 +3,7 @@ Description=AccordCode embedded Linux runtime
 After=network-online.target cloud-final.service
 Wants=network-online.target
 ConditionPathExists=/usr/local/bin/accordcode
+ConditionPathExists=/var/lib/accordcode-embedded/provisioned-v1
 
 [Service]
 Type=simple

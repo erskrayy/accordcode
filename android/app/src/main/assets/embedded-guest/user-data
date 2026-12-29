@@ -12,20 +12,46 @@ users:
     lock_passwd: true
     groups: []
     sudo: []
-package_update: true
-packages:
-  - bubblewrap
-  - gnome-keyring
-  - libsecret-tools
-  - dbus
-  - python3
-runcmd:
+# bootcmd runs on each boot, including retries with the same instance-id.
+# Queue a separate network-ready systemd job instead of running apt in cloud-init.
+bootcmd:
   - |
     set -eu
+    marker=/var/lib/accordcode-embedded/provisioned-v1
+    if [ -f "$marker" ] && [ -x /usr/local/bin/accordcode ] && [ -f /etc/systemd/system/accordcode-embedded.service ]; then
+      exit 0
+    fi
+    umask 077
+    cat > /run/accordcode-provision-launcher <<'ACCORD_LAUNCHER'
+    #!/bin/bash
+    set -euo pipefail
+    umask 077
     report_failure() {
-      timeout 3 sh -c 'printf "{\"version\":1,\"status\":\"failed\"}\\n" > /dev/virtio-ports/accordcode.bootstrap' || true
+      timeout 3 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"failed"}' || true
     }
-    trap 'code=$?; if [ "$code" -ne 0 ]; then report_failure; fi; umount /run/accord-seed 2>/dev/null || true' EXIT
+    cleanup() {
+      code=$?
+      if [ "$code" -ne 0 ]; then report_failure; fi
+      umount /run/accord-seed 2>/dev/null || true
+    }
+    trap cleanup EXIT
     mkdir -p /run/accord-seed
     mount -o ro,nodev,nosuid,noexec -L CIDATA /run/accord-seed
     /bin/bash /run/accord-seed/provision.sh
+    ACCORD_LAUNCHER
+    chmod 0700 /run/accordcode-provision-launcher
+    cat > /run/systemd/system/accordcode-provision.service <<'ACCORD_UNIT'
+    [Unit]
+    Description=AccordCode guest provisioning (retry until complete)
+    After=network-online.target cloud-final.service
+    Wants=network-online.target cloud-final.service
+
+    [Service]
+    Type=oneshot
+    ExecStart=/bin/bash /run/accordcode-provision-launcher
+    TimeoutStartSec=12min
+    TimeoutStopSec=20s
+    KillMode=control-group
+    ACCORD_UNIT
+    systemctl daemon-reload
+    systemctl start --no-block accordcode-provision.service
