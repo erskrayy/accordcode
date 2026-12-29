@@ -113,10 +113,7 @@ impl DesktopPreferences {
         let prefs: Self = serde_json::from_value(value).map_err(|_| invalid())?;
         if matches!(prefs.theme.as_str(), "dark" | "dim" | "light")
             && (13..=19).contains(&prefs.font_size)
-            && matches!(
-                prefs.default_mode.as_str(),
-                "write" | "plan" | "council" | "council-write"
-            )
+            && matches!(prefs.default_mode.as_str(), "write" | "plan")
             && matches!(prefs.transcript.as_str(), "normal" | "focus" | "verbose")
             && matches!(prefs.language.as_str(), "en" | "ru")
         {
