@@ -168,6 +168,15 @@ fn server_health_auth_web_devices_and_limits() {
         Some("{}"),
     );
     assert_eq!(status, 403);
+    for (route, body) in [
+        ("fork", "{}"),
+        ("messages", r#"{"text":"test","mode":"council"}"#),
+        ("messages", r#"{"text":"test","mode":"council-write"}"#),
+    ] {
+        let path = format!("/api/v1/sessions/example/{route}");
+        let (status, _) = request(port, "POST", &path, Some(device_token), Some(body));
+        assert_eq!(status, 403, "{route}");
+    }
     let (status, _) = request(port, "GET", "/api/v1/unknown", Some(token), None);
     assert_eq!(status, 404);
     drop(guard);

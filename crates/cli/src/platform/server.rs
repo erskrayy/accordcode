@@ -639,6 +639,15 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 })
                 .map_err(accord_error)
         }
+        ["api", "v1", "sessions", id, "fork"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            check_id(id)?;
+            if state.platform.running(id).is_some() {
+                return Err(bad_request("Stop the active prompt before forking"));
+            }
+            let fork = state.platform.sessions.fork(id).map_err(accord_error)?;
+            Ok(json_response(StatusCode::CREATED, json!({"id": fork})))
+        }
         ["api", "v1", "sessions", id] if method == hyper::Method::GET => {
             check_id(id)?;
             state
@@ -668,6 +677,18 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 Some(value) => RunMode::parse(value).map_err(accord_error)?,
                 None => RunMode::Write,
             };
+            if matches!(mode, RunMode::Council | RunMode::CouncilWrite) {
+                caller.require_admin()?;
+            }
+            let budget = match body.get("budget") {
+                Some(value) => crate::agent::Budget::parse(
+                    value
+                        .as_str()
+                        .ok_or_else(|| bad_request("Expected a budget string"))?,
+                )
+                .map_err(accord_error)?,
+                None => crate::agent::Budget::empty(),
+            };
             let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
             let connection_id = body
                 .get("connection_id")
@@ -675,7 +696,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .map(str::to_owned);
             state
                 .platform
-                .start_prompt(id, text, mode, model, connection_id, role)
+                .start_prompt(id, text, mode, model, connection_id, role, budget)
                 .await
                 .map(|value| json_response(StatusCode::ACCEPTED, value))
                 .map_err(accord_error)

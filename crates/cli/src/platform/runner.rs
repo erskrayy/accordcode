@@ -33,6 +33,8 @@ pub const SERVER_NAME: &str = "accordcode";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunMode {
     Plan,
+    Council,
+    CouncilWrite,
     Write,
     Auto,
 }
@@ -40,17 +42,21 @@ pub enum RunMode {
 impl RunMode {
     pub fn parse(value: &str) -> Result<Self> {
         match value {
+            "council" => Ok(Self::Council),
+            "council-write" => Ok(Self::CouncilWrite),
             "plan" => Ok(Self::Plan),
             "write" => Ok(Self::Write),
             "auto" => Ok(Self::Auto),
             other => Err(AccordError::invalid(format!(
-                "Unknown mode '{other}'; expected plan, write or auto"
+                "Unknown mode '{other}'; expected plan, write, auto, council or council-write"
             ))),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Council => "council",
+            Self::CouncilWrite => "council-write",
             Self::Plan => "plan",
             Self::Write => "write",
             Self::Auto => "auto",
@@ -533,6 +539,7 @@ impl Platform {
         model: Option<String>,
         connection_id: Option<String>,
         role: Role,
+        budget: Budget,
     ) -> Result<Value> {
         if prompt.trim().is_empty() {
             return Err(AccordError::invalid("Prompt must not be empty"));
@@ -616,17 +623,18 @@ impl Platform {
                     hub.clone(),
                     state,
                     profile,
+                    budget,
                 )
                 .await;
             match result {
-                Ok(outcome) => {
+                Ok((interrupted, ok, text)) => {
                     hub.publish(json!({
                         "type": "finished",
                         "prompt_id": run_state.prompt_id,
                         "session_id": &session_key,
-                        "interrupted": outcome.interrupted,
-                        "ok": !outcome.interrupted,
-                        "text": outcome.text,
+                        "interrupted": interrupted,
+                        "ok": ok,
+                        "text": text,
                     }));
                 }
                 Err(error) => {
@@ -672,7 +680,8 @@ impl Platform {
         hub: EventHub,
         mut state: SessionState,
         profile: ConnectionProfile,
-    ) -> Result<agent::AgentResult> {
+        budget: Budget,
+    ) -> Result<(bool, bool, String)> {
         let turn = state.turn + 1;
         let log: Arc<SessionLog> = Arc::new(self.sessions.open_existing(session_id)?);
         let event = SessionEvent::UserMessage {
@@ -696,7 +705,9 @@ impl Platform {
             "Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()
         });
         let permission_policy = match mode {
-            RunMode::Write => PermissionPolicy::ConfirmWrites,
+            RunMode::Write | RunMode::Council | RunMode::CouncilWrite => {
+                PermissionPolicy::ConfirmWrites
+            }
             RunMode::Auto | RunMode::Plan => PermissionPolicy::AllowAll,
         };
         let read_only = mode == RunMode::Plan;
@@ -705,31 +716,9 @@ impl Platform {
             model_id: state.model.clone(),
         };
         let todos = Arc::new(Mutex::new(state.todos.clone()));
-        let budget = Arc::new(Mutex::new(Budget::empty()));
+        let budget = Arc::new(Mutex::new(budget));
         let cancellation = run_state.cancel.clone();
         let permission_timeout = std::time::Duration::from_secs(self.permission_timeout_seconds());
-        let request = AgentRun {
-            fallback_model: None,
-            model,
-            connection_id: profile.id.as_str().to_owned(),
-            system: agent::base_system_prompt(&self.cwd.to_string_lossy(), extra.as_deref()),
-            messages,
-            cwd: self.cwd.clone(),
-            role: "assistant".to_owned(),
-            turn,
-            read_only,
-            allowed_tools: None,
-            permission_policy,
-            session: Some(Arc::clone(&log)),
-            config,
-            config_store: Some(Arc::clone(&self.config)),
-            todos: Arc::clone(&todos),
-            budget,
-            max_output_tokens: 8192,
-            timeout_ms: 180_000,
-            max_iterations: 50,
-            temperature: None,
-        };
         let prompt_id = run_state.prompt_id.clone();
         let session_owned = session_id.to_owned();
         let hub_for_cb = hub.clone();
@@ -876,6 +865,66 @@ impl Platform {
             }
             Ok(())
         };
+        if matches!(mode, RunMode::Council | RunMode::CouncilWrite) {
+            use crate::council_engine::{CouncilEvent, CouncilMode, CouncilRequest, run_council};
+            let request = CouncilRequest {
+                task: prompt.to_owned(),
+                cwd: self.cwd.clone(),
+                main_model: model,
+                roles: config.roles.clone(),
+                config,
+                config_store: Some(Arc::clone(&self.config)),
+                session: Some(log),
+                turn,
+                budget,
+                whole_cancel: cancellation,
+                phase_cancel: Arc::new(Mutex::new(None)),
+                no_review: false,
+                mode: if mode == RunMode::Council {
+                    CouncilMode::Plan
+                } else {
+                    CouncilMode::Write
+                },
+                permission_policy,
+            };
+            let summary = run_council(&self.transport, request, &mut |event| {
+                let mut value = match event {
+                    CouncilEvent::Agent {event} => return callback(event),
+                    CouncilEvent::PhaseStart {role,phase,model,read_only} =>
+                        json!({"type":"council_start","role":role,"phase":phase,"model":model,"read_only":read_only}),
+                    CouncilEvent::PhaseDone {role,phase,status,text,metrics,..} =>
+                        json!({"type":"council_done","role":role,"phase":phase,"status":status,"text":text,"metrics":metrics}),
+                    CouncilEvent::Diff {text} => json!({"type":"diff","text":text}),
+                    CouncilEvent::Finished {..} => return Ok(()),
+                };
+                value["prompt_id"] = json!(run_state.prompt_id);
+                hub.publish(value);
+                Ok(())
+            }).await?;
+            return Ok((summary.interrupted, summary.ok, summary.report));
+        }
+        let request = AgentRun {
+            fallback_model: None,
+            model,
+            connection_id: profile.id.as_str().to_owned(),
+            system: agent::base_system_prompt(&self.cwd.to_string_lossy(), extra.as_deref()),
+            messages,
+            cwd: self.cwd.clone(),
+            role: "assistant".to_owned(),
+            turn,
+            read_only,
+            allowed_tools: None,
+            permission_policy,
+            session: Some(Arc::clone(&log)),
+            config,
+            config_store: Some(Arc::clone(&self.config)),
+            todos: Arc::clone(&todos),
+            budget,
+            max_output_tokens: 8192,
+            timeout_ms: 180_000,
+            max_iterations: 50,
+            temperature: None,
+        };
         let result = agent::run_chat(
             &self.transport,
             request,
@@ -892,7 +941,7 @@ impl Platform {
                         message: "Response stopped.".to_owned(),
                     })
                 } else {
-                    Ok(result)
+                    Ok((false, true, result.text))
                 }
             }
             Err(error) => Err(error),
