@@ -266,9 +266,34 @@ fn temp_sibling(target: &Path) -> Result<PathBuf> {
     )))
 }
 
+/// A source-managed desktop generation must stay matched to the embedded Web UI
+/// and GTK host. Updating only its engine would silently reintroduce version skew.
+fn ensure_standalone_target(target: &Path) -> Result<()> {
+    let resolved = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if resolved == Path::new("/usr/lib/accordcode/accordcode") {
+        return Err(AccordError::invalid(
+            "This AccordCode installation is package-managed; update it using your package manager.",
+        ));
+    }
+    if resolved.parent().is_some_and(|parent| {
+        parent.join("revision").is_file()
+            && parent.join("version").is_file()
+            && parent
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "releases")
+    }) {
+        return Err(AccordError::invalid(
+            "This is a matched AccordCode installation; run the curl installer again to update CLI and desktop together.",
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically replace `target` with verified bytes, retaining a backup for
 /// rollback until the replacement is committed.
 pub fn atomic_replace(target: &Path, bytes: &[u8], expected_sha256: &str) -> Result<()> {
+    ensure_standalone_target(target)?;
     if !constant_time_hex_eq(&sha256_hex(bytes), expected_sha256) {
         return Err(AccordError::invalid(
             "Update binary SHA-256 does not match the manifest",
@@ -470,6 +495,7 @@ pub async fn command(args: &[String]) -> Result<()> {
             options.target
         ))
     })?;
+    ensure_standalone_target(&binary)?;
     let bytes = download(&target.url, target.size).await?;
     atomic_replace(&binary, &bytes, &target.sha256)?;
     if options.json {
@@ -532,6 +558,24 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn refuses_single_binary_update_for_matched_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let generation = dir.path().join("releases").join("revision-fixture");
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(generation.join("revision"), b"abc").unwrap();
+        fs::write(generation.join("version"), b"0.1.3").unwrap();
+        let target = generation.join("accordcode");
+        fs::write(&target, b"old").unwrap();
+        let link = dir.path().join("accordcode");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let bytes = b"new";
+        let hash = sha256_hex(bytes);
+        assert!(atomic_replace(&target, bytes, &hash).is_err());
+        assert!(atomic_replace(&link, bytes, &hash).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
     }
 
     #[test]

@@ -80,7 +80,8 @@ await new Promise((resolve, reject) => {
 const cdp = new Cdp(ws);
 await cdp.send("Page.enable");
 await cdp.send("Runtime.enable");
-await cdp.send("Page.navigate", { url: `${baseUrl}/#token=${token}` });
+const desktop = process.argv[5] === "--settings-only" && process.argv[7];
+await cdp.send("Page.navigate", { url: `${baseUrl}/#token=${token}${desktop ? "&desktop=1&workspace="+encodeURIComponent(process.argv[7]) : ""}` });
 
 // Token gate boots into the app and loads models/sessions from the API.
 await waitFor(cdp, "app shell boot", "document.getElementById('app-shell')?.hidden === false && document.getElementById('session-list') !== null");
@@ -96,6 +97,13 @@ assert(!leaked.includes("dummy-web-key"), "provider key must never reach the bro
 if (process.argv[5] === "--settings-only") {
   const {settingsSmoke} = await import("./settings_cdp.mjs");
   await settingsSmoke(cdp,waitFor,process.argv[6]);
+  ws.close();
+  process.exit(0);
+}
+
+if (process.argv[5] === "--council-only") {
+  const {councilUiSmoke} = await import("./council_ui_cdp.mjs");
+  await councilUiSmoke(cdp, waitFor);
   ws.close();
   process.exit(0);
 }

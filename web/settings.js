@@ -34,6 +34,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
       ["code_font_size", "Code font size", Object.fromEntries(Array.from({length:10},(_,i)=>[i+11,`${i+11} px`]))],
       ["transcript_width", "Transcript width", {narrow:"Narrow",normal:"Normal",wide:"Wide"}],
       ["reduced_motion", "Reduced motion"],
+      ["winter_decorations", "Winter decorations"],
       ["high_contrast", "High contrast"],
       ["scroll_on_send", "Scroll to latest message on send"],
       ["font_size", "Font size", Object.fromEntries([13,14,15,16,17,18,19].map(n => [n, `${n} px`]))],
@@ -53,6 +54,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
     transcript_width:"Set the maximum conversation width in spacious windows.",
     transcript:"Control how much reasoning and tool output is expanded.",
     reduced_motion:"Reduce interface transitions and animation.",
+    winter_decorations:"Decorate the empty workspace from December through February; hide snow during work.",
     high_contrast:"Increase the contrast of borders and text.",
     scroll_on_send:"Jump to the new message when you submit a prompt."
   };
@@ -404,7 +406,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
       }
       if (document.body.classList.contains("desktop")) {
         const manage = node("a", t("Manage connections…"));
-        manage.href = "accordcode://settings";
+        manage.href = "accordcode://connections";
         manage.onclick = () => dialog.close();
         body.append(manage);
       } else body.append(node("p", t("Manage API connections in the terminal with /connections.")));
@@ -421,9 +423,28 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
     body.scrollTop = 0;
   }
 
-  function open(key) {
-    if (!current || dialog.open || !pages[key]) return;
+  let opening = false;
+  async function open(key) {
+    if (dialog.open || opening || !pages[key]) return;
+    if (document.querySelector("#profile").hidden) return; // Admin entry only.
     $("account-menu").hidePopover?.();
+    $("account-menu").classList.remove("fallback-open");
+    $("profile").setAttribute("aria-expanded","false");
+    if (!current) {
+      opening = true;
+      try { accept(await api(endpoint)); }
+      catch (error) {
+        nav.replaceChildren();
+        body.replaceChildren(node("h3", t("Settings unavailable")), node("p", errorText(error)));
+        const retry = action("Retry", () => { dialog.close(); open(key); });
+        body.append(retry);
+        status.textContent = t("Could not load settings");
+        save.disabled = true;
+        dialog.showModal();
+        return;
+      } finally { opening = false; }
+    }
+    save.disabled = false;
     draft = {...current.preferences};
     page = key;
     epoch++; loading=null;
@@ -443,7 +464,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
     $("initial").textContent = [...data.username][0]?.toUpperCase() || "A";
     apply(data.preferences);
   }
-  document.querySelectorAll("#account-menu [data-page], #plugins-open, #usage-open").forEach(button => {
+  document.querySelectorAll("#account-menu [data-page], #plugins-open, #usage-open, #settings-direct, #settings-fallback").forEach(button => {
     button.onclick = () => open(button.dataset.page);
   });
   search.oninput = () => { confirmation=null; loadError=""; draw(); };
@@ -465,7 +486,6 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
   };
   return async () => {
     current = null;
-    $("profile").hidden = true;
     accept(await api(endpoint));
   };
 }

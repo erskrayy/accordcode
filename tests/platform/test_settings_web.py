@@ -55,6 +55,12 @@ def main():
                     base = line.strip().split("=", 1)[1]
                     break
             api(base, token, "POST", "/sessions", {"name": "Settings fixture"})
+            other = temp / "other-workspace"
+            other.mkdir(mode=0o700)
+            record = {"type": "session_start", "data": {"cwd": str(other), "connection_id": "mock", "model": "mock-model", "timestamp": 1}}
+            session_file = storage / "sessions" / "other-fixture.jsonl"
+            session_file.write_text(json.dumps(record) + "\n")
+            os.chmod(session_file, 0o600)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
@@ -64,7 +70,7 @@ def main():
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             subprocess.run(["node", str(ROOT / "tests/platform/web_cdp.mjs"), base,
-                            token, str(port), "--settings-only", str(plugin)], check=True, timeout=60)
+                            token, str(port), "--settings-only", str(plugin), str(work)], check=True, timeout=60)
             assert api(base, token, "GET", "/desktop/workspace")["trusted"] is True
             servers = api(base, token, "GET", "/desktop/mcp")["servers"]
             assert servers == [{"id": "desktop-fixture", "command": "/bin/true",

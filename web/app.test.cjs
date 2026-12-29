@@ -1,3 +1,4 @@
+require("node:child_process").execFileSync(process.execPath, ["--check", require("node:path").join(__dirname, "../tests/platform/council_ui_cdp.mjs")]);
 const assert = require("node:assert/strict");
 const html = require("node:fs").readFileSync(__dirname + "/index.html", "utf8");
 const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(([,id]) => [id, { addEventListener() {} }]));
