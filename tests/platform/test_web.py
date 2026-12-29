@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Chromium check of the local Web UI against a real local server and mock provider."""
+"""Exercise the Web UI in Chromium or use --desktop-api for the native shell API smoke test."""
 import json
 import os
 import shutil
@@ -30,8 +30,67 @@ def api(base, token, method, path, body=None):
         return json.loads(response.read())
 
 
+def desktop_api(base, token, session, work):
+    path = f"/sessions/{session}"
+    cursor = 0
+
+    def stream():
+        nonlocal cursor
+        request = urllib.request.Request(
+            f"{base}/api/v1{path}/events?since={cursor}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            for line in response:
+                if line.startswith(b"id:"):
+                    event_id = int(line[3:])
+                    assert event_id > cursor
+                    cursor = event_id
+                elif line.startswith(b"data:"):
+                    yield json.loads(line[5:])
+
+    def prompt(text, mode, decision=None):
+        api(base, token, "POST", path + "/messages", {"text": text, "mode": mode})
+        events = []
+        # Disconnect after one chunk and resume from the last processed SSE id.
+        if text == "SLOW":
+            for event in stream():
+                events.append(event)
+                if event["type"] == "text_delta":
+                    break
+        for event in stream():
+            events.append(event)
+            if event["type"] == "permission_request":
+                assert decision and not (work / "hello.txt").exists()
+                api(base, token, "POST", path + "/permissions/" + event["request_id"],
+                    {"decision": decision})
+            assert event["type"] != "error", event
+            if event["type"] == "finished":
+                break
+        assert events[-1]["type"] == "finished" and events[-1]["ok"], events[-1]
+        return events
+
+    reply = prompt("SLOW", "plan")
+    assert "".join(e["text"] for e in reply if e["type"] == "text_delta") == "partial finished"
+    assert "partial finished" in json.dumps(api(base, token, "GET", path)["messages"])
+    for decision in ("deny", "allow"):
+        events = prompt("USE_WRITE_TOOL " + decision, "write", decision)
+        assert any(e["type"] == "permission_request" for e in events)
+        assert (work / "hello.txt").exists() == (decision == "allow")
+    assert (work / "hello.txt").read_text() == "hello from tool"
+    print("Chat, SSE reconnect, persisted messages and permission deny/allow passed")
+    fork = api(base, token, "POST", path + "/fork", {})["id"]
+    assert fork != session
+    assert "partial finished" in json.dumps(api(base, token, "GET", "/sessions/" + fork)["messages"])
+    events = prompt("Review the design", "council")
+    roles = {e["role"] for e in events if e["type"] == "council_done" and e["text"]}
+    assert len(roles) >= 2, roles
+    print("Session fork and multi-agent Council passed")
+
+
 def main():
-    if not CHROME:
+    desktop = "--desktop-api" in sys.argv
+    if not desktop and not CHROME:
         print("SKIP: no Chromium/Chrome binary available")
         return
     temp = Path(tempfile.mkdtemp(prefix="accordcode-web-"))
@@ -74,11 +133,15 @@ def main():
         )
         while True:
             line = server.stdout.readline()
+            if not line:
+                raise RuntimeError(server.stderr.read())
             if line.startswith("ACCORDCODE_SERVER_URL="):
                 base = line.strip().split("=", 1)[1]
                 break
         created = api(base, token, "POST", "/sessions", {"name": "Browser session"})
         assert created["id"].startswith("ses-")
+        if desktop:
+            return desktop_api(base, token, created["id"], work)
         profile = temp / "chrome-profile"
         result = subprocess.run(
             [
