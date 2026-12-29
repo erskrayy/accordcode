@@ -41,6 +41,10 @@ try:
     evaluate("""document.querySelector('#prompt-input').value = 'Hello native';
                 document.querySelector('#composer').requestSubmit(); true""")
     expect("document.body.innerText.includes('Mock reply: Hello native') && document.querySelector('#stop-btn').hidden")
+    previous = evaluate("document.querySelector('.session-item.active').dataset.id")
+    evaluate("document.querySelector('#new-chat').click(); true")
+    expect(f"""document.querySelector('.session-item.active')?.dataset.id !== '{previous}'
+              && !!document.querySelector('.session-item.active') && !!document.querySelector('#review').offsetWidth""")
     evaluate("""document.querySelector('#review').click();
                 document.querySelector('#prompt-input').value = 'Review this change';
                 document.querySelector('#composer').requestSubmit(); true""")

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -82,6 +83,16 @@ def desktop_api(base, token, session, work):
     fork = api(base, token, "POST", path + "/fork", {})["id"]
     assert fork != session
     assert "partial finished" in json.dumps(api(base, token, "GET", "/sessions/" + fork)["messages"])
+    for mode in ("council", "council-write"):
+        try:
+            api(base, token, "POST", path + "/messages", {"text": "Review", "mode": mode})
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400 and b"Start Council in a new session" in exc.read()
+        else:
+            raise AssertionError("Council started inside an ordinary session")
+    council = api(base, token, "POST", "/sessions", {})["id"]
+    path = f"/sessions/{council}"
+    cursor = 0
     api(base, token, "POST", path + "/messages", {"text": "SLOW review", "mode": "council"})
     stopped = False
     for event in stream():

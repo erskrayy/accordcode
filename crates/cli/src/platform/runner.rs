@@ -569,6 +569,15 @@ impl Platform {
             });
         }
         let (log, state) = self.sessions.load(session_id)?;
+        if matches!(mode, RunMode::Council | RunMode::CouncilWrite)
+            && !state.checkpoints.is_empty()
+            && !state
+                .transcript
+                .iter()
+                .any(|entry| matches!(entry.kind, crate::session::TranscriptKind::Council { .. }))
+        {
+            return Err(AccordError::invalid("Start Council in a new session"));
+        }
         let mut state = state;
         if let Some(model) = model {
             let connection = connection_id.as_deref().unwrap_or(&state.connection_id);
