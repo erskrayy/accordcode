@@ -22,6 +22,9 @@ if [ "${ACCORD_REQUIRE_EMBEDDED_LINUX:-0}" = "1" ]; then
   [ -s app/src/main/assets/qemu-data/edk2-aarch64-code.fd ] || { echo "Embedded QEMU firmware missing" >&2; exit 1; }
   [ -s app/src/main/assets/embedded-guest/accordcode-linux-aarch64 ] && [ -s app/src/main/assets/embedded-guest/engine.sha256 ] || { echo "Embedded engine asset missing" >&2; exit 1; }
   (cd app/src/main/assets/embedded-guest && sha256sum -c engine.sha256)
+  verify_args=()
+  if [ "${ACCORD_REQUIRE_HEADLESS_JACK_SHIM:-0}" = "1" ]; then verify_args+=(--headless-jack-shim); fi
+  python3 native-qemu/verify-payload.py app/src/main "${verify_args[@]}"
   for abi in arm64-v8a x86_64; do
     [ -s "app/src/main/jniLibs/$abi/libaccordqemu.so" ] && [ -s "app/src/main/jniLibs/$abi/libaccordqemuimg.so" ] || { echo "Embedded QEMU missing for $abi" >&2; exit 1; }
   done
