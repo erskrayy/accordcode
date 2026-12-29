@@ -80,3 +80,33 @@ Run deterministic tests with `android/tests/host.sh`; verify the signed APK
 using `android/tests/verify_release_apk.py` and actual Android guest boot tests
 separately. Distribution must include the QEMU and dependency
 license/source obligations described in `android/native-qemu`.
+
+## Linux setup recovery (Android 1.0.3)
+
+Android 1.0.3 (versionCode 10004) shows actual QEMU boot, Debian guest startup,
+offline package validation/installation and engine startup as separate phases,
+with elapsed time. Structured guest progress replaces boot-only milestones.
+Setup fails after 15 minutes without a guest/boot signal or at the hard
+90-minute cap rather than leaving a static installation message indefinitely.
+Keep the app open if possible; while initial setup is active in the foreground
+the screen stays awake, and a timed partial wake lock prevents CPU suspension
+for setup (released at Ready, Stop or failure). Ordinary established VM
+sessions do not retain the setup wake lock.
+
+Updating from 1.0.2 preserves the mutable virtual disk, projects and keyring.
+A compatible prior stable installation without an authenticated-ready marker
+rebuilds its read-only NoCloud seed once from the existing verified package
+archive, without downloading it again. The host validates the old immutable
+manifest, image identity marker, metadata/instance ID, every archived package
+and the engine against the signed APK's pins. Only guest startup scripts are
+replaced. The original seed is kept until authenticated Ready and the
+replacement is hashed and atomically installed. The **Repair Linux bootstrap**
+button is available with a stopped compatible VM. If validation or backup
+fails, the original disk/seed are preserved; this repair does not erase
+projects, reset data, or reformat a Linux disk.
+
+Older preview seeds without the offline package archive remain untouched and
+are not eligible for this repair. Guest progress sent by older installed
+engines may be less detailed; the authenticated legacy startup protocol is
+still supported. The hotfix does not promise a particular boot speed on every
+Android phone or change the CPU emulation model.

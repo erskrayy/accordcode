@@ -1,0 +1,71 @@
+package su.accordcode.work;
+
+import org.json.*;
+import java.io.*;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.util.*;
+
+public final class GuestRepairTest {
+    private static int checks;
+    private static void ok(boolean v){checks++;if(!v)throw new AssertionError("check "+checks);}
+    interface Test{void run()throws Exception;}
+    static void reject(Test t)throws Exception{try{t.run();throw new AssertionError("expected rejection");}catch(IOException expected){checks++;}}
+    static void protocol()throws Exception{
+        JSONObject msg=new JSONObject("{\"version\":1,\"status\":\"progress\",\"phase\":\"verifying-packages\",\"done\":3,\"total\":106}");
+        ok(GuestProtocol.description(msg).endsWith("3/106"));ok(GuestProtocol.progress(msg)==2);
+        msg.put("phase","installing-packages").put("done",32).put("total",100);ok(GuestProtocol.description(msg).endsWith("32%"));
+        msg.put("total",106);reject(()->GuestProtocol.progress(msg));msg.put("total",100).put("done",-1);reject(()->GuestProtocol.progress(msg));
+        msg.put("phase","arbitrary untrusted output");reject(()->GuestProtocol.description(msg));
+        ok(GuestProtocol.failure(new JSONObject().put("code","bundle")).getMessage().contains("integrity"));
+        ok(!GuestProtocol.failure(new JSONObject().put("code","attacker text")).getMessage().contains("attacker"));
+        byte[] line="{\"version\":1,\"status\":\"ready\"}\n".getBytes(StandardCharsets.UTF_8);
+        GuestProtocol.Reader reader=new GuestProtocol.Reader();
+        InputStream split=new InputStream(){int at;boolean stopped;public int read()throws IOException{
+            if(at==6&&!stopped){stopped=true;throw new SocketTimeoutException();}return at==line.length?-1:line[at++];}};
+        ok(reader.next(split)==null);ok("ready".equals(reader.next(split).getString("status")));
+        reject(()->new GuestProtocol.Reader().next(new ByteArrayInputStream(new byte[2048])));
+        reject(()->new GuestProtocol.Reader().next(new ByteArrayInputStream("{\"version\":2}\n".getBytes(StandardCharsets.UTF_8))));
+    }
+    static void seed(File dir)throws Exception{
+        File pkgA=new File(dir,"a_1_arm64.deb"),pkgB=new File(dir,"b_2_arm64.deb");
+        Files.write(pkgA.toPath(),"fake package a".getBytes(StandardCharsets.UTF_8));Files.write(pkgB.toPath(),"fake package b".getBytes(StandardCharsets.UTF_8));
+        LinkedHashMap<String,File> packages=new LinkedHashMap<>();packages.put(pkgA.getName(),pkgA);packages.put(pkgB.getName(),pkgB);
+        JSONArray entries=new JSONArray();
+        for(File f:packages.values())entries.put(new JSONObject().put("filename",f.getName()).put("url","https://deb.debian.org/debian/pool/main/"+f.getName())
+            .put("size",f.length()).put("sha256",RuntimeFiles.digest(f,"SHA-256")));
+        String fakeHash=String.join("",Collections.nCopies(128,"a"));
+        JSONObject manifest=new JSONObject().put("version",1).put("architecture","arm64").put("image",new JSONObject()
+            .put("url","https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-arm64-20261217-2695.qcow2")
+            .put("sha512",fakeHash).put("size",12345)).put("packages",entries);
+        File tar=new File(dir,"debian-packages.tar");PackageTar.create(tar,packages,(a,b)->{});
+        RuntimeManifest parsed=new RuntimeManifest(manifest.toString().getBytes(StandardCharsets.UTF_8));
+        SeedPackageVerifier.verify(tar,parsed,(a,b)->{});checks++;
+        LinkedHashMap<String,File> files=new LinkedHashMap<>();Map<String,Long> limits=new LinkedHashMap<>(), targetLimits=new LinkedHashMap<>();
+        for(String n:new String[]{"user-data","meta-data","provision.sh","accordcode-embedded.service","bootstrap.py","engine.sha256","accordcode-linux-aarch64","debian-packages.json"}){
+            File f=new File(dir,n);Files.write(f.toPath(),(n.equals("debian-packages.json")?manifest.toString():n).getBytes(StandardCharsets.UTF_8));files.put(n,f);limits.put(n,65536L);
+        }
+        files.put(tar.getName(),tar);limits.put(tar.getName(),1048576L);
+        File seed=new File(dir,"seed.img");Cidata.create(seed,files);
+        Map<String,File> out=new LinkedHashMap<>();for(String n:files.keySet())out.put(n,new File(dir,"recovered-"+n));
+        SeedReader.extract(seed,out,limits,(a,b)->{});for(String n:files.keySet())ok(Arrays.equals(Files.readAllBytes(files.get(n).toPath()),Files.readAllBytes(out.get(n).toPath())));
+        SeedPackageVerifier.verify(out.get(tar.getName()),parsed,(a,b)->{});checks++;
+        // Corrupted package byte must fail against the bundled signed pins.
+        try(RandomAccessFile f=new RandomAccessFile(out.get(tar.getName()),"rw")){f.seek(512);f.write(9);}
+        reject(()->SeedPackageVerifier.verify(out.get(tar.getName()),parsed,(a,b)->{}));
+        // Inconsistent mirrored FAT must be rejected and not mounted.
+        try(RandomAccessFile f=new RandomAccessFile(seed,"rw")){f.seek(512+4);f.write(9);}
+        reject(()->SeedReader.extract(seed,out,limits,(a,b)->{}));
+        // Root long-name corruption fails closed.
+        Cidata.create(seed,files);
+        try(RandomAccessFile f=new RandomAccessFile(seed,"rw")){f.seek((long)Cidata.ROOT*512+32+13);int v=f.read();f.seek(f.getFilePointer()-1);f.write(v^1);}
+        reject(()->SeedReader.extract(seed,out,limits,(a,b)->{}));
+        // Rebuilt verified seed accepts original package/archive data.
+        Cidata.create(seed,files);SeedReader.extract(seed,Collections.emptyMap(),limits,(a,b)->{});checks++;
+    }
+    public static void main(String[] args)throws Exception{
+        protocol();seed(new File(args[0]));System.out.println("GUEST_REPAIR_TEST_OK "+checks);
+    }
+}

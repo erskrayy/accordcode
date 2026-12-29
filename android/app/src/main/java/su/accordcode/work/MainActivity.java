@@ -715,10 +715,14 @@ public final class MainActivity extends Activity {
         Button primary=button(vm.installed()?"Start Linux":"Install Linux",true,v->{});
         box.addView(primary,fill(48));spacer(box,6);
         Button stop=button("Stop Linux",false,v->new Thread(()->vm.stop(),"linux-stop-ui").start());box.addView(stop,fill(44));spacer(box,6);
+        Button repair=button("Repair Linux bootstrap",false,v->{});box.addView(repair,fill(44));spacer(box,6);
         Button notificationSettings=button("Enable status & Stop in notifications",false,v->openNotificationSettings());box.addView(notificationSettings,fill(44));spacer(box,6);
         Button fallback=button("Manual Termux setup (optional)",false,v->{linuxDialog.dismiss();showManualLinuxHelp();});box.addView(fallback,fill(44));
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("This phone").setView(box).setNegativeButton("Close",null).create();
         linuxDialog=dialog;final boolean[] autoOpen={false};
+        repair.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Repair Linux bootstrap?")
+            .setMessage("Rebuild the verified Linux startup files from the packages already saved on this phone. Your virtual disk, projects and secure keyring will not be replaced. The original startup seed is kept until Linux starts successfully.")
+            .setNegativeButton("Cancel",null).setPositiveButton("Repair & start",(d,w)->{if(vm.requestRepair()){autoOpen[0]=true;startEmbedded();}}).show());
         primary.setOnClickListener(v->{
             if(vm.ready){connectEmbedded(dialog);return;}
             if(vm.busy){new Thread(()->vm.stop()).start();return;}
@@ -735,6 +739,9 @@ public final class MainActivity extends Activity {
             progress.setVisibility(vm.busy?View.VISIBLE:View.GONE);progress.setIndeterminate(vm.percent<0);if(vm.percent>=0)progress.setProgress(vm.percent);
             primary.setEnabled(vm.available()&&!vm.stopping);primary.setText(vm.stopping?"Stopping…":vm.ready?"Open workspace":vm.busy?"Cancel / stop":vm.installed()?"Start Linux":"Install Linux");
             stop.setVisibility(vm.ready?View.VISIBLE:View.GONE);stop.setEnabled(!vm.stopping);
+            repair.setVisibility(vm.canRepair()?View.VISIBLE:View.GONE);
+            if(screenForeground&&vm.setupActive())dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             notificationSettings.setVisibility(notificationsEnabled()?View.GONE:View.VISIBLE);
             if(vm.ready&&!vm.stopping&&autoOpen[0]){connectEmbedded(dialog);return;}
             ui.postDelayed(refresh[0],400);
@@ -802,8 +809,20 @@ public final class MainActivity extends Activity {
         }catch(Exception e){if(linuxStatus!=null){linuxStatus.setTextColor(RED);linuxStatus.setText("Could not open local workspace. Retry.");}}
     }
 
+    private boolean screenForeground;
+    private final Runnable setupScreenPulse=new Runnable(){@Override public void run(){
+        if(isFinishing()||isDestroyed())return;
+        if(vm!=null&&vm.setupActive())getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        ui.postDelayed(this,1000);
+    }};
     @Override protected void onResume(){
-        super.onResume();
+        super.onResume();screenForeground=true;ui.removeCallbacks(setupScreenPulse);ui.post(setupScreenPulse);
+    }
+    @Override protected void onPause(){
+        screenForeground=false;ui.removeCallbacks(setupScreenPulse);getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if(linuxDialog!=null&&linuxDialog.getWindow()!=null)linuxDialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        super.onPause();
     }
 
     @Override public void onBackPressed() {

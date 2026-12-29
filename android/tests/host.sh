@@ -26,3 +26,7 @@ if [ -n "${JSON_JAR:-}" ]; then
   args=(); if [ -f "$manifest" ]; then args+=("$manifest"); fi
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.RuntimeManifestTest "${args[@]}"
 fi
+if [ -n "${JSON_JAR:-}" ]; then
+  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/GuestProtocol.java" "$src/SeedReader.java" "$src/SeedPackageVerifier.java" tests/GuestRepairTest.java
+  java -cp "$JSON_JAR:$tmp" su.accordcode.work.GuestRepairTest "$tmp"
+fi
