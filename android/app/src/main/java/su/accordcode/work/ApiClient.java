@@ -21,6 +21,10 @@ final class ApiClient {
         return request("POST", route, token, body);
     }
 
+    JSONObject put(String route, String token, JSONObject body) throws Exception {
+        return request("PUT", route, token, body);
+    }
+
     JSONObject verifyServer() throws Exception {
         JSONObject info = get("/version", null);
         if (!"accordcode".equals(info.optString("name")) || !"v1".equals(info.optString("api_version"))) {
@@ -36,7 +40,7 @@ final class ApiClient {
         conn.setRequestMethod(method);
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(8000);
-        conn.setReadTimeout(8000);
+        conn.setReadTimeout(route.endsWith("/test") ? 40000 : 8000);
         conn.setRequestProperty("Accept", "application/json");
         conn.setUseCaches(false);
         if (token != null) {

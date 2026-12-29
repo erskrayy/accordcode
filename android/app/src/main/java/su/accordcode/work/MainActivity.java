@@ -37,9 +37,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
-    private static final int BG = 0xff16181b, PANEL = 0xff1d2024, HIGH = 0xff292d32;
-    private static final int TEXT = 0xffe4e6e9, MUTED = 0xffa4a9b1, BLUE = 0xffa8c7fa, ON_BLUE = 0xff062e6f;
-    private static final int GREEN = 0xffa8d5b4, RED = 0xffffb4ab;
+    private int BG=0xff14171d,PANEL=0xff1c2028,HIGH=0xff2b303b;
+    private int TEXT=0xffe2e5ef,MUTED=0xffc2c6d1,BLUE=0xffaec6ff,ON_BLUE=0xff0b2e68;
+    private int GREEN=0xffa8d5b4,RED=0xffffb4ab,DIVIDER=0xff454955,SECONDARY=0xff38465f;
+    private boolean lightTheme;
+    private String mobileStyle="";
     private static final int PICK_FILE = 101, ENABLE_LINUX_NOTIFICATIONS = 103;
     private SharedPreferences prefs;
     private JSONArray entries = new JSONArray();
@@ -60,9 +62,16 @@ public final class MainActivity extends Activity {
     private boolean busy = false;
 
     @Override public void onCreate(Bundle state) {
+        prefs=getSharedPreferences("workspaces",MODE_PRIVATE);
+        String theme=prefs.getString("android_theme","system");
+        lightTheme=theme.equals("light")||(theme.equals("system")&&(getResources().getConfiguration().uiMode&android.content.res.Configuration.UI_MODE_NIGHT_MASK)!=android.content.res.Configuration.UI_MODE_NIGHT_YES);
+        if(lightTheme){setTheme(R.style.AccordLightTheme);BG=0xfff9f9ff;PANEL=0xffeceef6;HIGH=0xffe0e4ef;TEXT=0xff191b25;MUTED=0xff444754;BLUE=0xff3c5dad;ON_BLUE=0xffffffff;GREEN=0xff226a43;RED=0xffba1a1a;DIVIDER=0xffc4c6d0;SECONDARY=0xffdce5ff;}
         super.onCreate(state);
-        getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(BG);
+        try(java.io.InputStream in=getAssets().open("mobile-material.css")){
+            java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();byte[] buffer=new byte[4096];for(int n;(n=in.read(buffer))!=-1;)bytes.write(buffer,0,n);
+            mobileStyle=bytes.toString("UTF-8");
+        }catch(Exception ignored){}
+        applySystemBars();
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         prefs = getSharedPreferences("workspaces", MODE_PRIVATE);
         vm = EmbeddedLinux.get(this);
@@ -72,6 +81,19 @@ public final class MainActivity extends Activity {
         openNotificationTarget(getIntent());
         if(prefs.getBoolean("daily_update_check",true)&&System.currentTimeMillis()-prefs.getLong("last_update_check_ms",0)>=86400000L) checkUpdates(false);
     }
+
+    private void applySystemBars(){
+        getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
+        if(android.os.Build.VERSION.SDK_INT>=30&&getWindow().getInsetsController()!=null){
+            int mask=android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            getWindow().getInsetsController().setSystemBarsAppearance(lightTheme?mask:0,mask);
+        }else{
+            int flags=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            View decor=getWindow().getDecorView();int existing=decor.getSystemUiVisibility();
+            decor.setSystemUiVisibility(lightTheme?existing|flags:existing&~flags);
+        }
+    }
+    @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused)applySystemBars();}
 
     private int dp(float n) { return (int) (getResources().getDisplayMetrics().density * n + .5f); }
     private LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
@@ -85,25 +107,30 @@ public final class MainActivity extends Activity {
         return t;
     }
     private TextView strong(String text, float sp, int color) {
-        TextView t = label(text, sp, color); t.setTypeface(Typeface.DEFAULT, Typeface.BOLD); return t;
+        TextView t = label(text, sp, color); t.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL)); return t;
     }
     private GradientDrawable shape(int color, int radius) {
         GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(radius)); return d;
     }
     private RippleDrawable buttonBg(int color, int radius) {
-        return new RippleDrawable(ColorStateList.valueOf(0x28ffffff), shape(color,radius), shape(Color.WHITE,radius));
+        return new RippleDrawable(ColorStateList.valueOf(lightTheme?0x19000000:0x28ffffff), shape(color,radius), shape(Color.WHITE,radius));
     }
     private Button button(String text, boolean accent, View.OnClickListener action) {
         Button b = new Button(this); b.setText(text); b.setAllCaps(false); b.setTextSize(14); b.setTypeface(Typeface.DEFAULT,Typeface.NORMAL);
         b.setMinHeight(dp(48)); b.setMinimumHeight(dp(48)); b.setMinWidth(dp(48)); b.setMinimumWidth(dp(48));
         b.setPadding(dp(12), dp(5), dp(12), dp(5)); b.setTextColor(accent ? ON_BLUE : TEXT);
-        b.setBackground(buttonBg(accent ? BLUE : HIGH, 7)); b.setElevation(0); b.setStateListAnimator(null); b.setOnClickListener(action); return b;
+        GradientDrawable normal=shape(accent?BLUE:SECONDARY,24);
+        android.graphics.drawable.StateListDrawable states=new android.graphics.drawable.StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled},shape(HIGH,24));
+        states.addState(new int[]{},new RippleDrawable(ColorStateList.valueOf(lightTheme?0x18000000:0x30ffffff),normal,shape(Color.WHITE,24)));
+        b.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled},new int[]{}},new int[]{MUTED,accent?ON_BLUE:TEXT}));
+        b.setBackground(states); b.setElevation(0); b.setStateListAnimator(null); b.setOnClickListener(action); return b;
     }
     private void spacer(LinearLayout parent, int height) { parent.addView(new View(this), fill(height)); }
     private void pad(LinearLayout l, int n) { l.setPadding(dp(n),dp(n),dp(n),dp(n)); }
 
     private void base() {
-        root = column(); root.setBackgroundColor(BG); setContentView(root);
+        root = column(); root.setBackgroundColor(BG); setContentView(root);applySystemBars();
     }
     private void destroyBrowser() {
         if (pendingFile != null) { pendingFile.onReceiveValue(null); pendingFile = null; }
@@ -122,10 +149,10 @@ public final class MainActivity extends Activity {
 
     private Button iconButton(String glyph, String description, View.OnClickListener action) {
         Button b=button(glyph,false,action);b.setTextSize(20);b.setPadding(0,0,0,0);
-        b.setContentDescription(description);b.setBackground(buttonBg(Color.TRANSPARENT,6));return b;
+        b.setContentDescription(description);b.setBackground(buttonBg(Color.TRANSPARENT,24));return b;
     }
     private void rule(LinearLayout parent) {
-        View divider = new View(this); divider.setBackgroundColor(0xff30343a);
+        View divider = new View(this); divider.setBackgroundColor(DIVIDER);
         parent.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
     }
     private void sectionLabel(LinearLayout parent,String text) {
@@ -133,7 +160,7 @@ public final class MainActivity extends Activity {
     }
     private void compactEntry(LinearLayout parent,String mark,String title,String sub,View.OnClickListener action) {
         LinearLayout line=row();line.setPadding(dp(12),dp(8),dp(12),dp(8));
-        line.setMinimumHeight(dp(58));line.setBackground(buttonBg(PANEL,7));
+        line.setMinimumHeight(dp(58));line.setBackground(buttonBg(PANEL,16));
         TextView symbol=label(mark,21,BLUE);symbol.setGravity(Gravity.CENTER);
         line.addView(symbol,new LinearLayout.LayoutParams(dp(34),dp(36)));
         LinearLayout words=column();words.setPadding(dp(10),0,0,0);
@@ -143,17 +170,17 @@ public final class MainActivity extends Activity {
         parent.addView(line,fill(-2));
     }
     private void showWorkspaces(String message) {
-        generation++; busy=false;destroyBrowser();base();
+        generation++; busy=false;clearSettingsPage(false);refreshModelsPending=false;destroyBrowser();base();
         LinearLayout bar=row();bar.setPadding(dp(14),dp(6),dp(6),dp(6));
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_accord);
         bar.addView(icon,new LinearLayout.LayoutParams(dp(26),dp(26)));
         TextView name=strong("AccordCode",18,TEXT);name.setPadding(dp(9),0,0,0);bar.addView(name,grow());
-        Button menu=iconButton("⋮","AccordCode settings",v->showAppMenu());
+        Button menu=iconButton("⚙","AccordCode settings",v->showAppMenu());
         bar.addView(menu,new LinearLayout.LayoutParams(dp(44),dp(44)));
         root.addView(bar,fill(52));rule(root);
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(false);
         LinearLayout body=column();body.setPadding(dp(14),dp(14),dp(14),dp(20));scroll.addView(body,fill(-2));
-        LinearLayout heading=row();heading.addView(strong("Workspaces",20,TEXT),grow());
+        LinearLayout heading=row();heading.addView(strong("Workspaces",22,TEXT),grow());
         Button add=button("+ Add",false,v->showAddMenu());heading.addView(add,new LinearLayout.LayoutParams(dp(84),dp(44)));
         body.addView(heading);spacer(body,8);
         status=label(message,13,message.isEmpty()?MUTED:RED);status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -182,7 +209,7 @@ public final class MainActivity extends Activity {
         String name=item.optString("name","Workspace"),origin=item.optString("origin","");
         boolean local=origin.startsWith("http://127.0.0.1")||origin.startsWith("https://127.0.0.1");
         boolean pending="pending".equals(item.optString("status"));
-        LinearLayout card=row();card.setBackground(buttonBg(PANEL,7));card.setPadding(dp(10),dp(7),dp(3),dp(7));
+        LinearLayout card=row();card.setBackground(buttonBg(PANEL,16));card.setPadding(dp(10),dp(7),dp(3),dp(7));
         TextView symbol=label(local?"▣":"⇄",20,pending?MUTED:BLUE);symbol.setGravity(Gravity.CENTER);
         card.addView(symbol,new LinearLayout.LayoutParams(dp(32),dp(36)));
         LinearLayout words=column();words.setPadding(dp(8),0,0,0);
@@ -214,7 +241,7 @@ public final class MainActivity extends Activity {
         EditText e = new EditText(this); e.setTextSize(15); e.setTextColor(TEXT); e.setHintTextColor(MUTED);
         e.setHint(hint); e.setText(initial); e.setSingleLine(true);
         e.setInputType(InputType.TYPE_CLASS_TEXT | (secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
-        e.setPadding(dp(12),dp(9),dp(12),dp(9)); e.setBackground(shape(HIGH,8));
+        e.setPadding(dp(12),dp(9),dp(12),dp(9)); e.setBackground(shape(HIGH,12));
         e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         if (secret) e.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         return e;
@@ -381,56 +408,241 @@ public final class MainActivity extends Activity {
             }
         });
     }
-    private void showConnectionForm(JSONObject item,Endpoint endpoint,String token){
-        if(!EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))||!endpoint.local||vm.stopping||!vm.ready||!token.equals(vm.token))return;
-        LinearLayout box=column();box.setPadding(dp(18),dp(12),dp(18),dp(8));
-        box.addView(label("Connect a model provider. The API key stays in the private Linux keyring and is not passed to the web interface.",13,MUTED));spacer(box,10);
-        EditText name=field("Connection name","",false),baseUrl=field("https://api.example.com/v1","",false);
-        EditText models=field("model-id, another-model","",false),key=field("API key","",true);
-        String[] labels={"OpenAI Chat Completions","OpenAI Responses","Anthropic Messages"};
-        String[] values={"open_ai_chat_completions","open_ai_responses","anthropic_messages"};
-        Spinner protocol=new Spinner(this);
-        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels);protocol.setAdapter(adapter);
-        box.addView(label("Name",12,MUTED));box.addView(name,fill(48));spacer(box,8);
-        box.addView(label("Protocol",12,MUTED));box.addView(protocol,fill(48));spacer(box,8);
-        box.addView(label("API endpoint",12,MUTED));box.addView(baseUrl,fill(48));spacer(box,8);
-        box.addView(label("Model IDs (comma-separated)",12,MUTED));box.addView(models,fill(48));spacer(box,8);
-        box.addView(label("API key",12,MUTED));box.addView(key,fill(48));spacer(box,8);
-        TextView error=label("",12,RED);box.addView(error,fill(-2));
-        ScrollView wrapper=new ScrollView(this);wrapper.addView(box);
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Model connection").setView(wrapper).setNegativeButton("Later",null).setPositiveButton("Save & activate",null).create();
-        dialog.setOnDismissListener(v->key.setText(""));
-        dialog.show();dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-            try{
-                String title=name.getText().toString().trim(),url=baseUrl.getText().toString().trim(),secret=key.getText().toString();
-                java.net.URI parsed=java.net.URI.create(url);
-                if(title.isEmpty()||title.length()>100||parsed.getHost()==null||parsed.getUserInfo()!=null||parsed.getFragment()!=null||parsed.getQuery()!=null||!("https".equalsIgnoreCase(parsed.getScheme())||"http".equalsIgnoreCase(parsed.getScheme()))||secret.isEmpty()||secret.length()>4096)
-                    throw new IllegalArgumentException();
-                if("http".equalsIgnoreCase(parsed.getScheme())){
-                    error.setText("Use HTTPS for provider keys. HTTP endpoints require a trusted loopback service inside Linux.");
-                    if(!"127.0.0.1".equals(parsed.getHost())&&!"localhost".equals(parsed.getHost())&&!"::1".equals(parsed.getHost()))return;
-                }
-                JSONArray ids=new JSONArray();
-                for(String id:models.getText().toString().split(",")){String model=id.trim();if(!model.isEmpty())ids.put(model);}
-                if(ids.length()==0||ids.length()>100)throw new IllegalArgumentException();
-                if(!vm.ready||!token.equals(vm.token))throw new IllegalStateException();
-                JSONObject body=new JSONObject().put("name",title).put("base_url",url).put("protocol",values[protocol.getSelectedItemPosition()]).put("model_ids",ids).put("api_key",secret);
-                dialog.setCancelable(false);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);error.setTextColor(MUTED);error.setText("Saving in Linux…");
-                worker.execute(()->{
-                    boolean saved=false;
-                    try{if(vm.ready&&token.equals(vm.token)){JSONObject response=new ApiClient(endpoint).post("/desktop/connections",token,body);saved=response.optBoolean("active")&&!response.optString("id").isEmpty();}}
-                    catch(Exception ignored){}
-                    finally{body.remove("api_key");}
-                    final boolean success=saved;
-                    runOnUiThread(()->{
-                        if(!dialog.isShowing()||isDestroyed())return;
-                        if(success){key.setText("");dialog.dismiss();showWorkspaces("");openProject(item);}
-                        else{dialog.setCancelable(true);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);error.setTextColor(RED);error.setText("Could not save connection. Check fields and whether Linux is running.");}
-                    });
-                });
-            }catch(Exception ex){error.setTextColor(RED);error.setText("Enter a name, valid API endpoint, model IDs and a key.");}
+    private LinearLayout settingsPage;
+    private Runnable settingsBack;
+    private EditText settingsKey;
+    private int settingsEpoch;
+    private boolean settingsSecure;
+    private boolean refreshModelsPending;
+    private final ExecutorService connectionWorker=Executors.newSingleThreadExecutor();
+
+    private boolean canManageProviders(Endpoint endpoint,String token){
+        return endpoint!=null&&endpoint.local&&vm!=null&&vm.ready&&!vm.stopping&&token!=null&&token.equals(vm.token);
+    }
+    private void clearSettingsPage(boolean refresh){
+        settingsEpoch++;
+        if(settingsKey!=null){settingsKey.setText("");settingsKey=null;}
+        if(settingsSecure){getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);settingsSecure=false;}
+        if(settingsPage!=null){
+            android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(ime!=null)ime.hideSoftInputFromWindow(settingsPage.getWindowToken(),0);
+            if(settingsPage.getParent() instanceof ViewGroup)((ViewGroup)settingsPage.getParent()).removeView(settingsPage);
+            settingsPage=null;settingsBack=null;
+            if(root!=null)root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        }
+        if(refresh&&refreshModelsPending&&browser!=null){
+            browser.evaluateJavascript("window.dispatchEvent(new Event('accordcode:connections-changed'))",null);
+            refreshModelsPending=false;
+        }
+    }
+    private LinearLayout settingsScreen(String title,Runnable back,boolean secure){
+        clearSettingsPage(false);
+        settingsPage=column();settingsPage.setBackgroundColor(BG);settingsPage.setClickable(true);
+        settingsPage.setFocusableInTouchMode(true);settingsPage.setElevation(dp(24));settingsBack=back;
+        if(secure){getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);settingsSecure=true;}
+        root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        addContentView(settingsPage,new ViewGroup.LayoutParams(-1,-1));
+        LinearLayout bar=row();bar.setPadding(dp(4),0,dp(14),0);
+        bar.addView(iconButton("‹","Back",v->{if(settingsBack!=null)settingsBack.run();}),new LinearLayout.LayoutParams(dp(48),dp(48)));
+        bar.addView(strong(title,22,TEXT),grow());
+        settingsPage.addView(bar,fill(56));
+        LinearLayout body=column();body.setPadding(dp(16),dp(8),dp(16),dp(20));
+        ScrollView scroller=new ScrollView(this);scroller.setFillViewport(false);scroller.setClipToPadding(false);scroller.addView(body,fill(-2));
+        settingsPage.addView(scroller,new LinearLayout.LayoutParams(-1,0,1));
+        settingsPage.requestFocus();
+        return body;
+    }
+    private void settingsRow(LinearLayout body,String title,String subtitle,Runnable action){
+        LinearLayout line=row();line.setPadding(dp(4),dp(10),dp(4),dp(10));line.setMinimumHeight(dp(58));
+        line.setBackground(buttonBg(Color.TRANSPARENT,24));
+        LinearLayout words=column();words.addView(strong(title,15,TEXT));
+        if(!subtitle.isEmpty()){TextView info=label(subtitle,12,MUTED);info.setMaxLines(2);words.addView(info);}
+        line.addView(words,grow());
+        line.addView(label("›",20,MUTED));line.setClickable(true);line.setFocusable(true);line.setContentDescription(title);
+        line.setOnClickListener(v->action.run());body.addView(line,fill(-2));
+    }
+    private void showSettings(Endpoint endpoint,String token,String details,Runnable refresh){
+        LinearLayout body=settingsScreen("Settings",()->clearSettingsPage(true),false);
+        sectionLabel(body,"WORK");
+        boolean providers=canManageProviders(endpoint,token);
+        boolean remote=endpoint!=null&&!endpoint.local;
+        settingsRow(body,"Model connections",providers?"Add, edit or verify providers":remote?"Managed by your PC/VPS":"Start local Linux to manage providers",()->{
+            if(canManageProviders(endpoint,token))showProviderList(endpoint,token,"",false,()->showSettings(endpoint,token,details,refresh));
+            else if(remote)Toast.makeText(this,"Edit providers on the server that owns this workspace.",Toast.LENGTH_LONG).show();
+            else {clearSettingsPage(true);showLinuxHelp();}
         });
+        if(!details.isEmpty())settingsRow(body,"Workspace",details,()->{
+            if(refresh!=null){clearSettingsPage(true);refresh.run();}
+        });
+        settingsRow(body,"Linux runtime",vm.ready?"Running":vm.installed()?"Installed":"Not installed",()->{clearSettingsPage(true);showLinuxHelp();});
+        spacer(body,10);sectionLabel(body,"APPEARANCE");
+        String preference=prefs.getString("android_theme","system");
+        settingsRow(body,"Theme",preference.equals("dark")?"Dark":preference.equals("light")?"Light":"System",()->{
+            String[] values={"system","light","dark"};String[] titles={"Use system theme","Light","Dark"};int selected=preference.equals("light")?1:preference.equals("dark")?2:0;
+            new AlertDialog.Builder(this).setTitle("Theme").setSingleChoiceItems(titles,selected,(dialog,index)->{
+                dialog.dismiss();if(values[index].equals(preference))return;
+                prefs.edit().putString("android_theme",values[index]).apply();clearSettingsPage(false);recreate();
+            }).setNegativeButton("Cancel",null).show();
+        });
+        spacer(body,10);sectionLabel(body,"APP");
+        settingsRow(body,"Check for updates","AccordCode "+appVersion(),()->checkUpdates(true));
+        Switch daily=new Switch(this);daily.setText("Daily update check");daily.setTextColor(TEXT);daily.setTextSize(15);
+        daily.setPadding(dp(4),dp(8),dp(4),dp(8));daily.setChecked(prefs.getBoolean("daily_update_check",true));
+        daily.setOnCheckedChangeListener((v,checked)->prefs.edit().putBoolean("daily_update_check",checked).apply());
+        body.addView(daily,fill(54));
+    }
+    private void providerNotice(TextView info,String text,boolean error){
+        info.setText(text);info.setTextColor(error?RED:GREEN);info.setVisibility(text.isEmpty()?View.GONE:View.VISIBLE);
+    }
+    private String providerError(Exception e){
+        String msg=e.getMessage();
+        if(msg!=null && msg.equals("Server returned HTTP 404."))return "This Linux engine does not support provider editing. Update AccordCode and restart Linux.";
+        if(msg!=null && msg.equals("Server returned HTTP 400."))return "Linux rejected the fields. A changed provider origin requires a new API key.";
+        if(msg!=null && msg.startsWith("Authorization rejected"))return "Linux authorization expired. Reopen the local workspace.";
+        return "Could not reach or save to Linux. Check the runtime and try again.";
+    }
+    private void showProviderList(Endpoint endpoint,String token,String notice,boolean warning,Runnable back){
+        if(!canManageProviders(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
+        LinearLayout body=settingsScreen("Connections",back,false);int request=settingsEpoch;
+        LinearLayout heading=row();heading.addView(label("Model providers",14,MUTED),grow());
+        Button add=button("+ Add",true,v->showProviderEditor(endpoint,token,null,back));heading.addView(add,new LinearLayout.LayoutParams(dp(84),dp(44)));
+        body.addView(heading);spacer(body,6);
+        TextView info=label("",13,MUTED);info.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(info,fill(-2));providerNotice(info,notice,warning);
+        LinearLayout list=column();body.addView(list,fill(-2));
+        list.addView(label("Loading…",13,MUTED));
+        connectionWorker.execute(()->{
+            JSONArray profiles=null;String failure="";
+            try{
+                if(!canManageProviders(endpoint,token))throw new IOException();
+                profiles=new ApiClient(endpoint).get("/desktop/connections",token).getJSONArray("connections");
+            }catch(Exception e){failure=providerError(e);}
+            final JSONArray data=profiles;final String error=failure;
+            runOnUiThread(()->{
+                if(request!=settingsEpoch||isFinishing()||isDestroyed())return;
+                list.removeAllViews();
+                if(data==null){providerNotice(info,error,true);list.addView(button("Retry",false,v->showProviderList(endpoint,token,"",false,back)),fill(44));return;}
+                if(data.length()==0){list.addView(label("No providers configured.",14,MUTED));spacer(list,8);return;}
+                for(int i=0;i<data.length();i++){
+                    JSONObject profile=data.optJSONObject(i);if(profile==null)continue;
+                    String title=profile.optString("name","Connection");boolean active=profile.optBoolean("active");
+                    String model=profile.optJSONArray("model_ids")!=null?profile.optJSONArray("model_ids").optString(0,"No model"):"No model";
+                    String titleText=(active?"●  ":"")+title;
+                    boolean editable=profile.optBoolean("editable",true)&&ProviderForm.protocolIndex(profile.optString("protocol"))>=0;
+                    settingsRow(list,titleText,model+(active?"  ·  Active":"")+(editable?"":"  ·  Read-only"),()->{
+                        if(editable)showProviderEditor(endpoint,token,profile,back);
+                        else providerNotice(info,"This connection is managed by its native client.",true);
+                    });rule(list);
+                }
+            });
+        });
+    }
+    private void formField(LinearLayout body,String title,View field){
+        TextView caption=label(title,12,MUTED);body.addView(caption);spacer(body,4);body.addView(field,fill(48));spacer(body,12);
+    }
+    private void showProviderEditor(Endpoint endpoint,String token,JSONObject profile,Runnable back){
+        if(!canManageProviders(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
+        boolean existing=profile!=null;
+        Runnable listBack=()->showProviderList(endpoint,token,"",false,back);
+        LinearLayout body=settingsScreen(existing?"Edit connection":"New connection",listBack,true);
+        int request=settingsEpoch;
+        EditText name=field("Provider name",existing?profile.optString("name"):"",false);
+        EditText baseUrl=field("https://api.example.com/v1",existing?profile.optString("base_url"):"",false);
+        baseUrl.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
+        StringBuilder modelText=new StringBuilder();
+        JSONArray savedModels=existing?profile.optJSONArray("model_ids"):null;
+        if(savedModels!=null)for(int i=0;i<savedModels.length();i++){if(i>0)modelText.append(", ");modelText.append(savedModels.optString(i));}
+        EditText models=field("Model ID",modelText.toString(),false);
+        EditText key=field(existing?"Leave blank to keep saved key":"API key","",true);settingsKey=key;key.setSaveEnabled(false);
+        Spinner protocol=new Spinner(this);protocol.setBackground(shape(HIGH,12));protocol.setPadding(dp(12),0,dp(8),0);
+        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,ProviderForm.LABELS);adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);protocol.setAdapter(adapter);
+        int selected=existing?ProviderForm.protocolIndex(profile.optString("protocol")):0;
+        protocol.setSelection(Math.max(0,selected));protocol.setContentDescription("Protocol");
+        LinearLayout choice=row();choice.setBackground(shape(HIGH,12));choice.addView(protocol,new LinearLayout.LayoutParams(0,-1,1));
+        TextView caret=label("▾",18,MUTED);caret.setPadding(0,0,dp(14),0);choice.addView(caret);caret.setOnClickListener(v->protocol.performClick());
+        if(!existing){
+            TextView presetLabel=label("Provider preset",12,MUTED);body.addView(presetLabel);spacer(body,4);
+            LinearLayout presets=row();Button deepseek=button("DeepSeek",false,v->{
+                key.setText("");name.setText("DeepSeek");baseUrl.setText("https://api.deepseek.com");
+                models.setText("deepseek-flash, deepseek-v4-pro");protocol.setSelection(0);
+            });
+            Button custom=button("Custom",false,v->{
+                key.setText("");name.setText("");baseUrl.setText("");models.setText("");protocol.setSelection(0);
+            });
+            presets.addView(deepseek,new LinearLayout.LayoutParams(0,dp(48),1));presets.addView(new View(this),new LinearLayout.LayoutParams(dp(8),1));
+            presets.addView(custom,new LinearLayout.LayoutParams(0,dp(48),1));body.addView(presets,fill(-2));spacer(body,14);
+        }
+        formField(body,"Name",name);formField(body,"Protocol",choice);formField(body,"API endpoint",baseUrl);formField(body,"Model IDs · comma-separated",models);formField(body,"API key",key);
+        TextView hint=label(existing?"Changing the API origin requires a new key. The saved key stays private.":"The API key is saved only in the Linux keyring.",12,MUTED);body.addView(hint);spacer(body,8);
+        TextView outcome=label("",13,MUTED);outcome.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(outcome,fill(-2));
+        LinearLayout footer=row();footer.setPadding(dp(16),dp(8),dp(16),dp(12));footer.setBackgroundColor(PANEL);
+        Button cancel=button("Cancel",false,v->listBack.run());Button saveButton=button("Save & verify",true,v->{});
+        footer.addView(cancel,new LinearLayout.LayoutParams(0,dp(48),1));View gap=new View(this);footer.addView(gap,new LinearLayout.LayoutParams(dp(8),1));
+        footer.addView(saveButton,new LinearLayout.LayoutParams(0,dp(48),2));settingsPage.addView(footer,fill(-2));
+        Button activate=button("Use saved connection",false,v->{});
+        Button verify=button("Verify saved connection",false,v->{});
+        if(existing){
+            spacer(body,12);body.addView(verify,fill(48));
+            if(!profile.optBoolean("active")){spacer(body,8);body.addView(activate,fill(48));}
+        }
+        verify.setOnClickListener(v->{
+            verify.setEnabled(false);activate.setEnabled(false);saveButton.setEnabled(false);providerNotice(outcome,"Checking saved provider…",false);
+            connectionWorker.execute(()->{
+                String message;boolean ok=false;
+                try{
+                    if(!canManageProviders(endpoint,token))throw new IOException();
+                    JSONObject check=new ApiClient(endpoint).post(ProviderForm.route(profile.getString("id"))+"/test",token,new JSONObject());
+                    ok=check.optBoolean("ok");message=ProviderForm.verification(check.optString("code"));
+                }catch(Exception ignored){message="Saved connection could not be verified. Check Linux and try again.";}
+                final String result=message;final boolean passed=ok;
+                runOnUiThread(()->{if(request!=settingsEpoch||isDestroyed())return;verify.setEnabled(true);activate.setEnabled(true);saveButton.setEnabled(true);providerNotice(outcome,result,!passed);});
+            });
+        });
+        activate.setOnClickListener(v->{
+            activate.setEnabled(false);verify.setEnabled(false);saveButton.setEnabled(false);providerNotice(outcome,"Activating…",false);
+            connectionWorker.execute(()->{
+                boolean ok=false;String error="";
+                try{if(!canManageProviders(endpoint,token))throw new IOException();new ApiClient(endpoint).post(ProviderForm.route(profile.getString("id"))+"/activate",token,new JSONObject());ok=true;}catch(Exception e){error=providerError(e);}
+                final boolean result=ok;final String failure=error;
+                runOnUiThread(()->{if(request!=settingsEpoch||isDestroyed())return;activate.setEnabled(true);verify.setEnabled(true);saveButton.setEnabled(true);if(result){refreshModelsPending=true;showProviderList(endpoint,token,"Connection is active.",false,back);}else providerNotice(outcome,failure,true);});
+            });
+        });
+        saveButton.setOnClickListener(v->{
+            final JSONObject payload=new JSONObject();
+            try{
+                payload.put("name",ProviderForm.title(name.getText().toString())).put("base_url",ProviderForm.url(baseUrl.getText().toString()))
+                    .put("protocol",ProviderForm.PROTOCOLS[protocol.getSelectedItemPosition()]);
+                JSONArray ids=new JSONArray();for(String id:ProviderForm.models(models.getText().toString()))ids.put(id);payload.put("model_ids",ids);
+                String inputKey=ProviderForm.key(key.getText().toString(),existing);
+                if(!inputKey.isEmpty())payload.put("api_key",inputKey);
+            }catch(IllegalArgumentException e){providerNotice(outcome,e.getMessage(),true);return;}catch(Exception e){providerNotice(outcome,"Invalid fields.",true);return;}
+            saveButton.setEnabled(false);cancel.setEnabled(false);activate.setEnabled(false);verify.setEnabled(false);settingsBack=()->{};
+            name.setEnabled(false);baseUrl.setEnabled(false);models.setEnabled(false);key.setEnabled(false);protocol.setEnabled(false);
+            providerNotice(outcome,"Saving in Linux…",false);
+            connectionWorker.execute(()->{
+                boolean saved=false,verified=false;String message="";
+                try{
+                    if(!canManageProviders(endpoint,token))throw new IOException();
+                    ApiClient api=new ApiClient(endpoint);
+                    JSONObject response=existing?api.put(ProviderForm.route(profile.getString("id")),token,payload):api.post("/desktop/connections",token,payload);
+                    payload.remove("api_key");
+                    String id=response.getString("id");saved=true;
+                    JSONObject check=api.post(ProviderForm.route(id)+"/test",token,new JSONObject());
+                    verified=check.optBoolean("ok");message=ProviderForm.verification(check.optString("code"));
+                }catch(Exception e){message=saved?"Saved. Endpoint verification unavailable.":"Not saved. "+providerError(e);}
+                finally{payload.remove("api_key");}
+                final boolean didSave=saved,passed=verified;final String detail=message;
+                runOnUiThread(()->{
+                    if(request!=settingsEpoch||isFinishing()||isDestroyed())return;
+                    settingsBack=listBack;key.setText("");cancel.setEnabled(true);
+                    if(didSave){refreshModelsPending=true;showProviderList(endpoint,token,detail,!passed,back);}
+                    else{name.setEnabled(true);baseUrl.setEnabled(true);models.setEnabled(true);key.setEnabled(true);protocol.setEnabled(true);saveButton.setEnabled(true);activate.setEnabled(true);verify.setEnabled(true);providerNotice(outcome,detail,true);}
+                });
+            });
+        });
+    }
+    private void showConnectionForm(JSONObject item,Endpoint endpoint,String token){
+        if(!canManageProviders(endpoint,token))return;
+        showProviderList(endpoint,token,"",false,()->clearSettingsPage(true));
     }
 
     private void showPending(JSONObject item) {
@@ -473,7 +685,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showWork(JSONObject item, Endpoint endpoint, String token, String path, String role, boolean files, String sandbox, String engineVersion) {
-        destroyBrowser(); base();
+        clearSettingsPage(false);refreshModelsPending=false;destroyBrowser(); base();
         LinearLayout workBar=row(); workBar.setBackgroundColor(PANEL);workBar.setPadding(dp(6),0,dp(6),0);
         Button back=iconButton("‹","Workspaces",v->showWorkspaces(""));
         workBar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(44)));
@@ -482,16 +694,10 @@ public final class MainActivity extends Activity {
         String permissions=sandbox.equals("read-only")?"Read-only":role.equals("admin")?"Admin":files?"Confirm edits":"Read-only";
         TextView metadata=label((endpoint.local?"Phone Linux":"Remote Linux")+"  ·  "+permissions,11,GREEN);
         metadata.setMaxLines(1);metadata.setEllipsize(TextUtils.TruncateAt.END);title.addView(metadata);workBar.addView(title,grow());
-        Button more=iconButton("⋮","Workspace details",v->{
-            AlertDialog.Builder details=new AlertDialog.Builder(this).setTitle("Workspace details")
-                .setMessage("Engine: "+engineVersion+" · "+endpoint.origin+"\nAndroid app: "+appVersion()+"\n"+(path.isEmpty()?"":("Folder: "+path+"\n"))+"Access: "+permissions
-                 +"\n\nLeaving this screen does not stop running tasks. Stop them within Work when needed.")
-                .setPositiveButton("Refresh",(d,w)->{showWorkspaces("");openProject(item);}).setNegativeButton("Close",null);
-            if(EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))&&endpoint.local&&role.equals("admin"))details.setNeutralButton("Add model connection",(d,w)->showConnectionForm(item,endpoint,token));
-            else details.setNeutralButton("Check updates",(d,w)->checkUpdates(true));
-            details.show();
-        });
-        more.setContentDescription("Workspace details");workBar.addView(more,new LinearLayout.LayoutParams(dp(48),dp(44)));
+        Button more=iconButton("⚙","Settings",v->showSettings(endpoint,token,"Engine "+engineVersion+" · "+permissions,()->{
+            showWorkspaces("");openProject(item);
+        }));
+        workBar.addView(more,new LinearLayout.LayoutParams(dp(48),dp(44)));
         root.addView(workBar,fill(48));
 
         browserEndpoint = endpoint;
@@ -514,7 +720,11 @@ public final class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                 String target=req.getUrl().toString();
                 if(endpoint.contains(target)) return false;
-                if(req.isForMainFrame()&&req.hasGesture()&&target.startsWith("accordcode:")) showLinuxHelp();
+                if(req.isForMainFrame()&&req.hasGesture()&&browser==v&&v.getUrl()!=null&&endpoint.contains(v.getUrl())){
+                    if("accordcode://connections".equals(target)&&role.equals("admin")&&canManageProviders(endpoint,token))
+                        showProviderList(endpoint,token,"",false,()->clearSettingsPage(true));
+                    else if("accordcode://linux".equals(target))showLinuxHelp();
+                }
                 return true;
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
@@ -523,10 +733,10 @@ public final class MainActivity extends Activity {
             }
             @Override public void onPageFinished(WebView v,String url) {
                 if(endpoint.contains(url)&&browser==v) {
-                    // Touch sizes + compact work surface; all actual Work state and actions remain in shared frontend.
-                    v.evaluateJavascript("(function(){if(document.getElementById('accord-android-style'))return;const s=document.createElement('style');s.id='accord-android-style';s.textContent=" +
-                        JSONObject.quote("@media(max-width:760px){.app-shell{font-size:14px}.main{grid-template-rows:44px minmax(0,1fr)}.topbar{gap:5px;padding-inline:6px}.topbar button,.rail button,.sidebar #new-chat,.sidebar .session-item{min-height:44px}.composer-actions button{min-width:44px;min-height:44px}.compose-area,.active-chat .compose-area{width:calc(100% - 16px);margin-bottom:8px}.app-shell:not(.active-chat) .compose-area{margin-bottom:12px}.app-shell .messages{padding:12px 12px 8px}.app-shell.has-prompt-nav .messages{padding-inline-end:36px}.message,.agents{margin-bottom:16px}.app-shell .permission-actions button{min-height:44px}.sidebar{width:min(86vw,288px);padding:6px}.prompt-nav{width:24px}.app-shell .prompt-tick{min-height:24px}.app-shell:not(.active-chat):not(.reviewing) .task-intro .work-mascot{width:56px;height:42px;max-height:46px}.app-shell:not(.active-chat):not(.reviewing) .intro-body h1{font-size:18px}.council-run .council-grid{gap:5px}.native,.native.controls{display:none!important}}")+
-                        ";document.head.append(s);})()",null);
+                    // Exact packaged mobile stylesheet, scoped to Android so desktop is unaffected.
+                    String providerClass=role.equals("admin")&&canManageProviders(endpoint,token)?"document.body.classList.add('android-native');":"";
+                    v.evaluateJavascript("(function(){document.documentElement.classList.add('android-app');document.body.classList.add('android-app');document.documentElement.dataset.androidTheme='"+(lightTheme?"light":"dark")+"';"+providerClass+
+                        "if(document.getElementById('accord-android-style'))return;const s=document.createElement('style');s.id='accord-android-style';s.textContent="+JSONObject.quote(mobileStyle)+";document.head.append(s);})()",null);
                 }
             }
             @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
@@ -589,11 +799,7 @@ public final class MainActivity extends Activity {
         catch(Exception ignored){return "unknown";}
     }
     private void showAppMenu(){
-        boolean daily=prefs.getBoolean("daily_update_check",true);
-        new AlertDialog.Builder(this).setTitle("AccordCode Android "+appVersion())
-            .setItems(new String[]{"Check updates", daily?"Daily update check: on":"Daily update check: off", "Linux setup"},
-                (d,i)->{if(i==0)checkUpdates(true);else if(i==1){prefs.edit().putBoolean("daily_update_check",!daily).apply();showAppMenu();}else showLinuxHelp();})
-            .setNegativeButton("Close",null).show();
+        showSettings(Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN),vm.ready?vm.token:null,"",null);
     }
     private void checkUpdates(boolean manual){
         if(updateChecking){if(manual){updateManualRequested=true;Toast.makeText(this,"Checking GitHub releases…",Toast.LENGTH_SHORT).show();}return;}
@@ -826,9 +1032,10 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if(settingsPage!=null){if(settingsBack!=null)settingsBack.run();return;}
         if(browser!=null)showWorkspaces("");else super.onBackPressed();
     }
     @Override protected void onDestroy() {
-        generation++;ui.removeCallbacksAndMessages(null);destroyBrowser();worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy();
+        generation++;ui.removeCallbacksAndMessages(null);clearSettingsPage(false);destroyBrowser();worker.shutdownNow();connectionWorker.shutdownNow();updateWorker.shutdownNow();super.onDestroy();
     }
 }

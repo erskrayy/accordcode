@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Guest-private bootstrap. No host mounts, credentials never in guest argv/logs."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import socketserver
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -19,12 +21,16 @@ PORT = "/dev/virtio-ports/accordcode.bootstrap"
 RUN = Path("/run/accordcode-embedded")
 HOME = Path("/home/accord")
 ENGINE = "/usr/local/bin/accordcode"
+UPGRADE_TARGET_VERSION = "0.1.8"
 MAX = 512
+UPGRADE_FLAG = Path("/usr/local/lib/accordcode-embedded/.upgrade-pending")
+UPGRADE_RECEIPT = RUN / "upgrade-ready"
+UPGRADE_ACK = RUN / "upgrade-committed"
 
 
-PHASES = {"configuring-engine", "starting-keyring", "starting-engine"}
+PHASES = {"configuring-engine", "starting-keyring", "starting-engine", "engine-upgrade-ready"}
 FAILURE_PHASE = {"sandbox": "configuring-engine", "keyring": "starting-keyring",
-                 "engine": "starting-engine", "protocol": "starting-engine"}
+                 "engine": "starting-engine", "protocol": "starting-engine", "upgrade": "starting-engine"}
 
 
 class StartupFailure(Exception):
@@ -32,7 +38,7 @@ class StartupFailure(Exception):
         self.code = code
 
 
-def status(fd, value, *, phase=None, code=None):
+def status(fd, value, *, phase=None, code=None, engine_sha256=None):
     message = {"version": 1, "status": value}
     if phase is not None:
         if phase not in PHASES:
@@ -42,6 +48,10 @@ def status(fd, value, *, phase=None, code=None):
         if code not in FAILURE_PHASE:
             raise ValueError("invalid failure code")
         message["code"] = code
+    if engine_sha256 is not None:
+        if phase != "engine-upgrade-ready" or not re.fullmatch("[0-9a-f]{64}", engine_sha256):
+            raise ValueError("invalid engine hash")
+        message["engine_sha256"] = engine_sha256
     line = (json.dumps(message, separators=(",", ":")) + "\n").encode()
     # Bounded write on a non-blocking virtio port; never leave an incomplete
     # message merely because the host briefly filled its socket buffer.
@@ -72,7 +82,7 @@ def parse(line):
     return obj
 
 
-def handshake():
+def handshake(engine_hash, upgrading=False):
     # A fresh boot may take minutes; do not emit until the host opens the port.
     while True:
         try:
@@ -86,6 +96,7 @@ def handshake():
             while True:
                 if time.monotonic() >= next_ready:
                     try:
+                        status(fd, "progress", phase="engine-upgrade-ready", engine_sha256=engine_hash)
                         status(fd, "ready")
                     except BlockingIOError:
                         pass
@@ -101,16 +112,25 @@ def handshake():
                     break
                 buf.extend(data)
                 if len(buf) > MAX:
+                    if upgrading:
+                        os.close(fd)
+                        raise StartupFailure("upgrade")
                     status(fd, "failed", code="protocol")
                     break
                 if b"\n" in buf:
                     line, rest = buf.split(b"\n", 1)
                     if rest:
+                        if upgrading:
+                            os.close(fd)
+                            raise StartupFailure("upgrade")
                         status(fd, "failed", code="protocol")
                         break
                     try:
                         request = parse(line)
                     except (ValueError, TypeError):
+                        if upgrading:
+                            os.close(fd)
+                            raise StartupFailure("upgrade")
                         status(fd, "failed", code="protocol")
                         break
                     status(fd, "accepted")
@@ -200,6 +220,70 @@ class Bridge(socketserver.ThreadingTCPServer):
             self.gate.release()
 
 
+def installed_engine_hash():
+    with open(ENGINE, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def expected_upgrade_hash():
+    value = os.environ.get("ACCORDCODE_UPGRADE_HASH")
+    if value is not None and not re.fullmatch("[0-9a-f]{64}", value):
+        raise StartupFailure("upgrade")
+    return value
+
+
+def wait_for_upgrade_worker():
+    expected = expected_upgrade_hash()
+    # After a crash between root file swaps and marker commit, the enabled
+    # runtime can start before cloud-final. Never announce ready for a pending
+    # transaction without the root worker's transient expected-hash setting.
+    deadline = time.monotonic() + 900
+    while UPGRADE_FLAG.exists() and expected is None:
+        if time.monotonic() >= deadline:
+            raise StartupFailure("upgrade")
+        time.sleep(1)
+    actual = installed_engine_hash()
+    if expected is not None and actual != expected:
+        raise StartupFailure("upgrade")
+    return actual
+
+
+def commit_upgrade_after_health():
+    expected = expected_upgrade_hash()
+    if expected is None:
+        return
+    if installed_engine_hash() != expected:
+        raise StartupFailure("upgrade")
+    # The unprivileged bootstrap reports only a public binary digest after its
+    # real sandbox/keyring/authenticated API checks. The root worker verifies
+    # and commits the durable marker before acknowledging.
+    fd, temporary = tempfile.mkstemp(prefix=".upgrade-ready-", dir=RUN)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(expected + "\n")
+            f.flush()
+        os.replace(temporary, UPGRADE_RECEIPT)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(UPGRADE_ACK, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            time.sleep(.25)
+            continue
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_size != 65:
+                raise StartupFailure("upgrade")
+            if os.read(fd, 66) != (expected + "\n").encode("ascii"):
+                raise StartupFailure("upgrade")
+            return
+        finally:
+            os.close(fd)
+    raise StartupFailure("upgrade")
+
+
 def run_api(req):
     print("progress:configuring-engine", flush=True)
     try:
@@ -244,6 +328,12 @@ def run_api(req):
                                     headers={"Authorization": "Bearer " + req["token"]}), timeout=2) as authenticated:
                                 if authenticated.status != 200 or json.load(authenticated).get("role") != "admin":
                                     raise RuntimeError("API authentication failed")
+                            if expected_upgrade_hash() is not None:
+                                with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8787/api/v1/version",
+                                        headers={"Authorization": "Bearer " + req["token"]}), timeout=3) as version:
+                                    if version.status != 200 or json.load(version).get("version") != UPGRADE_TARGET_VERSION:
+                                        raise StartupFailure("upgrade")
+                            commit_upgrade_after_health()
                             print("running", flush=True)
                             break
                 except OSError:
@@ -279,7 +369,27 @@ def main():
         return 0
     if os.geteuid() == 0 or Path(os.environ.get("XDG_RUNTIME_DIR", "")) != RUN:
         return 1
-    fd, request = handshake()
+    upgrading = "ACCORDCODE_UPGRADE_HASH" in os.environ
+    try:
+        engine_hash = wait_for_upgrade_worker()
+    except Exception:
+        # During migration only the root worker emits a terminal failure,
+        # after its rollback is durable. A failing new bootstrap must first
+        # exit so systemd reports it inactive to that worker.
+        if not upgrading:
+            try:
+                fail_fd = os.open(PORT, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    status(fail_fd, "failed", phase="starting-engine", code="upgrade")
+                finally:
+                    os.close(fail_fd)
+            except OSError:
+                pass
+        return 1
+    try:
+        fd, request = handshake(engine_hash, upgrading)
+    except StartupFailure:
+        return 1
     child = None
     try:
         child = subprocess.Popen(["/usr/bin/dbus-run-session", "--", "/usr/bin/python3", __file__, "--session"],
@@ -305,16 +415,19 @@ def main():
             if result.startswith(b"failed:") and result.endswith(b"\n"):
                 code = result[7:-1].decode("ascii", errors="ignore")
                 if code in FAILURE_PHASE and result == ("failed:" + code + "\n").encode():
-                    status(fd, "failed", phase=FAILURE_PHASE[code], code=code)
+                    if not upgrading:
+                        status(fd, "failed", phase=FAILURE_PHASE[code], code=code)
                     return child.wait()
             break
-        status(fd, "failed", phase="starting-engine", code="engine")
+        if not upgrading:
+            status(fd, "failed", phase="starting-engine", code="engine")
         return 1
     except Exception:
-        try:
-            status(fd, "failed", phase="starting-engine", code="engine")
-        except OSError:
-            pass
+        if not upgrading:
+            try:
+                status(fd, "failed", phase="starting-engine", code="engine")
+            except OSError:
+                pass
         return 1
     finally:
         os.close(fd)

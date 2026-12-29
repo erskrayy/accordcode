@@ -42,6 +42,8 @@ final class GuestProtocol {
             case "configuring-engine":return "Configuring AccordCode and Linux sandbox";
             case "starting-keyring":return "Starting secure keyring";
             case "starting-engine":return "Starting AccordCode engine";
+            case "upgrading-engine":return "Updating AccordCode engine in place";
+            case "engine-upgrade-ready":return "Verified engine update · starting secure runtime";
             default:throw new IOException("Guest protocol returned an unknown progress phase.");
         }
     }
@@ -73,6 +75,7 @@ final class GuestProtocol {
             case "sandbox":detail="Linux sandbox self-check failed";break;
             case "keyring":detail="secure guest keyring failed";break;
             case "engine":detail="AccordCode engine failed to start";break;
+            case "upgrade":detail="engine update failed; previous engine rollback attempted";break;
             case "protocol":detail="guest bootstrap protocol rejected the request";break;
             default:detail="guest setup reported a failure";break;
         }

@@ -14,9 +14,15 @@ test "$(id -u accord)" -gt 0
 # cloud-init data. Never restart a previously provisioned guest.
 if [[ "${1:-}" != --worker ]]; then
     marker=/var/lib/accordcode-embedded/provisioned-v1
-    if [[ -f "$marker" && -x /usr/local/bin/accordcode && -f /etc/systemd/system/accordcode-embedded.service ]]; then
-        systemctl start --no-block accordcode-embedded.service
-        exit 0
+    if [[ -f "$marker" && -x /usr/local/bin/accordcode && -f /etc/systemd/system/accordcode-embedded.service \
+            && ! -e /var/lib/accordcode-embedded/engine-upgrade-pending \
+            && ! -e /usr/local/lib/accordcode-embedded/.upgrade-pending ]]; then
+        grep -Eq '^[0-9a-f]{64}  accordcode-linux-aarch64$' engine.sha256
+        test "$(wc -l < engine.sha256)" -eq 1
+        if [[ "$(cat "$marker")" == "$(cut -d ' ' -f 1 engine.sha256)" ]]; then
+            systemctl start --no-block accordcode-embedded.service
+            exit 0
+        fi
     fi
     cat > /run/accordcode-provision-worker-launcher <<'ACCORD_WORKER'
 #!/bin/bash
@@ -55,6 +61,304 @@ ACCORD_WORKER
         --property=TimeoutStartSec=55min --property=TimeoutStopSec=30s \
         --property=KillMode=control-group /bin/bash /run/accordcode-provision-worker-launcher
     exit 0
+fi
+
+
+# Existing successful installs never reinstall Linux packages just to update
+# the AccordCode runtime. A pending root transaction is recovered first,
+# including power loss between atomic file replacements and marker commit.
+if [[ -f /var/lib/accordcode-embedded/provisioned-v1 || -e /var/lib/accordcode-embedded/engine-upgrade-pending ]]; then
+    /usr/bin/python3 - /run/accord-seed <<'ACCORD_ENGINE_UPGRADE_PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+STATE = Path("/var/lib/accordcode-embedded")
+MARKER = STATE / "provisioned-v1"
+PENDING = STATE / "engine-upgrade-pending"
+ROLLBACK = STATE / "engine-upgrade-rollback-v1"
+FLAG = Path("/usr/local/lib/accordcode-embedded/.upgrade-pending")
+DROPIN = Path("/run/systemd/system/accordcode-embedded.service.d/95-engine-upgrade.conf")
+RUN = Path("/run/accordcode-embedded")
+RECEIPT = RUN / "upgrade-ready"
+ACK = RUN / "upgrade-committed"
+FILES = {"engine": Path("/usr/local/bin/accordcode"),
+         "bootstrap": Path("/usr/local/lib/accordcode-embedded/bootstrap.py"),
+         "service": Path("/etc/systemd/system/accordcode-embedded.service")}
+SEED_FILES = {"engine": "accordcode-linux-aarch64", "bootstrap": "bootstrap.py",
+              "service": "accordcode-embedded.service"}
+MODES = {"engine": 0o755, "bootstrap": 0o755, "service": 0o644}
+SERVICE = "accordcode-embedded.service"
+HEX = re.compile(r"[0-9a-f]{64}")
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def atomic_write(path, data, mode):
+    fd, temp = tempfile.mkstemp(prefix=".accord-upgrade-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+        fsync_dir(path.parent)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+def atomic_copy(source, dest, mode):
+    fd, temp = tempfile.mkstemp(prefix=".accord-upgrade-", dir=dest.parent)
+    try:
+        with os.fdopen(fd, "wb") as f, source.open("rb") as src:
+            os.fchmod(f.fileno(), mode)
+            shutil.copyfileobj(src, f, 1024 * 1024)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, dest)
+        fsync_dir(dest.parent)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+def unlink_synced(path):
+    if path.exists() or path.is_symlink():
+        path.unlink()
+        fsync_dir(path.parent)
+
+def marker_value():
+    value = MARKER.read_text("ascii").strip()
+    if not HEX.fullmatch(value):
+        raise ValueError("invalid installed marker")
+    return value
+
+def write_marker(value):
+    if not HEX.fullmatch(value):
+        raise ValueError("invalid installed target")
+    atomic_write(MARKER, (value + "\n").encode("ascii"), 0o600)
+
+def seed_target(seed):
+    text = (seed / "engine.sha256").read_text("ascii")
+    if not re.fullmatch(r"[0-9a-f]{64}  accordcode-linux-aarch64\n?", text):
+        raise ValueError("invalid seed target")
+    return text[:64]
+
+def ctl(*args):
+    subprocess.run(["/usr/bin/systemctl", *args], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+
+def emit(value, phase="upgrading-engine", code=None):
+    message = {"version": 1, "status": value, "phase": phase}
+    if code is not None:
+        message["code"] = code
+    line = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+    try:
+        fd = os.open("/dev/virtio-ports/accordcode.bootstrap", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+def read_journal():
+    path = PENDING / "journal.json"
+    if path.stat().st_size > 4096:
+        raise ValueError("invalid upgrade journal")
+    journal = json.loads(path.read_text("ascii"))
+    if (not isinstance(journal, dict) or set(journal) != {"version", "old", "new"}
+            or journal["version"] != 1):
+        raise ValueError("invalid upgrade journal")
+    for side in ("old", "new"):
+        pins = journal[side]
+        if (not isinstance(pins, dict) or set(pins) != set(FILES)
+                or not all(isinstance(v, str) and HEX.fullmatch(v) for v in pins.values())):
+            raise ValueError("invalid upgrade pins")
+    return journal
+
+def verified_slot(journal, side):
+    for name, pin in journal[side].items():
+        f = PENDING / (side + "-" + name)
+        if not f.is_file() or f.is_symlink() or digest(f) != pin:
+            raise ValueError("invalid upgrade rollback slot")
+
+def live_matches(pins):
+    return all(f.is_file() and not f.is_symlink() and digest(f) == pins[name] for name, f in FILES.items())
+
+def clear_dropin():
+    unlink_synced(DROPIN)
+    ctl("daemon-reload")
+
+def retain_rollback():
+    # Root-owned dedicated previous runtime slot only; never a project path.
+    if ROLLBACK.exists():
+        shutil.rmtree(ROLLBACK)
+    os.rename(PENDING, ROLLBACK)
+    fsync_dir(STATE)
+
+def prepare(seed, old_hash, target):
+    if digest(FILES["engine"]) != old_hash:
+        raise ValueError("installed engine does not match marker")
+    stage = Path(tempfile.mkdtemp(prefix=".upgrade-stage-", dir=STATE))
+    try:
+        pins = {"version": 1, "old": {}, "new": {}}
+        for name, live in FILES.items():
+            if not live.is_file() or live.is_symlink():
+                raise ValueError("installed runtime file missing")
+            old = stage / ("old-" + name)
+            new = stage / ("new-" + name)
+            atomic_copy(live, old, MODES[name])
+            atomic_copy(seed / SEED_FILES[name], new, MODES[name])
+            pins["old"][name] = digest(old)
+            pins["new"][name] = digest(new)
+        if pins["old"]["engine"] != old_hash or pins["new"]["engine"] != target:
+            raise ValueError("staged engine hash mismatch")
+        # The package is an APK-pinned trusted binary. Refuse one that cannot
+        # even execute before touching the existing runtime.
+        version = subprocess.run([str(stage / "new-engine"), "--version"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120, check=True).stdout.strip()
+        if version != b"accordcode 0.1.8 (contract 1)":
+            raise ValueError("unexpected staged engine version")
+        atomic_write(stage/"journal.json", (json.dumps(pins, sort_keys=True)+"\n").encode("ascii"), 0o600)
+        fsync_dir(stage)
+        os.rename(stage, PENDING)
+        fsync_dir(STATE)
+        return pins
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+def restore(journal):
+    # Stop either old or new service before touching its executable. Keep the
+    # flag and pending journal until all old files/marker are durable again.
+    verified_slot(journal, "old")
+    ctl("stop", SERVICE)
+    for name, dest in FILES.items():
+        atomic_copy(PENDING/("old-" + name), dest, MODES[name])
+    write_marker(journal["old"]["engine"])
+    clear_dropin()
+    unlink_synced(FLAG)
+    shutil.rmtree(PENDING)
+    fsync_dir(STATE)
+
+def recover():
+    if not PENDING.exists():
+        return
+    journal = read_journal()
+    # Crash after actual health-verified marker commit, before journal/ACK
+    # housekeeping: the new live files and committed marker are authoritative.
+    if marker_value() == journal["new"]["engine"] and live_matches(journal["new"]):
+        verified_slot(journal, "old")
+        clear_dropin()
+        unlink_synced(FLAG)
+        retain_rollback()
+    else:
+        restore(journal)
+
+def wait_receipt(target):
+    uid = pwd.getpwnam("accord").pw_uid
+    deadline = time.monotonic() + 600
+    started = time.monotonic()
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(RECEIPT, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            fd = None
+        if fd is not None:
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size != 65:
+                    raise ValueError("invalid runtime readiness receipt")
+                if os.read(fd, 66) != (target+"\n").encode("ascii"):
+                    raise ValueError("wrong runtime readiness receipt")
+                return
+            finally:
+                os.close(fd)
+        now = time.monotonic()
+        if now - started > 5:
+            active = subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", SERVICE],
+                                    timeout=15, check=False)
+            if active.returncode != 0:
+                raise RuntimeError("new runtime stopped")
+        # No root writer while the bootstrap owns the private virtio port.
+        # Its own phases drive the host watchdog; this deadline is < host idle.
+        time.sleep(.5)
+    raise RuntimeError("runtime readiness deadline")
+
+def upgrade(seed):
+    target = seed_target(seed)
+    recover()
+    old = marker_value()
+    if old == target:
+        if digest(FILES["engine"]) != target:
+            raise ValueError("installed engine marker mismatch")
+        # A previous commit might have completed before a crash removed the
+        # flag; the committed, matching marker is sufficient here.
+        unlink_synced(FLAG)
+        if DROPIN.exists():
+            clear_dropin()
+        ctl("start", "--no-block", SERVICE)
+        return
+    committed = False
+    try:
+        journal = prepare(seed, old, target)
+        # Durable flag is readable by the unprivileged runtime. It gates any
+        # accidental early boot of a partially swapped runtime after power loss.
+        atomic_write(FLAG, (target+"\n").encode("ascii"), 0o644)
+        ctl("stop", SERVICE)
+        emit("progress")
+        verified_slot(journal, "new")
+        for name, dest in FILES.items():
+            atomic_copy(PENDING/("new-" + name), dest, MODES[name])
+        DROPIN.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(DROPIN, ("[Service]\nEnvironment=ACCORDCODE_UPGRADE_HASH="+target+"\n").encode("ascii"), 0o644)
+        # RuntimeDirectory is normally removed by systemd on stop. Unlink any
+        # old receipts explicitly before starting the newly verified runtime.
+        RECEIPT.unlink(missing_ok=True)
+        ACK.unlink(missing_ok=True)
+        ctl("daemon-reload")
+        ctl("start", "--no-block", SERVICE)
+        wait_receipt(target)
+        if not live_matches(journal["new"]):
+            raise ValueError("new runtime changed")
+        write_marker(target)
+        committed = True
+        # Bootstrap cannot report running until this root-owned public-digest
+        # acknowledgment exists, so host success implies the durable commit.
+        atomic_write(ACK, (target+"\n").encode("ascii"), 0o644)
+        clear_dropin()
+        unlink_synced(FLAG)
+        retain_rollback()
+    except BaseException:
+        if not committed and PENDING.exists():
+            restore(read_journal())
+        raise
+
+if __name__ == "__main__":
+    try:
+        upgrade(Path(sys.argv[1]))
+    except BaseException:
+        # Never disclose raw exception text or credentials on the wire.
+        emit("failed", code="upgrade")
+        sys.exit(1)
+ACCORD_ENGINE_UPGRADE_PY
+    exit $?
 fi
 
 phase=mount-seed

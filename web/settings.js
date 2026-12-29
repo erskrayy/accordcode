@@ -365,6 +365,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
     if (!page) return body.append(node("p", t("No matches")));
     body.append(node("h2", t(pages[page])));
     for (const [key, title, choices] of fields[page] || []) {
+      if (key === "theme" && document.body.classList.contains("android-app")) continue;
       if (!(key in draft)) continue; // Older server: do not invent unsupported preferences.
       const label = node("label");
       label.className = "setting-row";
@@ -443,7 +444,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
         line.append(node("span", profile.default_model || profile.protocol));
         body.append(line);
       }
-      if (document.body.classList.contains("desktop")) {
+      if ((document.body.classList.contains("desktop") || document.body.classList.contains("android-native"))) {
         const manage = node("a", t("Manage connections…"));
         manage.href = "accordcode://connections";
         manage.onclick = () => dialog.close();

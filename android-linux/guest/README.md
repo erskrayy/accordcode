@@ -75,6 +75,41 @@ not invented progress. Failure messages contain only a fixed code
 Legacy ready/accepted/running and generic failed messages remain valid for
 already installed guests.
 
+## Verified in-place engine migration (existing Android guest)
+
+The Android host replaces only the engine binary/checksum and guest scripts in
+the verified CIDATA seed. The cloud-init instance-id, exact Debian package
+archive/manifest, guest disk, projects, provider connections and encrypted
+keyring remain intact. Before boot the app durably records its expected engine
+hash and preserves the previous verified seed. The new bootcmd probes the
+installed root marker against the signed seed target every boot. Matching
+markers skip package provisioning. A different target schedules the existing
+root worker, which verifies/stages the new executable and copies the previous
+engine, bootstrap, service and marker to a root-only durable rollback journal
+before touching live files. The old service is stopped before atomic file
+replacement; no APT reinstall or network access is required.
+
+A new bootstrap announces `engine-upgrade-ready` with the actual installed
+`engine_sha256` before `ready`; the host pending an upgrade ignores any
+earlier old-runtime `ready`. While an upgrade transaction is pending, a
+booted runtime without the root worker's expected-hash environment cannot
+announce ready. After sandbox, Secret Service and authenticated admin health
+checks, the new bootstrap sends a private public-digest readiness receipt to
+the root worker. The worker commits the installed marker durably and writes
+a root-owned acknowledgment; only then does bootstrap report `running`.
+The host additionally checks the expected engine API version before clearing
+its upgrade-pending marker. Normal new boots announce their installed digest
+as well, allowing recovery if Android died after guest commit.
+
+If new engine preflight or health fails, the previous runtime files and marker
+are restored atomically; the old seed backup remains available. If the guest
+loses power mid-swap, the next boot validates the rollback journal, restores
+the previous runtime before retrying, or finalizes a marker that had already
+been durably committed following verified health. Progress/error messages use
+fixed enums `upgrading-engine`, `engine-upgrade-ready`, and `upgrade` only;
+no provider secrets or raw command output are exposed. Do not erase the guest
+disk or keyring to repair an upgrade.
+
 ## Guest handshake
 
 Connect to the app-private QEMU UNIX socket mapped to virtio-port name

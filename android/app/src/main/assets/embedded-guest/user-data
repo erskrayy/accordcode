@@ -17,10 +17,9 @@ users:
 bootcmd:
   - |
     set -eu
-    marker=/var/lib/accordcode-embedded/provisioned-v1
-    if [ -f "$marker" ] && [ -x /usr/local/bin/accordcode ] && [ -f /etc/systemd/system/accordcode-embedded.service ]; then
-      exit 0
-    fi
+    # Always let the seed script compare its target engine hash to the
+    # installed marker. A successful guest skips provisioning when they match;
+    # a signed app update can migrate the same disk and instance-id otherwise.
     umask 077
     timeout 2 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"progress","phase":"boot"}' || true
     cat > /run/accordcode-provision-launcher <<'ACCORD_LAUNCHER'

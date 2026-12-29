@@ -26,6 +26,88 @@ pub(crate) fn failure(message: &'static str) -> AccordError {
     }
 }
 
+/// Classify connection failures without returning reqwest's raw URL or source text.
+pub(crate) fn network_failure_detail(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return "timeout";
+    }
+    let mut current = std::error::Error::source(error);
+    let mut depth = 0;
+    while let Some(source) = current {
+        if depth >= 16 {
+            break;
+        }
+        let text = source.to_string().to_ascii_lowercase();
+        if text.contains("dns error")
+            || text.contains("failed to lookup address")
+            || text.contains("name or service not known")
+            || text.contains("temporary failure in name resolution")
+        {
+            return "dns";
+        }
+        if text.contains("certificate")
+            || text.contains("unknownissuer")
+            || text.contains("tls handshake")
+            || text.contains("invalidcertificate")
+        {
+            return "tls";
+        }
+        current = source.source();
+        depth += 1;
+    }
+    "unreachable"
+}
+
+fn model_connection_failure(error: &reqwest::Error) -> AccordError {
+    match network_failure_detail(error) {
+        "dns" => failure(
+            "Model connection failed before response: guest DNS could not resolve the provider. Check Linux network or VPN.",
+        ),
+        "tls" => failure(
+            "Model connection failed before response: TLS certificate or handshake failed. Check device date, guest trust store and network.",
+        ),
+        "timeout" => failure(
+            "Model connection failed before response: provider connection timed out. Check network or try again.",
+        ),
+        _ => failure(
+            "Model connection failed before response: provider is unreachable from Linux. Check Internet, VPN or firewall.",
+        ),
+    }
+}
+
+/// Accept a conventional base URL or an explicitly pasted full request URL
+/// for the selected protocol, without appending the route a second time.
+pub(crate) fn provider_base_path(url: &Url, protocol: ApiProtocol) -> Result<(String, bool)> {
+    let path = url.path().trim_end_matches('/');
+    for (suffix, expected) in [
+        ("/chat/completions", ApiProtocol::OpenAiChatCompletions),
+        ("/responses", ApiProtocol::OpenAiResponses),
+        ("/messages", ApiProtocol::AnthropicMessages),
+    ] {
+        if let Some(prefix) = path.strip_suffix(suffix) {
+            if protocol != expected {
+                return Err(AccordError::invalid(
+                    "Provider endpoint path does not match the selected API protocol",
+                ));
+            }
+            return Ok((prefix.to_owned(), true));
+        }
+    }
+    Ok((path.to_owned(), false))
+}
+
+fn generation_url(base: &str, protocol: ApiProtocol, route: &str) -> Result<Url> {
+    let mut url = Url::parse(base).map_err(|_| AccordError::invalid("Invalid connection URL"))?;
+    let (prefix, explicit) = provider_base_path(&url, protocol)?;
+    let prefix = if !explicit && prefix.is_empty() {
+        "/v1"
+    } else {
+        prefix.as_str()
+    };
+    url.set_path(&format!("{prefix}/{route}"));
+    Ok(url)
+}
+
 pub(crate) fn invalid_stream() -> AccordError {
     failure("Malformed, oversized or incomplete provider stream")
 }
@@ -357,15 +439,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             lease.model_override(&request.model.model_id),
         )?;
         crate::headers::record_request(profile, lease.secret().expose());
-        let mut url = Url::parse(&profile.base_url)
-            .map_err(|_| AccordError::invalid("Invalid connection URL"))?;
-        let prefix = if url.path().trim_end_matches('/').is_empty() {
-            "/v1"
-        } else {
-            url.path().trim_end_matches('/')
-        };
-        let endpoint = format!("{prefix}/{}", adapted.path);
-        url.set_path(&endpoint);
+        let url = generation_url(&profile.base_url, profile.protocol, &adapted.path)?;
         let credential = Zeroizing::new(if profile.protocol == ApiProtocol::AnthropicMessages {
             lease.secret().expose().to_vec()
         } else {
@@ -406,7 +480,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 async {
                     builder.send().await.map_err(|error| {
                         if error.is_connect() {
-                            failure("Model connection failed before response")
+                            model_connection_failure(&error)
                         } else {
                             failure("HTTP request failed; automatic replay disabled")
                         }
@@ -420,7 +494,9 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 Ok(response) => response,
                 Err(error)
                     if attempt == 0
-                        && error.message == "Model connection failed before response" =>
+                        && error
+                            .message
+                            .starts_with("Model connection failed before response") =>
                 {
                     attempt += 1;
                     controlled_until(
@@ -532,11 +608,24 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
 }
 
 fn http_error(status: StatusCode) -> AccordError {
+    let detail = match status.as_u16() {
+        400 | 422 => {
+            "provider rejected request; check selected model ID, protocol and supported parameters"
+        }
+        401 => "API key rejected; update the saved provider credential",
+        402 => "provider requires payment or available balance",
+        403 => "provider denied access; check account permissions or network restrictions",
+        404 | 405 => "endpoint or model not found; check base URL, protocol and model ID",
+        429 => "provider rate or quota limit reached",
+        500..=599 => "provider unavailable; retry later",
+        _ => "provider rejected the request",
+    };
     AccordError {
         kind: ErrorKind::Transport,
         message: format!(
-            "Provider HTTP {}; response body and headers withheld",
-            status.as_u16()
+            "Provider HTTP {}: {}; response body and headers withheld",
+            status.as_u16(),
+            detail
         ),
     }
 }

@@ -43,6 +43,8 @@ final class EmbeddedLinux {
     private volatile LocalSocket bootstrap;
     private volatile PowerManager.WakeLock setupWakeLock;
     private volatile boolean initialSetup,repairRequested,guestPhaseReceived;
+    private String targetEngine;
+    private boolean upgradePending,upgradeAttested;
     private volatile String bootConsolePhase;
     private volatile long bootConsoleAt;
     private volatile String bootConsoleError;
@@ -67,6 +69,28 @@ final class EmbeddedLinux {
     private File readyMarker(){return new File(root,"guest-ready-v3");}
     private File seedMarker(){return new File(root,"seed-v3.sha256");}
     private File seedBackup(){return new File(root,"seed-before-v3.img");}
+    private File upgradeBackup(){return new File(root,"seed-before-engine-upgrade.img");}
+    private File upgradeMarker(){return new File(root,"engine-upgrade-pending.sha256");}
+    private File seededEngineMarker(){return new File(root,"seed-engine.sha256");}
+    private File readyEngineMarker(){return new File(root,"ready-engine.sha256");}
+    private String readHashMarker(File f)throws IOException{
+        if(!f.isFile())return null;
+        if(f.length()>128)throw new IOException("Linux failed: invalid engine upgrade state; existing disk preserved.");
+        String h=new String(Files.readAllBytes(f.toPath()),StandardCharsets.US_ASCII).trim();
+        if(!h.matches("[0-9a-f]{64}"))throw new IOException("Linux failed: invalid engine upgrade state; existing disk preserved.");
+        return h;
+    }
+    private void writeHashMarker(File f,String h)throws IOException{
+        File part=new File(root,f.getName()+".partial");
+        write(part,h+"\n");RuntimeFiles.replace(part,f);
+    }
+    private String bundledEngineHash()throws IOException{
+        try(InputStream in=context.getAssets().open("embedded-guest/engine.sha256")){
+            ByteArrayOutputStream data=new ByteArrayOutputStream();byte[] b=new byte[256];
+            for(int n;(n=in.read(b))!=-1;){if(data.size()+n>4096)throw new IOException("Linux failed: invalid bundled engine checksum.");data.write(b,0,n);}
+            return RuntimeFiles.checksum(data.toString("US-ASCII"),"accordcode-linux-aarch64",64);
+        }
+    }
     boolean setupActive(){return initialSetup&&busy&&!ready&&!stopping;}
     boolean canRepair(){return installed()&&!existingLegacy()&&!busy&&!ready&&!stopping;}
     synchronized boolean requestRepair(){if(!canRepair())return false;repairRequested=true;return true;}
@@ -117,7 +141,7 @@ final class EmbeddedLinux {
         if(busy||ready||stopping)return false;
         if(!available()){status="Embedded runtime is missing from this APK or unsupported by this phone.";return false;}
         busy=true;ready=false;stopping=false;forcedStop=false;token=null;downloads=new PinnedDownload.Transfer();
-        initialSetup=!readyMarker().isFile()||repairRequested;guestPhaseReceived=false;bootConsolePhase=null;bootConsoleAt=0;bootConsoleError=null;keepSetupAwake();report("Preparing Linux…",-1);
+        initialSetup=!readyMarker().isFile()||repairRequested||(!existingLegacy()&&(!readyEngineMarker().isFile()||upgradeMarker().isFile()));targetEngine=null;upgradePending=false;upgradeAttested=false;guestPhaseReceived=false;bootConsolePhase=null;bootConsoleAt=0;bootConsoleError=null;keepSetupAwake();report("Preparing Linux…",-1);
         Thread t=new Thread(()->{
             String failure=null;
             try{stage(LinuxFailure.Stage.RECOVER);recoverPreviousVm();stage(LinuxFailure.Stage.STORAGE);setup();boot();}
@@ -293,7 +317,7 @@ final class EmbeddedLinux {
         }
         if(done!=total)throw new IOException("Linux failed to copy its verified disk.");cancelled();
     }
-    private void repairSeed()throws Exception{
+    private void repairSeed(boolean migrate)throws Exception{
         stage(LinuxFailure.Stage.VERIFY_SEED);RuntimeManifest manifest=runtimeManifest();
         String imageMarker=new String(Files.readAllBytes(new File(root,"runtime-v2").toPath()),StandardCharsets.US_ASCII).trim();
         if(!manifest.image.hash.equals(imageMarker))throw new IOException("Linux failed: old Linux image version differs from this repair bundle. Existing environment preserved.");
@@ -322,16 +346,20 @@ final class EmbeddedLinux {
             File packagedEngine=new File(stage,"packaged-engine"),packagedHash=new File(stage,"packaged-engine.sha256");
             copyAsset("embedded-guest/accordcode-linux-aarch64",packagedEngine);copyAsset("embedded-guest/engine.sha256",packagedHash);
             String trustedHash=RuntimeFiles.checksum(new String(Files.readAllBytes(packagedHash.toPath()),StandardCharsets.US_ASCII),existingEngine.getName(),64);
-            if(!hash(packagedEngine,"SHA-256").equals(trustedHash)||!trustedHash.equals(oldHash))
-                throw new IOException("Linux failed: existing engine does not match this repair release; original disk and seed preserved.");
+            if(!hash(packagedEngine,"SHA-256").equals(trustedHash)||!trustedHash.equals(targetEngine)||!EngineUpgrade.trustedPrevious(oldHash,trustedHash))
+                throw new IOException("Linux failed: existing or bundled engine does not match a verified release; original disk and seed preserved.");
+            if(!migrate&&!trustedHash.equals(oldHash))throw new IOException("Linux failed: previous engine requires verified upgrade; original disk preserved.");
             Map<String,File> inputs=new LinkedHashMap<>();
             for(String name:GUEST){File f=new File(stage,name);copyAsset("embedded-guest/"+name,f);inputs.put(name,f);}
             inputs.putAll(extracts);
+            // Only the engine and guest bootstrap code change; the same verified
+            // Debian archive, manifest and cloud-init instance identity are kept.
+            inputs.put("accordcode-linux-aarch64",packagedEngine);inputs.put("engine.sha256",packagedHash);
             stage(LinuxFailure.Stage.BUILD_SEED);Cidata.create(replacement,inputs,progress("Rebuilding verified Linux bootstrap"));
             cancelled();report("Checking repaired bootstrap image…",-1);
             SeedReader.extract(replacement,Collections.emptyMap(),limits,(a,b)->cancelled());
             String sha=hash(replacement,"SHA-256");cancelled();
-            File backup=seedBackup();
+            File backup=migrate?upgradeBackup():seedBackup();
             if(!backup.exists()){
                 try{Files.createLink(backup.toPath(),seed.toPath());}
                 catch(Exception linkUnavailable){
@@ -345,8 +373,12 @@ final class EmbeddedLinux {
                 }
             }
             cancelled();File marker=new File(root,"seed-v3.partial");write(marker,sha+"\n");
+            // Pending must be durable before replacing the seed. A cancelled or
+            // killed Android process resumes migration rather than accepting old ready.
+            if(migrate){writeHashMarker(upgradeMarker(),trustedHash);upgradePending=true;}
             RuntimeFiles.replace(replacement,seed);RuntimeFiles.replace(marker,seedMarker());
-            report("Repaired Linux bootstrap · original disk and keyring preserved",-1);
+            writeHashMarker(seededEngineMarker(),trustedHash);
+            report(migrate?"Engine upgrade prepared · original disk and keyring preserved":"Repaired Linux bootstrap · original disk and keyring preserved",-1);
         }finally{
             replacement.delete();File[] files=stage.listFiles();if(files!=null)for(File file:files)if(file.isFile())file.delete();stage.delete();
         }
@@ -358,10 +390,19 @@ final class EmbeddedLinux {
             if(!seed.isFile())throw new IOException("Linux failed: bootstrap seed is missing. Existing disk was preserved.");
             // A preview or older stable guest has already stored projects, keyring,
             // engine and cloud-init state. Never replay a seed or replace that disk.
-            if(existingLegacy())report("Starting existing Linux environment (preserved from preview)…",-1);
-            else if(repairRequested||(!readyMarker().isFile()&&!seedMarker().isFile()))repairSeed();
+            if(existingLegacy()){report("Starting existing Linux environment (preserved from preview)…",-1);return;}
+            targetEngine=bundledEngineHash();
+            String pending=readHashMarker(upgradeMarker()),seeded=readHashMarker(seededEngineMarker());
+            if(pending!=null&&!targetEngine.equals(pending))throw new IOException("Linux failed: pending engine upgrade belongs to a different release; existing disk preserved.");
+            // 1.0.4 and earlier have no engine-specific marker. Validate their
+            // precise released seed and rebuild once, without replacing their disk.
+            boolean migrate=pending!=null||!targetEngine.equals(seeded);
+            upgradePending=migrate;
+            if(migrate&&(pending==null||!targetEngine.equals(seeded)||repairRequested))repairSeed(true);
+            else if(!migrate&&(repairRequested||(!readyMarker().isFile()&&!seedMarker().isFile())))repairSeed(false);
             return;
         }
+        targetEngine=bundledEngineHash();
         RuntimeManifest manifest=runtimeManifest();
         File cache=new File(root,"downloads-v2"), stage=new File(root,"seed-staging-v2");mkdir(cache);mkdir(stage);
         // Only generated, uncommitted install outputs are cleaned. Keep resumable
@@ -401,7 +442,7 @@ final class EmbeddedLinux {
         File engine=new File(stage,"accordcode-linux-aarch64"),packagedSums=new File(stage,"packaged.sha256");
         copyAsset("embedded-guest/"+engine.getName(),engine);copyAsset("embedded-guest/engine.sha256",packagedSums);
         String expected=RuntimeFiles.checksum(new String(Files.readAllBytes(packagedSums.toPath()),StandardCharsets.US_ASCII),engine.getName(),64);
-        if(!hash(engine,"SHA-256").equals(expected))throw new IOException("Linux failed: bundled engine checksum mismatch.");
+        if(!hash(engine,"SHA-256").equals(expected)||!expected.equals(targetEngine))throw new IOException("Linux failed: bundled engine checksum mismatch.");
         packagedSums.delete();
         cancelled();report("Preparing first boot…",-1);
         Map<String,File> inputs=new LinkedHashMap<>();
@@ -420,6 +461,7 @@ final class EmbeddedLinux {
         resize(tempDisk);cancelled();
         File marker=new File(root,"runtime-v2.partial");write(marker,manifest.image.hash+"\n");RuntimeFiles.replace(marker,new File(root,"runtime-v2"));
         RuntimeFiles.replace(tempDisk,disk);
+        writeHashMarker(seededEngineMarker(),targetEngine);
         // Commit point: no code path replaces the mutable disk thereafter. The
         // package bundle remains in seed for a failed/retried first guest boot.
         base.delete();for(File file:packages.values())file.delete();pkgDir.delete();cache.delete();for(File f:stage.listFiles())f.delete();stage.delete();
@@ -447,10 +489,18 @@ final class EmbeddedLinux {
             JSONObject m=reader.next(in);if(m==null)continue;
             String state=m.optString("status");
             if("progress".equals(state)){
+                if("engine-upgrade-ready".equals(m.optString("phase"))){
+                    EngineUpgrade.verifyAttestation(m,targetEngine);upgradeAttested=true;
+                }
                 guestPhaseReceived=true;wait.phase=GuestProtocol.description(m);wait.progress=GuestProtocol.progress(m);wait.last=SystemClock.elapsedRealtime();continue;
             }
             if("failed".equals(state))throw GuestProtocol.failure(m);
-            if(expected.equals(state)){guestPhaseReceived=true;wait.last=SystemClock.elapsedRealtime();return m;}
+            if(expected.equals(state)){
+                // A successful old guest can announce ready before provisioning
+                // starts. Never send the new boot credentials to that old engine.
+                if("ready".equals(expected)&&upgradePending&&!upgradeAttested)continue;
+                guestPhaseReceived=true;wait.last=SystemClock.elapsedRealtime();return m;
+            }
             if(skipReady&&"ready".equals(state)&&++duplicates<=40){wait.last=SystemClock.elapsedRealtime();continue;}
             throw new IOException("Linux failed: unexpected guest bootstrap status; original disk preserved.");
         }
@@ -514,11 +564,15 @@ final class EmbeddedLinux {
         stage(LinuxFailure.Stage.WAIT_ENGINE);awaitGuest(in,reader,wait,"running",false);
         stage(LinuxFailure.Stage.HEALTH);report("Checking local engine…",-1);
         ApiClient api=new ApiClient(Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN));boolean verified=false;
-        for(int tries=0;tries<15&&!verified;tries++){cancelled();try{api.verifyServer();JSONObject me=api.get("/devices/me",bootToken);verified="approved".equals(me.optString("status"))&&"admin".equals(me.optString("role"));}catch(Exception ignored){}if(!verified)Thread.sleep(1000);}
+        for(int tries=0;tries<15&&!verified;tries++){cancelled();try{JSONObject info=api.verifyServer();JSONObject me=api.get("/devices/me",bootToken);verified=EngineUpgrade.acceptVersion(targetEngine,info.optString("version"))&&"approved".equals(me.optString("status"))&&"admin".equals(me.optString("role"));}catch(Exception ignored){}if(!verified)Thread.sleep(1000);}
         if(!verified)throw new IOException("Linux failed its authenticated health check.");
         synchronized(this){
             cancelled();if(!qemu.isAlive())throw new IOException("Linux stopped before it was ready.");
-            try{write(readyMarker(),"authenticated-ready\n");seedBackup().delete();}catch(IOException ignored){/* Keep backup if readiness cannot be persisted. */}
+            try{
+                write(readyMarker(),"authenticated-ready\n");
+                if(targetEngine!=null){writeHashMarker(readyEngineMarker(),targetEngine);Files.deleteIfExists(upgradeMarker().toPath());upgradeBackup().delete();}
+                seedBackup().delete();
+            }catch(IOException ignored){/* Keep backup and pending if readiness cannot be persisted. */}
             context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().remove("last-safe-failure").apply();
             initialSetup=false;releaseSetupWakeLock();token=bootToken;ready=true;busy=false;report(existingLegacy()?"Linux is ready · existing preview environment preserved.":"Linux is ready.",100);
         }

@@ -158,7 +158,7 @@ class WorkerHandoffTest(unittest.TestCase):
             self.assertEqual(logged[2], "worker --worker")
             self.assertTrue(logged[3].startswith("umount "))
             # Already-successful guest must not schedule another worker.
-            marker.touch(); engine.touch(); engine.chmod(0o755); unit.touch()
+            marker.write_text("a"*64+"\n"); (seed/"engine.sha256").write_text("a"*64+"  accordcode-linux-aarch64\n"); engine.touch(); engine.chmod(0o755); unit.touch()
             log.write_text("")
             subprocess.run(["bash", str(entry)], check=True, env=env)
             self.assertEqual(log.read_text(), "systemctl start --no-block accordcode-embedded.service\n")

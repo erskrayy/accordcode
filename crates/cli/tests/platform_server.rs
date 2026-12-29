@@ -453,6 +453,56 @@ fn server_health_auth_web_devices_and_limits() {
         }
     }
     let add_connection = "/api/v1/desktop/connections";
+    for (method, suffix) in [
+        ("GET", ""),
+        ("PUT", "/fixture"),
+        ("POST", "/fixture/test"),
+        ("POST", "/fixture/activate"),
+    ] {
+        assert_eq!(
+            request(
+                port,
+                method,
+                &format!("{add_connection}{suffix}"),
+                Some(device_token),
+                Some("{}")
+            )
+            .0,
+            403
+        );
+    }
+    let (status, body) = request(port, "GET", add_connection, Some(token), None);
+    assert_eq!(status, 200);
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(list["connections"].is_array());
+    let missing = format!("{add_connection}/does-not-exist");
+    assert_eq!(
+        request(port, "PUT", &missing, Some(token), Some("{}")).0,
+        400
+    );
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            &format!("{missing}/activate"),
+            Some(token),
+            Some("{}")
+        )
+        .0,
+        400
+    );
+    let (status, body) = request(
+        port,
+        "POST",
+        &format!("{missing}/test"),
+        Some(token),
+        Some("{}"),
+    );
+    assert_eq!(status, 200);
+    let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(result["ok"], false);
+    assert!(result["code"].is_string());
+
     let valid_form = r#"{"name":"fixture","base_url":"https://example.invalid/v1","protocol":"open_ai_chat_completions","model_ids":["model"],"api_key":"fixture-not-a-real-key"}"#;
     assert_eq!(
         request(

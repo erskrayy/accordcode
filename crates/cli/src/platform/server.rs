@@ -13,7 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use accordcode_domain::{AccordError, ApiProtocol, ErrorKind, Result, SecretValue};
+use accordcode_domain::{
+    AccordError, ApiProtocol, ConnectionId, ConnectionStore, ErrorKind, Result, SecretValue,
+};
 use hyper::{
     Request, Response, StatusCode,
     body::{Body, Bytes, Frame, Incoming},
@@ -476,14 +478,14 @@ struct NewConnection {
     base_url: String,
     protocol: ApiProtocol,
     model_ids: Vec<String>,
-    key: SecretValue,
+    key: Option<SecretValue>,
 }
 
-fn parse_new_connection(mut value: Value) -> std::result::Result<NewConnection, Resp> {
+fn parse_connection(mut value: Value, editing: bool) -> std::result::Result<NewConnection, Resp> {
     let fields = value
         .as_object_mut()
         .ok_or_else(|| bad_request("Expected connection fields"))?;
-    if fields.len() != 5
+    if !(fields.len() == 5 || (editing && fields.len() == 4))
         || fields.keys().any(|name| {
             !matches!(
                 name.as_str(),
@@ -497,12 +499,20 @@ fn parse_new_connection(mut value: Value) -> std::result::Result<NewConnection, 
     }
     // Take ownership directly, avoiding an additional copy of the secret.
     let secret = match fields.remove("api_key") {
-        Some(Value::String(key)) => SecretValue::from_bytes(key.into_bytes())
-            .map_err(|_| bad_request("API key must not be empty"))?,
+        Some(Value::String(key)) if editing && key.is_empty() => None,
+        Some(Value::String(key)) => Some(
+            SecretValue::from_bytes(key.into_bytes())
+                .map_err(|_| bad_request("API key must not be empty"))?,
+        ),
+        None if editing => None,
         _ => return Err(bad_request("Expected API key string")),
     };
-    if secret.expose().len() > 4096 || secret.expose().iter().any(|b| b.is_ascii_control()) {
-        return Err(bad_request("Invalid API key format"));
+    if secret.as_ref().is_some_and(|key| {
+        key.expose().len() > 4096 || key.expose().iter().any(|b| !b.is_ascii_graphic())
+    }) {
+        return Err(bad_request(
+            "Invalid API key format (printable ASCII without spaces)",
+        ));
     }
     let string = |key: &str, limit: usize| -> std::result::Result<String, Resp> {
         let value = fields
@@ -543,6 +553,70 @@ fn parse_new_connection(mut value: Value) -> std::result::Result<NewConnection, 
         model_ids,
         key: secret,
     })
+}
+
+fn connection_id(value: &str) -> std::result::Result<ConnectionId, Resp> {
+    ConnectionId::try_from(value.to_owned()).map_err(accord_error)
+}
+
+fn discovery_failure_code(error: &AccordError) -> &'static str {
+    let message = error.message.as_str();
+    if message.starts_with("API key rejected") {
+        "unauthorized"
+    } else if message.starts_with("/models is not supported") {
+        "models_unsupported"
+    } else if message.starts_with("Provider endpoint path") {
+        "invalid_endpoint"
+    } else if message.starts_with("DNS lookup failed") {
+        "dns"
+    } else if message.starts_with("TLS connection failed") {
+        "tls"
+    } else if message.starts_with("Service request timed out") {
+        "timeout"
+    } else if message.starts_with("Service unavailable") {
+        "unreachable"
+    } else if error.kind == ErrorKind::Storage {
+        "secret_unavailable"
+    } else {
+        "provider_error"
+    }
+}
+
+fn edit_connection_profile(
+    old: &accordcode_domain::ConnectionProfile,
+    input: &NewConnection,
+) -> Result<accordcode_domain::ConnectionProfile> {
+    if !matches!(&old.auth, accordcode_domain::Auth::ApiKey(_)) {
+        return Err(AccordError::invalid(
+            "This connection type cannot be edited here",
+        ));
+    }
+    let new_url = url::Url::parse(&input.base_url)
+        .map_err(|_| AccordError::invalid("Invalid endpoint URL"))?;
+    let old_url = url::Url::parse(&old.base_url)
+        .map_err(|_| AccordError::invalid("Existing endpoint is invalid"))?;
+    if new_url.origin() != old_url.origin() {
+        if input.key.is_none() {
+            return Err(AccordError::invalid(
+                "Enter a new API key when changing the provider origin",
+            ));
+        }
+        if !old.headers.is_empty() {
+            return Err(AccordError::invalid(
+                "Create a new connection instead of moving custom headers to a different provider",
+            ));
+        }
+    }
+    let mut edited = old.clone();
+    edited.name = input.name.clone();
+    edited.base_url = input.base_url.clone();
+    edited.protocol = input.protocol;
+    edited.model_ids = input.model_ids.clone();
+    if old.protocol != edited.protocol {
+        edited.client_profile = accordcode_domain::ClientProfile::Default;
+    }
+    accordcode_connections::validate_profile(&edited)?;
+    Ok(edited)
 }
 
 async fn read_json(req: Request<Incoming>, max: usize) -> std::result::Result<Value, Resp> {
@@ -1033,9 +1107,123 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 json!({"id":id,"tools":result["tools"]}),
             ))
         }
+        ["api", "v1", "desktop", "connections"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            let store = Arc::clone(&state.platform.store);
+            let output = tokio::task::spawn_blocking(move || {
+                let active = store.selected_connection()?;
+                let list = store.list()?.into_iter().map(|p| json!({
+                    "id": p.id.as_str(), "name": p.name, "base_url": p.base_url, "protocol": p.protocol,
+                    "model_ids": p.model_ids, "active": active.as_ref() == Some(&p.id),
+                    "editable": matches!(p.auth,accordcode_domain::Auth::ApiKey(_))
+                })).collect::<Vec<_>>();
+                Ok::<Value, AccordError>(json!({"connections":list,"active_connection":active.map(|id|id.as_str().to_owned())}))
+            }).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not load connections"))?.map_err(accord_error)?;
+            Ok(json_response(StatusCode::OK, output))
+        }
+        ["api", "v1", "desktop", "connections", id] if method == hyper::Method::PUT => {
+            caller.require_admin()?;
+            let id = connection_id(id)?;
+            let input = parse_connection(read_json(req, 20 * 1024).await?, true)?;
+            let store = Arc::clone(&state.platform.store);
+            let output = tokio::task::spawn_blocking(move || {
+                let old = store.get(&id)?.ok_or_else(|| AccordError::invalid("Unknown connection ID"))?;
+                let edited = edit_connection_profile(&old,&input)?;
+                let saved = store.edit_if_current(&old,&edited,input.key.as_ref())?;
+                let active = store.select_connection(&saved.profile.id).is_ok();
+                Ok::<Value, AccordError>(json!({"id":saved.profile.id.as_str(),"name":saved.profile.name,"active":active,"cleanup_pending":saved.cleanup_pending}))
+            }).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not update connection"))?.map_err(accord_error)?;
+            Ok(json_response(StatusCode::OK, output))
+        }
+        ["api", "v1", "desktop", "connections", id, "activate"]
+            if method == hyper::Method::POST =>
+        {
+            caller.require_admin()?;
+            let id = connection_id(id)?;
+            let store = Arc::clone(&state.platform.store);
+            let active_id = id.as_str().to_owned();
+            tokio::task::spawn_blocking(move || store.select_connection(&id))
+                .await
+                .map_err(|_| {
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage",
+                        "Could not activate connection",
+                    )
+                })?
+                .map_err(accord_error)?;
+            Ok(json_response(
+                StatusCode::OK,
+                json!({"id":active_id,"active":true}),
+            ))
+        }
+        ["api", "v1", "desktop", "connections", id, "test"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let id = connection_id(id)?;
+            let store = Arc::clone(&state.platform.store);
+            let lease = tokio::task::spawn_blocking(move || store.acquire(&id))
+                .await
+                .map_err(|_| {
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage",
+                        "Could not read connection credential",
+                    )
+                })?;
+            let lease = match lease {
+                Ok(lease) => lease,
+                Err(error) => {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        json!({"ok":false,"code":discovery_failure_code(&error)}),
+                    ));
+                }
+            };
+            let expected = lease.profile().model_ids.clone();
+            let output = match accordcode_gateway::check_connection_detailed(&lease).await {
+                Ok(result) => {
+                    let key = std::str::from_utf8(lease.secret().expose()).ok();
+                    let models = result
+                        .models
+                        .into_iter()
+                        .map(|m| m.id)
+                        .filter(|id| {
+                            !id.is_empty()
+                                && id.len() <= 256
+                                && !id.chars().any(char::is_control)
+                                && !key
+                                    .is_some_and(|secret| !secret.is_empty() && id.contains(secret))
+                        })
+                        .take(512)
+                        .collect::<Vec<_>>();
+                    let missing = expected
+                        .iter()
+                        .filter(|id| !models.contains(id))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    // A successful GET model discovery is not a promise that
+                    // generation is supported or that the account has balance.
+                    json!({"ok":missing.is_empty(),"code":if missing.is_empty(){"ok"}else{"missing_model"},"models":models,"missing_models":missing})
+                }
+                Err(error) => {
+                    let mut result = json!({"ok":false,"code":discovery_failure_code(&error)});
+                    if let Some(status) = error
+                        .message
+                        .strip_prefix("Service returned HTTP ")
+                        .and_then(|s| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .filter(|n| (100..=599).contains(n))
+                    {
+                        result["status"] = json!(status);
+                    }
+                    result
+                }
+            };
+            Ok(json_response(StatusCode::OK, output))
+        }
         ["api", "v1", "desktop", "connections"] if method == hyper::Method::POST => {
             caller.require_admin()?;
-            let input = parse_new_connection(read_json(req, 20 * 1024).await?)?;
+            let input = parse_connection(read_json(req, 20 * 1024).await?, false)?;
             let store = Arc::clone(&state.platform.store);
             let output = tokio::task::spawn_blocking(move || {
                 let saved = store.create(
@@ -1043,7 +1231,10 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                     input.base_url,
                     input.protocol,
                     input.model_ids,
-                    &input.key,
+                    input
+                        .key
+                        .as_ref()
+                        .ok_or_else(|| AccordError::invalid("API key must not be empty"))?,
                 )?;
                 let selected = store.select_connection(&saved.profile.id).is_ok();
                 Ok::<Value, AccordError>(json!({
@@ -1790,7 +1981,10 @@ fn openapi_spec() -> Value {
             },
             "/desktop/mcp/test":{"post":{"summary":"Explicitly launch an installed MCP stdio server and list tools (admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
             "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
-            "/desktop/connections": {"post": {"summary": "Create API connection in secure local vault (administrator only; never returns credentials)", "responses": {"201": {"description":"Created"}, "400": {"description":"Invalid request"}, "403":{"description":"Administrator required"}}}},
+            "/desktop/connections": {"get":{"summary":"List editable connection metadata (administrator only; no secrets)","responses":{"200":{"description":"OK"}}},"post": {"summary": "Create API connection in secure local vault (administrator only; never returns credentials)", "responses": {"201": {"description":"Created"}, "400": {"description":"Invalid request"}, "403":{"description":"Administrator required"}}}},
+            "/desktop/connections/{id}": {"put":{"summary":"Edit connection metadata and optionally replace API key (administrator only)","responses":{"200":{"description":"Updated"}}}},
+            "/desktop/connections/{id}/activate": {"post":{"summary":"Activate saved connection (administrator only)","responses":{"200":{"description":"OK"}}}},
+            "/desktop/connections/{id}/test": {"post":{"summary":"Read-only provider model discovery (no inference; administrator only)","responses":{"200":{"description":"Sanitized verification result"}}}},
             "/sessions": {
                 "get": {
                     "summary": "List sessions",
@@ -2184,4 +2378,94 @@ pub async fn command(args: &[String]) -> Result<()> {
         Err(error) => return Err(error),
     };
     run(options).await
+}
+
+#[cfg(test)]
+mod connection_edit_tests {
+    use super::*;
+    use accordcode_domain::{Auth, ClientProfile, ConnectionProfile, SecretRef};
+    use std::collections::BTreeMap;
+
+    fn example_profile() -> ConnectionProfile {
+        ConnectionProfile {
+            id: "fixture".to_owned().try_into().unwrap(),
+            name: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com".into(),
+            protocol: ApiProtocol::OpenAiChatCompletions,
+            client_profile: ClientProfile::Default,
+            auth: Auth::ApiKey(SecretRef::try_from("fixture".to_owned()).unwrap()),
+            model_ids: vec!["deepseek-flash".into()],
+            headers: BTreeMap::new(),
+            model_cache: None,
+        }
+    }
+    fn form(url: &str, key: Option<&str>) -> Value {
+        let mut value = json!({"name":"DeepSeek updated","base_url":url,"protocol":"open_ai_chat_completions","model_ids":["deepseek-flash"]});
+        if let Some(key) = key {
+            value["api_key"] = json!(key);
+        }
+        value
+    }
+    #[test]
+    fn edit_form_key_origin_and_validation() {
+        let old = example_profile();
+        let input = parse_connection(form("https://api.deepseek.com/v1", None), true)
+            .ok()
+            .unwrap();
+        let edited = edit_connection_profile(&old, &input).unwrap();
+        assert_eq!(edited.id, old.id);
+        assert_eq!(edited.auth, old.auth);
+        assert_eq!(edited.base_url, "https://api.deepseek.com/v1");
+        let input = parse_connection(form("https://api.deepseek.com/v1", Some("")), true)
+            .ok()
+            .unwrap();
+        assert!(input.key.is_none());
+        assert!(parse_connection(form("https://api.deepseek.com", None), false).is_err());
+        assert!(parse_connection(form("https://api.deepseek.com", Some("bad key")), true).is_err());
+        let moved = parse_connection(form("https://other.invalid/v1", None), true)
+            .ok()
+            .unwrap();
+        assert!(edit_connection_profile(&old, &moved).is_err());
+        let moved = parse_connection(
+            form("https://other.invalid/v1", Some("dummy-test-only-key")),
+            true,
+        )
+        .ok()
+        .unwrap();
+        assert!(edit_connection_profile(&old, &moved).is_ok());
+        let mut custom = old.clone();
+        custom
+            .headers
+            .insert("x-custom".into(), "dummy-private".into());
+        assert!(edit_connection_profile(&custom, &moved).is_err());
+        assert!(connection_id("../secret").is_err());
+        assert!(connection_id("test_123").is_ok());
+    }
+    #[test]
+    fn discovery_diagnostics_do_not_forward_untrusted_message() {
+        for (message, code) in [
+            ("API key rejected (ключ отклонён)", "unauthorized"),
+            ("/models is not supported here", "models_unsupported"),
+            (
+                "Provider endpoint path does not match the selected API protocol",
+                "invalid_endpoint",
+            ),
+            ("DNS lookup failed for provider", "dns"),
+            ("TLS connection failed during model discovery", "tls"),
+            (
+                "Service request timed out during model discovery",
+                "timeout",
+            ),
+            ("Service unavailable during model discovery", "unreachable"),
+            ("arbitrary provider secret text", "provider_error"),
+        ] {
+            assert_eq!(
+                discovery_failure_code(&AccordError {
+                    kind: ErrorKind::Transport,
+                    message: message.to_owned()
+                }),
+                code
+            );
+        }
+    }
 }

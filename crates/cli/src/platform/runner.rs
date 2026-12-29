@@ -815,6 +815,13 @@ impl Platform {
     ) -> Result<(bool, bool, String)> {
         let turn = state.turn;
         let messages = state.history.clone();
+        if accordcode_gateway::is_official_deepseek_chat(&profile) {
+            hub.publish(json!({
+                "type": "notice",
+                "prompt_id": run_state.prompt_id,
+                "text": "DeepSeek tool compatibility: requests with tools use non-thinking mode until exact reasoning history is supported. Text-only requests retain provider thinking.",
+            }));
+        }
         let mut config = self.config.load_for(&self.cwd)?;
         let (window, _) = models::context_window(&profile, &state.model, config.context_window);
         config.context_window = window;

@@ -974,3 +974,42 @@ fn preview_skips_conflicts_rejects_stale_targets_and_isolates_shared_vault() {
     assert_eq!(source.acquire(&first.id).unwrap().secret().expose(), FIRST);
     assert_eq!(target.acquire(&local.id).unwrap().secret().expose(), SECOND);
 }
+
+#[test]
+fn conditional_connection_edit_keeps_key_and_rejects_stale_updates() {
+    let dir = TestDirectory::new();
+    let store = FileConnectionStore::open(dir.data(), FakeSecretStore::default()).unwrap();
+    let old = create(&store, FIRST);
+    let mut edited = old.clone();
+    edited.name = "Updated on phone".to_owned();
+    edited.model_ids = vec!["deepseek-flash".to_owned()];
+    let saved = store.edit_if_current(&old, &edited, None).unwrap().profile;
+    assert_eq!(saved.id, old.id);
+    assert_eq!(saved.auth, old.auth);
+    assert_eq!(store.acquire(&saved.id).unwrap().secret().expose(), FIRST);
+    assert_eq!(store.list().unwrap().len(), 1);
+    let mut stale = old.clone();
+    stale.name = "Stale overwrite".to_owned();
+    assert!(
+        store
+            .edit_if_current(&old, &stale, Some(&key(SECOND)))
+            .is_err()
+    );
+    assert_eq!(
+        store.get(&saved.id).unwrap().unwrap().name,
+        "Updated on phone"
+    );
+    assert_eq!(store.acquire(&saved.id).unwrap().secret().expose(), FIRST);
+    let mut changed = saved.clone();
+    changed.name = "Rotated".to_owned();
+    let current = store
+        .edit_if_current(&saved, &changed, Some(&key(SECOND)))
+        .unwrap()
+        .profile;
+    assert_ne!(current.auth, saved.auth);
+    assert_eq!(
+        store.acquire(&current.id).unwrap().secret().expose(),
+        SECOND
+    );
+    assert!(store.edit_if_current(&saved, &changed, None).is_err());
+}

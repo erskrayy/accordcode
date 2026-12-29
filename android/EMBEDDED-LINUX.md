@@ -133,3 +133,19 @@ the notification stays present until the owned process actually exits.
 
 Version 1.0.4 (10005) is an in-place Android APK update: no project, disk,
 keyring, seed, package manifest or CPU-emulation model changes are required.
+
+### DeepSeek Flash connection
+
+For the official DeepSeek API, use **OpenAI Chat Completions**, base URL
+`https://api.deepseek.com`, model ID `deepseek-flash`. The provider's model
+discovery check does not generate a response or validate the account's
+inference balance.
+
+The official DeepSeek Chat Completions endpoint expects `max_tokens` and
+requires the precise prior reasoning content for thinking-mode requests
+carrying tools (see [DeepSeek Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/)).
+AccordCode's provider-neutral history does not currently replay this
+provider-specific reasoning state. Coding/tool-enabled requests therefore
+use explicit DeepSeek non-thinking compatibility; the tool loop still works,
+and text-only requests retain provider-native thinking. Other provider
+endpoints are unaffected.

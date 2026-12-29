@@ -7,6 +7,8 @@ src=app/src/main/java/su/accordcode/work
 javac -d "$tmp" "$src/Endpoint.java" "$src/ConnectionPolicy.java" "$src/LinuxSetup.java" tests/EndpointTest.java tests/SetupTest.java
 java -cp "$tmp" su.accordcode.work.EndpointTest
 java -cp "$tmp" su.accordcode.work.SetupTest
+javac -d "$tmp" "$src/ProviderForm.java" tests/ProviderFormTest.java
+java -cp "$tmp" su.accordcode.work.ProviderFormTest
 if [ -n "${JSON_JAR:-}" ]; then
   javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/ApiClient.java" "$src/ReleaseVersion.java" "$src/Updates.java" tests/ApiTest.java tests/UpdatesTest.java
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.ApiTest
@@ -27,7 +29,7 @@ if [ -n "${JSON_JAR:-}" ]; then
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.RuntimeManifestTest "${args[@]}"
 fi
 if [ -n "${JSON_JAR:-}" ]; then
-  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/GuestProtocol.java" "$src/SeedReader.java" "$src/SeedPackageVerifier.java" tests/GuestRepairTest.java
+  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/GuestProtocol.java" "$src/EngineUpgrade.java" "$src/SeedReader.java" "$src/SeedPackageVerifier.java" tests/GuestRepairTest.java
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.GuestRepairTest "$tmp"
 fi
 

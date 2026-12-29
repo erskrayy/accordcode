@@ -21,6 +21,17 @@ public final class GuestRepairTest {
         msg.put("phase","arbitrary untrusted output");reject(()->GuestProtocol.description(msg));
         ok(GuestProtocol.failure(new JSONObject().put("code","bundle")).getMessage().contains("integrity"));
         ok(!GuestProtocol.failure(new JSONObject().put("code","attacker text")).getMessage().contains("attacker"));
+        String target=String.join("",Collections.nCopies(64,"b"));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(target,target));
+        ok(!EngineUpgrade.trustedPrevious("untrusted",target));
+        JSONObject attestation=new JSONObject().put("version",1).put("status","progress").put("phase","engine-upgrade-ready").put("engine_sha256",target);
+        EngineUpgrade.verifyAttestation(attestation,target);checks++;
+        ok(GuestProtocol.description(attestation).contains("Verified engine update"));
+        reject(()->EngineUpgrade.verifyAttestation(attestation,EngineUpgrade.PREVIOUS_SHA));
+        ok(!EngineUpgrade.acceptVersion(target,"0.1.7")&&EngineUpgrade.acceptVersion(target,"0.1.8"));
+        ok(EngineUpgrade.acceptVersion(null,"0.1.7"));
+        ok(GuestProtocol.failure(new JSONObject().put("code","upgrade")).getMessage().contains("rollback"));
         byte[] line="{\"version\":1,\"status\":\"ready\"}\n".getBytes(StandardCharsets.UTF_8);
         GuestProtocol.Reader reader=new GuestProtocol.Reader();
         InputStream split=new InputStream(){int at;boolean stopped;public int read()throws IOException{

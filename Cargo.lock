@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "accordcode"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "accordcode-claude-bridge",
  "accordcode-connections",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "accordcode-claude-bridge"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "accordcode-connections",
  "accordcode-council",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "accordcode-connections"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "accordcode-domain",
  "nix",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "accordcode-council"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "accordcode-domain",
  "serde",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "accordcode-domain"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "accordcode-gateway"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "accordcode-connections",
  "accordcode-domain",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "accordcode-providers"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "accordcode-connections",
  "accordcode-domain",
