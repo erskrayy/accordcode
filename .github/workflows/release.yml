@@ -54,7 +54,8 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Generate manifest
-        run: python3 - <<'PY'
+        run: |
+          python3 - <<'PY'
           import hashlib, json, os, pathlib
           artifacts = pathlib.Path("artifacts")
           version = os.environ.get("GITHUB_REF_NAME", "0.0.0").lstrip("v")
