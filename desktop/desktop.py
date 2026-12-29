@@ -1,4 +1,4 @@
-#!/usr/bin/python -I
+#!/usr/bin/python3 -I
 """GTK host for AccordCode's authenticated, embedded workspace UI."""
 import argparse
 from http.client import HTTPConnection, HTTPException
@@ -7,15 +7,23 @@ import json
 import os
 from pathlib import Path
 import signal
+import sys
 import subprocess
 from urllib.parse import quote
 
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("GLibUnix", "2.0")
 gi.require_version("WebKit2", "4.1")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, GLib, GLibUnix, Gtk, WebKit2
+
+# In isolated mode, trust only modules shipped beside this host, never the
+# selected project directory or PYTHONPATH.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_clients import ClientWindow
+from native_rpc import read_bootstrap, stop_process
 
 BIN = os.environ.get("ACCORDCODE_BIN", "/usr/lib/accordcode/accordcode")
 DATA = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share"))
@@ -29,7 +37,7 @@ def error(parent, message):
     dialog.destroy()
 
 
-def settings(parent, storage):
+def settings(parent, storage, open_clients=None):
     command = [BIN, "connections", storage]
     try:
         profiles = json.loads(subprocess.check_output(command + ["list-json"], timeout=10))
@@ -61,19 +69,28 @@ def settings(parent, storage):
     for row, (label, widget) in enumerate(fields):
         grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
         grid.attach(widget, 1, row, 1, 1)
-    clients = ", ".join(capabilities["native_clients"]) or "No adapter available"
-    grid.attach(Gtk.Label(label="Native client sign-in  ·  " + clients, xalign=0,
-                          sensitive=False), 0, len(fields), 2, 1)
+    if open_clients:
+        button = Gtk.Button(label="Installed clients…")
+        button.set_tooltip_text("Use Codex CLI, Claude Code or OpenCode with its own account.")
+        button.connect("clicked", lambda *_: dialog.response(Gtk.ResponseType.APPLY))
+        grid.attach(button, 1, len(fields), 1, 1)
 
     def select(combo):
+        ident = combo.get_active_id()
+        selected = next((item for item in profiles["connections"] if item["id"] == ident), None)
         for _, field in fields[1:]:
-            field.set_sensitive(not combo.get_active_id())
+            field.set_sensitive(selected is None)
+        name.set_text(selected["name"] if selected else "")
+        endpoint.set_text(selected["base_url"] if selected else "")
+        models.set_text(", ".join(selected["model_ids"]) if selected else "")
+        if selected:
+            protocol.set_active_id(selected["protocol"])
         key.set_text("")
 
     profile.connect("changed", select)
     profile.set_active_id(profiles["active_id"] or "")
     dialog.show_all()
-    while dialog.run() == Gtk.ResponseType.OK:
+    while (response := dialog.run()) == Gtk.ResponseType.OK:
         ident = profile.get_active_id()
         args = ["activate", ident] if ident else [
             "add-stdin", name.get_text().strip(), endpoint.get_text().strip(),
@@ -90,6 +107,8 @@ def settings(parent, storage):
         finally:
             key.set_text("")
     dialog.destroy()
+    if open_clients and response == Gtk.ResponseType.APPLY:
+        open_clients()
 
 
 class Desktop:
@@ -97,11 +116,13 @@ class Desktop:
         self.args = args
         self.servers = {}
         self.windows = {}
+        self.client_windows = {}
         self.tray = Indicator.Indicator.new("accordcode", str(ICON) if ICON.exists() else "accordcode",
                                            Indicator.IndicatorCategory.APPLICATION_STATUS)
         menu = Gtk.Menu()
         for label, action in [("Show AccordCode", self.show), ("New window", self.new),
-                              ("Open project…", self.choose), ("Quit", Gtk.main_quit)]:
+                              ("Open project…", self.choose), ("Installed clients…", self.tray_clients),
+                              ("Quit", Gtk.main_quit)]:
             item = Gtk.MenuItem(label=label)
             item.connect("activate", lambda _, callback=action: callback())
             menu.append(item)
@@ -134,15 +155,11 @@ class Desktop:
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                                 env={k: v for k, v in os.environ.items() if k != "ACCORDCODE_API_TOKEN"})
         try:
-            url = proc.stdout.readline().strip().removeprefix("ACCORDCODE_SERVER_URL=")
-            token = proc.stdout.readline().strip().removeprefix("ACCORDCODE_SERVER_TOKEN=")
-            if not url.startswith("http://127.0.0.1:") or not token:
-                raise OSError("Server startup failed")
+            url, token = read_bootstrap(proc.stdout)
             self.servers[folder] = proc, url, token, WebKit2.WebContext.new_ephemeral()
         except BaseException:
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait()
+            stop_process(proc)
+            proc.stdout.close()
             raise
 
     def new(self, folder=None, resume=""):
@@ -174,6 +191,22 @@ class Desktop:
             fragment += "&resume=" + quote(resume)
         view.load_uri(f"{origin}/#{fragment}")
 
+    def tray_clients(self):
+        if self.windows:
+            window = next((w for w in self.windows if w.is_active()), next(reversed(self.windows)))
+            window.present()
+            self.clients(window)
+
+    def clients(self, window):
+        if window not in self.windows:
+            return
+        if window in self.client_windows:
+            self.client_windows[window].present()
+            return
+        panel = ClientWindow(window, BIN, self.args.storage, self.windows[window], self.args.sandbox)
+        self.client_windows[window] = panel
+        panel.connect("destroy", lambda *_: self.client_windows.pop(window, None))
+
     def open_recent(self, window, action, session_id):
         # Resolve only stored session IDs, never a path supplied by the WebView.
         if window not in self.windows:
@@ -183,12 +216,17 @@ class Desktop:
         try:
             if proc.poll() is not None:
                 raise OSError
-            client.request("GET", "/api/v1/sessions", headers={"Authorization": f"Bearer {token}"})
+            if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}", session_id):
+                raise ValueError
+            client.request("GET", "/api/v1/sessions/" + session_id,
+                           headers={"Authorization": f"Bearer {token}"})
             response = client.getresponse()
             if response.status != 200:
                 raise OSError
-            sessions = json.load(response)["sessions"]
-            folder = Path(next(s["cwd"] for s in sessions if s["id"] == session_id))
+            detail = json.load(response)
+            if detail["id"] != session_id:
+                raise ValueError
+            folder = Path(detail["cwd"])
             if not folder.is_absolute() or not folder.is_dir() or folder.resolve() != folder:
                 raise OSError
         except (HTTPException, OSError, ValueError, KeyError, TypeError, StopIteration):
@@ -221,7 +259,9 @@ class Desktop:
                        "accordcode://maximize": window.unmaximize if window.is_maximized() else window.maximize,
                        "accordcode://close": window.close,
                        "accordcode://new": lambda: self.new(self.windows[window]),
-                       "accordcode://settings": lambda: settings(window, self.args.storage),
+                       "accordcode://settings": lambda: settings(window, self.args.storage,
+                                                                  lambda: self.clients(window)),
+                       "accordcode://clients": lambda: self.clients(window),
                        "accordcode://project": self.choose}
             callback = actions.get(uri.rstrip("/"))
             if callback:
@@ -244,18 +284,20 @@ class Desktop:
         if len(self.windows) == 1:
             window.hide()
             return True
-        del self.windows[window]
+        folder = self.windows.pop(window)
+        if folder not in self.windows.values():
+            proc, *_ = self.servers.pop(folder)
+            stop_process(proc)
+            proc.stdout.close()
         return False
 
     def stop(self):
+        for panel in list(self.client_windows.values()):
+            panel.destroy()
         for proc, *_ in self.servers.values():
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            stop_process(proc)
+            proc.stdout.close()
+        self.servers.clear()
 
 
 def main():
@@ -268,7 +310,10 @@ def main():
     args.storage = args.storage.resolve()
     args.storage.mkdir(mode=0o700, parents=True, exist_ok=True)
     GLib.set_prgname("accordcode")
-    Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+    gtk_settings = Gtk.Settings.get_default()
+    if gtk_settings is None:
+        parser.exit(1, "AccordCode Desktop needs a running X11 or Wayland session.\n")
+    gtk_settings.set_property("gtk-application-prefer-dark-theme", True)
     if ICON.exists():
         Gtk.Window.set_default_icon_from_file(str(ICON))
     else:

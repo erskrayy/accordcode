@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -87,6 +87,9 @@ const EVENT_BUFFER_LIMIT: usize = 2000;
 
 #[derive(Clone)]
 pub struct EventHub {
+    /// Serializes brief changes to this session's preferences, model and run slot.
+    /// Never held across an await or while a generation is in flight.
+    pub mutation: Arc<Mutex<()>>,
     inner: Arc<Mutex<HubInner>>,
     sender: broadcast::Sender<SequencedEvent>,
     notify: Arc<Notify>,
@@ -96,6 +99,7 @@ impl Default for EventHub {
     fn default() -> Self {
         let (sender, _) = broadcast::channel(512);
         Self {
+            mutation: Arc::default(),
             inner: Arc::new(Mutex::new(HubInner {
                 next_id: 1,
                 buffer: VecDeque::new(),
@@ -207,6 +211,16 @@ pub enum Role {
     },
 }
 
+pub fn validate_session_name(value: &str) -> Result<&str> {
+    let name = value.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err(AccordError::invalid(
+            "Session name must contain 1–120 printable characters",
+        ));
+    }
+    Ok(name)
+}
+
 impl Platform {
     pub async fn open(storage: PathBuf, cwd: PathBuf, access: tools::ToolAccess) -> Result<Self> {
         {
@@ -310,11 +324,6 @@ impl Platform {
                     "free": model.free,
                 }));
             }
-            if models.is_empty() {
-                for id in &profile.model_ids {
-                    models.push(json!({"id": id}));
-                }
-            }
             connections.push(json!({
                 "id": profile.id.as_str(),
                 "name": profile.name,
@@ -330,9 +339,23 @@ impl Platform {
         )
     }
 
-    pub fn list_sessions(&self, archived: bool) -> Result<Vec<SessionMeta>> {
+    fn is_current_workspace(&self, cwd: &str) -> bool {
+        let recorded = Path::new(cwd);
+        recorded == self.cwd
+            || (recorded.is_absolute()
+                && std::fs::canonicalize(recorded).is_ok_and(|path| path == self.cwd))
+    }
+
+    pub fn list_sessions(
+        &self,
+        archived: bool,
+        current_workspace_only: bool,
+    ) -> Result<Vec<SessionMeta>> {
         let mut sessions = self.sessions.list_by_archive(archived)?;
-        sessions.sort_by_key(|meta| std::cmp::Reverse(meta.updated_at));
+        if current_workspace_only {
+            sessions.retain(|meta| self.is_current_workspace(&meta.cwd));
+        }
+        sessions.sort_by_key(|meta| (!meta.pinned, std::cmp::Reverse(meta.updated_at)));
         Ok(sessions)
     }
 
@@ -342,6 +365,7 @@ impl Platform {
         connection_id: Option<&str>,
         model: Option<&str>,
     ) -> Result<(String, SessionMeta)> {
+        let name = name.map(validate_session_name).transpose()?;
         let profile = match connection_id {
             Some(id) => {
                 let id = accordcode_domain::ConnectionId::try_from(id.to_owned())?;
@@ -379,31 +403,17 @@ impl Platform {
         )?;
         drop(log);
         if let Some(name) = name {
-            let name = name.trim();
-            if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
-                return Err(AccordError::invalid(
-                    "Session name must contain 1–120 printable characters",
-                ));
-            }
             self.sessions
                 .update_preferences(&id, Some(Some(name.to_owned())), None)?;
         }
-        let meta = self
-            .sessions
-            .list_by_archive(false)?
-            .into_iter()
-            .find(|meta| meta.id == id)
-            .ok_or_else(|| AccordError::invalid("Created session is not visible"))?;
+        let (_, state) = self.sessions.load(&id)?;
+        let meta = self.sessions.metadata(&state)?;
         Ok((id, meta))
     }
 
     pub fn session_detail(&self, id: &str) -> Result<Value> {
         let (_, state) = self.sessions.load(id)?;
-        let meta = self
-            .sessions
-            .list_by_archive(false)?
-            .into_iter()
-            .find(|meta| meta.id == id);
+        let meta = self.sessions.metadata(&state)?;
         let running = self.running(id);
         let messages = transcript_messages(&state);
         let cost = crate::session::summarize_costs(&state.metrics);
@@ -578,7 +588,28 @@ impl Platform {
                     .to_owned(),
             });
         }
+        let _existing = self.sessions.open_existing(session_id)?;
+        let session_hub = self.hub(session_id);
+        let _mutation = session_hub.mutation.lock().unwrap();
+        if self.running(session_id).is_some() {
+            return Err(AccordError::invalid(
+                "A generation is already running for this session",
+            ));
+        }
+        if self.sessions.is_archived(session_id)? {
+            return Err(AccordError::invalid(
+                "Restore this archived session before sending a prompt",
+            ));
+        }
         let (log, state) = self.sessions.load(session_id)?;
+        // The agent always executes in this server's workspace, never the path
+        // in an old transcript. Let users read that transcript but never write
+        // to a different checkout under its name.
+        if !self.is_current_workspace(&state.cwd) {
+            return Err(AccordError::invalid(
+                "Open this session's original workspace before sending a prompt",
+            ));
+        }
         if matches!(mode, RunMode::Council | RunMode::CouncilWrite)
             && !state.checkpoints.is_empty()
             && !state
@@ -624,15 +655,10 @@ impl Platform {
             started_at: unix_seconds(),
             mode,
         });
-        {
-            let mut runs = self.runs.lock().unwrap();
-            if runs.contains_key(session_id) {
-                return Err(AccordError::invalid(
-                    "A generation is already running for this session",
-                ));
-            }
-            runs.insert(session_id.to_owned(), Arc::clone(&run_state));
-        }
+        self.runs
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Arc::clone(&run_state));
         let prompt_id = run_state.prompt_id.clone();
         let platform = Arc::clone(self);
         let session_key = session_id.to_owned();

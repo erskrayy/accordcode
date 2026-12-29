@@ -7,6 +7,7 @@ mod config;
 mod connections;
 mod council_engine;
 mod lsp;
+mod mcp;
 mod memory;
 mod models;
 mod platform;

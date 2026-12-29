@@ -21,3 +21,14 @@ handleEvent("s", "current", "finished", {prompt_id: "previous"}, new Map(), () =
 updateStats({cost: {known: false, total_usd: 0}});
 assert.match(elements.get("cost-stat").textContent, /Cost: —/);
 assert.match(renderDiff("+<script>"), /&lt;script&gt;/);
+
+// Decode UTF-8 split in the middle of a character and never advance the cursor
+// past a torn SSE frame (a reconnect must ask for that event again).
+(async () => {
+  const {parseSseStream} = require("./app.js");
+  const wire = new TextEncoder().encode(': keep-alive\nid: 12\nevent: notice\ndata: {"text":"привет"}\n\nid: 13\nevent: finished\ndata: {"type":"finished"}\n');
+  const body = new ReadableStream({start(c) { for (const b of wire) c.enqueue(Uint8Array.of(b)); c.close(); }});
+  const output = [];
+  await parseSseStream({body}, "fixture", (id, event, data) => output.push({id,event,data}));
+  assert.deepEqual(output, [{id:12, event:"notice", data:{text:"привет"}}]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
