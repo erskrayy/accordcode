@@ -40,11 +40,13 @@ Endpoints (all under `/api/v1`, versioned; full schema at
 | GET | `/version` | package/contract/API versions |
 | GET | `/openapi.json` | OpenAPI 3.1 description |
 | GET | `/models` | connections + cached models (never auth/key/headers) |
+| GET/PUT | `/desktop/preferences` | read or replace shared desktop settings (admin) |
 | GET | `/sessions?archived=` | list persisted sessions |
 | POST | `/sessions` | create session (`name`, `model`, `connection_id`) |
 | GET | `/sessions/{id}` | messages, cost, context, todos, running state |
 | GET | `/sessions/{id}/messages` | message history |
-| POST | `/sessions/{id}/messages` | send prompt (`text`, `mode`, `model`, `connection_id`) -> 202 |
+| POST | `/sessions/{id}/fork` | copy an idle session (admin) -> 201 |
+| POST | `/sessions/{id}/messages` | send prompt (`text` up to 32 KiB UTF-8, `mode`, `model`, `connection_id`, `budget`) -> 202 |
 | GET | `/sessions/{id}/events` | SSE stream (`since=N` or `Last-Event-ID`) |
 | POST | `/sessions/{id}/cancel` | cancel active generation |
 | GET | `/sessions/{id}/tools` | tool states, permission rules, sandbox limits |
@@ -63,10 +65,16 @@ Endpoints (all under `/api/v1`, versioned; full schema at
 permission requests), `auto` (no prompts; still subject to config deny rules
 and sandbox). Only one generation may run per session at a time (409).
 
+Admins can start `council` (review) or `council-write` (confirm edits) in a
+new session or continue a previous Council discussion. Optional `budget` is a
+string such as `"20000"` tokens or `"$2.50"`. Usage is checked after responses;
+unknown prices do not count toward dollar limits.
+
 SSE events carry `id`, `event: <type>` and JSON `data` with `type` and
 `prompt_id`: `text_delta`, `reasoning_delta`, `tool_start`, `tool_result`,
 `permission_request` (with `request_id`, `tool`, `description`, `pattern`),
-`metrics`, `message_complete`, `notice`, `error`, `agent_finished`, `finished`.
+`metrics`, `message_complete`, `notice`, `error`, `council_start`, `council_done`,
+`agent_finished`, `finished`.
 Events are buffered per session (2000 entries) for `since`/`Last-Event-ID`
 reconnection; message history remains durable in the session store.
 `ACCORDCODE_PERMISSION_TIMEOUT_SECS` (1–3600, default 300) auto-denies an
@@ -244,8 +252,8 @@ runnable without it.
 - No cloud machines, paid infrastructure, deployment, push or publication.
 - ACP supports text prompts only (no image/audio/embedded context, no MCP
   servers); `session/prompt` uses write/confirm permission mode.
-- Native desktop packaging requires Electron/Tauri/WebKitGTK, unavailable
-  offline here; the Chromium app-mode launcher is the working alternative.
+- The packaged desktop requires GTK 3 and WebKitGTK 4.1. Other platforms can
+  use the web client with a running AccordCode server.
 - The HTTP API stores no per-device session scoping beyond workspace/storage
   isolation: an approved device can access all sessions in that server's
   storage/workspace (and cannot switch workspace).

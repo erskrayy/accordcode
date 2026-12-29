@@ -72,6 +72,10 @@ try:
     reopened = list(app.windows)[-1]
     assert len(app.windows) == 3 and app.windows[reopened] == work
     assert "resume=" + session_id in reopened.get_child().get_uri()
+    view = reopened.get_child()
+    expect(f"document.querySelector('.session-item.active')?.dataset.id === '{session_id}' && !location.hash")
+    expect("document.querySelector('#mode-select').value === 'council'")
+    view = window.get_child()
     reopened.destroy()
     del app.windows[reopened]
     assert len(app.windows) == 2

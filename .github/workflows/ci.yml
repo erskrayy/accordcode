@@ -69,6 +69,9 @@ jobs:
       - name: JavaScript syntax checks
         run: |
           node --check web/app.js
+          node --check web/language.js
+          node --check web/settings.js
+          node web/app.test.cjs
           node --check extensions/vscode/extension.js
       - name: PowerShell syntax check
         shell: pwsh

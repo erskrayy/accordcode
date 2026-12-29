@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use tokio::sync::{mpsc, oneshot};
 
-use super::runner::{Platform, Role, RunMode};
+use super::runner::{Platform, PromptOptions, Role, RunMode};
 use crate::tools::{Sandbox, ToolAccess};
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -152,11 +152,13 @@ fn spawn_prompt(state: Arc<AcpState>, id: Value, session_id: String, text: Strin
             .start_prompt(
                 &session_id,
                 text,
-                RunMode::Write,
-                None,
-                None,
                 Role::Admin,
-                crate::agent::Budget::empty(),
+                PromptOptions {
+                    mode: RunMode::Write,
+                    model: None,
+                    connection_id: None,
+                    budget: crate::agent::Budget::empty(),
+                },
             )
             .await;
         let started = match started {

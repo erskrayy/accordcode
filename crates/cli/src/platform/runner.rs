@@ -39,6 +39,13 @@ pub enum RunMode {
     Auto,
 }
 
+pub struct PromptOptions {
+    pub mode: RunMode,
+    pub model: Option<String>,
+    pub connection_id: Option<String>,
+    pub budget: Budget,
+}
+
 impl RunMode {
     pub fn parse(value: &str) -> Result<Self> {
         match value {
@@ -541,12 +548,15 @@ impl Platform {
         self: &Arc<Self>,
         session_id: &str,
         prompt: String,
-        mode: RunMode,
-        model: Option<String>,
-        connection_id: Option<String>,
         role: Role,
-        budget: Budget,
+        options: PromptOptions,
     ) -> Result<Value> {
+        let PromptOptions {
+            mode,
+            model,
+            connection_id,
+            budget,
+        } = options;
         if prompt.trim().is_empty() {
             return Err(AccordError::invalid("Prompt must not be empty"));
         }

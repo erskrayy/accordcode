@@ -94,10 +94,19 @@ assert(!leaked.includes(token), "token must not remain in DOM");
 assert(!leaked.includes("dummy-web-key"), "provider key must never reach the browser");
 
 // Create a new chat through the UI and send a prompt.
+await waitFor(cdp, "initial session selected", "!!document.querySelector('.session-item.active')");
+const previous = await cdp.evaluate("document.querySelector('.session-item.active').dataset.id");
 await cdp.evaluate("document.getElementById('new-chat').click()");
-await waitFor(cdp, "new session opened", "!!document.querySelector('#session-list .session-item.active')");
+await waitFor(cdp, "new session opened", `!!document.querySelector('.session-item.active') && document.querySelector('.session-item.active').dataset.id !== ${JSON.stringify(previous)}`);
 const sessionId = await cdp.evaluate("document.querySelector('#session-list .session-item.active').dataset.id");
 assert(sessionId && sessionId.startsWith("ses-"), "new session id expected");
+
+// Neither client validation nor a rejected Council budget should commit a turn.
+await cdp.evaluate(`document.querySelector('#prompt-input').value = 'я'.repeat(16385); document.querySelector('#composer').requestSubmit()`);
+await waitFor(cdp, 'oversized UTF-8 draft', `document.querySelector('#feedback').textContent.includes('32 KiB') && document.querySelector('#prompt-input').value.length === 16385 && !document.querySelector('.message.user')`);
+await cdp.evaluate(`document.querySelector('#review').click(); document.querySelector('#budget').value='-1'; document.querySelector('#prompt-input').value='Check this'; document.querySelector('#composer').requestSubmit()`);
+await waitFor(cdp, 'server rejected budget', `!!document.querySelector('#feedback').textContent && !document.querySelector('#send-btn').disabled && document.querySelector('#prompt-input').value === 'Check this' && !document.querySelector('.message.user')`);
+await cdp.evaluate(`document.querySelector('#budget').value=''; document.querySelector('#mode-select').value='write'; document.querySelector('#mode-select').dispatchEvent(new Event('change'))`);
 
 await cdp.evaluate(`(() => {
   const input = document.getElementById('prompt-input');
@@ -108,6 +117,10 @@ await cdp.evaluate(`(() => {
 await waitFor(cdp, "streamed assistant reply", "[...document.querySelectorAll('.message.assistant .content')].some(e => e.textContent.includes('Mock reply: Hello browser stream'))");
 await waitFor(cdp, "generation finished", "document.getElementById('stop-btn').hidden && document.getElementById('send-btn').disabled === false");
 await waitFor(cdp, "usage updated without an invented price", "document.getElementById('cost-stat').textContent === 'Cost: — (10 in / 5 out)'");
+await waitFor(cdp, "Council restricted to new or Council tasks", `document.querySelector('#mode-select [value=council]').disabled`);
+await cdp.evaluate("document.querySelector('#context-open').click()");
+await waitFor(cdp, "context breakdown", `document.querySelector('#context-panel').innerText.includes('Input') && document.querySelector('#context-panel').offsetWidth > 0`);
+await cdp.evaluate("document.querySelector('#context-open').click()");
 
 // Tool permission prompt: approve through the Web UI.
 await cdp.evaluate(`(() => {
@@ -136,6 +149,22 @@ await waitFor(cdp, "partial output before cancel", "[...document.querySelectorAl
 await cdp.evaluate("document.getElementById('stop-btn').click()");
 await waitFor(cdp, "cancelled generation finished", "document.getElementById('stop-btn').hidden && document.getElementById('status-stat').textContent === 'Ready'");
 
+// Keep drafts scoped to the task; never translate user input when switching languages.
+await cdp.evaluate(`document.querySelector('#prompt-input').value = 'New task'; document.querySelector('[data-id="${previous}"].session-item').click()`);
+await waitFor(cdp, 'empty draft in previous task', `document.querySelector('.session-item.active').dataset.id === '${previous}' && !document.querySelector('#prompt-input').value`);
+await cdp.evaluate(`document.querySelector('[data-id="${sessionId}"].session-item').click()`);
+await waitFor(cdp, 'restored draft', `document.querySelector('#prompt-input').value === 'New task'`);
+await cdp.evaluate(`document.querySelector('#profile').click()`);
+await waitFor(cdp, 'profile menu', `document.querySelector('#settings-open').offsetWidth > 0`);
+await cdp.evaluate(`document.querySelector('#settings-open').click()`);
+await waitFor(cdp, 'work settings', `document.querySelector('#settings').open && !!document.querySelector('[name=default_mode]')`);
+await cdp.evaluate(`document.querySelector('[name=default_mode]').value='plan'; document.querySelector('[name=default_mode]').dispatchEvent(new Event('change')); document.querySelector('#settings-nav [data-page=appearance]').click()`);
+await cdp.evaluate(`for (const [key,value] of [['language','ru'],['theme','light']]) { const input = document.querySelector('[name='+key+']'); input.value=value; input.dispatchEvent(new Event('change')); } document.querySelector('#settings-save').click()`);
+await waitFor(cdp, 'saved localized settings', `document.documentElement.lang === 'ru' && document.documentElement.dataset.theme === 'light' && !document.querySelector('#settings').open`);
+assert(await cdp.evaluate(`document.querySelector('#prompt-input').value === 'New task' && document.querySelector('#new-chat').textContent.includes('Новая задача')`), 'translation must preserve the draft');
+await cdp.send('Page.reload');
+await waitFor(cdp, 'preferences after reload', `document.querySelector('#app-shell')?.hidden === false && document.documentElement.dataset.theme === 'light' && document.documentElement.lang === 'ru' && document.querySelector('#mode-select').value === 'plan' && getComputedStyle(document.documentElement).colorScheme === 'light'`);
+
 // Mobile layout check through Emulation.
 await cdp.send("Emulation.setDeviceMetricsOverride", {
   width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
@@ -150,6 +179,28 @@ const mobile = await cdp.evaluate(`(() => {
   return { fixed, openVisible, opened };
 })()`);
 assert(mobile.fixed && mobile.openVisible && mobile.opened, `mobile layout failed: ${JSON.stringify(mobile)}`);
+
+await cdp.evaluate(`document.querySelector('#settings-open').click(); document.querySelector('#settings-search').value = 'тема'; document.querySelector('#settings-search').dispatchEvent(new Event('input'))`);
+await waitFor(cdp, 'mobile appearance search', `document.querySelector('[name=theme]')?.value === 'light' && document.querySelector('#settings').scrollWidth <= document.querySelector('#settings').clientWidth && document.querySelector('#settings-save').getBoundingClientRect().bottom <= innerHeight`);
+await cdp.evaluate(`document.querySelector('[name=theme]').value='dim'; document.querySelector('[name=theme]').dispatchEvent(new Event('change')); document.querySelector('#settings-cancel').click()`);
+assert(await cdp.evaluate(`document.documentElement.dataset.theme === 'light'`), 'cancel should discard settings');
+
+// An approved read-only device can chat without access to host preferences.
+async function post(path, body, admin = true) {
+  const headers = {'Content-Type': 'application/json'};
+  if (admin) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`${baseUrl}/api/v1${path}`, {method: 'POST', headers, body: JSON.stringify(body)});
+  assert(response.ok, `${path}: ${response.status}`);
+  return response.json();
+}
+const {code} = await post('/devices/pairing', {});
+const device = await post('/devices/pair', {code, name: 'Test browser'}, false);
+await post(`/devices/${device.device_id}/approve`, {allow_files: false});
+await cdp.send('Page.navigate', {url: 'about:blank'});
+await cdp.send('Page.navigate', {url: `${baseUrl}/#token=${device.token}`});
+await waitFor(cdp, 'device session', `document.querySelector('#app-shell')?.hidden === false && document.querySelector('#profile').hidden && document.querySelector('#fork').hidden && document.querySelector('#mode-select').value === 'plan' && document.querySelector('[value=council]').disabled && document.querySelector('[value=write]').disabled`);
+await cdp.evaluate(`document.querySelector('#prompt-input').value='Device chat'; document.querySelector('#composer').requestSubmit()`);
+await waitFor(cdp, 'device reply', `document.querySelector('#messages').innerText.includes('Mock reply: Device chat') && document.querySelector('#stop-btn').hidden`);
 
 ws.close();
 console.log(`WEB_CDP_OK ${sessionId}`);

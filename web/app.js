@@ -10,9 +10,13 @@
     currentMessages: [],
     streaming: false,
     streamAbort: null,
-    promptId: null,
-    lastEventId: 0,
+    admin: false,
+    canWrite: false,
+    pending: false,
+    drafts: new Map(),
+    prefs: {default_mode: "write", show_environment: true, send_enter: true},
   };
+  const t = text => globalThis.uiText?.(text) ?? text;
 
   const $ = (id) => document.getElementById(id);
   const el = {
@@ -175,19 +179,37 @@
   }
 
   function updateStats(detail) {
+    state.detail = detail;
+    const context = detail?.context || {};
+    const known = context.used_tokens != null && context.limit_tokens > 0;
+    const percent = known ? Math.round(100 * context.used_tokens / context.limit_tokens) : null;
+    if (typeof window !== 'undefined') {
+      const button = $("context-open");
+      button.firstElementChild.textContent = known ? `${percent}%` : "◷";
+      button.title = `${t('Context')}: ${formatTokens(context.used_tokens)} / ${formatTokens(context.limit_tokens)}`;
+      const panel = $("context-panel");
+      panel.replaceChildren();
+      for (const [key, label] of Object.entries({used_tokens: 'Context', limit_tokens: 'Limit', input_tokens: 'Input', output_tokens: 'Output', cached_input_tokens: 'Cached input', message_count: 'Messages', tool_count: 'Tool calls'})) {
+        const row = document.createElement('div');
+        const value = document.createElement('bdi');
+        row.textContent = t(label);
+        value.textContent = formatTokens(context[key]);
+        row.append(value);
+        panel.append(row);
+      }
+    }
     if (!detail) {
-      el.costStat.textContent = "Cost: —";
-      el.contextStat.textContent = "Context: —";
+      el.costStat.textContent = `${t('Cost')}: —`;
+      el.contextStat.textContent = `${t('Context')}: —`;
       return;
     }
     const cost = detail.cost || {};
-    el.costStat.textContent = `Cost: ${formatUsd(cost.known ? cost.total_usd : null)} (${formatTokens(cost.input_tokens)} in / ${formatTokens(cost.output_tokens)} out)`;
-    const context = detail.context || {};
+    el.costStat.textContent = `${t('Cost')}: ${formatUsd(cost.known ? cost.total_usd : null)} (${formatTokens(cost.input_tokens)} ${t('in')} / ${formatTokens(cost.output_tokens)} ${t('out')})`;
     if (context.used_tokens != null) {
       const limit = context.limit_tokens != null ? ` / ${formatTokens(context.limit_tokens)}` : "";
-      el.contextStat.textContent = `Context: ${formatTokens(context.used_tokens)}${limit} tokens`;
+      el.contextStat.textContent = `${t('Context')}: ${formatTokens(context.used_tokens)}${limit} ${t('tokens')}`;
     } else {
-      el.contextStat.textContent = "Context: provider usage unavailable";
+      el.contextStat.textContent = t('Context: provider usage unavailable');
     }
   }
 
@@ -198,13 +220,13 @@
     el.sendBtn.hidden = busy;
     el.sendBtn.disabled = busy;
     el.stopBtn.hidden = !busy;
-    el.statusStat.textContent = busy ? "Generating…" : "Ready";
+    el.statusStat.textContent = t(busy ? "Generating…" : "Ready");
   }
 
   function renderSessions() {
     el.sessionList.innerHTML = "";
     if (!state.sessions.length) {
-      el.sessionList.innerHTML = '<p class="muted">No sessions yet.</p>';
+      el.sessionList.textContent = t("No tasks yet");
       return;
     }
     const query = $("search").value.trim().toLowerCase();
@@ -214,7 +236,7 @@
       if (!projects.has(session.cwd)) projects.set(session.cwd, []);
       projects.get(session.cwd).push(session);
     }
-    if (!projects.size) el.sessionList.textContent = "No matches";
+    if (!projects.size) el.sessionList.textContent = t("No matches");
     for (const [path, sessions] of projects) {
       const group = document.createElement("details");
       const label = document.createElement("summary");
@@ -233,11 +255,11 @@
       button.type = "button";
       button.className = "session-item" + (state.currentSession && state.currentSession.id === session.id ? " active" : "");
       button.dataset.id = session.id;
-      button.textContent = session.first_message || "New session";
+      button.textContent = session.first_message || t("New task");
       button.title = button.textContent;
       button.addEventListener("click", () => {
         el.sidebar.classList.remove("open");
-        if (!state.streaming) openSession(session.id).catch(reportError);
+        navigate(session);
       });
       group.appendChild(button);
   }
@@ -249,9 +271,7 @@
     for (const connection of state.connections) {
       const group = document.createElement("optgroup");
       group.label = connection.name + (connection.active ? " (active)" : "");
-      const models = connection.models && connection.models.length
-        ? connection.models.map((m) => m.id)
-        : (connection.model_ids || []);
+      const models = new Set([...(connection.model_ids || []), ...(connection.models || []).map(m => m.id)]);
       for (const modelId of models) {
         const option = document.createElement("option");
         option.value = JSON.stringify({ connection_id: connection.id, model: modelId });
@@ -264,7 +284,7 @@
     if (!count) {
       const option = document.createElement("option");
       option.value = "";
-      option.textContent = "No models configured";
+      option.textContent = t("No models configured");
       el.modelSelect.appendChild(option);
     }
     if (state.currentSession) {
@@ -278,8 +298,10 @@
       const preferred = options.find(o => o.value === previous) || options.find(o => o.parentNode.label?.endsWith("(active)"));
       if (preferred) el.modelSelect.value = preferred.value;
     }
-    const active = state.connections.find((c) => c.active) || state.connections[0];
-    el.connectionSummary.textContent = active ? `${active.name} · ${active.model_ids[0] || ""}` : "No connection";
+    const selected = el.modelSelect.value && JSON.parse(el.modelSelect.value);
+    const active = state.connections.find(c => c.id === selected?.connection_id);
+    el.connectionSummary.textContent = active ? `${active.name} · ${selected.model}` : t("No connection");
+    el.modelSelect.title = el.connectionSummary.textContent;
   }
 
   function renderMessages() {
@@ -304,7 +326,7 @@
       if (message.diff) bubble.insertAdjacentHTML("beforeend", renderDiff(message.diff));
     } else {
       if (message.reasoning) {
-        bubble.insertAdjacentHTML("beforeend", `<details class="thinking"><summary>Thinking</summary><pre>${escapeHtml(message.reasoning)}</pre></details>`);
+        bubble.insertAdjacentHTML("beforeend", `<details class="thinking" ${state.prefs.transcript === 'verbose' ? 'open' : ''}><summary>${t('Thinking')}</summary><pre>${escapeHtml(message.reasoning)}</pre></details>`);
       }
       bubble.insertAdjacentHTML("beforeend", `<div class="content">${renderMarkdown(message.content || "")}</div>`);
     }
@@ -330,7 +352,7 @@
       const bubble = document.createElement("div");
       bubble.className = "bubble";
       card = document.createElement("details");
-      card.open = true;
+      card.open = state.prefs.transcript !== "focus" || !!tool.permission;
       card.className = "tool-card";
       card.dataset.toolId = tool.id;
       card.innerHTML = `<summary class="tool-head">▸ <strong>${escapeHtml(tool.name || "tool")}</strong><span class="tool-status"></span></summary><div class="tool-body"></div>`;
@@ -415,23 +437,58 @@
     renderSessions();
   }
 
-  async function openSession(id) {
+  // Serialize navigation with prompt submission, including creation of the first task.
+  async function exclusive(action) {
+    if (state.pending || state.streaming) return;
+    state.pending = true;
+    el.newChat.disabled = el.sendBtn.disabled = el.modeSelect.disabled = el.modelSelect.disabled = true;
+    try { await action(); }
+    catch (error) { reportError(error); }
+    finally {
+      state.pending = false;
+      el.newChat.disabled = el.sendBtn.disabled = el.modeSelect.disabled = el.modelSelect.disabled = state.streaming;
+    }
+  }
+
+  function navigate(session) {
+    if (state.streaming || state.pending) return;
+    if (workspace && session.cwd !== workspace && document.body.classList.contains('desktop')) {
+      location.href = `accordcode://resume/${encodeURIComponent(session.id)}`;
+      return;
+    }
+    return exclusive(() => openSession(session.id));
+  }
+
+  async function openSession(id, keepComposer = false) {
     const detail = await api(`/sessions/${encodeURIComponent(id)}`);
+    const oldId = state.currentSession?.id;
+    if (id !== oldId && !keepComposer) {
+      if (oldId) state.drafts.set(oldId, {text: el.promptInput.value, budget: $('budget').value, mode: el.modeSelect.value});
+      const draft = state.drafts.get(id);
+      el.promptInput.value = draft?.text || '';
+      $('budget').value = draft?.budget || '';
+      $('budget').oninput();
+      el.promptInput.oninput();
+      $('feedback').textContent = '';
+    }
     state.currentSession = {
       id: detail.id,
       model: detail.model,
       connection_id: detail.connection_id,
       cwd: detail.cwd,
+      council: !!detail.session?.has_council,
     };
     state.currentMessages = detail.messages || [];
-    el.sessionTitle.textContent = detail.session?.first_message || "New session";
+    el.sessionTitle.textContent = detail.session?.first_message || t("New task");
     el.sessionMeta.textContent = `${detail.cwd || ""} · ${detail.model || ""}`;
     updateStats(detail);
     renderModels();
     renderMessages();
     layout(state.currentMessages.length > 0, true);
     renderSessions();
-    el.modeSelect.value = detail.running?.mode || (detail.session?.has_council ? "council" : "write");
+    const mode = keepComposer || id === oldId ? el.modeSelect.value : state.drafts.get(id)?.mode;
+    el.modeSelect.value = detail.running?.mode || mode || (state.currentSession.council ? "council" : state.prefs.default_mode);
+    if (!el.modeSelect.value) el.modeSelect.value = 'plan';
     showCouncil();
     if (detail.running) {
       setBusy(true);
@@ -441,7 +498,7 @@
     }
   }
 
-  async function createSession() {
+  async function createSession(keepComposer = false) {
     const selected = el.modelSelect.value ? JSON.parse(el.modelSelect.value) : null;
     const body = {};
     if (selected) {
@@ -450,11 +507,11 @@
     }
     const created = await api("/sessions", { method: "POST", body });
     await loadSessions();
-    await openSession(created.id);
+    await openSession(created.id, keepComposer);
   }
 
   async function changeModel() {
-    if (!state.currentSession || !el.modelSelect.value) return;
+    if (!state.currentSession || !el.modelSelect.value) return renderModels();
     const selected = JSON.parse(el.modelSelect.value);
     try {
       await api(`/sessions/${encodeURIComponent(state.currentSession.id)}/model`, {
@@ -463,7 +520,8 @@
       });
       await openSession(state.currentSession.id);
     } catch (error) {
-      el.statusStat.textContent = `Model change failed: ${error.message}`;
+      renderModels();
+      reportError(error);
     }
   }
 
@@ -481,9 +539,10 @@
   function updateAssistantMessage(message) {
     const wrapper = el.messages.querySelector(`[data-id="${CSS.escape(message.id)}"] .bubble`);
     if (!wrapper) return;
+    const expanded = wrapper.querySelector('.thinking')?.open ?? (state.prefs.transcript !== 'focus');
     wrapper.innerHTML = "";
     if (message.reasoning) {
-      wrapper.insertAdjacentHTML("beforeend", `<details class="thinking" open><summary>Thinking</summary><pre>${escapeHtml(message.reasoning)}</pre></details>`);
+      wrapper.insertAdjacentHTML("beforeend", `<details class="thinking" ${expanded ? 'open' : ''}><summary>${t('Thinking')}</summary><pre>${escapeHtml(message.reasoning)}</pre></details>`);
     }
     const content = document.createElement("div");
     content.className = "content";
@@ -592,7 +651,7 @@
       }
       panel.toggleAttribute("data-live", type === "council_start");
       const usage = data.metrics;
-      const status = data.status || "Running…";
+      const status = data.status || t("Running…");
       panel.innerHTML = `<strong>${escapeHtml(key)}</strong><p>${escapeHtml(data.model || panel.dataset.model)} · ${escapeHtml(status)}</p>
         <div class="plain">${escapeHtml(data.text)}</div>`;
       if (data.model) panel.dataset.model = data.model;
@@ -653,7 +712,10 @@
   async function refreshDetail(sessionId) {
     try {
       const detail = await api(`/sessions/${encodeURIComponent(sessionId)}`);
+      if (state.currentSession?.id !== sessionId || state.streaming || !state.token) return;
       updateStats(detail);
+      state.currentSession.council = !!detail.session?.has_council;
+      syncModes();
       el.sessionMeta.textContent = `${detail.cwd || ""} · ${detail.model || ""}`;
     } catch {}
     loadSessions().catch(() => {});
@@ -661,18 +723,22 @@
 
   async function sendPrompt(event) {
     event.preventDefault();
+    return exclusive(submitPrompt);
+  }
+
+  const fitsPrompt = text => new TextEncoder().encode(text).length <= 32 * 1024;
+  async function submitPrompt() {
     const text = el.promptInput.value.trim();
     if (!text || state.streaming) return;
+    if (!fitsPrompt(text)) throw Error(t('The entire prompt must fit in 32 KiB.'));
+    const original = el.promptInput.value;
     if (!state.currentSession && !el.modelSelect.value) {
       reportError(new Error("Add an API connection and model in Connections first."));
       return;
     }
     if (!state.currentSession) {
-      const requestedMode = el.modeSelect.value;
       try {
-        await createSession();
-        el.modeSelect.value = requestedMode;
-        showCouncil();
+        await createSession(true);
       } catch (error) {
         reportError(error);
         return;
@@ -684,57 +750,105 @@
       return;
     }
     $("feedback").textContent = "";
-    layout(true);
-    if (!state.currentMessages.length) el.sessionTitle.textContent = text.slice(0, 80);
-    el.promptInput.value = "";
-    el.promptInput.style.height = "";
-    state.currentMessages.push({ role: "user", content: text });
-    appendMessage({ role: "user", content: text });
-    scrollToBottom();
-    setBusy(true);
+    const mode = el.modeSelect.value;
+    el.promptInput.readOnly = true;
     try {
       const started = await api(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
         method: "POST",
-        body: { text, mode: el.modeSelect.value, budget: $("council").hidden ? undefined : $("budget").value.trim() || undefined },
+        body: { text, mode, budget: $("council").hidden ? undefined : $("budget").value.trim() || undefined },
       });
-      state.promptId = started.prompt_id;
-
-      await streamPrompt(sessionId, started.prompt_id);
+      if (!state.token) return;
+      layout(true);
+      if (!state.currentMessages.length) el.sessionTitle.textContent = text.slice(0, 80);
+      if (el.promptInput.value === original) el.promptInput.value = "";
+      el.promptInput.style.height = "";
+      state.currentMessages.push({ role: "user", content: text });
+      appendMessage({ role: "user", content: text });
+      scrollToBottom();
+      state.currentSession.council ||= mode.startsWith('council');
+      syncModes();
+      setBusy(true);
+      streamPrompt(sessionId, started.prompt_id).catch(reportError);
     } catch (error) {
       setBusy(false);
-      appendMessage({ role: "error", content: error.message });
-      el.statusStat.textContent = `Error: ${error.message}`;
-    }
+      reportError(error);
+    } finally { el.promptInput.readOnly = false; }
   }
 
   async function stopGeneration() {
     if (!state.currentSession) return;
     try {
       await api(`/sessions/${encodeURIComponent(state.currentSession.id)}/cancel`, { method: "POST", body: {} });
-      el.statusStat.textContent = "Stopping…";
+      if (state.streaming) el.statusStat.textContent = t("Stopping…");
     } catch (error) {
       el.statusStat.textContent = `Stop failed: ${error.message}`;
     }
   }
 
+  function applySettings(prefs) {
+    const previous = state.prefs;
+    state.prefs = prefs;
+    document.documentElement.dataset.theme = prefs.theme;
+    document.documentElement.dataset.transcript = prefs.transcript;
+    document.documentElement.style.setProperty('--size', `${prefs.font_size}px`);
+    window.setLanguage(prefs.language);
+    if (!state.currentMessages.length && !state.streaming && el.modeSelect.value === previous.default_mode) {
+      el.modeSelect.value = prefs.default_mode;
+    }
+    if (!state.currentMessages.length) el.sessionTitle.textContent = state.detail?.session?.first_message || t('New task');
+    if (previous.show_environment !== prefs.show_environment && state.currentMessages.length) {
+      el.appShell.classList.toggle('inspecting', prefs.show_environment && window.innerWidth >= 1060);
+    }
+    if (previous.transcript !== prefs.transcript) {
+      el.messages.querySelectorAll('.tool-card, .thinking').forEach(card => {
+        if (!card.querySelector('dialog')) card.open = prefs.transcript === 'verbose' || (prefs.transcript === 'normal' && card.classList.contains('tool-card'));
+      });
+    }
+    $('budget').oninput();
+    if (!state.streaming) showCouncil();
+    updateStats(state.detail);
+    updateChanges();
+    renderSessions();
+    renderModels();
+  }
+
+  const loadPreferences = typeof createSettings === 'function' && createSettings(api, applySettings, () => state.connections);
   async function boot() {
-    showApp();
-    showCouncil();
     try {
+      const caller = await api('/devices/me');
+      state.admin = caller.role === 'admin';
+      state.canWrite = state.admin || caller.file_access;
+      $('fork').hidden = $('profile').hidden = !state.admin;
+      if (state.admin) {
+        await loadPreferences().catch(reportError);
+      } else {
+        state.prefs.default_mode = state.canWrite ? 'write' : 'plan';
+        el.modeSelect.value = state.prefs.default_mode;
+        window.setLanguage('en');
+        updateStats(null);
+      }
+      showCouncil();
       await loadModels();
       await loadSessions();
-      if (state.sessions.length && !workspace) {
+      const requested = hashParams.get('resume');
+      hashParams.delete('resume');
+      if (requested && state.sessions.some(s => s.id === requested && s.cwd === workspace)) {
+        await openSession(requested);
+      } else if (state.sessions.length && !workspace) {
         await openSession(state.sessions[0].id);
       } else {
         setBusy(false);
+        if (requested) reportError(new Error(t('Task unavailable in this folder')));
       }
+      showApp();
+      scrollToBottom();
     } catch (error) {
       if (error.status === 401 || error.status === 403) {
         state.token = "";
         sessionStorage.removeItem(TOKEN_KEY);
         showAuth("Token rejected. Enter a valid API token.");
       } else {
-        el.statusStat.textContent = `Error: ${error.message}`;
+        showAuth(error.message);
       }
     }
   }
@@ -742,6 +856,7 @@
   el.authForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     state.token = el.tokenInput.value.trim();
+    el.tokenInput.value = '';
     if (!state.token) return;
     sessionStorage.setItem(TOKEN_KEY, state.token);
     el.authError.textContent = "";
@@ -751,13 +866,9 @@
     if (state.streamAbort) state.streamAbort.abort();
     state.token = "";
     sessionStorage.removeItem(TOKEN_KEY);
-    showAuth("");
+    location.reload();
   });
-  el.newChat.addEventListener("click", async () => {
-    try { await createSession(); } catch (error) {
-      reportError(error);
-    }
-  });
+  el.newChat.addEventListener("click", () => exclusive(() => createSession(!state.currentSession)));
   function openSidebar() {
     el.appShell.classList.remove("collapsed");
     el.sidebar.classList.add("open");
@@ -767,11 +878,11 @@
     el.sidebar.classList.remove("open");
     el.appShell.classList.add("collapsed");
   });
-  el.modelSelect.addEventListener("change", changeModel);
+  el.modelSelect.addEventListener("change", () => exclusive(changeModel));
   el.composer.addEventListener("submit", sendPrompt);
   el.stopBtn.addEventListener("click", stopGeneration);
   el.promptInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.isComposing && !event.shiftKey && (state.prefs.send_enter || event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       el.composer.requestSubmit();
     }
@@ -782,50 +893,72 @@
     el.statusStat.textContent = error.message;
   }
 
+  function syncModes() {
+    const allowed = state.admin && (!state.currentMessages.length || state.currentSession?.council);
+    for (const option of el.modeSelect.options) {
+      if (option.value.startsWith('council')) option.disabled = !allowed;
+      if (option.value === 'write') option.disabled = !state.canWrite;
+    }
+    if (el.modeSelect.selectedOptions[0]?.disabled) el.modeSelect.value = state.prefs.default_mode;
+    const council = el.modeSelect.value.startsWith('council');
+    $('council').hidden = !council;
+    $('council-intro').hidden = !council || !!state.currentMessages.length;
+    $('review').hidden = council || !allowed;
+    $('resume').hidden = !state.currentSession?.council;
+    el.appShell.classList.toggle('reviewing', council);
+    $('council-hint').textContent = t(el.modeSelect.value === 'council-write' ? 'Review a plan and confirm edits before applying them.' : 'The planner and critic review your task without editing files.');
+  }
+
   function showCouncil() {
-    $("council").hidden = !el.modeSelect.value.startsWith("council");
-    $("progress").textContent = "Planner & critic";
-    $("council-toggle").setAttribute("aria-pressed", String(!$("council").hidden));
-    $("chat-toggle").setAttribute("aria-pressed", String($("council").hidden));
+    syncModes();
+    $("progress").textContent = t("Planner & critic");
   }
 
   $("budget").oninput = () => {
     const limit = $("budget").value.trim();
-    $("advanced").textContent = limit ? "Лимит · " + limit : "Дополнительно";
+    $("advanced").textContent = limit ? t('Limit') + " · " + limit : t('Advanced');
   };
   el.modeSelect.onchange = showCouncil;
   $("resume").onclick = () => {
-    if (!el.promptInput.value) el.promptInput.value = "Continue the previous Council task from the last recorded result.";
+    if (!el.promptInput.value) el.promptInput.value = t("Continue the previous Council task from the last recorded result.");
     el.promptInput.focus();
   };
   $("search").oninput = renderSessions;
-  $("fork").onclick = async () => {
-    try {
+  $("fork").onclick = () => exclusive(async () => {
       const fork = await api(`/sessions/${encodeURIComponent(state.currentSession.id)}/fork`, {method: "POST", body: {}});
       await loadSessions();
       await openSession(fork.id);
-    } catch (error) { reportError(error); }
-  };
+  });
   $("attach").onclick = () => $("file").click();
   $("file").onchange = async () => {
     const file = $("file").files[0];
     if (!file) return;
     $("file").value = "";
     try {
-      if (file.size > 131072) throw Error("Text attachment exceeds 128 KiB");
+      if (file.size > 32768) throw Error(t('The entire prompt must fit in 32 KiB.'));
+      const task = state.currentSession;
       const text = new TextDecoder("utf-8", {fatal: true}).decode(await file.arrayBuffer());
-      if (text.includes("\0")) throw Error("Attach UTF-8 text only");
-      el.promptInput.value += "\n\nAttachment: " + file.name + "\n" + text + "\n";
+      if (task !== state.currentSession || el.promptInput.readOnly) return;
+      if (text.includes("\0")) throw Error(t("Attach UTF-8 text only"));
+      const combined = el.promptInput.value + "\n\nAttachment: " + file.name + "\n" + text + "\n";
+      if (!fitsPrompt(combined.trim())) throw Error(t('The entire prompt must fit in 32 KiB.'));
+      el.promptInput.value = combined;
+      el.promptInput.oninput();
       el.promptInput.focus();
     } catch (error) { reportError(error); }
   };
   document.addEventListener("keydown", event => {
+    if (el.appShell.hidden || document.querySelector('dialog[open], :popover-open')) return;
+    if (event.key === 'Escape' && state.streaming && !event.isComposing) return stopGeneration();
     if (!(event.ctrlKey || event.metaKey)) return;
-    if (event.key === "k") {
+    if (event.key === ',' || event.code === 'Comma') {
+      event.preventDefault();
+      $('settings-open').click();
+    } else if (event.key === "k" || event.code === 'KeyK') {
       event.preventDefault();
       openSidebar();
       $("search").focus();
-    } else if (event.key === "n") {
+    } else if (event.key === "n" || (event.code === 'KeyN' && !event.shiftKey)) {
       event.preventDefault();
       el.newChat.click();
     }
@@ -834,10 +967,10 @@
   function updateChanges() {
     const diffs = [...el.messages.querySelectorAll(".diff")];
     $("changes").replaceChildren();
-    if (!diffs.length) $("changes").textContent = "No diffs in this chat";
+    if (!diffs.length) $("changes").textContent = t("No diffs in this task");
     diffs.forEach((diff, i) => {
       const jump = document.createElement("button");
-      jump.textContent = "View diff " + (i + 1);
+      jump.textContent = t("View diff") + ' ' + (i + 1);
       jump.onclick = () => {
         const panel = diff.closest("details");
         if (panel) panel.open = true;
@@ -850,9 +983,9 @@
   function layout(active, opened = false) {
     el.appShell.classList.toggle("active-chat", active);
     if (opened || !state.currentMessages.length) {
-      el.appShell.classList.toggle("inspecting", active && window.innerWidth >= 1060);
+      el.appShell.classList.toggle("inspecting", active && state.prefs.show_environment && window.innerWidth >= 1060);
     }
-    el.promptInput.placeholder = active ? "Type a message" : "Describe a task or ask a question";
+    el.promptInput.placeholder = t(active ? "Type a message" : "Describe a task or ask a question");
     updateChanges();
   }
 
@@ -862,10 +995,9 @@
     showCouncil();
     el.promptInput.focus();
   }
-  $("review").onclick = $("council-toggle").onclick = () => setMode("council");
-  $("chat-toggle").onclick = () => setMode("write");
+  $("review").onclick = () => setMode("council");
   $("instructions").onclick = () => {
-    el.promptInput.value += "Instructions: ";
+    el.promptInput.value += t("Instructions") + ': ';
     el.promptInput.focus();
   };
   $("details").onclick = () => el.appShell.classList.toggle("inspecting");
@@ -877,7 +1009,7 @@
     $(id).onclick = () => {
       const index = state.sessions.findIndex(s => s.id === state.currentSession?.id);
       const session = state.sessions[index + delta];
-      if (session && !state.streaming) openSession(session.id).catch(reportError);
+      if (session) navigate(session);
     };
   }
   const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
@@ -910,6 +1042,6 @@
 
   // Exposed for lightweight Node-based unit checks without a browser.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { escapeHtml, renderMarkdown, renderDiff, handleEvent, updateStats };
+    module.exports = { escapeHtml, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt };
   }
 })();

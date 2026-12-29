@@ -29,14 +29,19 @@ Opening a folder does not grant trust to its local instructions.
 | Ctrl N | New chat |
 | Ctrl Shift N | New window |
 | Ctrl O | Open another folder |
-| Ctrl , | Connections |
+| Ctrl , | Settings (including Connections) |
+| Ctrl Enter | Send even when Enter inserts a new line |
+| Esc | Stop generation when no dialog or menu is open |
 | Ctrl W | Close window, hide the last one to the tray |
 | Ctrl Q | Quit and stop local servers |
 | Shift Enter | New line in composer |
 
 Select an existing profile or create a new one in Connections. Enter the API
 endpoint without credentials, the protocol, model IDs and key separately.
-Text attachments insert up to 128 KiB of UTF-8 into the editable prompt.
+The entire prompt, including inserted text files and filenames, must fit in 32 KiB of UTF-8.
+Drafts are kept per task in the current window until reload or disconnect.
+Settings are shared by windows using the same storage directory. Reopen other
+windows to pick up changes to language, theme, transcript and composer preferences.
 Council continuation uses the existing session transcript and starts a new
 run. It cannot restore an interrupted phase. The optional limit under
 Дополнительно is checked after usage arrives. Unknown prices are excluded

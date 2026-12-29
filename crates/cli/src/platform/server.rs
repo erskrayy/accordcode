@@ -29,7 +29,9 @@ use tokio::{
 };
 
 use super::{
-    runner::{API_VERSION, EventHub, Platform, Role, RunMode, SERVER_NAME, random_hex},
+    runner::{
+        API_VERSION, EventHub, Platform, PromptOptions, Role, RunMode, SERVER_NAME, random_hex,
+    },
     web,
 };
 use crate::{
@@ -794,7 +796,17 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .map(str::to_owned);
             state
                 .platform
-                .start_prompt(id, text, mode, model, connection_id, role, budget)
+                .start_prompt(
+                    id,
+                    text,
+                    role,
+                    PromptOptions {
+                        mode,
+                        model,
+                        connection_id,
+                        budget,
+                    },
+                )
                 .await
                 .map(|value| json_response(StatusCode::ACCEPTED, value))
                 .map_err(accord_error)
@@ -1295,8 +1307,9 @@ fn openapi_spec() -> Value {
                 "PromptRequest": {
                     "type": "object",
                     "properties": {
-                        "text": {"type": "string", "maxLength": 32768},
-                        "mode": {"type": "string", "enum": ["plan", "write", "auto"]},
+                        "text": {"type": "string", "maxLength": 32768, "description": "At most 32768 UTF-8 bytes"},
+                        "mode": {"type": "string", "enum": ["plan", "write", "auto", "council", "council-write"]},
+                        "budget": {"type": "string", "description": "Token count or dollar limit, e.g. 20000 or $2.50"},
                         "model": {"type": "string"},
                         "connection_id": {"type": "string"}
                     },
@@ -1337,6 +1350,13 @@ fn openapi_spec() -> Value {
                     "summary": "Session detail with messages, cost and context",
                     "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
                     "responses": {"200": {"description": "OK"}, "404": {"description": "Not found"}}
+                }
+            },
+            "/sessions/{id}/fork": {
+                "post": {
+                    "summary": "Fork an idle session (admin)",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"201": {"description": "Created"}, "400": {"description": "Session busy"}, "403": {"description": "Admin required"}}
                 }
             },
             "/sessions/{id}/messages": {
