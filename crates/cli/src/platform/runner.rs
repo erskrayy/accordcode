@@ -430,17 +430,23 @@ impl Platform {
         let connection =
             accordcode_domain::ConnectionId::try_from(state.connection_id.clone()).ok();
         let profile = connection.and_then(|id| self.store.get(&id).ok().flatten());
-        let usage = profile
+        let metric = profile
             .as_ref()
-            .and_then(|profile| state.reported_context_usage(profile.id.as_str(), &state.model));
+            .and_then(|profile| state.reported_context_metric(profile.id.as_str(), &state.model));
         let limit = profile.as_ref().and_then(|profile| {
             let (window, known) = models::context_window(profile, &state.model, 128_000);
             known.then_some(window)
         });
         json!({
-            "used_tokens": usage,
+            "used_tokens": metric.map(|m| m.input_tokens.saturating_add(m.output_tokens)),
+            "input_tokens": metric.map(|m| m.input_tokens),
+            "output_tokens": metric.map(|m| m.output_tokens),
+            "cached_input_tokens": metric.map(|m| m.cached_input_tokens),
             "limit_tokens": limit,
-            "estimated": usage.is_none(),
+            "estimated": metric.is_none(),
+            "message_count": state.history.len(),
+            "tool_count": state.history.iter().flat_map(|m| &m.content)
+                .filter(|block| matches!(block, ContentBlock::ToolUse { .. })).count(),
         })
     }
 
