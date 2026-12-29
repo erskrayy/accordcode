@@ -7,10 +7,85 @@ mountpoint -q .
 findmnt -no OPTIONS . | grep -qE '(^|,)ro(,|$)'
 test "$(uname -m)" = aarch64
 test "$(id -u accord)" -gt 0
+
+# Existing 1.0.2 cloud-init caches the old 15-minute launcher unit. Hand off
+# to a separate, bounded worker after that launcher has exited/unmounted the
+# seed. This keeps the same instance-id/disk and works even with cached
+# cloud-init data. Never restart a previously provisioned guest.
+if [[ "${1:-}" != --worker ]]; then
+    marker=/var/lib/accordcode-embedded/provisioned-v1
+    if [[ -f "$marker" && -x /usr/local/bin/accordcode && -f /etc/systemd/system/accordcode-embedded.service ]]; then
+        systemctl start --no-block accordcode-embedded.service
+        exit 0
+    fi
+    cat > /run/accordcode-provision-worker-launcher <<'ACCORD_WORKER'
+#!/bin/bash
+set -euo pipefail
+umask 077
+emit() {
+    timeout 2 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ "$1" || true
+}
+mounted=0
+cleanup() {
+    rc=$?
+    if (( rc != 0 )); then
+        if (( mounted == 0 )); then
+            emit '{"version":1,"status":"failed","phase":"mount-seed","code":"seed"}'
+        else
+            # Fallback if the worker exits before installing its own detailed
+            # error trap. The host acts on the first failed message.
+            emit '{"version":1,"status":"failed","phase":"configuring-engine","code":"configure"}'
+        fi
+    fi
+    umount /run/accord-seed 2>/dev/null || true
+}
+trap cleanup EXIT
+emit '{"version":1,"status":"progress","phase":"mount-seed"}'
+mkdir -p /run/accord-seed
+mount -o ro,nodev,nosuid,noexec -L CIDATA /run/accord-seed
+test -f /run/accord-seed/provision.sh
+mounted=1
+/bin/bash /run/accord-seed/provision.sh --worker
+ACCORD_WORKER
+    chmod 0700 /run/accordcode-provision-worker-launcher
+    # Type=oneshot and After=original launcher guarantees its EXIT unmount
+    # has completed before the worker mounts the same read-only volume.
+    systemd-run --no-block --unit=accordcode-provision-worker.service \
+        --property=Type=oneshot --property=After=accordcode-provision.service \
+        --property=TimeoutStartSec=55min --property=TimeoutStopSec=30s \
+        --property=KillMode=control-group /bin/bash /run/accordcode-provision-worker-launcher
+    exit 0
+fi
+
+phase=mount-seed
+failure_code=seed
+cache=""
+# Only allow explicit phase/code enums and numeric progress; never pass
+# package names, command output, paths, credentials or exception text.
+emit() {
+    timeout 2 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ "$1" || true
+}
+progress() {
+    phase="$1"
+    emit "{\"version\":1,\"status\":\"progress\",\"phase\":\"$phase\"}"
+}
+cleanup() {
+    rc=$?
+    trap - EXIT
+    if [[ -n "$cache" ]]; then rm -rf -- "$cache"; fi
+    if (( rc != 0 )); then
+        emit "{\"version\":1,\"status\":\"failed\",\"phase\":\"$phase\",\"code\":\"$failure_code\"}"
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 124' TERM INT
+progress mount-seed
 # Accept only one well-formed checksum record for the exact expected binary.
 grep -Eq '^[0-9a-f]{64}  accordcode-linux-aarch64$' engine.sha256
 test "$(wc -l < engine.sha256)" -eq 1
 sha256sum --strict --check engine.sha256
+failure_code=configure
 # Only the guest's own Debian OS is provisioned. Do not erase user projects,
 # configuration, or keyrings, even after an interrupted install.
 tools=(/usr/bin/bwrap /usr/bin/gnome-keyring-daemon /usr/bin/secret-tool /usr/bin/dbus-run-session /usr/bin/python3 /usr/bin/git /usr/bin/curl)
@@ -18,8 +93,10 @@ export DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none
 audit="$(dpkg --audit)"
 repair=0
 if [[ -n "$audit" ]]; then
+    progress installing-packages
+    failure_code=packages
     # A previous interrupted install may need to complete package configuration.
-    if ! timeout --kill-after=15s 90s /usr/bin/unshare --net -- /usr/bin/dpkg --configure -a; then repair=1; fi
+    if ! timeout --kill-after=20s 300s /usr/bin/unshare --net -- /usr/bin/dpkg --configure -a; then repair=1; fi
 fi
 missing=0
 for tool in "${tools[@]}"; do
@@ -35,8 +112,8 @@ if (( missing || repair )); then
     install -d -o root -g root -m 0700 /var/cache/accordcode-embedded
     rm -rf -- "$cache"
     mkdir -m 0700 "$cache"
-    cleanup_packages() { rm -rf -- "$cache"; }
-    trap cleanup_packages EXIT
+    progress verifying-packages
+    failure_code=bundle
     /usr/bin/python3 - /run/accord-seed/debian-packages.json /run/accord-seed/debian-packages.tar "$cache" <<'ACCORD_OFFLINE_PY'
 import hashlib
 import json
@@ -45,6 +122,7 @@ from pathlib import Path
 import re
 import sys
 import tarfile
+import time
 from urllib.parse import urlsplit
 
 manifest, archive, destination = map(Path, sys.argv[1:])
@@ -66,6 +144,18 @@ if (not isinstance(spec, dict) or type(spec.get("version")) is not int or spec["
 packages = spec.get("packages")
 if not isinstance(packages, list) or not 1 <= len(packages) <= 512:
     raise ValueError("invalid offline package count")
+def emit_verified(done, total):
+    line = (json.dumps({"version": 1, "status": "progress", "phase": "verifying-packages",
+                        "done": done, "total": total}, separators=(",", ":")) + "\n").encode()
+    try:
+        fd = os.open("/dev/virtio-ports/accordcode.bootstrap", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 expected = {}
 total = 0
 for p in packages:
@@ -93,6 +183,8 @@ maximum_tar = total + len(expected) * 1024 + 10240
 if not archive.is_file() or not total <= archive.stat().st_size <= maximum_tar:
     raise ValueError("invalid offline archive size")
 seen = set()
+last_sent = 0.0
+emit_verified(0, len(expected))
 with tarfile.open(archive, "r|") as tf:
     for member in tf:
         name = member.name
@@ -110,13 +202,20 @@ with tarfile.open(archive, "r|") as tf:
         if count != member.size or digest.hexdigest() != expected[name][1]:
             raise ValueError("offline package checksum mismatch")
         seen.add(name)
+        now = time.monotonic()
+        if len(seen) == len(expected) or now - last_sent >= 1.0:
+            emit_verified(len(seen), len(expected))
+            last_sent = now
 if seen != set(expected):
     raise ValueError("offline archive is missing packages")
 ACCORD_OFFLINE_PY
     debs=("$cache"/*.deb)
+    # The signed pins already fix each canonical ARM64/all filename and SHA256.
+    # APT/dpkg also validate actual architecture. Avoid 106 extra dpkg-deb
+    # process launches under phone TCG; reject a foreign-architecture guest.
+    [[ "$(dpkg --print-architecture)" == arm64 && -z "$(dpkg --print-foreign-architectures)" ]]
     for deb in "${debs[@]}"; do
-        arch="$(dpkg-deb -f "$deb" Architecture)"
-        [[ "$arch" == arm64 || "$arch" == all ]]
+        [[ "$deb" == *_arm64.deb || "$deb" == *_all.deb ]]
     done
     # No online fallback or remote package indexes: if a dependency is missing,
     # fail and retry from the same verified local seed on a later boot.
@@ -130,10 +229,105 @@ ACCORD_OFFLINE_PY
               -o DPkg::Lock::Timeout=60 -o Dir::Etc::sourcelist="$cache/apt-sources.list"
               -o Dir::Etc::sourceparts="$cache/apt-sourceparts" -o Dir::State::lists="$cache/apt-lists")
     if (( repair )); then apt_opts+=(--fix-broken); fi
-    timeout --kill-after=20s 720s /usr/bin/unshare --net -- /usr/bin/apt-get "${apt_opts[@]}" -y install "${debs[@]}"
-    cleanup_packages
-    trap - EXIT
+    progress installing-packages
+    failure_code=packages
+    /usr/bin/python3 - "${apt_opts[@]}" -- "${debs[@]}" <<'ACCORD_APT_PROGRESS_PY'
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+# Never forward status-fd text. Only accept APT's pmstatus numeric percentage;
+# dlstatus covers local archive reads and can reset before dpkg starts.
+def emit(percent=None):
+    message = {"version": 1, "status": "progress", "phase": "installing-packages"}
+    if percent is not None:
+        message.update(done=percent, total=100)
+    data = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+    try:
+        fd = os.open("/dev/virtio-ports/accordcode.bootstrap", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+def parse_apt_percent(line):
+    match = re.match(rb"^pmstatus:[^:\r\n]+(?::(?:arm64|all))?:([0-9]{1,3}(?:\.[0-9]+)?):", line)
+    if not match:
+        return None
+    value = float(match[1])
+    return int(value) if 0 <= value <= 100 else None
+
+separator = sys.argv.index("--")
+options, debs = sys.argv[1:separator], sys.argv[separator+1:]
+read_fd, write_fd = os.pipe()
+os.set_blocking(read_fd, False)
+command = ["/usr/bin/timeout", "--kill-after=30s", "2700s", "/usr/bin/unshare", "--net", "--",
+           "/usr/bin/apt-get", *options, "-o", f"APT::Status-Fd={write_fd}",
+           "-o", "Dpkg::Use-Pty=0", "-y", "install", *debs]
+env = dict(os.environ, LC_ALL="C")
+proc = subprocess.Popen(command, pass_fds=(write_fd,), stdin=subprocess.DEVNULL, env=env)
+os.close(write_fd)
+buffer = bytearray()
+last_percent = None
+last_sent = 0.0
+last_observed = None
+eof = False
+try:
+    while True:
+        if eof:
+            time.sleep(1)
+            readable = []
+        else:
+            readable, _, _ = select.select([read_fd], [], [], 1)
+        if readable:
+            try:
+                data = os.read(read_fd, 4096)
+            except BlockingIOError:
+                continue
+            if not data:
+                eof = True
+            buffer.extend(data)
+            while b"\n" in buffer:
+                line, _, rest = buffer.partition(b"\n")
+                buffer = bytearray(rest)
+                value = parse_apt_percent(line)
+                if value is not None:
+                    last_observed = max(value, last_observed or 0)
+            if len(buffer) > 8192:
+                buffer.clear()
+        now = time.monotonic()
+        if ((last_observed != last_percent and now - last_sent >= 1)
+                or now - last_sent >= 20):
+            emit(last_observed)
+            last_sent = now
+            last_percent = last_observed
+        if proc.poll() is not None and (eof or not readable):
+            break
+    code = proc.wait()
+finally:
+    os.close(read_fd)
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+if code == 0:
+    emit(100)
+sys.exit(code)
+ACCORD_APT_PROGRESS_PY
+    rm -rf -- "$cache"
+    cache=""
 fi
+progress configuring-engine
+failure_code=configure
 audit="$(dpkg --audit)"
 test -z "$audit"
 test -s /etc/ssl/certs/ca-certificates.crt
@@ -146,8 +340,8 @@ install -D -o root -g root -m 0755 bootstrap.py /usr/local/lib/accordcode-embedd
 install -D -o root -g root -m 0644 accordcode-embedded.service /etc/systemd/system/accordcode-embedded.service
 # Guest has no remotely accessible shell service and no passwordless sudo.
 for unit in ssh.service ssh.socket sshd.service; do
-    systemctl disable --now "$unit" 2>/dev/null || true
-    systemctl mask "$unit" 2>/dev/null || true
+    systemctl --no-reload disable --now "$unit" 2>/dev/null || true
+    systemctl --no-reload mask "$unit" 2>/dev/null || true
 done
 if id -nG accord | tr ' ' '\n' | grep -Eq '^(sudo|wheel|adm|disk|root)$'; then
     echo 'Unsafe guest account groups' >&2

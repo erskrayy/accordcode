@@ -48,6 +48,33 @@ before replacing the app asset. Snapshot availability depends on the official
 archive; network errors before downloads complete remain retryable at the
 Android host.
 
+## Slow or interrupted first boot (1.0.3)
+
+The existing Debian disk, saved connections, and keyring are kept on retry.
+An updated app can replace the guest scripts in an unprovisioned CIDATA seed
+without changing the cloud-init instance-id or redistributing packages. The
+1.0.2 cached per-boot launcher mounts that seed and calls its current
+`provision.sh`. Since that old launcher has a 15-minute start timeout, the
+updated script queues a separate transient systemd worker **after** the parent
+launcher exits and unmounts, then remounts CIDATA read-only for its own bounded
+55-minute job. APT itself has a 45-minute timeout and real status-fd progress.
+An interrupted dpkg configure is retried in the same network-isolated guest;
+the root-owned completion marker is created only after all prerequisites
+and the runtime service are installed. The successful marker skips setup
+on later boots. No reimage, workspace deletion, or keyring reset is performed.
+
+The private virtio channel carries bounded JSON `progress` messages with an
+allowlisted `phase`: `boot`, `mount-seed`, `verifying-packages`,
+`installing-packages`, `configuring-engine`, `starting-keyring`,
+`starting-engine`. Optional integer `done`/`total` represent actual verified
+archive count or real APT package-management percentage (0–100/100).
+Periodic unchanged status during slow local package operations is a heartbeat,
+not invented progress. Failure messages contain only a fixed code
+(`seed`, `bundle`, `packages`, `configure`, `sandbox`, `keyring`,
+`engine`, `protocol`), never command/exception output or secret values.
+Legacy ready/accepted/running and generic failed messages remain valid for
+already installed guests.
+
 ## Guest handshake
 
 Connect to the app-private QEMU UNIX socket mapped to virtio-port name

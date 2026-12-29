@@ -22,9 +22,40 @@ ENGINE = "/usr/local/bin/accordcode"
 MAX = 512
 
 
-def status(fd, value):
-    line = (json.dumps({"version": 1, "status": value}, separators=(",", ":")) + "\n").encode()
-    os.write(fd, line)
+PHASES = {"configuring-engine", "starting-keyring", "starting-engine"}
+FAILURE_PHASE = {"sandbox": "configuring-engine", "keyring": "starting-keyring",
+                 "engine": "starting-engine", "protocol": "starting-engine"}
+
+
+class StartupFailure(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def status(fd, value, *, phase=None, code=None):
+    message = {"version": 1, "status": value}
+    if phase is not None:
+        if phase not in PHASES:
+            raise ValueError("invalid progress")
+        message["phase"] = phase
+    if code is not None:
+        if code not in FAILURE_PHASE:
+            raise ValueError("invalid failure code")
+        message["code"] = code
+    line = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+    # Bounded write on a non-blocking virtio port; never leave an incomplete
+    # message merely because the host briefly filled its socket buffer.
+    deadline = time.monotonic() + 2
+    while line:
+        try:
+            written = os.write(fd, line)
+            if written <= 0:
+                raise OSError("bootstrap disconnected")
+            line = line[written:]
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                raise BlockingIOError("bootstrap backpressure")
 
 
 def parse(line):
@@ -70,17 +101,17 @@ def handshake():
                     break
                 buf.extend(data)
                 if len(buf) > MAX:
-                    status(fd, "failed")
+                    status(fd, "failed", code="protocol")
                     break
                 if b"\n" in buf:
                     line, rest = buf.split(b"\n", 1)
                     if rest:
-                        status(fd, "failed")
+                        status(fd, "failed", code="protocol")
                         break
                     try:
                         request = parse(line)
                     except (ValueError, TypeError):
-                        status(fd, "failed")
+                        status(fd, "failed", code="protocol")
                         break
                     status(fd, "accepted")
                     return fd, request
@@ -92,7 +123,7 @@ def handshake():
 
 def checked(*args, input=None, env=None):
     return subprocess.run(args, input=input, check=True, stdin=None if input is not None else subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=30).stdout
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=120).stdout
 
 
 def workspace(project):
@@ -170,10 +201,19 @@ class Bridge(socketserver.ThreadingTCPServer):
 
 
 def run_api(req):
-    path = workspace(req["project"])
-    sandbox_check(path)
-    activate_keyring(req["keyring"])
+    print("progress:configuring-engine", flush=True)
+    try:
+        path = workspace(req["project"])
+        sandbox_check(path)
+    except Exception:
+        raise StartupFailure("sandbox") from None
+    print("progress:starting-keyring", flush=True)
+    try:
+        activate_keyring(req["keyring"])
+    except Exception:
+        raise StartupFailure("keyring") from None
     del req["keyring"]
+    print("progress:starting-engine", flush=True)
     token_file = RUN / "api-token"
     fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -186,7 +226,7 @@ def run_api(req):
                "--sandbox", "workspace-write", "--no-network"]
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + 180
             while time.monotonic() < deadline and proc.poll() is None:
                 try:
                     with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8787/api/v1/health",
@@ -224,31 +264,67 @@ def run_api(req):
 def main():
     if sys.argv[1:] == ["--session"]:
         try:
-            run_api(parse(sys.stdin.buffer.readline(MAX + 1)))
+            req = parse(sys.stdin.buffer.readline(MAX + 1))
         except Exception:
-            print("failed", flush=True)
+            print("failed:protocol", flush=True)
+            return 1
+        try:
+            run_api(req)
+        except StartupFailure as error:
+            print("failed:" + error.code, flush=True)
+            return 1
+        except Exception:
+            print("failed:engine", flush=True)
             return 1
         return 0
     if os.geteuid() == 0 or Path(os.environ.get("XDG_RUNTIME_DIR", "")) != RUN:
         return 1
     fd, request = handshake()
+    child = None
     try:
         child = subprocess.Popen(["/usr/bin/dbus-run-session", "--", "/usr/bin/python3", __file__, "--session"],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         with child.stdin:
             child.stdin.write(json.dumps(request, separators=(",", ":")).encode() + b"\n")
         del request
-        result = child.stdout.readline(32)
-        status(fd, "running" if result == b"running\n" else "failed")
-        return child.wait()
+        # Child stdout is a private pipe of fixed status tokens only. Never
+        # reflect unexpected output, exception text, provider logs or secrets.
+        for _ in range(8):
+            result = child.stdout.readline(64)
+            if result == b"running\n":
+                status(fd, "running")
+                return child.wait()
+            if result.startswith(b"progress:") and result.endswith(b"\n"):
+                phase = result[9:-1].decode("ascii", errors="ignore")
+                if phase in PHASES and result == ("progress:" + phase + "\n").encode():
+                    try:
+                        status(fd, "progress", phase=phase)
+                    except BlockingIOError:
+                        pass
+                    continue
+            if result.startswith(b"failed:") and result.endswith(b"\n"):
+                code = result[7:-1].decode("ascii", errors="ignore")
+                if code in FAILURE_PHASE and result == ("failed:" + code + "\n").encode():
+                    status(fd, "failed", phase=FAILURE_PHASE[code], code=code)
+                    return child.wait()
+            break
+        status(fd, "failed", phase="starting-engine", code="engine")
+        return 1
     except Exception:
         try:
-            status(fd, "failed")
+            status(fd, "failed", phase="starting-engine", code="engine")
         except OSError:
             pass
         return 1
     finally:
         os.close(fd)
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
 
 if __name__ == "__main__":
