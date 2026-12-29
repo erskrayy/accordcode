@@ -40,10 +40,10 @@ require(native and set(re.findall(r"'([^']+)'", native[1])) == {"arm64-v8a", "x8
 permissions = tool("aapt2", "dump", "permissions", args.apk)
 permitted = {"android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE",
              "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
-             "android.permission.POST_NOTIFICATIONS"}
+             "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK"}
 requested = set(re.findall(r"uses-permission: name='([^']+)'", permissions))
 require(requested <= permitted and {"android.permission.INTERNET",
-        "android.permission.FOREGROUND_SERVICE", "android.permission.POST_NOTIFICATIONS"} <= requested,
+        "android.permission.FOREGROUND_SERVICE", "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK"} <= requested,
         f"Unexpected Android permissions: {requested ^ permitted}")
 signed = tool("apksigner", "verify", "--verbose", "--print-certs", args.apk)
 fingerprints = re.findall(r"Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)", signed)
