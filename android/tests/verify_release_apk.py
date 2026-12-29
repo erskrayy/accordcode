@@ -101,10 +101,10 @@ with zipfile.ZipFile(args.apk) as z:
         require(z.read(prefix + name) == (root / "android-linux/guest" / name).read_bytes(),
                 f"Shipped guest {name} differs from repository")
     if args.require_offline_manifest:
-        name = prefix + "debian-packages.json"
+        name = prefix + "runtime-manifest.json"
         require(name in fileset, "Offline Debian download manifest missing")
         manifest_bytes = z.read(name)
-        manifest_path = root / "android/app/src/main/assets/embedded-guest/debian-packages.json"
+        manifest_path = root / "android/app/src/main/assets/embedded-guest/runtime-manifest.json"
         require(manifest_path.is_file() and manifest_bytes == manifest_path.read_bytes(),
                 "Signed Debian download lock differs from repository")
         data = json.loads(manifest_bytes)
