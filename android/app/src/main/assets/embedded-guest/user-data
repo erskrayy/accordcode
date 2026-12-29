@@ -22,12 +22,13 @@ bootcmd:
       exit 0
     fi
     umask 077
+    timeout 2 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"progress","phase":"boot"}' || true
     cat > /run/accordcode-provision-launcher <<'ACCORD_LAUNCHER'
     #!/bin/bash
     set -euo pipefail
     umask 077
     report_failure() {
-      timeout 3 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"failed"}' || true
+      timeout 3 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"failed","phase":"mount-seed","code":"seed"}' || true
     }
     cleanup() {
       code=$?
