@@ -1,0 +1,32 @@
+# Local checkout build. Run makepkg from the desktop directory.
+pkgname=accordcode-desktop
+pkgver=0.1.2
+pkgrel=2
+pkgdesc='AccordCode workspace and Council for GTK'
+arch=('x86_64')
+url='https://github.com/erskrayy/accordcode'
+license=('LicenseRef-AccordCode')
+depends=('python-gobject' 'gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'libsecret' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'desktop-file-utils')
+options=('!debug' '!lto')
+
+build() {
+    cd "$startdir/.."
+    # aws-lc requires its own per-file optimization level for jitterentropy.
+    export CFLAGS="${CFLAGS//-O2/}"
+    cargo build --release --locked --bin accordcode --target-dir target
+}
+
+check() {
+    desktop-file-validate "$startdir/accordcode.desktop"
+    /usr/bin/python -I "$startdir/desktop.py" --help >/dev/null
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 target/release/accordcode "$pkgdir/usr/lib/accordcode/accordcode"
+    install -Dm755 desktop/desktop.py "$pkgdir/usr/bin/accordcode-desktop"
+    install -Dm644 desktop/accordcode.desktop "$pkgdir/usr/share/applications/accordcode.desktop"
+    install -Dm644 assets/accordcode-logo.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/accordcode.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

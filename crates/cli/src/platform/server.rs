@@ -95,7 +95,89 @@ struct AppState {
     drained: Arc<Notify>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopPreferences {
+    theme: String,
+    font_size: u8,
+    default_mode: String,
+    transcript: String,
+    show_environment: bool,
+    language: String,
+    send_enter: bool,
+}
+
+impl DesktopPreferences {
+    fn parse(value: Value) -> std::result::Result<Self, Resp> {
+        let invalid = || bad_request("Invalid desktop preferences");
+        let prefs: Self = serde_json::from_value(value).map_err(|_| invalid())?;
+        if matches!(prefs.theme.as_str(), "dark" | "dim" | "light")
+            && (13..=19).contains(&prefs.font_size)
+            && matches!(prefs.default_mode.as_str(), "write" | "plan")
+            && matches!(prefs.transcript.as_str(), "normal" | "focus" | "verbose")
+            && matches!(prefs.language.as_str(), "en" | "ru")
+        {
+            Ok(prefs)
+        } else {
+            Err(invalid())
+        }
+    }
+}
+
 impl AppState {
+    fn desktop_preferences(&self, update: Option<Value>) -> std::result::Result<Resp, Resp> {
+        let platform = &self.platform;
+        let path = platform.storage.join("desktop-preferences.json");
+        let failure = || {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "Cannot read or save desktop preferences",
+            )
+        };
+        let trusted = platform
+            .load_config()
+            .map_err(accord_error)?
+            .is_directory_trusted(&platform.cwd);
+        let preferences = if let Some(value) = update {
+            let prefs = DesktopPreferences::parse(value)?;
+            let mut tmp =
+                tempfile::NamedTempFile::new_in(&platform.storage).map_err(|_| failure())?;
+            serde_json::to_writer(&mut tmp, &prefs).map_err(|_| failure())?;
+            tmp.as_file().sync_all().map_err(|_| failure())?;
+            tmp.persist(&path).map_err(|_| failure())?;
+            prefs
+        } else {
+            match fs::read(&path) {
+                Ok(bytes) => DesktopPreferences::parse(
+                    serde_json::from_slice(&bytes).map_err(|_| failure())?,
+                )?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => DesktopPreferences {
+                    theme: "dark".into(),
+                    font_size: 14,
+                    default_mode: "write".into(),
+                    transcript: "normal".into(),
+                    show_environment: true,
+                    language: "en".into(),
+                    send_enter: true,
+                },
+                Err(_) => return Err(failure()),
+            }
+        };
+        let sandbox = match platform.config.access.sandbox {
+            Some(crate::tools::Sandbox::ReadOnly) => "read-only",
+            Some(crate::tools::Sandbox::WorkspaceWrite) => "workspace-write",
+            None => "none",
+        };
+        Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "preferences": preferences, "workspace": platform.cwd, "trusted": trusted,
+                "sandbox": sandbox, "username": std::env::var("USER").unwrap_or_else(|_| "Local".into())
+            }),
+        ))
+    }
+
     fn save_devices(&self, document: &DeviceDocument) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(document)
             .map_err(|_| AccordError::invalid("Cannot serialize device registry"))?;
@@ -380,7 +462,8 @@ fn sse_response(
         let mut rx_events = hub.subscribe();
         let notify = hub.notify();
         let mut last = since;
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        // WebKitGTK can hold the last SSE chunk until another frame arrives.
+        let mut tick = tokio::time::interval(Duration::from_millis(300));
         tick.tick().await;
         loop {
             let events = hub.since(last);
@@ -608,6 +691,21 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
 
     let role = caller.role()?;
     match segments.as_slice() {
+        ["api", "v1", "desktop", "preferences"] => {
+            caller.require_admin()?;
+            let update = match method {
+                hyper::Method::GET => None,
+                hyper::Method::PUT => Some(read_json(req, 2048).await?),
+                _ => {
+                    return Err(error_response(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "method_not_allowed",
+                        "Expected GET or PUT",
+                    ));
+                }
+            };
+            state.desktop_preferences(update)
+        }
         ["api", "v1", "models"] if method == hyper::Method::GET => state
             .platform
             .connections_snapshot()
@@ -639,6 +737,15 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 })
                 .map_err(accord_error)
         }
+        ["api", "v1", "sessions", id, "fork"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            check_id(id)?;
+            if state.platform.running(id).is_some() {
+                return Err(bad_request("Stop the active prompt before forking"));
+            }
+            let fork = state.platform.sessions.fork(id).map_err(accord_error)?;
+            Ok(json_response(StatusCode::CREATED, json!({"id": fork})))
+        }
         ["api", "v1", "sessions", id] if method == hyper::Method::GET => {
             check_id(id)?;
             state
@@ -668,6 +775,18 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 Some(value) => RunMode::parse(value).map_err(accord_error)?,
                 None => RunMode::Write,
             };
+            if matches!(mode, RunMode::Council | RunMode::CouncilWrite) {
+                caller.require_admin()?;
+            }
+            let budget = match body.get("budget") {
+                Some(value) => crate::agent::Budget::parse(
+                    value
+                        .as_str()
+                        .ok_or_else(|| bad_request("Expected a budget string"))?,
+                )
+                .map_err(accord_error)?,
+                None => crate::agent::Budget::empty(),
+            };
             let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
             let connection_id = body
                 .get("connection_id")
@@ -675,7 +794,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .map(str::to_owned);
             state
                 .platform
-                .start_prompt(id, text, mode, model, connection_id, role)
+                .start_prompt(id, text, mode, model, connection_id, role, budget)
                 .await
                 .map(|value| json_response(StatusCode::ACCEPTED, value))
                 .map_err(accord_error)
@@ -1196,6 +1315,10 @@ fn openapi_spec() -> Value {
             "/health": {"get": {"summary": "Health check", "security": [], "responses": {"200": {"description": "OK"}}}},
             "/version": {"get": {"summary": "Server version", "security": [], "responses": {"200": {"description": "OK"}}}},
             "/openapi.json": {"get": {"summary": "OpenAPI description", "security": [], "responses": {"200": {"description": "OK"}}}},
+            "/desktop/preferences": {
+                "get": {"summary":"Desktop preferences and workspace metadata (admin)", "responses":{"200":{"description":"Preferences"}}},
+                "put": {"summary":"Replace desktop preferences (admin)", "responses":{"200":{"description":"Saved preferences"}}}
+            },
             "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
             "/sessions": {
                 "get": {

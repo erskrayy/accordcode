@@ -149,7 +149,15 @@ fn spawn_prompt(state: Arc<AcpState>, id: Value, session_id: String, text: Strin
         let mut events = hub.subscribe();
         let started = state
             .platform
-            .start_prompt(&session_id, text, RunMode::Write, None, None, Role::Admin)
+            .start_prompt(
+                &session_id,
+                text,
+                RunMode::Write,
+                None,
+                None,
+                Role::Admin,
+                crate::agent::Budget::empty(),
+            )
             .await;
         let started = match started {
             Ok(value) => value,

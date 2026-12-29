@@ -110,6 +110,24 @@ fn server_health_auth_web_devices_and_limits() {
     assert!(body.contains("AccordCode"), "{body}");
     let (status, _) = request(port, "GET", "/api/v1/models", None, None);
     assert_eq!(status, 401);
+    let prefs = "/api/v1/desktop/preferences";
+    assert_eq!(request(port, "GET", prefs, None, None).0, 401);
+    let (status, body) = request(port, "GET", prefs, Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    let mut data = serde_json::from_str::<serde_json::Value>(&body).unwrap()["preferences"].clone();
+    assert_eq!(data["font_size"], 14);
+    data["font_size"] = 17.into();
+    assert_eq!(
+        request(port, "PUT", prefs, Some(token), Some(&data.to_string())).0,
+        200
+    );
+    data["default_mode"] = "auto".into();
+    assert_eq!(
+        request(port, "PUT", prefs, Some(token), Some(&data.to_string())).0,
+        400
+    );
+    let (_, body) = request(port, "GET", prefs, Some(token), None);
+    assert!(body.contains(r#""font_size":17"#));
     let (status, body) = request(port, "GET", "/api/v1/models", Some(token), None);
     assert_eq!(status, 200);
     assert!(body.contains("\"connections\":[]"), "{body}");
@@ -160,6 +178,12 @@ fn server_health_auth_web_devices_and_limits() {
     let (status, body) = request(port, "GET", "/api/v1/devices/me", Some(device_token), None);
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"approved\""), "{body}");
+    for method in ["GET", "PUT"] {
+        assert_eq!(
+            request(port, method, prefs, Some(device_token), None).0,
+            403
+        );
+    }
     let (status, _) = request(
         port,
         "POST",
@@ -168,6 +192,15 @@ fn server_health_auth_web_devices_and_limits() {
         Some("{}"),
     );
     assert_eq!(status, 403);
+    for (route, body) in [
+        ("fork", "{}"),
+        ("messages", r#"{"text":"test","mode":"council"}"#),
+        ("messages", r#"{"text":"test","mode":"council-write"}"#),
+    ] {
+        let path = format!("/api/v1/sessions/example/{route}");
+        let (status, _) = request(port, "POST", &path, Some(device_token), Some(body));
+        assert_eq!(status, 403, "{route}");
+    }
     let (status, _) = request(port, "GET", "/api/v1/unknown", Some(token), None);
     assert_eq!(status, 404);
     drop(guard);
