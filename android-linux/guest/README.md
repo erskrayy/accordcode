@@ -8,15 +8,17 @@ official Debian ARM64 cloud disk, with no host directory sharing. Seed root:
   exactly the binary's basename; validated by the Android app and again by the guest)
 * `provision.sh`, `accordcode-embedded.service`, `bootstrap.py`.
 
-First boot needs a reachable Debian archive for the packages listed in
-`user-data`. No interactive Android terminal, password, SSH, or host directory
+First boot needs a reachable Debian archive if the packages checked by
+`provision.sh` are not already installed. The bootcmd job retries each boot until
+its root-owned success marker exists; apt retries are bounded and interrupted package
+configuration is repaired without deleting workspaces, connections, or keyrings. No interactive Android terminal, password, SSH, or host directory
 mount is needed. If dependencies cannot be installed, provisioning refuses
 activation. For a fully offline future release, prepare a **fresh verified**
 official Debian image in a disposable build VM, install these packages using
 signed Debian repository metadata, then remove all build-only users, SSH host
 and authorized keys, cloud-init instance state, logs, and machine-id before
-converting to a release disk. Change the seed to omit package installation only
-after validating that fresh clean image. Never ship a development/test user's
+converting to a release disk. The provisioning script skips package downloads when the necessary guest tools
+are already installed. Never ship a development/test user's
 disk overlay or keyring.
 
 ## Guest handshake
