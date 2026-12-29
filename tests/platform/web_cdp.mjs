@@ -95,7 +95,7 @@ assert(!leaked.includes("dummy-web-key"), "provider key must never reach the bro
 
 // Create a new chat through the UI and send a prompt.
 await cdp.evaluate("document.getElementById('new-chat').click()");
-await waitFor(cdp, "new session opened", "document.getElementById('session-title').textContent !== 'New chat'");
+await waitFor(cdp, "new session opened", "!!document.querySelector('#session-list .session-item.active')");
 const sessionId = await cdp.evaluate("document.querySelector('#session-list .session-item.active').dataset.id");
 assert(sessionId && sessionId.startsWith("ses-"), "new session id expected");
 
@@ -107,7 +107,7 @@ await cdp.evaluate(`(() => {
 })()`);
 await waitFor(cdp, "streamed assistant reply", "[...document.querySelectorAll('.message.assistant .content')].some(e => e.textContent.includes('Mock reply: Hello browser stream'))");
 await waitFor(cdp, "generation finished", "document.getElementById('stop-btn').hidden && document.getElementById('send-btn').disabled === false");
-await waitFor(cdp, "cost updated", "!document.getElementById('cost-stat').textContent.includes('—')");
+await waitFor(cdp, "usage updated without an invented price", "document.getElementById('cost-stat').textContent === 'Cost: — (10 in / 5 out)'");
 
 // Tool permission prompt: approve through the Web UI.
 await cdp.evaluate(`(() => {

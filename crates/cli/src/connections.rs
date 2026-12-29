@@ -375,7 +375,16 @@ pub async fn command(storage: &Path, args: &[OsString]) -> Result<()> {
         return store.select_connection(&outcome.profile.id);
     }
     if arguments == ["list-json"] {
-        println!("{}", snapshot(&store, "")?);
+        let mut data = snapshot(&store, "")?;
+        data["capabilities"] = json!({
+            "api_protocols": [
+                [ApiProtocol::OpenAiChatCompletions, "OpenAI Chat Completions"],
+                [ApiProtocol::OpenAiResponses, "OpenAI Responses"],
+                [ApiProtocol::AnthropicMessages, "Anthropic Messages"]
+            ],
+            "native_clients": []
+        });
+        println!("{data}");
         return Ok(());
     }
     operate(&store, &arguments).await

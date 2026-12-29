@@ -195,7 +195,7 @@
     state.streaming = busy;
     el.newChat.disabled = el.modelSelect.disabled = el.modeSelect.disabled = busy;
     $("resume").disabled = $("fork").disabled = busy || !state.currentSession;
-    el.sendBtn.textContent = busy ? "Sending…" : "Send";
+    el.sendBtn.hidden = busy;
     el.sendBtn.disabled = busy;
     el.stopBtn.hidden = !busy;
     el.statusStat.textContent = busy ? "Generating…" : "Ready";
@@ -216,27 +216,30 @@
     }
     if (!projects.size) el.sessionList.textContent = "No matches";
     for (const [path, sessions] of projects) {
-      const label = document.createElement("div");
+      const group = document.createElement("details");
+      const label = document.createElement("summary");
       label.className = "project";
-      label.textContent = label.title = path;
-      el.sessionList.appendChild(label);
-      sessions.forEach(renderSession);
+      label.title = path || "Workspace";
+      label.textContent = path?.split("/").pop() || "Workspace";
+      group.open = !!query || path === workspace || sessions.some(s => s.id === state.currentSession?.id);
+      group.appendChild(label);
+      el.sessionList.appendChild(group);
+      sessions.forEach(session => renderSession(session, group));
     }
   }
 
-  function renderSession(session) {
+  function renderSession(session, group) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "session-item" + (state.currentSession && state.currentSession.id === session.id ? " active" : "");
       button.dataset.id = session.id;
-      const title = session.first_message || session.id;
-      button.innerHTML = `<span class="title">${escapeHtml(title)}</span>` +
-        `<span class="sub"><span>${escapeHtml(session.model || "")}</span><span>${session.turns} turns · ${formatUsd(session.cost_known ? session.cost_usd : null)}</span></span>`;
+      button.textContent = session.first_message || "New session";
+      button.title = button.textContent;
       button.addEventListener("click", () => {
         el.sidebar.classList.remove("open");
         if (!state.streaming) openSession(session.id).catch(reportError);
       });
-      el.sessionList.appendChild(button);
+      group.appendChild(button);
   }
 
   function renderModels() {
@@ -271,7 +274,8 @@
       }
     }
     if (!state.currentSession) {
-      const preferred = [...el.modelSelect.options].find(o => o.value === previous || o.parentNode.label?.endsWith("(active)"));
+      const options = [...el.modelSelect.options];
+      const preferred = options.find(o => o.value === previous) || options.find(o => o.parentNode.label?.endsWith("(active)"));
       if (preferred) el.modelSelect.value = preferred.value;
     }
     const active = state.connections.find((c) => c.active) || state.connections[0];
@@ -420,11 +424,12 @@
       cwd: detail.cwd,
     };
     state.currentMessages = detail.messages || [];
-    el.sessionTitle.textContent = detail.session?.first_message || "New chat";
+    el.sessionTitle.textContent = detail.session?.first_message || "New session";
     el.sessionMeta.textContent = `${detail.cwd || ""} · ${detail.model || ""}`;
     updateStats(detail);
     renderModels();
     renderMessages();
+    layout(state.currentMessages.length > 0, true);
     renderSessions();
     el.modeSelect.value = detail.running?.mode || (detail.session?.has_council ? "council" : "write");
     showCouncil();
@@ -585,6 +590,7 @@
         panel.dataset.agent = key;
         grid.appendChild(panel);
       }
+      panel.toggleAttribute("data-live", type === "council_start");
       const usage = data.metrics;
       const status = data.status || "Running…";
       panel.innerHTML = `<strong>${escapeHtml(key)}</strong><p>${escapeHtml(data.model || panel.dataset.model)} · ${escapeHtml(status)}</p>
@@ -595,8 +601,15 @@
       scrollToBottom();
     } else if (type === "diff") {
       appendMessage({role: "tool", name: "Changes", diff: data.text});
+      updateChanges();
       scrollToBottom();
     } else if (type === "text_delta") {
+      const current = el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"] article[data-live] .plain`);
+      if (current) {
+        current.textContent += data.text || "";
+        current.scrollTop = current.scrollHeight;
+        return;
+      }
       const message = ensureAssistantMessage(promptId);
       message.content += data.text || "";
       updateAssistantMessage(message);
@@ -615,6 +628,7 @@
       tool.diff = data.diff;
       tools.set(data.id, tool);
       upsertToolCard(tool);
+      updateChanges();
     } else if (type === "permission_request") {
       const key = `perm-${data.request_id}`;
       const tool = { id: key, name: data.tool, description: data.description, status: "pending", permission: data };
@@ -649,6 +663,10 @@
     event.preventDefault();
     const text = el.promptInput.value.trim();
     if (!text || state.streaming) return;
+    if (!state.currentSession && !el.modelSelect.value) {
+      reportError(new Error("Add an API connection and model in Connections first."));
+      return;
+    }
     if (!state.currentSession) {
       const requestedMode = el.modeSelect.value;
       try {
@@ -656,12 +674,20 @@
         el.modeSelect.value = requestedMode;
         showCouncil();
       } catch (error) {
-        appendMessage({ role: "error", content: `Cannot create session: ${error.message}` });
+        reportError(error);
         return;
       }
     }
     const sessionId = state.currentSession.id;
+    if (workspace && state.currentSession.cwd !== workspace) {
+      reportError(new Error("Open this session’s project before continuing: " + state.currentSession.cwd));
+      return;
+    }
+    $("feedback").textContent = "";
+    layout(true);
+    if (!state.currentMessages.length) el.sessionTitle.textContent = text.slice(0, 80);
     el.promptInput.value = "";
+    el.promptInput.style.height = "";
     state.currentMessages.push({ role: "user", content: text });
     appendMessage({ role: "user", content: text });
     scrollToBottom();
@@ -693,10 +719,11 @@
 
   async function boot() {
     showApp();
+    showCouncil();
     try {
       await loadModels();
       await loadSessions();
-      if (state.sessions.length) {
+      if (state.sessions.length && !workspace) {
         await openSession(state.sessions[0].id);
       } else {
         setBusy(false);
@@ -728,11 +755,18 @@
   });
   el.newChat.addEventListener("click", async () => {
     try { await createSession(); } catch (error) {
-      el.statusStat.textContent = `Cannot create session: ${error.message}`;
+      reportError(error);
     }
   });
-  el.openSidebar.addEventListener("click", () => el.sidebar.classList.add("open"));
-  el.closeSidebar.addEventListener("click", () => el.sidebar.classList.remove("open"));
+  function openSidebar() {
+    el.appShell.classList.remove("collapsed");
+    el.sidebar.classList.add("open");
+  }
+  el.openSidebar.addEventListener("click", openSidebar);
+  el.closeSidebar.addEventListener("click", () => {
+    el.sidebar.classList.remove("open");
+    el.appShell.classList.add("collapsed");
+  });
   el.modelSelect.addEventListener("change", changeModel);
   el.composer.addEventListener("submit", sendPrompt);
   el.stopBtn.addEventListener("click", stopGeneration);
@@ -744,14 +778,21 @@
   });
 
   function reportError(error) {
+    $("feedback").textContent = error.message;
     el.statusStat.textContent = error.message;
   }
 
   function showCouncil() {
     $("council").hidden = !el.modeSelect.value.startsWith("council");
     $("progress").textContent = "Planner & critic";
+    $("council-toggle").setAttribute("aria-pressed", String(!$("council").hidden));
+    $("chat-toggle").setAttribute("aria-pressed", String($("council").hidden));
   }
 
+  $("budget").oninput = () => {
+    const limit = $("budget").value.trim();
+    $("advanced").textContent = limit ? "Лимит · " + limit : "Дополнительно";
+  };
   el.modeSelect.onchange = showCouncil;
   $("resume").onclick = () => {
     if (!el.promptInput.value) el.promptInput.value = "Continue the previous Council task from the last recorded result.";
@@ -782,7 +823,7 @@
     if (!(event.ctrlKey || event.metaKey)) return;
     if (event.key === "k") {
       event.preventDefault();
-      el.sidebar.classList.add("open");
+      openSidebar();
       $("search").focus();
     } else if (event.key === "n") {
       event.preventDefault();
@@ -790,10 +831,67 @@
     }
   });
 
+  function updateChanges() {
+    const diffs = [...el.messages.querySelectorAll(".diff")];
+    $("changes").replaceChildren();
+    if (!diffs.length) $("changes").textContent = "No diffs in this chat";
+    diffs.forEach((diff, i) => {
+      const jump = document.createElement("button");
+      jump.textContent = "View diff " + (i + 1);
+      jump.onclick = () => {
+        const panel = diff.closest("details");
+        if (panel) panel.open = true;
+        diff.scrollIntoView({block: "center"});
+      };
+      $("changes").appendChild(jump);
+    });
+  }
+
+  function layout(active, opened = false) {
+    el.appShell.classList.toggle("active-chat", active);
+    if (opened || !state.currentMessages.length) {
+      el.appShell.classList.toggle("inspecting", active && window.innerWidth >= 1060);
+    }
+    el.promptInput.placeholder = active ? "Type a message" : "Describe a task or ask a question";
+    updateChanges();
+  }
+
+  function setMode(mode) {
+    if (state.streaming) return;
+    el.modeSelect.value = mode;
+    showCouncil();
+    el.promptInput.focus();
+  }
+  $("review").onclick = $("council-toggle").onclick = () => setMode("council");
+  $("chat-toggle").onclick = () => setMode("write");
+  $("instructions").onclick = () => {
+    el.promptInput.value += "Instructions: ";
+    el.promptInput.focus();
+  };
+  $("details").onclick = () => el.appShell.classList.toggle("inspecting");
+  el.promptInput.oninput = () => {
+    el.promptInput.style.height = "auto";
+    el.promptInput.style.height = Math.min(180, el.promptInput.scrollHeight) + "px";
+  };
+  for (const [id, delta] of [["previous", 1], ["next", -1]]) {
+    $(id).onclick = () => {
+      const index = state.sessions.findIndex(s => s.id === state.currentSession?.id);
+      const session = state.sessions[index + delta];
+      if (session && !state.streaming) openSession(session.id).catch(reportError);
+    };
+  }
   const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+  if (hashParams.has("workspace")) sessionStorage.setItem("workspace", hashParams.get("workspace"));
+  const workspace = sessionStorage.getItem("workspace");
+  if (workspace) {
+    $("folder").textContent = workspace.split("/").pop() || "/";
+    el.sessionMeta.textContent = workspace;
+  }
   if (hashParams.get("desktop") === "1") sessionStorage.setItem("desktop", "1");
   if (sessionStorage.getItem("desktop")) {
     document.querySelector(".nav").hidden = false;
+    document.body.classList.add("desktop");
+    el.logout.hidden = true;
     window.addEventListener("focus", () => {
       if (state.token) loadModels().catch(reportError);
     });

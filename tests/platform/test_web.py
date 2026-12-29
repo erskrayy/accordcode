@@ -90,7 +90,7 @@ def desktop_api(base, token, session, work):
 
 def main():
     desktop = "--desktop-api" in sys.argv
-    if not desktop and not CHROME:
+    if not desktop and "--native" not in sys.argv and not CHROME:
         print("SKIP: no Chromium/Chrome binary available")
         return
     temp = Path(tempfile.mkdtemp(prefix="accordcode-web-"))
@@ -126,6 +126,9 @@ def main():
         path = storage / "connections.json"
         path.write_text(json.dumps(connections))
         os.chmod(path, 0o600)
+        if "--native" in sys.argv:
+            return subprocess.run([sys.executable, str(ROOT / "tests/platform/native.py"), str(storage), str(work)],
+                                  env={**os.environ, "ACCORDCODE_BIN": BIN}, check=True, timeout=40)
         token = "web-test-token-123456789012"
         server = subprocess.Popen(
             [BIN, "serve", "--storage", str(storage), "--cwd", str(work), "--port", "0", "--token", token],

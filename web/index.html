@@ -20,71 +20,97 @@
 
   <div id="app-shell" class="app-shell" hidden>
     <aside id="sidebar" class="sidebar">
-      <div class="brand">
-        <span class="brand-mark">A</span>
-        <div>
-          <strong>AccordCode</strong>
-          <small>Local workspace</small>
-        </div>
-        <button id="close-sidebar" class="icon-btn mobile-only" aria-label="Close sessions">✕</button>
+      <div class="rail">
+        <button id="close-sidebar" title="Hide sidebar" aria-label="Hide sidebar">☰</button>
+        <button id="previous" aria-label="Previous session">‹</button>
+        <button id="next" aria-label="Next session">›</button>
+        <button id="council-toggle" title="Council review" aria-label="Council review"><svg viewBox="0 0 20 20"><circle cx="7" cy="7" r="5"/><circle cx="14" cy="13" r="4"/><path d="M3 10l-1 4 5-2M15 17l3 1-1-3"/></svg></button>
+        <button id="chat-toggle" title="Code" aria-label="Code">&lt;/&gt;</button>
       </div>
-      <button id="new-chat" class="primary-btn">+ New chat</button>
-      <input id="search" type="search" placeholder="Search sessions   Ctrl K" aria-label="Search sessions">
-      <div class="sidebar-section-title">Projects &amp; sessions</div>
-      <div id="session-list" class="session-list" role="list"></div>
+      <button id="new-chat"><b>＋</b> New</button>
+      <label class="find"><svg viewBox="0 0 20 20"><circle cx="8" cy="8" r="6"/><path d="M13 13l5 5"/></svg>
+        <input id="search" type="search" placeholder="Search" aria-label="Search sessions" title="Ctrl K">
+      </label>
       <div class="nav" hidden>
-        <a href="accordcode://project">Open project…</a>
-        <a href="accordcode://settings">Connections &amp; settings</a>
-        <a href="accordcode://new">New window</a>
+        <a href="accordcode://project"><svg viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg> Open project</a>
+        <a href="accordcode://new"><b>···</b> New window</a>
       </div>
+      <div id="session-list" class="session-list"></div>
       <div class="sidebar-footer">
-        <span id="connection-summary">No connection</span>
+        <a class="native" href="accordcode://settings" title="Connections and settings"><b>A</b> Connections ﹀</a>
         <button id="logout" class="link-btn">Disconnect</button>
       </div>
     </aside>
 
     <main class="main">
       <header class="topbar">
-        <button id="open-sidebar" class="icon-btn mobile-only" aria-label="Open sessions">☰</button>
-        <div class="topbar-title">
-          <strong id="session-title">New chat</strong>
-          <span id="session-meta" class="muted"></span>
-        </div>
-        <div class="topbar-controls">
-          <button class="icon-btn" id="fork" disabled>Fork</button>
-        </div>
+        <button id="open-sidebar" aria-label="Show sidebar">☰</button>
+        <strong id="session-title">New session</strong>
+        <button id="fork" title="Fork this session">Fork</button>
+        <button id="details" title="Environment" aria-label="Toggle environment"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="M14 3v14"/></svg></button>
+        <div class="native controls"><a href="accordcode://minimize" aria-label="Minimize">−</a><a href="accordcode://maximize" aria-label="Maximize">□</a><a href="accordcode://close" aria-label="Close">×</a></div>
       </header>
-
+      <div class="conversation">
       <div id="council" hidden>
-        <label>Run budget <input id="budget" placeholder="20000 tokens or $2.50" aria-label="Token count or dollar amount"></label>
+        <details class="limits">
+          <summary id="advanced">Дополнительно</summary>
+          <label>Лимит запуска <input id="budget" placeholder="20000 или $2.50" aria-describedby="limit-help"></label>
+          <small id="limit-help">Пусто — без лимита. Расход проверяется после ответа. Сумма учитывается только для моделей с известной ценой.</small>
+        </details>
         <span id="progress">Planner &amp; critic</span>
         <button class="icon-btn" id="resume">Continue in context</button>
       </div>
       <section id="messages" class="messages" aria-live="polite"></section>
 
-      <div id="stats-bar" class="stats-bar">
-        <span id="cost-stat">Cost: —</span>
-        <span id="context-stat">Context: —</span>
-        <span id="status-stat">Ready</span>
-      </div>
-
+      <div class="compose-area">
+        <h1>What’s up next?</h1>
       <form id="composer" class="composer">
+        <svg class="mascot" aria-hidden="true" viewBox="0 0 32 24"><path fill="#e58a64" stroke="none" d="M14 0h4v4h10v4h4v8h-4v4h-4v4h-4v-4h-8v4H8v-4H4v-4H0V8h4V4h10z"/><path stroke="#222" stroke-width="3" d="M10 9v4m12-4v4"/></svg>
         <input id="file" type="file" hidden>
         <button type="button" id="attach" class="icon-btn" aria-label="Insert text file" title="Insert text file into prompt (128 KiB max)">+</button>
-        <textarea id="prompt-input" aria-label="Message" rows="2" placeholder="How can I help you today?" required></textarea>
+        <textarea id="prompt-input" aria-label="Message" rows="1" placeholder="Describe a task or ask a question" required></textarea>
+        <div class="composer-actions">
+          <button type="submit" id="send-btn" aria-label="Send">↑</button>
+          <button type="button" id="stop-btn" class="danger-btn" hidden>Stop</button>
+        </div>
+      </form>
+        <div class="options">
+          <a class="native" href="accordcode://project"><svg viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg><span id="folder">Project</span></a>
+          <span class="local"><svg viewBox="0 0 20 20"><path d="M4 5h12v9H4zM1 16h18"/></svg>Local</span>
           <select id="model-select" aria-label="Model" title="Model"></select>
           <select id="mode-select" aria-label="Mode" title="Mode">
             <option value="plan">Plan · read only</option>
             <option value="write" selected>Confirm edits</option>
             <option value="council">Council · review</option>
             <option value="council-write">Council · confirm edits</option>
-            <option value="auto">auto</option>
+
           </select>
-        <div class="composer-actions">
-          <button type="submit" id="send-btn" class="primary-btn">Send</button>
-          <button type="button" id="stop-btn" class="danger-btn" hidden>Stop</button>
         </div>
-      </form>
+        <div class="suggestions">
+          <button id="review"><b>ϟ</b> Start Council review</button>
+          <button id="instructions"><b>◱</b> Add instructions</button>
+        </div>
+        <div id="feedback" role="status"></div>
+      </div>
+      </div>
+      <aside id="environment">
+        <section><h3>Environment</h3>
+          <p>Local</p><p id="session-meta"></p>
+          <a class="native" href="accordcode://project">Open another project…</a>
+        </section>
+        <section><h3>Connections</h3><p id="connection-summary"></p>
+          <a class="native" href="accordcode://settings">Manage connections…</a>
+        </section>
+        <section><h3>Usage</h3>
+      <div id="stats-bar" class="stats-bar">
+        <span id="cost-stat">Cost: —</span>
+        <span id="context-stat">Context: —</span>
+        <span id="status-stat">Ready</span>
+      </div>
+
+        </section>
+        <section><h3>Changes</h3><div id="changes">No diffs in this chat</div></section>
+      </aside>
     </main>
   </div>
 

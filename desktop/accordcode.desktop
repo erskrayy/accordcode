@@ -1,7 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=AccordCode
-Comment=Local AccordCode coding agent
-Exec=/bin/sh -c 'exec "$HOME/Projects/accordcode-platform/desktop/accordcode-desktop.sh" --cwd "$HOME"'
+Comment=Local coding agent and Council
+Exec=accordcode-desktop
+Icon=accordcode
 Terminal=false
 Categories=Development;
+StartupWMClass=accordcode

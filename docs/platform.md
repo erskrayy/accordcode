@@ -163,13 +163,10 @@ mobile layout, verify no token/key appears in the DOM).
 
 ## 5. Desktop (`desktop/`)
 
-`desktop/accordcode-desktop.sh` starts `accordcode serve` on an ephemeral
-loopback port, opens the Web UI in a dedicated Chrome/Chromium `--app` window
-with a temporary profile (or `xdg-open`), and owns the server lifecycle
-(SIGINT/SIGTERM/exit kills the server and removes temporary files). `--no-open`
-keeps it headless for smoke checks. Full native Electron/Tauri packaging is
-blocked offline by missing Electron/Tauri and `webkit2gtk`; see
-`desktop/README.md`.
+The [native GTK desktop](../desktop/README.md) embeds the web client in
+WebKitGTK and manages private loopback servers per workspace. Build the Arch
+package with `makepkg` in `desktop/`. The desktop guide covers shortcuts,
+native key entry, provider capabilities and mock tests.
 
 ## 6. Remote control (`accordcode remote`)
 
