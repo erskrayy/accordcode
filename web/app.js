@@ -181,7 +181,7 @@
       return;
     }
     const cost = detail.cost || {};
-    el.costStat.textContent = `Cost: ${formatUsd(cost.total_usd)} (${formatTokens(cost.input_tokens)} in / ${formatTokens(cost.output_tokens)} out)`;
+    el.costStat.textContent = `Cost: ${formatUsd(cost.known ? cost.total_usd : null)} (${formatTokens(cost.input_tokens)} in / ${formatTokens(cost.output_tokens)} out)`;
     const context = detail.context || {};
     if (context.used_tokens != null) {
       const limit = context.limit_tokens != null ? ` / ${formatTokens(context.limit_tokens)}` : "";
@@ -193,6 +193,8 @@
 
   function setBusy(busy) {
     state.streaming = busy;
+    el.newChat.disabled = el.modelSelect.disabled = el.modeSelect.disabled = busy;
+    $("resume").disabled = $("fork").disabled = busy || !state.currentSession;
     el.sendBtn.textContent = busy ? "Sending…" : "Send";
     el.sendBtn.disabled = busy;
     el.stopBtn.hidden = !busy;
@@ -205,23 +207,40 @@
       el.sessionList.innerHTML = '<p class="muted">No sessions yet.</p>';
       return;
     }
+    const query = $("search").value.trim().toLowerCase();
+    const projects = new Map();
     for (const session of state.sessions) {
+      if (![session.first_message, session.cwd, session.id, session.model].some(field => field?.toLowerCase().includes(query))) continue;
+      if (!projects.has(session.cwd)) projects.set(session.cwd, []);
+      projects.get(session.cwd).push(session);
+    }
+    if (!projects.size) el.sessionList.textContent = "No matches";
+    for (const [path, sessions] of projects) {
+      const label = document.createElement("div");
+      label.className = "project";
+      label.textContent = label.title = path;
+      el.sessionList.appendChild(label);
+      sessions.forEach(renderSession);
+    }
+  }
+
+  function renderSession(session) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "session-item" + (state.currentSession && state.currentSession.id === session.id ? " active" : "");
       button.dataset.id = session.id;
       const title = session.first_message || session.id;
       button.innerHTML = `<span class="title">${escapeHtml(title)}</span>` +
-        `<span class="sub"><span>${escapeHtml(session.model || "")}</span><span>${session.turns} turns · ${formatUsd(session.cost_usd)}</span></span>`;
+        `<span class="sub"><span>${escapeHtml(session.model || "")}</span><span>${session.turns} turns · ${formatUsd(session.cost_known ? session.cost_usd : null)}</span></span>`;
       button.addEventListener("click", () => {
         el.sidebar.classList.remove("open");
-        openSession(session.id);
+        if (!state.streaming) openSession(session.id).catch(reportError);
       });
       el.sessionList.appendChild(button);
-    }
   }
 
   function renderModels() {
+    const previous = el.modelSelect.value;
     el.modelSelect.innerHTML = "";
     let count = 0;
     for (const connection of state.connections) {
@@ -250,6 +269,10 @@
       if ([...el.modelSelect.options].some((option) => option.value === value)) {
         el.modelSelect.value = value;
       }
+    }
+    if (!state.currentSession) {
+      const preferred = [...el.modelSelect.options].find(o => o.value === previous || o.parentNode.label?.endsWith("(active)"));
+      if (preferred) el.modelSelect.value = preferred.value;
     }
     const active = state.connections.find((c) => c.active) || state.connections[0];
     el.connectionSummary.textContent = active ? `${active.name} · ${active.model_ids[0] || ""}` : "No connection";
@@ -281,6 +304,7 @@
       }
       bubble.insertAdjacentHTML("beforeend", `<div class="content">${renderMarkdown(message.content || "")}</div>`);
     }
+    if (message.role === "council") role.textContent = [message.phase, message.council_role, message.status].join(" · ");
     wrapper.appendChild(role);
     wrapper.appendChild(bubble);
     el.messages.appendChild(wrapper);
@@ -301,10 +325,11 @@
       role.textContent = "Tool";
       const bubble = document.createElement("div");
       bubble.className = "bubble";
-      card = document.createElement("div");
+      card = document.createElement("details");
+      card.open = true;
       card.className = "tool-card";
       card.dataset.toolId = tool.id;
-      card.innerHTML = `<div class="tool-head"><strong>${escapeHtml(tool.name || "tool")}</strong><span class="tool-status"></span></div><div class="tool-body"></div>`;
+      card.innerHTML = `<summary class="tool-head">▸ <strong>${escapeHtml(tool.name || "tool")}</strong><span class="tool-status"></span></summary><div class="tool-body"></div>`;
       bubble.appendChild(card);
       article.appendChild(role);
       article.appendChild(bubble);
@@ -333,12 +358,13 @@
     }
     if (tool.diff) body.insertAdjacentHTML("beforeend", renderDiff(tool.diff));
     if (tool.permission) {
-      const box = document.createElement("div");
+      const box = document.createElement("dialog");
+      box.setAttribute("aria-label", "Tool approval");
       box.className = "permission-box";
-      box.innerHTML = `<p>${escapeHtml(tool.permission.description || "Allow this action?")}</p>` +
+      box.innerHTML = `<strong>${escapeHtml(tool.name)}</strong><p>${escapeHtml(tool.permission.description || "Allow this action?")}</p>` +
         '<div class="permission-actions">' +
         '<button type="button" class="allow" data-decision="allow">Allow</button>' +
-        '<button type="button" class="deny" data-decision="deny">Deny</button>' +
+        '<button type="button" class="deny" autofocus data-decision="deny">Deny</button>' +
         '<button type="button" data-decision="allow_always">Always allow</button>' +
         '<button type="button" data-decision="deny_always">Always deny</button>' +
         '</div>';
@@ -355,6 +381,11 @@
         });
       });
       card.appendChild(box);
+      box.addEventListener("cancel", event => {
+        event.preventDefault();
+        box.querySelector(".deny").click();
+      });
+      box.showModal();
     }
     scrollToBottom();
     return card;
@@ -389,15 +420,17 @@
       cwd: detail.cwd,
     };
     state.currentMessages = detail.messages || [];
-    el.sessionTitle.textContent = (detail.session && detail.session.first_message) || detail.id;
+    el.sessionTitle.textContent = detail.session?.first_message || "New chat";
     el.sessionMeta.textContent = `${detail.cwd || ""} · ${detail.model || ""}`;
     updateStats(detail);
     renderModels();
     renderMessages();
     renderSessions();
+    el.modeSelect.value = detail.running?.mode || (detail.session?.has_council ? "council" : "write");
+    showCouncil();
     if (detail.running) {
       setBusy(true);
-      el.statusStat.textContent = "Generation running…";
+      streamPrompt(id, detail.running.prompt_id);
     } else {
       setBusy(false);
     }
@@ -526,14 +559,44 @@
       if (finished) break;
       if (lastId === 0) attempt++;
     }
+    if (!finished && state.token) {
+      setBusy(false);
+      el.statusStat.textContent = "Disconnected · reopen session to reconnect";
+    }
   }
 
   function handleEvent(sessionId, promptId, name, data, tools, markFinished) {
     const type = data.type || name;
-    if (data.prompt_id && promptId && data.prompt_id !== promptId && type !== "finished" && type !== "error") {
+    if (data.prompt_id !== promptId) {
       return;
     }
-    if (type === "text_delta") {
+    if (type === "council_start" || type === "council_done") {
+      let grid = el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"]`);
+      if (!grid) {
+        grid = document.createElement("section");
+        grid.className = "agents message";
+        grid.dataset.run = promptId;
+        el.messages.appendChild(grid);
+      }
+      const key = data.phase + "/" + data.role;
+      let panel = grid.querySelector(`[data-agent="${CSS.escape(key)}"]`);
+      if (!panel) {
+        panel = document.createElement("article");
+        panel.dataset.agent = key;
+        grid.appendChild(panel);
+      }
+      const usage = data.metrics;
+      const status = data.status || "Running…";
+      panel.innerHTML = `<strong>${escapeHtml(key)}</strong><p>${escapeHtml(data.model || panel.dataset.model)} · ${escapeHtml(status)}</p>
+        <div class="plain">${escapeHtml(data.text)}</div>`;
+      if (data.model) panel.dataset.model = data.model;
+      if (usage) panel.append(`${formatTokens(usage.input_tokens)} in / ${formatTokens(usage.output_tokens)} out · ${formatUsd(usage.cost_usd)}`);
+      $("progress").textContent = key + " · " + status;
+      scrollToBottom();
+    } else if (type === "diff") {
+      appendMessage({role: "tool", name: "Changes", diff: data.text});
+      scrollToBottom();
+    } else if (type === "text_delta") {
       const message = ensureAssistantMessage(promptId);
       message.content += data.text || "";
       updateAssistantMessage(message);
@@ -564,6 +627,7 @@
       if (data.message) appendMessage({ role: "error", content: data.message });
     } else if (type === "finished") {
       setBusy(false);
+      el.messages.querySelectorAll("dialog").forEach(box => box.remove());
       markFinished();
       if (state.streamAbort) state.streamAbort.abort();
       const assistant = state.currentMessages.find((m) => m.id === `assistant-${promptId}`);
@@ -600,10 +664,10 @@
     try {
       const started = await api(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
         method: "POST",
-        body: { text, mode: el.modeSelect.value },
+        body: { text, mode: el.modeSelect.value, budget: $("council").hidden ? undefined : $("budget").value.trim() || undefined },
       });
       state.promptId = started.prompt_id;
-      ensureAssistantMessage(started.prompt_id);
+
       await streamPrompt(sessionId, started.prompt_id);
     } catch (error) {
       setBusy(false);
@@ -630,9 +694,8 @@
       if (state.sessions.length) {
         await openSession(state.sessions[0].id);
       } else {
-        el.statusStat.textContent = "Create a new chat to begin";
+        setBusy(false);
       }
-      setBusy(false);
     } catch (error) {
       if (error.status === 401 || error.status === 403) {
         state.token = "";
@@ -675,7 +738,61 @@
     }
   });
 
+  function reportError(error) {
+    el.statusStat.textContent = error.message;
+  }
+
+  function showCouncil() {
+    $("council").hidden = !el.modeSelect.value.startsWith("council");
+    $("progress").textContent = "Planner & critic";
+  }
+
+  el.modeSelect.onchange = showCouncil;
+  $("resume").onclick = () => {
+    if (!el.promptInput.value) el.promptInput.value = "Continue the previous Council task from the last recorded result.";
+    el.promptInput.focus();
+  };
+  $("search").oninput = renderSessions;
+  $("fork").onclick = async () => {
+    try {
+      const fork = await api(`/sessions/${encodeURIComponent(state.currentSession.id)}/fork`, {method: "POST", body: {}});
+      await loadSessions();
+      await openSession(fork.id);
+    } catch (error) { reportError(error); }
+  };
+  $("attach").onclick = () => $("file").click();
+  $("file").onchange = async () => {
+    const file = $("file").files[0];
+    if (!file) return;
+    $("file").value = "";
+    try {
+      if (file.size > 131072) throw Error("Text attachment exceeds 128 KiB");
+      const text = new TextDecoder("utf-8", {fatal: true}).decode(await file.arrayBuffer());
+      if (text.includes("\0")) throw Error("Attach UTF-8 text only");
+      el.promptInput.value += "\n\nAttachment: " + file.name + "\n" + text + "\n";
+      el.promptInput.focus();
+    } catch (error) { reportError(error); }
+  };
+  document.addEventListener("keydown", event => {
+    if (!(event.ctrlKey || event.metaKey)) return;
+    if (event.key === "k") {
+      event.preventDefault();
+      el.sidebar.classList.add("open");
+      $("search").focus();
+    } else if (event.key === "n") {
+      event.preventDefault();
+      el.newChat.click();
+    }
+  });
+
   const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+  if (hashParams.get("desktop") === "1") sessionStorage.setItem("desktop", "1");
+  if (sessionStorage.getItem("desktop")) {
+    document.querySelector(".nav").hidden = false;
+    window.addEventListener("focus", () => {
+      if (state.token) loadModels().catch(reportError);
+    });
+  }
   if (hashParams.get("token")) {
     state.token = hashParams.get("token");
     sessionStorage.setItem(TOKEN_KEY, state.token);

@@ -1,35 +1,20 @@
 :root {
-  color-scheme: light dark;
-  --bg: #f6f7f9;
-  --panel: #ffffff;
-  --panel-2: #eef1f5;
-  --text: #12161c;
-  --muted: #5c6775;
-  --border: #d7dde5;
-  --accent: #2563eb;
-  --accent-text: #ffffff;
-  --danger: #c0392b;
-  --ok: #15803d;
-  --code-bg: #0f172a;
+  color-scheme: dark;
   --code-text: #e2e8f0;
   --radius: 10px;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0b0e13;
-    --panel: #141923;
-    --panel-2: #1c2330;
-    --text: #e6e9ef;
-    --muted: #98a2b3;
-    --border: #293242;
-    --accent: #4f8cff;
-    --accent-text: #07101f;
+    --bg: #262624;
+    --panel: #1e1e1c;
+    --panel-2: #353431;
+    --text: #f1eee9;
+    --muted: #b2afa8;
+    --border: #44433e;
+    --accent: #e49a79;
+    --accent-text: #271c16;
     --danger: #ff6b5e;
     --ok: #4ade80;
     --code-bg: #070a0f;
-  }
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
@@ -47,7 +32,7 @@ button { cursor: pointer; }
 .auth-card button { padding: 10px; border: 0; border-radius: 8px; background: var(--accent); color: var(--accent-text); font-weight: 600; }
 .error-text { color: var(--danger) !important; min-height: 1.2em; }
 
-.app-shell { display: grid; grid-template-columns: 280px 1fr; height: 100dvh; }
+.app-shell { display: grid; grid-template-columns: 252px minmax(0,1fr); height: 100dvh; }
 .sidebar { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; padding: 14px; min-height: 0; }
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand-mark { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: var(--accent); color: var(--accent-text); font-weight: 800; }
@@ -74,10 +59,9 @@ button { cursor: pointer; }
 .topbar-title strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .muted { color: var(--muted); font-size: 12px; }
 .topbar-controls { display: flex; gap: 8px; }
-.topbar-controls select { max-width: 200px; padding: 7px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); }
 
 .messages { flex: 1; overflow-y: auto; padding: 18px 16px 8px; display: flex; flex-direction: column; gap: 14px; }
-.message { max-width: 920px; width: 100%; margin: 0 auto; }
+.message { max-width: 800px; width: 100%; margin: 0 auto; }
 .message .role { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin-bottom: 4px; }
 .bubble { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; line-height: 1.55; overflow-wrap: anywhere; }
 .message.user .bubble { background: var(--panel-2); }
@@ -124,9 +108,50 @@ button { cursor: pointer; }
   .sidebar.open { transform: translateX(0); }
   .mobile-only { display: inline-grid; place-items: center; }
   .topbar { flex-wrap: wrap; }
-  .topbar-controls { width: 100%; }
-  .topbar-controls select { flex: 1; max-width: none; }
   .messages { padding: 12px 10px 6px; }
   .composer { padding: 8px 10px 10px; }
   .stats-bar { padding: 6px 10px; gap: 10px; }
 }
+
+.nav { display: grid; gap: 12px; padding: 8px; font-size: 14px; }
+.nav a { color: var(--text); text-decoration: none; }
+.nav a:hover, .session-item.active .title, #status-stat { color: var(--accent); }
+#search { padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-size: 13px; }
+.session-item { grid-template-columns: minmax(0,1fr); }
+.session-item .sub span, .project, #session-meta, #connection-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.project { margin: 12px 8px 4px; flex-shrink: 0; font: 12px var(--mono); color: var(--accent); }
+.messages:empty::before { content: "What shall we work on?"; margin: auto; font: 400 clamp(22px, 3vw, 38px) Georgia, serif; letter-spacing: -.04em; }
+.messages { padding-top: 28px; }
+
+
+#status-stat { margin-left: auto; }
+summary { cursor: pointer; }
+.tool-card pre, .tool .plain { max-height: 320px; overflow: auto; font: 13px/1.6 var(--mono); background: var(--code-bg); padding: 12px; }
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 14px; max-width: min(92vw, 640px); overflow-wrap: anywhere; }
+dialog::backdrop { background: #0009; }
+@media (max-width: 980px) {
+  .topbar { flex-wrap: wrap; }
+}
+.permission-box:not([open]) { display: none; }
+#council { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; background: var(--panel-2); padding: 10px 16px; font-size: 13px; }
+#budget { background: var(--bg); border: 1px solid var(--border); padding: 6px; border-radius: 6px; }
+.agents { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(260px,100%),1fr)); gap: 12px; }
+.agents article { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; overflow-wrap: anywhere; }
+.agents strong { color: var(--accent); }
+.agents .plain { max-height: 260px; overflow: auto; }
+.sidebar, .session-item, .composer textarea { min-width: 0; }
+.topbar, .stats-bar { border: 0; background: transparent; }
+.stats-bar, .composer { width: min(calc(100% - 32px), 800px); margin-inline: auto; }
+.stats-bar { order: 1; padding: 10px 4px 16px; }
+.composer { display: grid; grid-template-columns: auto minmax(0,1fr) minmax(0,1fr) auto; align-items: center; border-radius: 20px; background: var(--panel-2); border: 1px solid #52514c; box-shadow: 0 6px 18px #0002; }
+.composer:focus-within { border-color: #908a82; }
+.composer textarea { grid-column: 1 / -1; grid-row: 1; border: none; outline: none; background: transparent; line-height: 1.5; padding: 10px 0; }
+.composer select { min-width: 0; width: fit-content; max-width: 100%; padding: 6px; background: var(--panel-2); border: 0; font-size: 13px; }
+#mode-select { justify-self: end; }
+.message.assistant .bubble { border: 0; background: transparent; padding-inline: 0; font: 17px/1.65 Georgia, serif; }
+.tool-card { font: 14px/1.5 var(--font); }
+.message.user { display: grid; justify-items: end; }
+.message.user .bubble { max-width: 90%; }
+.message.user .role { display: none; }
+#new-chat { text-align: left; color: var(--text); background: var(--panel-2); }
+#new-chat:hover { background: var(--border); }

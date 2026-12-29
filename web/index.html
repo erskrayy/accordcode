@@ -24,13 +24,19 @@
         <span class="brand-mark">A</span>
         <div>
           <strong>AccordCode</strong>
-          <small>Local Web UI</small>
+          <small>Local workspace</small>
         </div>
         <button id="close-sidebar" class="icon-btn mobile-only" aria-label="Close sessions">✕</button>
       </div>
       <button id="new-chat" class="primary-btn">+ New chat</button>
-      <div class="sidebar-section-title">Sessions</div>
+      <input id="search" type="search" placeholder="Search sessions   Ctrl K" aria-label="Search sessions">
+      <div class="sidebar-section-title">Projects &amp; sessions</div>
       <div id="session-list" class="session-list" role="list"></div>
+      <div class="nav" hidden>
+        <a href="accordcode://project">Open project…</a>
+        <a href="accordcode://settings">Connections &amp; settings</a>
+        <a href="accordcode://new">New window</a>
+      </div>
       <div class="sidebar-footer">
         <span id="connection-summary">No connection</span>
         <button id="logout" class="link-btn">Disconnect</button>
@@ -45,15 +51,15 @@
           <span id="session-meta" class="muted"></span>
         </div>
         <div class="topbar-controls">
-          <select id="model-select" aria-label="Model" title="Model"></select>
-          <select id="mode-select" aria-label="Mode" title="Mode">
-            <option value="plan">plan (read-only)</option>
-            <option value="write" selected>write (confirm edits)</option>
-            <option value="auto">auto</option>
-          </select>
+          <button class="icon-btn" id="fork" disabled>Fork</button>
         </div>
       </header>
 
+      <div id="council" hidden>
+        <label>Run budget <input id="budget" placeholder="20000 tokens or $2.50" aria-label="Token count or dollar amount"></label>
+        <span id="progress">Planner &amp; critic</span>
+        <button class="icon-btn" id="resume">Continue in context</button>
+      </div>
       <section id="messages" class="messages" aria-live="polite"></section>
 
       <div id="stats-bar" class="stats-bar">
@@ -63,7 +69,17 @@
       </div>
 
       <form id="composer" class="composer">
-        <textarea id="prompt-input" rows="2" placeholder="Send a message… (Enter to send, Shift+Enter for newline)" required></textarea>
+        <input id="file" type="file" hidden>
+        <button type="button" id="attach" class="icon-btn" aria-label="Insert text file" title="Insert text file into prompt (128 KiB max)">+</button>
+        <textarea id="prompt-input" aria-label="Message" rows="2" placeholder="How can I help you today?" required></textarea>
+          <select id="model-select" aria-label="Model" title="Model"></select>
+          <select id="mode-select" aria-label="Mode" title="Mode">
+            <option value="plan">Plan · read only</option>
+            <option value="write" selected>Confirm edits</option>
+            <option value="council">Council · review</option>
+            <option value="council-write">Council · confirm edits</option>
+            <option value="auto">auto</option>
+          </select>
         <div class="composer-actions">
           <button type="submit" id="send-btn" class="primary-btn">Send</button>
           <button type="button" id="stop-btn" class="danger-btn" hidden>Stop</button>
