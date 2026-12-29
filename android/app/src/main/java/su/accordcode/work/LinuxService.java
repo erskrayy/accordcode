@@ -36,7 +36,7 @@ public final class LinuxService extends Service {
             return START_NOT_STICKY;
         }
         startForeground(NOTIFICATION,notification());
-        if(!vm.busy&&!vm.ready&&!vm.start(()->handler.post(()->stopSelf()))){stopSelf();return START_NOT_STICKY;}
+        if(!vm.busy&&!vm.ready&&!vm.start(()->handler.post(()->{if(!vm.busy&&!vm.ready&&!vm.stopping)stopSelf();}))){stopSelf();return START_NOT_STICKY;}
         handler.removeCallbacks(ticker);handler.post(ticker);return START_NOT_STICKY;
     }
     @Override public void onDestroy(){handler.removeCallbacksAndMessages(null);stopForeground(STOP_FOREGROUND_REMOVE);getSystemService(NotificationManager.class).cancel(NOTIFICATION);if(vm.busy||vm.ready)new Thread(()->vm.stop(),"linux-destroy").start();super.onDestroy();}
