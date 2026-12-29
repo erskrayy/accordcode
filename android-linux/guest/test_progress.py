@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -34,6 +35,43 @@ class ProgressTest(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 self.assertEqual(parse(line), expected)
+
+    def test_apt_supervisor_real_pipe(self):
+        # Run the actual embedded supervisor with a fake local apt child that
+        # writes the documented status-fd format. No OS package install occurs.
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp)/"wire.jsonl"
+            orig_popen, orig_open = subprocess.Popen, os.open
+
+            def fake_popen(command, **kwargs):
+                self.assertIn("/usr/bin/unshare", command)
+                self.assertIn("--net", command)
+                self.assertIn("2700s", command)
+                fd = kwargs["pass_fds"][0]
+                self.assertIn(f"APT::Status-Fd={fd}", command)
+                code = ("import os,sys,time;fd=int(sys.argv[1]);"
+                        "os.write(fd,b'pmstatus:libc6:arm64:19.2:private output\\n');"
+                        "time.sleep(1.1);"
+                        "os.write(fd,b'pmstatus:git:75.8:another secret\\n');"
+                        "time.sleep(0.2)")
+                return orig_popen([sys.executable, "-c", code, str(fd)], **kwargs)
+
+            def fake_open(path, flags, *args, **kwargs):
+                if str(path) == "/dev/virtio-ports/accordcode.bootstrap":
+                    return orig_open(capture, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                return orig_open(path, flags, *args, **kwargs)
+
+            with patch.object(subprocess, "Popen", side_effect=fake_popen), \
+                    patch.object(os, "open", side_effect=fake_open), \
+                    patch.object(sys, "argv", ["apt-supervisor", "--no-install-recommends", "--", "/fixture.deb"]):
+                with self.assertRaises(SystemExit) as stopped:
+                    exec(compile(APT, "<apt-supervisor>", "exec"), {"__name__": "__main__"})
+                self.assertEqual(stopped.exception.code, 0)
+            messages = [json.loads(line) for line in capture.read_text().splitlines()]
+            self.assertEqual([m["done"] for m in messages if "done" in m], [19, 75, 100])
+            self.assertTrue(all(m["phase"] == "installing-packages" for m in messages))
+            self.assertNotIn("private", capture.read_text())
+            self.assertNotIn("secret", capture.read_text())
 
     def test_wire_status(self):
         r, w = os.pipe()
