@@ -365,6 +365,19 @@ pub async fn command(storage: &Path, args: &[OsString]) -> Result<()> {
                 .ok_or_else(|| AccordError::invalid("Connection arguments must be valid UTF-8"))
         })
         .collect::<Result<Vec<_>>>()?;
+    // Native dialog only. Keep credentials out of argv, the HTTP API and the WebView.
+    if let ["add-stdin", name, url, protocol, models] = arguments.as_slice() {
+        let protocol = serde_json::from_value(json!(protocol))
+            .map_err(|_| AccordError::invalid("Invalid protocol"))?;
+        let models = models.split(',').map(|m| m.trim().to_owned()).collect();
+        let key = piped_key(io::stdin().lock())?;
+        let outcome = store.create(name.to_string(), url.to_string(), protocol, models, &key)?;
+        return store.select_connection(&outcome.profile.id);
+    }
+    if arguments == ["list-json"] {
+        println!("{}", snapshot(&store, "")?);
+        return Ok(());
+    }
     operate(&store, &arguments).await
 }
 
@@ -473,5 +486,25 @@ mod tests {
 
         command(&storage, &arguments).await.unwrap();
         assert!(backup.exists());
+    }
+}
+
+fn piped_key(input: impl Read) -> Result<SecretValue> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    input
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .map_err(io_failure)?;
+    if bytes.len() == 4096 || bytes.iter().any(u8::is_ascii_control) {
+        return Err(AccordError::invalid("Invalid or oversized key"));
+    }
+    SecretValue::from_bytes(std::mem::take(&mut *bytes))
+}
+
+#[test]
+fn desktop_key_is_one_bounded_secret() {
+    assert_eq!(piped_key(&b"dummy"[..]).unwrap().expose(), b"dummy");
+    for bad in [&b""[..], &b"a\nb"[..], &[b'x'; 4096][..]] {
+        assert!(piped_key(bad).is_err());
     }
 }
