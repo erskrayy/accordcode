@@ -38,9 +38,13 @@ jar cf "$tmp/classes.jar" -C "$tmp/classes" .
 if [ -d app/src/main/jniLibs ]; then
   mkdir -p "$tmp/native/lib"
   cp -R app/src/main/jniLibs/. "$tmp/native/lib/"
-  (cd "$tmp/native" && zip -q -0 -r "$tmp/resources.apk" lib)
+  (cd "$tmp/native" && zip -q -9 -r "$tmp/resources.apk" lib)
 fi
-"$tools/zipalign" -f -p 4 "$tmp/resources.apk" "$tmp/aligned.apk"
+if [ -d app/src/main/jniLibs ]; then
+  "$tools/zipalign" -f -P 16 4 "$tmp/resources.apk" "$tmp/aligned.apk"
+else
+  "$tools/zipalign" -f -p 4 "$tmp/resources.apk" "$tmp/aligned.apk"
+fi
 # A generated development key is not a production signing key. Retain it to update local test installs.
 if [ -n "${ACCORD_ANDROID_SIGNING_KEYSTORE:-}" ]; then
   [ -f "$ACCORD_ANDROID_SIGNING_KEYSTORE" ] || { echo "Signing keystore missing" >&2; exit 1; }

@@ -3,6 +3,9 @@ package su.accordcode.work;
 import android.content.Context;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.os.Build;
 import android.os.StatFs;
 import android.content.SharedPreferences;
@@ -173,8 +176,28 @@ final class EmbeddedLinux {
         for(int n;(n=in.read())!=-1;){if(n=='\n'){JSONObject m=new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8));if(m.optInt("version")!=1)throw new IOException("Guest protocol version mismatch.");return m;}if(out.size()>=1024)throw new IOException("Invalid guest reply.");out.write(n);}
         throw new IOException("Guest bootstrap closed.");
     }
+    private void writeResolver() throws IOException {
+        // Relocated packaged libslirp reads ./resolv.conf from the private
+        // QEMU working directory. Use only the currently active network's
+        // advertised resolvers, never replace them with an arbitrary service.
+        LinkedHashSet<String> addresses=new LinkedHashSet<>();
+        ConnectivityManager manager=context.getSystemService(ConnectivityManager.class);
+        if(manager!=null){
+            Network network=manager.getActiveNetwork();
+            LinkProperties properties=network==null?null:manager.getLinkProperties(network);
+            if(properties!=null)for(InetAddress address:properties.getDnsServers()){
+                String host=address.getHostAddress();
+                if(!address.isAnyLocalAddress()&&!address.isMulticastAddress()&&!address.isLinkLocalAddress()&&!address.isLoopbackAddress()&&!host.contains("%"))addresses.add(host);
+                if(addresses.size()>=4)break;
+            }
+        }
+        StringBuilder text=new StringBuilder("# Active Android network resolvers\n");
+        for(String address:addresses)text.append("nameserver ").append(address).append("\n");
+        write(new File(root,"resolv.conf"),text.toString());
+    }
     private void boot()throws Exception{
         cancelled();report("Starting Debian…",-1);
+        writeResolver();
         try(ServerSocket probe=new ServerSocket()){probe.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"),8787));}
         catch(IOException e){throw new IOException("Local port 8787 is already occupied. Stop the other Linux engine first.");}
         if((socket.exists()&&!socket.delete())||(qmpSocket.exists()&&!qmpSocket.delete()))throw new IOException("Linux failed to remove stale bootstrap socket.");

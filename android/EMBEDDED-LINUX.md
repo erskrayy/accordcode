@@ -43,3 +43,10 @@ signing/upgrades and QEMU dependency licence/source obligations are verified.
 Build with official SDK and JDK as described in `build.sh`. Run deterministic
 host tests with `android/tests/host.sh`; a seed fixture can be generated with
 `RuntimeTest seed` using all exact NoCloud root filenames.
+
+The packaged libslirp resolver is relocated to the VM's private working
+directory. At each explicit VM launch Android writes the active network's
+advertised DNS server addresses to that private file; it never substitutes
+a random public resolver. Guest DNS operates through QEMU NAT and does not
+promise Android's Private DNS transport semantics. A physical-device
+network test is still needed. No broad storage permission is requested.
