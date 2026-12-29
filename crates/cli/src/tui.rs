@@ -4236,6 +4236,7 @@ impl App {
                         self.refresh_open_diff();
                     }
                     AgentEvent::PermissionRequest {
+                        call_id: _,
                         tool,
                         description,
                         pattern,
@@ -4406,6 +4407,7 @@ impl App {
                     self.refresh_open_diff();
                 }
                 Reply::Event(AgentEvent::PermissionRequest {
+                    call_id: _,
                     tool,
                     description,
                     pattern,
@@ -8042,6 +8044,7 @@ fn render_transcript_entry(
             }
         }
         TranscriptKind::ToolResult {
+            id: _,
             name: _,
             output,
             is_error,
@@ -9845,6 +9848,7 @@ mod tests {
             TranscriptEntry {
                 turn: 1,
                 kind: TranscriptKind::ToolResult {
+                    id: "test-call".into(),
                     name: "bash".to_owned(),
                     output: "tool output line".to_owned(),
                     is_error: false,
@@ -10638,6 +10642,7 @@ mod tests {
             TranscriptEntry {
                 turn: 1,
                 kind: TranscriptKind::ToolResult {
+                    id: "test-call".into(),
                     name: "lsp".into(),
                     output: format!("Unavailable\n{}last line", "line\n".repeat(60)),
                     is_error: true,

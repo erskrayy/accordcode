@@ -69,13 +69,128 @@
     return out;
   }
 
+  // Small, dependency-free lexical colorizer for common languages. Every piece
+  // of source is HTML-escaped; unsupported languages remain plain text.
+  const codeAliases = {py:"python",python:"python",js:"javascript",jsx:"javascript",javascript:"javascript",ts:"javascript",tsx:"javascript",typescript:"javascript",rs:"rust",rust:"rust",sh:"shell",bash:"shell",zsh:"shell",fish:"shell",shell:"shell",json:"json",jsonc:"json",toml:"config",yaml:"config",yml:"config",ini:"config",java:"cstyle",c:"cstyle",cpp:"cstyle",csharp:"cstyle",cs:"cstyle",go:"cstyle",sql:"sql"};
+  const extensionLanguages = {py:"python",pyw:"python",js:"js",mjs:"js",cjs:"js",jsx:"jsx",ts:"ts",tsx:"tsx",rs:"rust",sh:"bash",bash:"bash",zsh:"zsh",fish:"shell",json:"json",jsonc:"json",toml:"toml",yaml:"yaml",yml:"yaml",ini:"ini",java:"java",c:"c",h:"c",cpp:"cpp",hpp:"cpp",cs:"cs",go:"go",sql:"sql"};
+  const codeWords = {
+    python: new Set("and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield match case".split(" ")),
+    javascript: new Set("abstract async await break case catch class const continue debugger default delete do else enum export extends false finally for from function if implements import in instanceof interface let new null of private protected public return static super switch this throw true try type typeof undefined var void while with yield".split(" ")),
+    rust: new Set("as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while".split(" ")),
+    shell: new Set("if then elif else fi for in do done case esac function while until select return break continue local export readonly set unset".split(" ")),
+    json: new Set(["true","false","null"]), config: new Set(["true","false","null","yes","no"]),
+    cstyle: new Set("abstract auto bool break byte case catch char class const continue default defer do double else enum extends false final finally float for func goto if implements import int interface long new null package private protected public return short static struct switch synchronized this throw true try typedef union unsigned using var virtual void while".split(" ")),
+    sql: new Set("select from where join left right inner outer on group by order having limit offset insert into values update set delete create table alter drop as and or not null true false distinct union exists case when then else end".split(" ")),
+  };
+  const types = new Set("int str bool float list dict set tuple bytes object string number boolean any unknown never void Promise Array Map Set Result Option String Vec Box usize isize u8 u16 u32 u64 i8 i16 i32 i64 f32 f64".split(" "));
+  function codeLanguage(path) {
+    const name = String(path || "").split(/[\\/]/).pop();
+    if (!name) return "";
+    if (/^Dockerfile(?:\.|$)/i.test(name)) return "shell";
+    return extensionLanguages[name.split(".").pop()?.toLowerCase()] || "";
+  }
+  function highlightCode(source, language) {
+    const text = String(source ?? "");
+    const family = codeAliases[String(language || "").trim().toLowerCase().split(/\s+/)[0]];
+    if (!family || text.length > 80000) return escapeHtml(text);
+    const comments = ["python","shell","config"].includes(family) ? String.raw`#[^\n]*` : family === "sql" ? String.raw`--[^\n]*|/\*[\s\S]*?\*/` : family === "json" ? "" : String.raw`//[^\n]*|/\*[\s\S]*?\*/`;
+    const pattern = new RegExp((comments ? `(?:${comments})|` : "") + String.raw`(?:"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|` + "`(?:\\\\.|[^`\\\\])*`" + String.raw`)|\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|\b[A-Za-z_$][\w$]*\b`, "g");
+    let output = "", offset = 0;
+    for (const match of text.matchAll(pattern)) {
+      const token = match[0], start = match.index;
+      output += escapeHtml(text.slice(offset, start));
+      offset = start + token.length;
+      let kind = "";
+      if (comments && (token.startsWith("//") || token.startsWith("/*") || token.startsWith("#") || (family === "sql" && token.startsWith("--")))) kind = "comment";
+      else if (/^["'`]/.test(token)) kind = (family === "json" || family === "config") && /^\s*[:=]/.test(text.slice(offset, offset+30)) ? "property" : "string";
+      else if (/^\d/.test(token)) kind = "number";
+      else if (codeWords[family].has(family === "sql" ? token.toLowerCase() : token)) kind = "keyword";
+      else if (types.has(token)) kind = "type";
+      else if (/^\s*\(/.test(text.slice(offset, offset+30))) kind = "function";
+      output += kind ? `<span class="syn-${kind}">${escapeHtml(token)}</span>` : escapeHtml(token);
+    }
+    return output + escapeHtml(text.slice(offset));
+  }
+  function renderCodeBlock(code, language, label = "") {
+    const title = label || String(language || "").trim();
+    return `<div class="code-block">${title ? `<div class="code-lang">${escapeHtml(title)}</div>` : ""}<pre class="code-text"><code>${highlightCode(String(code ?? "").replace(/\n$/, ""), language)}</code></pre></div>`;
+  }
+  function renderToolDescription(description, includeDiff = true) {
+    let text = String(description || "");
+    const split = text.search(/(?:^|\n)--- [^\n]+\n\+\+\+ /);
+    if (split >= 0) {
+      const summary = text.slice(0, split).trim();
+      const diff = text.slice(split).replace(/^\n/, "");
+      return `${summary ? `<p class="tool-description">${escapeHtml(summary)}</p>` : ""}${includeDiff ? renderDiff(diff) : ""}`;
+    }
+    return `<p class="tool-description">${escapeHtml(text)}</p>`;
+  }
+  function renderToolInput(tool) {
+    const input = tool.input;
+    if (input == null) return "";
+    if (typeof input === "string") return renderCodeBlock(input, "", "Input");
+    const json = JSON.stringify(input, null, 2);
+    if (typeof input === "object" && (typeof input.content === "string" || typeof input.command === "string")) {
+      const command = typeof input.command === "string";
+      const content = command ? input.command : input.content;
+      const path = typeof input.path === "string" ? input.path : "";
+      const code = command ? renderCodeBlock(content,"shell","Command") : !tool.diff ? renderCodeBlock(content,codeLanguage(path),path || "File content") : "";
+      return `${code}<details class="tool-input-details"><summary>${escapeHtml(t("Input"))}</summary>${renderCodeBlock(json,"json")}</details>`;
+    }
+    return renderCodeBlock(json,"json","Input");
+  }
+
+  function responseStatsText(metric) {
+    if (!metric) return "";
+    const fields = [];
+    if (!metric.estimated && Number.isFinite(metric.text_tokens_per_second) && metric.text_tokens_per_second > 0)
+      fields.push(metric.text_tokens_per_second.toFixed(1) + " " + t("output tok/s"));
+    if (Number.isFinite(metric.observed_ttft_ms) && metric.observed_ttft_ms >= 0)
+      fields.push("TTFT " + (metric.observed_ttft_ms / 1000).toFixed(2) + "s");
+    return fields.join(" · ");
+  }
+  function decorateThinking(details, metric = null, liveRate = null) {
+    const summary = details?.querySelector("summary");
+    if (!summary) return;
+    let title = summary.querySelector(".thinking-title");
+    if (!title) {
+      title = document.createElement("span");
+      title.className = "thinking-title";
+      summary.replaceChildren(title);
+    }
+    title.textContent = t("Thinking");
+    let rate = summary.querySelector(".thinking-rate");
+    if (!rate) {
+      rate = document.createElement("span");
+      rate.className = "thinking-rate";
+      summary.append(rate);
+    }
+    const velocity = Number.isFinite(liveRate) ? liveRate : metric?.reasoning_chars_per_second;
+    rate.textContent = Number.isFinite(velocity) && velocity > 0 ? velocity.toFixed(1) + " " + t("chars/s") : "";
+    rate.title = t("Observed reasoning character rate from the streamed text, not a token estimate.");
+  }
+  function appendResponseStats(container, metric) {
+    if (!container) return;
+    let stats = container.querySelector(".response-stats");
+    const label = responseStatsText(metric);
+    if (!label) { stats?.remove(); return; }
+    if (!stats) {
+      stats = document.createElement("div");
+      stats.className = "response-stats";
+      container.append(stats);
+    }
+    stats.textContent = label;
+    stats.title = t("Provider-reported output usage and observed first-token latency. No estimated token rates.");
+  }
+
+
   function renderMarkdown(source) {
     const text = String(source == null ? "" : source);
     const blocks = [];
     const placeholder = (index) => `@@CODEBLOCK${index}@@`;
     let working = text.replace(/```([^\n`]*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const index = blocks.length;
-      blocks.push(`<div class="code-block">${lang.trim() ? `<span class="code-lang">${escapeHtml(lang.trim())}</span>` : ""}<code>${escapeHtml(code.replace(/\n$/, ""))}</code></div>`);
+      blocks.push(renderCodeBlock(code, lang.trim()));
       return placeholder(index);
     });
     const lines = working.split("\n");
@@ -131,11 +246,17 @@
 
   function renderDiff(diff) {
     if (!diff) return "";
+    let lang = "";
     const lines = String(diff).split("\n").map((line) => {
-      const cls = line.startsWith("+") && !line.startsWith("+++") ? "add" : (line.startsWith("-") && !line.startsWith("---") ? "del" : "");
-      return cls ? `<span class="${cls}">${escapeHtml(line)}</span>` : escapeHtml(line);
+      const file = line.match(/^(?:---|\+\+\+) (?:[ab]\/)?([^\t]+)(?:\t.*)?$/);
+      if (file) { lang = codeLanguage(file[1]) || lang; return `<div class="diff-line diff-meta">${escapeHtml(line)}</div>`; }
+      if (line.startsWith("@@")) return `<div class="diff-line diff-hunk">${escapeHtml(line)}</div>`;
+      const kind = line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
+      const lead = kind ? `<span class="diff-sign">${escapeHtml(line[0])}</span>` : "";
+      const content = kind ? highlightCode(line.slice(1),lang) : escapeHtml(line);
+      return `<div class="diff-line ${kind}">${lead}${content || "&nbsp;"}</div>`;
     });
-    return `<div class="diff">${lines.join("\n")}</div>`;
+    return `<div class="diff">${lines.join("")}</div>`;
   }
 
   async function api(path, options = {}) {
@@ -190,7 +311,9 @@
     const percent = known ? Math.round(100 * context.used_tokens / context.limit_tokens) : null;
     if (typeof window !== 'undefined') {
       const button = $("context-open");
-      button.firstElementChild.textContent = known ? `${percent}%` : "◷";
+      $("context-percent").textContent = known ? `${percent}%` : "—";
+      $("context-ring-fill").setAttribute('stroke-dasharray', `${known ? Math.max(0, Math.min(100, percent)) : 0} 100`);
+      button.dataset.known = String(known);
       button.title = `${t('Context')}: ${formatTokens(context.used_tokens)} / ${formatTokens(context.limit_tokens)}`;
       const panel = $("context-panel");
       panel.replaceChildren();
@@ -261,7 +384,6 @@
     if (locked || readOnly) hideSlash();
     el.sendBtn.hidden = state.streaming;
     el.stopBtn.hidden = !state.streaming;
-    $("resume").disabled = locked || readOnly || !task;
     $("fork").disabled = locked || !task;
     $("task-menu-open").hidden = !state.admin || !task;
     $("task-menu-open").disabled = locked || !!state.disconnected;
@@ -281,6 +403,7 @@
 
   function setBusy(busy) {
     state.streaming = busy;
+    $("council").hidden = !busy || !el.modeSelect.value.startsWith("council");
     updateControls();
     el.statusStat.textContent = t(busy ? "Generating…" : state.currentSession?.archived ? "Archived task" : "Ready");
   }
@@ -408,7 +531,14 @@
     const status = document.createElement("span");
     status.className = "council-run-status";
     status.textContent = history ? t("Saved run") : t("Waiting");
-    header.append(name,status);
+    const report = document.createElement("details");
+    report.className = "council-report";
+    report.hidden = true;
+    const reportTitle = document.createElement("summary");
+    reportTitle.textContent = t("Council report");
+    const reportText = document.createElement("pre");
+    report.append(reportTitle, reportText);
+    header.append(name, status, report);
     grid.append(header);
     const cards = document.createElement("section");
     cards.className = "agents council-grid";
@@ -416,24 +546,21 @@
       const panel = document.createElement("article");
       panel.className = "council-agent";
       panel.dataset.role = role;
-      panel.dataset.status = history ? "skipped" : mode === "council" && ["implementer","reviewer"].includes(role) ? "skipped" : "waiting";
       const head = document.createElement("header");
       head.className = "council-agent-head";
-      const strong = document.createElement("strong");strong.textContent = t(title);
+      const strong = document.createElement("strong"); strong.textContent = t(title);
       const badge = document.createElement("span");
       badge.className = "council-agent-status";
-      badge.textContent = t(panel.dataset.status === "skipped" ? "Not run" : "Waiting");
       head.append(strong,badge);
       const model = document.createElement("p");
       model.className = "council-model";
       model.textContent = t(description);
       const metrics = document.createElement("p");
       metrics.className = "council-metrics";
-      const preview = document.createElement("p");
-      preview.className = "council-preview";
       const phases = document.createElement("section");
       phases.className = "council-phases";
-      panel.append(head,model,metrics,preview,phases);
+      panel.append(head,model,metrics,phases);
+      setCouncilStatus(panel, history || (mode === "council" && ["implementer","reviewer"].includes(role)) ? "skipped" : "waiting");
       cards.append(panel);
     }
     grid.append(cards);
@@ -441,18 +568,68 @@
     return grid;
   }
   function setCouncilStatus(panel, status) {
-    panel.dataset.status=status;
-    panel.toggleAttribute("data-live",status==="running");
-    panel.querySelector(".council-agent-status").textContent = t(({running:"Running…", completed:"Completed", cancelled:"Cancelled", failed:"Failed", skipped:"Not run", waiting:"Waiting"})[status] || status);
+    panel.dataset.status = status;
+    panel.toggleAttribute("data-live", status === "running");
+    panel.querySelector(".council-agent-status").textContent = t(({running:"Running…", completed:"Completed", cancelled:"Cancelled", failed:"Failed", skipped:"Not run", waiting:"Waiting", unknown:"Status unavailable"})[status] || status);
   }
   function councilMetrics(metric) {
     if (!metric) return "";
-    const fields=[];
-    if (Number.isFinite(metric.ttft_ms) && metric.ttft_ms > 0) fields.push("TTFT "+(metric.ttft_ms/1000).toFixed(1)+"s");
-    if (Number.isFinite(metric.tps) && metric.tps > 0) fields.push((metric.estimated ? "≈" : "")+metric.tps.toFixed(1)+" t/s");
-    if (Number.isFinite(metric.input_tokens) && Number.isFinite(metric.output_tokens)) fields.push(formatTokens(metric.input_tokens)+" "+t("in")+" / "+formatTokens(metric.output_tokens)+" "+t("out"));
+    const fields = [];
+    const timing = responseStatsText(metric);
+    if (timing) fields.push(timing);
+    if (Number.isFinite(metric.input_tokens) && Number.isFinite(metric.output_tokens)) fields.push((metric.estimated?"≈":"")+formatTokens(metric.input_tokens)+" "+t("in")+" / "+formatTokens(metric.output_tokens)+" "+t("out"));
     if (Number.isFinite(metric.cost_usd)) fields.push(formatUsd(metric.cost_usd));
     return fields.join(" · ");
+  }
+
+  // Planner answers use a documented JSON contract. Decode a complete object
+  // even if the model wrapped it in fences or prose. Text is rendered as text,
+  // not as a second copy or executable markup.
+  function councilPlan(text) {
+    const source = String(text || "");
+    const keys = ["steps", "files_to_touch", "risks"];
+    // Bounded attempts/size avoid pathological brace-heavy model responses.
+    const scan = source.slice(0, 100000);
+    let attempts = 0;
+    for (let start = scan.indexOf("{"); start >= 0 && attempts++ < 128; start = scan.indexOf("{", start+1)) {
+      let depth=0, quote=false, escaped=false;
+      for (let end=start; end<scan.length; end++) {
+        const c=scan[end];
+        if (quote) {
+          if (escaped) escaped=false;
+          else if (c==="\\") escaped=true;
+          else if (c==='"') quote=false;
+        } else if (c==='"') quote=true;
+        else if (c==="{") depth++;
+        else if (c==="}" && --depth===0) {
+          try {
+            const plan=JSON.parse(scan.slice(start,end+1));
+            if (keys.some(key=>Array.isArray(plan[key])) && keys.every(key=>plan[key]===undefined || (Array.isArray(plan[key]) && plan[key].every(x=>typeof x==="string")))) return plan;
+          } catch {}
+          break;
+        }
+      }
+    }
+    return null;
+  }
+  function renderCouncilAnswer(phase, text) {
+    const answer=phase._answer;
+    const plan=phase.closest(".council-agent")?.dataset.role==="planner" ? councilPlan(text) : null;
+    answer.replaceChildren();
+    if (!plan) { answer.innerHTML=renderMarkdown(text); return; }
+    for (const [key,label] of [["steps","Steps"],["files_to_touch","Files to touch"],["risks","Risks"]]) {
+      if (!plan[key]?.length) continue;
+      const heading=document.createElement("h4"); heading.textContent=t(label);
+      const list=document.createElement(key==="steps"?"ol":"ul");
+      for (const item of plan[key]) {
+        const row=document.createElement("li");
+        if (key==="files_to_touch") {
+          const path=document.createElement("code"); path.textContent=item; row.append(path);
+        } else row.textContent=item;
+        list.append(row);
+      }
+      answer.append(heading,list);
+    }
   }
   function councilPhase(grid, data, starting = false) {
     const panel = [...grid.querySelectorAll("[data-role]")].find(p => p.dataset.role === councilRole(data.role));
@@ -466,6 +643,7 @@
       const heading=document.createElement("summary");
       const answer=document.createElement("div");
       answer.className="council-answer bubble";
+      phase._answer=answer;
       const thinking=document.createElement("details");
       thinking.className="thinking council-thinking";
       const title=document.createElement("summary");title.textContent=t("Thinking");
@@ -476,35 +654,56 @@
       phase.append(heading,answer,thinking,toolBox);
       panel.querySelector(".council-phases").append(phase);
     }
+    const title=t(({planner:"Planner",critic:"Critic",implementer:"Implementer",reviewer:"Reviewer",revision:"Revision",fix:"Fix"})[data.phase] || data.phase);
     if (starting) {
-      phase.querySelector(".council-answer").textContent="";
+      for (const previous of grid.querySelectorAll(".council-phase[data-active]")) {
+        previous.removeAttribute("data-active");
+        const former=previous.closest(".council-agent");
+        if (former!==panel&&former.dataset.status==="running") setCouncilStatus(former,"unknown");
+      }
+      // Revision/fix belongs to the same card; keep earlier work accessible
+      // but folded. A replayed start resets only its own phase.
+      panel.querySelectorAll(".council-phase").forEach(p=>p.open=false);
+      const formerResult=grid.querySelector(".council-result");
+      if (formerResult) {
+        for (const old of grid.querySelectorAll(".council-phase")) {
+          if (old._answer && !old.contains(old._answer)) old.insertBefore(old._answer, old.querySelector(".council-thinking"));
+        }
+        formerResult.remove();
+      }
+      phase._answer.replaceChildren();
       phase.querySelector(".council-thinking pre").textContent="";
       phase.querySelector(".council-thinking").hidden=true;
+      phase.querySelector(".council-thinking").open=false;
       phase.querySelector(".council-tools").replaceChildren();
       phase._text="";
       phase._reasoning="";
+      phase._metric=null;
       phase._elapsed=null;
-      panel.querySelector(".council-preview").textContent=t("Waiting for output");
+      phase._status="running";
       panel.querySelector(".council-metrics").textContent="";
-      // Do not open the full reasoning transcript while it streams.
-      if (!phase.hasAttribute("data-seen")) phase.open=false;
-      phase.setAttribute("data-seen","");
-    }
-    phase.toggleAttribute("data-active",starting);
-    phase.querySelector("summary").textContent=t(({planner:"Planner",critic:"Critic",implementer:"Implementer",reviewer:"Reviewer",revision:"Revision",fix:"Fix"})[data.phase] || data.phase);
-    if (data.model || data.metrics?.model) panel.querySelector(".council-model").textContent=data.model || data.metrics.model;
-    if (starting) setCouncilStatus(panel,"running");
-    else {
-      setCouncilStatus(panel,data.status||"completed");
+      setCouncilStatus(panel,"running");
+      phase.setAttribute("data-active","");
+      grid.querySelector(".council-run-status").textContent=title+" · "+t("Running…");
+    } else {
+      phase.removeAttribute("data-active");
+      phase._status=data.status||"completed";
+      // An old replayed phase must not clear the role's real current phase.
+      const active = panel.querySelector("[data-active]");
+      if (!active) setCouncilStatus(panel,phase._status);
       phase._text=data.text ?? phase._text ?? "";
-      phase._reasoning=data.reasoning || phase._reasoning || "";
-      phase.querySelector(".council-answer").innerHTML=renderMarkdown(phase._text);
+      phase._reasoning=data.reasoning ?? phase._reasoning ?? "";
+      phase._metric=data.metrics || phase._metric || null;
+      renderCouncilAnswer(phase, phase._text);
       phase.querySelector(".council-thinking pre").textContent=phase._reasoning;
       phase.querySelector(".council-thinking").hidden=!phase._reasoning;
-      panel.querySelector(".council-preview").textContent=phase._text.trim().slice(0,260);
-      panel.querySelector(".council-metrics").textContent=[Number.isFinite(data.elapsed_ms)?t("Elapsed")+ " "+(data.elapsed_ms/1000).toFixed(1)+"s":"",councilMetrics(data.metrics)].filter(Boolean).join(" · ");
-      panel.querySelector(".council-metrics").title=t("Timing and rate from the latest reported model response; elapsed from the phase when available.");
-      if (Array.isArray(data.tools)) {
+      decorateThinking(phase.querySelector(".council-thinking"), phase._metric);
+      if (!active) {
+        panel.querySelector(".council-metrics").textContent=[Number.isFinite(data.elapsed_ms)?t("Elapsed")+ " "+(data.elapsed_ms/1000).toFixed(1)+"s":"",councilMetrics(phase._metric)].filter(Boolean).join(" · ");
+        panel.querySelector(".council-metrics").title=t("Timing and rate from the latest reported model response; elapsed from the phase when available.");
+      }
+      if (!grid.querySelector("[data-active]") && !grid.dataset.run.startsWith("saved-")) grid.querySelector(".council-run-status").textContent=title+" · "+panel.querySelector(".council-agent-status").textContent;
+      if (Array.isArray(data.tools) && !phase.querySelector(".council-tools").children.length) {
         for (const tool of data.tools) {
           const details=document.createElement("details");details.className="council-saved-tool";
           const title=document.createElement("summary");title.textContent=(tool.is_error?"! ":"")+tool.name;
@@ -513,41 +712,49 @@
         }
       }
     }
+    phase.querySelector("summary").textContent=title;
+    if (data.model || data.metrics?.model) panel.querySelector(".council-model").textContent=data.model || data.metrics.model;
     return phase;
   }
   function activeCouncilPhase(promptId) {
     return el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"] [data-active]`);
   }
-  function councilDelta(phase, kind, delta) {
-    const panel=phase.closest(".council-agent");
+  function councilDelta(phase, kind, delta, liveRate = null) {
     if (kind==="reasoning_delta") {
       phase._reasoning=(phase._reasoning||"")+delta;
-      phase.querySelector(".council-thinking").hidden=false;
-      phase.querySelector(".council-thinking pre").textContent=phase._reasoning;
-      if (!phase._text) panel.querySelector(".council-preview").textContent=t("Thinking");
+      const thinking=phase.querySelector(".council-thinking");
+      thinking.hidden=false;
+      thinking.querySelector("pre").textContent=phase._reasoning;
+      decorateThinking(thinking, null, liveRate);
     } else {
       phase._text=(phase._text||"")+delta;
-      phase.querySelector(".council-answer").textContent=phase._text;
-      panel.querySelector(".council-preview").textContent=phase._text.trim().slice(-260);
+      phase._answer.textContent=phase._text;
     }
-
   }
   function councilResult(grid) {
-    const panelFor=role=>grid.querySelector(`[data-role="${role}"]`);
-    const latest=role=>[...panelFor(role).querySelectorAll(".council-phase")].at(-1);
-    const implementer=latest("implementer"), planner=latest("planner"), reviewer=latest("reviewer");
-    const primary=implementer?._text?.trim()?implementer:planner;
-    if (!primary?._text?.trim()) return;
-    const result=document.createElement("details"); result.className="council-result";result.open=true;
-    const heading=document.createElement("summary");heading.textContent=t(primary.closest(".council-agent").dataset.status!=="completed"?"Partial output":implementer?._text?.trim()?"Implementation result":"Planning result");
-    const output=document.createElement("div");output.className="bubble";output.innerHTML=renderMarkdown(primary._text);
-    result.append(heading,output);
-    if (reviewer?._text?.trim()) {
-      const title=document.createElement("strong");title.textContent=t("Reviewer");
-      const verdict=document.createElement("div");verdict.className="bubble";verdict.innerHTML=renderMarkdown(reviewer._text);
-      result.append(title,verdict);
+    const latest=role=>[...grid.querySelectorAll(`[data-role="${role}"] .council-phase`)].filter(phase=>phase._text?.trim()).at(-1);
+    const implementer=latest("implementer"), planner=latest("planner");
+    const primary=implementer||planner;
+    if (!primary) return;
+    // Move, rather than copy, the chosen response out of its role details.
+    // Reviewer and critic outputs stay in their own cards exactly once.
+    let result=grid.querySelector(".council-result");
+    if (!result) {
+      result=document.createElement("section"); result.className="council-result";
+      const heading=document.createElement("h3");
+      result.append(heading);
+      grid.append(result);
     }
-    grid.append(result);
+    const oldAnswer=result.querySelector(".council-answer");
+    if (oldAnswer && oldAnswer!==primary._answer) {
+      const owner=[...grid.querySelectorAll(".council-phase")].find(phase=>phase._answer===oldAnswer);
+      if (owner) owner.insertBefore(oldAnswer,owner.querySelector(".council-thinking"));
+      else oldAnswer.remove();
+    }
+    primary.open=false;
+    primary.classList.add("council-final-phase");
+    result.querySelector("h3").textContent=t(primary._status!=="completed"?"Partial output":implementer?"Implementation result":"Planning result");
+    result.append(primary._answer);
   }
   function finishCouncil(grid, data) {
     const label=grid.querySelector(".council-run-status");
@@ -556,18 +763,102 @@
       if (panel.dataset.status==="waiting") setCouncilStatus(panel,"skipped");
       if (panel.dataset.status==="running") setCouncilStatus(panel,data.interrupted?"cancelled":"failed");
     }
-    grid.querySelectorAll("[data-active]").forEach(e=>e.removeAttribute("data-active"));
+    grid.querySelectorAll("[data-active]").forEach(e=>{
+      e.removeAttribute("data-active");
+      e._status=data.interrupted?"cancelled":"failed";
+      if (e._text) renderCouncilAnswer(e,e._text);
+    });
     councilResult(grid);
     if (data.text) {
-      const report=document.createElement("details");report.className="council-report";
-      const title=document.createElement("summary");title.textContent=t("Council report");
-      const content=document.createElement("pre");content.textContent=data.text;
-      report.append(title,content);grid.append(report);
+      const report=grid.querySelector(".council-report");
+      report.querySelector("pre").textContent=data.text;
+      report.hidden=false;
     }
+  }
+  // Each ordinary user turn owns one reasoning block, an ordered action list,
+  // and a single answer slot at the end. Provider response indexes identify
+  // completed iterations exactly, including SSE replay against saved history.
+  const turnViews = new Map();
+  function turnView(key) {
+    let view=turnViews.get(key);
+    if (view) return view;
+    const root=document.createElement("section");
+    root.className="turn-response";root.dataset.turnKey=key;
+    const thinking=document.createElement("details");
+    thinking.className="thinking turn-thinking";thinking.hidden=true;
+    thinking.open=state.prefs.transcript==="verbose";
+    const heading=document.createElement("summary");heading.textContent=t("Thinking");
+    const reasoning=document.createElement("pre");
+    thinking.append(heading,reasoning);
+    const actions=document.createElement("section");actions.className="turn-actions";
+    const answer=document.createElement("article");answer.className="message assistant turn-answer";answer.hidden=true;
+    const bubble=document.createElement("div");bubble.className="bubble";
+    const content=document.createElement("div");content.className="content";
+    bubble.append(content);answer.append(bubble);
+    root.append(thinking,actions,answer);el.messages.append(root);
+    view={root,thinking,reasoning,actions,answer,content,parts:new Map(),calls:new Map(),next:0,metrics:null,notes:new Map()};
+    turnViews.set(key,view);
+    return view;
+  }
+  function responsePart(view,index) {
+    if (!Number.isSafeInteger(index)||index<0) index=view.next;
+    if (!view.parts.has(index)) view.parts.set(index,{index,text:"",reasoning:"",complete:false,action:false});
+    return view.parts.get(index);
+  }
+  function renderTurn(view,liveRate=null) {
+    const parts=[...view.parts.values()].sort((a,b)=>a.index-b.index);
+    const reason=parts.map(part=>part.reasoning).filter(Boolean).join("\n\n");
+    view.reasoningText=reason;
+    view.reasoning.textContent=reason;view.thinking.hidden=!reason;
+    if (typeof decorateThinking==="function") decorateThinking(view.thinking,view.metrics,liveRate);
+    const last=parts.at(-1);
+    const final=last&&!last.action?last.text:"";
+    view.content.innerHTML=renderMarkdown(final);
+    view.answer.hidden=!final;
+    view.answer.toggleAttribute("data-partial",!!last?.interrupted);
+    if (last?.interrupted&&final) view.answer.setAttribute("aria-label",t("Partial output"));
+    else view.answer.removeAttribute("aria-label");
+    if(typeof appendResponseStats==="function") {
+      view.answer.querySelector(".response-stats")?.remove();
+      if(final&&last?.metrics) appendResponseStats(view.answer,last.metrics);
+    }
+    scrollToBottom();
+  }
+  function workNote(view,part) {
+    if (!part.text||view.notes.has(part.index)) return;
+    const note=document.createElement("details");note.className="turn-work-note";
+    const title=document.createElement("summary");title.textContent=t("Working update");
+    const content=document.createElement("div");content.className="content";content.innerHTML=renderMarkdown(part.text);
+    note.append(title,content);view.actions.append(note);view.notes.set(part.index,note);
+  }
+  function savedAssistant(view,message) {
+    const part=responsePart(view,view.next++);
+    part.text=message.content||"";part.reasoning=message.reasoning||"";
+    part.complete=true;part.interrupted=!!message.interrupted;part.metrics=message.metrics;
+    if(message.metrics)view.metrics=message.metrics;
+    const calls=message.tool_calls||[];
+    part.action=calls.length>0;
+    if(part.action) workNote(view,part);
+    for(const call of calls) {
+      if(!call.id)continue;
+      const key=part.index+":"+call.id;
+      const tool={id:call.id,key,name:call.name,input:call.input,status:"unconfirmed"};
+      view.calls.set(key,tool);upsertToolCard(tool,view.actions);
+    }
+  }
+  function savedTool(view,message) {
+    // ID is preserved in session events, including old on-disk logs. Do not
+    // infer identity from tool names if an older API omitted it.
+    const id=message.id||"unmatched-result-"+view.calls.size;
+    const key=Math.max(0,view.next-1)+":"+id;
+    const tool=view.calls.get(key)||{id,key,name:message.name};
+    Object.assign(tool,{status:message.is_error?"error":"done",output:message.content,diff:message.diff,duration_ms:message.duration_ms});
+    view.calls.set(key,tool);upsertToolCard(tool,view.actions);
   }
   function renderMessages(running = null, turn = null) {
     promptNavTarget = null;
     el.messages.innerHTML = "";
+    turnViews.clear();
     const councilTurns=new Set(state.currentMessages.filter(m=>m.role==="council").map(m=>m.turn));
     for (const message of state.currentMessages) {
       if (message.role==="council") {
@@ -576,16 +867,26 @@
         const active=running?.mode?.startsWith("council") && message.turn===turn;
         const grid=councilGrid(active?running.prompt_id:"saved-"+message.turn,active?running.mode:null,!active);
         councilPhase(grid,{role:message.council_role,phase:message.phase,status:message.status,text:message.content,reasoning:message.reasoning,metrics:message.metrics,tools:message.tools});
+      } else if (message.role==="assistant" && !councilTurns.has(message.turn)) {
+        const view=turnView(running&&!running.mode?.startsWith("council")&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
+        savedAssistant(view,message);
+      } else if(message.role==="tool"&&!councilTurns.has(message.turn)) {
+        const view=turnView(running&&!running.mode?.startsWith("council")&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
+        savedTool(view,message);
+      } else if (["notice","error"].includes(message.role)&&!councilTurns.has(message.turn)) {
+        const view=turnView(running&&!running.mode?.startsWith("council")&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
+        appendMessage(message,view.actions);
       } else if (!(message.role==="assistant" && councilTurns.has(message.turn) && !message.content)) {
         appendMessage(message);
       }
     }
+    turnViews.forEach(view=>renderTurn(view));
     el.messages.querySelectorAll(".council-run").forEach(grid=>{if(grid.dataset.run!==running?.prompt_id)councilResult(grid);});
     if (running?.mode?.startsWith("council")) councilGrid(running.prompt_id,running.mode);
     scrollToBottom();
   }
 
-  function appendMessage(message) {
+  function appendMessage(message,target=el.messages) {
     const wrapper = document.createElement("article");
     wrapper.className = `message ${message.role || "assistant"}`;
     if (message.id) wrapper.dataset.id = message.id;
@@ -606,14 +907,14 @@
     if (message.role === "council") role.textContent = [message.phase, message.council_role, message.status].join(" · ");
     wrapper.appendChild(role);
     wrapper.appendChild(bubble);
-    el.messages.appendChild(wrapper);
+    target.appendChild(wrapper);
     if (message.role === "user") updatePromptNavigation();
     return wrapper;
   }
 
   // Prompt navigation only scrolls already-sent user messages. It does not
   // touch the draft, message contents, tool actions or the current session.
-  let promptNavTarget = null, promptNavFrame = 0;
+  let promptNavTarget = null, promptNavFrame = 0, promptNavItems = [], promptNavLocale = "", lastPromptIndex = -1;
   function promptItems() {
     return Array.from(el.messages.querySelectorAll(":scope > .message.user"));
   }
@@ -623,7 +924,6 @@
     const container = el.messages;
     if (container.scrollTop + container.clientHeight >= container.scrollHeight - 48) return items.length - 1;
     const top = container.getBoundingClientRect().top + Math.min(96, container.clientHeight * .2);
-    // Ordered DOM elements: find the last submitted prompt above the reading line.
     let lo = 0, hi = items.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
@@ -631,21 +931,65 @@
     }
     return Math.max(0, lo - 1);
   }
+  function hidePromptPreview() {
+    $("prompt-preview").hidden = true;
+  }
+  function showPromptPreview(button) {
+    const preview = $("prompt-preview"), parent = preview.parentElement;
+    preview.textContent = button.getAttribute("aria-label");
+    preview.hidden = false;
+    const bounds = parent.getBoundingClientRect(), tick = button.getBoundingClientRect();
+    preview.style.top = `${Math.max(8, Math.min(bounds.height-preview.offsetHeight-8,tick.top-bounds.top+(tick.height-preview.offsetHeight)/2))}px`;
+  }
   function updatePromptNavigation(items = promptItems(), index = currentPromptIndex(items)) {
-    const nav = $("prompt-nav");
+    const nav = $("prompt-nav"), ticks = $("prompt-ticks");
     nav.hidden = items.length < 2;
-    if (nav.hidden) { promptNavTarget = null; return; }
-    $("prompt-prev").disabled = index <= 0;
-    $("prompt-next").disabled = index >= items.length - 1;
+    nav.parentElement.classList.toggle("has-prompt-nav", !nav.hidden);
+    if (nav.hidden) { promptNavTarget = null; hidePromptPreview(); }
+    const locale = document.documentElement.lang;
+    // Rebuild only when the submitted prompt nodes themselves change.
+    if (locale !== promptNavLocale || items.length !== promptNavItems.length || items.some((item,i) => item !== promptNavItems[i])) {
+      ticks.replaceChildren();
+      hidePromptPreview();
+      promptNavItems = items;
+      promptNavLocale = locale;
+      lastPromptIndex = -1;
+      items.forEach((item,i) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "prompt-tick";
+        button.dataset.promptIndex = String(i);
+        const words = (item.querySelector(".bubble")?.textContent || "").replace(/\s+/g," ").trim();
+        const snippet = words.length > 110 ? words.slice(0,109)+"…" : words;
+        button.setAttribute("aria-label", `${t("Prompt")} ${i+1}: ${snippet}`);
+        button.addEventListener("click", () => jumpToPrompt(i));
+        button.addEventListener("mouseenter", () => showPromptPreview(button));
+        button.addEventListener("mouseleave", hidePromptPreview);
+        button.addEventListener("focus", () => showPromptPreview(button));
+        button.addEventListener("blur", hidePromptPreview);
+        ticks.append(button);
+      });
+    }
+    if (nav.hidden) return;
     const count = `${index+1} / ${items.length}`;
     if ($("prompt-position").textContent !== count) $("prompt-position").textContent = count;
+    if (index !== lastPromptIndex) {
+      for (const button of ticks.children) {
+        const active = Number(button.dataset.promptIndex) === index;
+        if (active) button.setAttribute("aria-current","true");
+        else button.removeAttribute("aria-current");
+      }
+      const selected = ticks.children[index];
+      if (selected) {
+        const rect = selected.getBoundingClientRect(), bounds = ticks.getBoundingClientRect();
+        if (rect.top < bounds.top) ticks.scrollTop -= bounds.top-rect.top;
+        else if (rect.bottom > bounds.bottom) ticks.scrollTop += rect.bottom-bounds.bottom;
+      }
+      lastPromptIndex = index;
+    }
   }
-  function jumpPrompt(delta) {
-    const items = promptItems();
-    if (items.length < 2) return false;
-    const current = currentPromptIndex(items);
-    const index = Math.max(0, Math.min(current+delta,items.length-1));
-    if (index === current) return false;
+  function jumpToPrompt(index, items = promptItems()) {
+    if (items.length < 2 || index < 0 || index >= items.length) return false;
     const target = items[index], container = el.messages;
     promptNavTarget = target;
     state.followOutput = false;
@@ -655,8 +999,10 @@
     container.scrollTo({top:Math.max(0,position),behavior:reduce ? "auto" : "smooth"});
     return true;
   }
-  $("prompt-prev").addEventListener("click", () => jumpPrompt(-1));
-  $("prompt-next").addEventListener("click", () => jumpPrompt(1));
+  function jumpPrompt(delta) {
+    const items = promptItems();
+    return jumpToPrompt(currentPromptIndex(items)+delta,items);
+  }
   function scrollToBottom() {
     if (state.followOutput) {
       promptNavTarget = null;
@@ -677,20 +1023,21 @@
   }
 
   function upsertToolCard(tool, target = el.messages) {
-    let card = el.messages.querySelector(`[data-tool-id="${CSS.escape(tool.id)}"]`);
+    let card = target.querySelector(`[data-tool-key="${CSS.escape(tool.key||tool.id)}"]`);
     if (!card) {
       const article = document.createElement("article");
-      article.className = "message assistant";
+      article.className = "message assistant tool-event";
       const role = document.createElement("div");
       role.className = "role";
       role.textContent = "Tool";
       const bubble = document.createElement("div");
       bubble.className = "bubble";
       card = document.createElement("details");
-      card.open = state.prefs.transcript !== "focus" || !!tool.permission;
+      card.open = state.prefs.transcript === "verbose" || tool.status==="error" || !!tool.permission;
       card.className = "tool-card";
       card.dataset.toolId = tool.id;
-      card.innerHTML = `<summary class="tool-head">▸ <strong>${escapeHtml(tool.name || "tool")}</strong><span class="tool-status"></span></summary><div class="tool-body"></div>`;
+      card.dataset.toolKey = tool.key||tool.id;
+      card.innerHTML = `<summary class="tool-head"><strong>${escapeHtml(tool.name || "tool")}</strong><span class="tool-subtitle"></span><span class="tool-status"></span></summary><div class="tool-body"></div>`;
       bubble.appendChild(card);
       article.appendChild(role);
       article.appendChild(bubble);
@@ -698,32 +1045,33 @@
     }
     const status = card.querySelector(".tool-status");
     const body = card.querySelector(".tool-body");
-    status.textContent = tool.status || "running";
+    const subtitle=card.querySelector(".tool-subtitle");
+    const detail=typeof tool.input?.path==="string" ? tool.input.path : typeof tool.input?.command==="string" ? tool.input.command : String(tool.description||"").split("\n")[0];
+    subtitle.textContent=detail;subtitle.title=detail;
+
+    status.textContent = tool.status==="unconfirmed"?t("No recorded result"):tool.status==="pending"?t("Approval required"):tool.status==="cancelled"?t("Cancelled"):tool.status || "running";
     status.className = `tool-status ${tool.status || "running"}`;
+    if (tool.status==="error") card.open=true;
+    const currentDialog=card._permissionDialog?.isConnected ? card._permissionDialog : null;
+    if (currentDialog && (!tool.permission||currentDialog.dataset.requestId!==tool.permission.request_id)) currentDialog.remove();
     body.innerHTML = "";
-    if (tool.description) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = tool.description;
-      body.appendChild(p);
-    }
-    if (tool.input !== undefined && tool.input !== null) {
-      const pre = document.createElement("pre");
-      pre.textContent = typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input, null, 2);
-      body.appendChild(pre);
-    }
+    if (tool.description) body.insertAdjacentHTML("beforeend", renderToolDescription(tool.description, !tool.diff));
+    if (tool.input != null) body.insertAdjacentHTML("beforeend", renderToolInput(tool));
     if (tool.output != null) {
-      const pre = document.createElement("pre");
-      pre.textContent = tool.output;
-      body.appendChild(pre);
+      let language = "";
+      if (typeof tool.output === "string" && /^[\s]*[\[{]/.test(tool.output)) {
+        try { JSON.parse(tool.output); language = "json"; } catch { /* command output is normally plain text */ }
+      }
+      body.insertAdjacentHTML("beforeend", renderCodeBlock(tool.output,language,t("Output")));
     }
     if (tool.diff) body.insertAdjacentHTML("beforeend", renderDiff(tool.diff));
-    if (tool.permission) {
+    if (tool.permission && !card._permissionDialog?.isConnected) {
       const box = document.createElement("dialog");
       box.setAttribute("aria-label", "Tool approval");
       box.className = "permission-box";
+      box.dataset.requestId=tool.permission.request_id;
       const mcpApproval = ["mcp_call","mcp_list"].includes(tool.name);
-      box.innerHTML = `<strong>${escapeHtml(tool.name)}</strong><p>${escapeHtml(tool.permission.description || "Allow this action?")}</p>` +
+      box.innerHTML = `<strong>${escapeHtml(tool.name)}</strong>${renderToolDescription(tool.permission.description || t("Allow this action?"))}` +
         '<div class="permission-actions">' +
         '<button type="button" class="allow" data-decision="allow">' + escapeHtml(t(mcpApproval ? 'Allow once' : 'Allow')) + '</button>' +
         '<button type="button" class="deny" autofocus data-decision="deny">' + escapeHtml(t('Deny')) + '</button>' +
@@ -731,17 +1079,30 @@
         '</div>';
       box.querySelectorAll("button").forEach((button) => {
         button.addEventListener("click", async () => {
-          button.disabled = true;
+          const requestId=box.dataset.requestId;
+          box.querySelectorAll("button").forEach(b=>b.disabled=true);
           try {
-            await resolvePermission(tool.permission.request_id, button.dataset.decision);
+            await resolvePermission(requestId, button.dataset.decision);
+            if(tool.permission?.request_id===requestId) {
+              tool.permission=null;
+              if(tool.status==="pending")tool.status="running";
+              upsertToolCard(tool,target);
+            }
             box.remove();
           } catch (error) {
-            button.disabled = false;
+            if(error.status===404) {
+              tool.permission=null;
+              if(tool.status==="pending")tool.status="unconfirmed";
+              upsertToolCard(tool,target);
+              return;
+            }
+            box.querySelectorAll("button").forEach(b=>b.disabled=false);
             el.statusStat.textContent = `Permission failed: ${error.message}`;
           }
         });
       });
-      card.appendChild(box);
+      card._permissionDialog=box;
+      el.messages.appendChild(box);
       box.addEventListener("cancel", event => {
         event.preventDefault();
         box.querySelector(".deny").click();
@@ -811,11 +1172,9 @@
       }
     }
     if (id !== oldId && !keepComposer) {
-      state.drafts.set(oldId || null, {text: el.promptInput.value, budget: $('budget').value, mode: el.modeSelect.value});
+      state.drafts.set(oldId || null, {text: el.promptInput.value, mode: el.modeSelect.value});
       const draft = state.drafts.get(id);
       el.promptInput.value = draft?.text || '';
-      $('budget').value = draft?.budget || '';
-      $('budget').oninput();
       el.promptInput.oninput();
       $('feedback').textContent = '';
     }
@@ -840,8 +1199,8 @@
     layout(state.currentMessages.length > 0, true);
     renderSessions();
     const mode = keepComposer || id === oldId ? el.modeSelect.value : state.drafts.get(id)?.mode;
-    el.modeSelect.value = detail.running?.mode || mode || (state.currentSession.council ? "council" : state.prefs.default_mode);
-    if (!el.modeSelect.value) el.modeSelect.value = 'plan';
+    el.modeSelect.value = detail.running?.mode || (mode?.startsWith("council") || state.currentSession.council ? preferredWorkMode(true) : preferredWorkMode(false));
+    if (!el.modeSelect.value) el.modeSelect.value = preferredWorkMode(false);
     showCouncil();
     if (detail.running) {
       setBusy(true);
@@ -879,32 +1238,6 @@
       renderModels();
       reportError(error);
     }
-  }
-
-  function ensureAssistantMessage(promptId) {
-    const id = `assistant-${promptId}`;
-    let message = state.currentMessages.find((m) => m.id === id);
-    if (!message) {
-      message = { id, role: "assistant", content: "", reasoning: "" };
-      state.currentMessages.push(message);
-      appendMessage(message);
-    }
-    return message;
-  }
-
-  function updateAssistantMessage(message) {
-    const wrapper = el.messages.querySelector(`[data-id="${CSS.escape(message.id)}"] .bubble`);
-    if (!wrapper) return;
-    const expanded = wrapper.querySelector('.thinking')?.open ?? (state.prefs.transcript !== 'focus');
-    wrapper.innerHTML = "";
-    if (message.reasoning) {
-      wrapper.insertAdjacentHTML("beforeend", `<details class="thinking" ${expanded ? 'open' : ''}><summary>${t('Thinking')}</summary><pre>${escapeHtml(message.reasoning)}</pre></details>`);
-    }
-    const content = document.createElement("div");
-    content.className = "content";
-    content.innerHTML = renderMarkdown(message.content || "");
-    wrapper.appendChild(content);
-    scrollToBottom();
   }
 
   async function parseSseStream(response, sessionId, onEvent) {
@@ -1019,51 +1352,108 @@
       return;
     }
     const currentPhase=activeCouncilPhase(promptId);
-    const target=currentPhase?.querySelector(".council-tools") || el.messages;
+    const council=!!el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"]`)||el.modeSelect.value.startsWith("council");
+    const view=council?null:turnView(promptId);
+    const target=currentPhase?.querySelector(".council-tools") || view?.actions || el.messages;
+    const callMap=view?.calls || tools;
+    const activeKey=(currentPhase?.dataset.agent||"")+":";
+    const keyFor=id=>{
+      if(Number.isSafeInteger(data.response_index))return (view?"":activeKey)+data.response_index+":"+id;
+      // Compatibility with earlier API events: match only the unique active
+      // call. Never merge two different executions sharing a provider ID.
+      const candidates=[...callMap.entries()].filter(([,item])=>item.id===id&&(!item.target||item.target===target));
+      const live=candidates.filter(([,item])=>!["done","error","cancelled"].includes(item.status));
+      if(live.length===1)return live[0][0];
+      if(candidates.length===1)return candidates[0][0];
+      return (view?Math.max(0,view.next-1)+":":activeKey)+id;
+    };
     if (type === "council_start" || type === "council_done") {
       const grid=councilGrid(promptId,el.modeSelect.value);
       const phase=councilPhase(grid,data,type==="council_start");
-      grid.querySelector(".council-run-status").textContent=t(type==="council_start"?"Running…":"Reviewing results");
       $("progress").textContent=t(({planner:"Planner",critic:"Critic",implementer:"Implementer",reviewer:"Reviewer",fixer:"Fix"})[data.role] || data.role) + " · " + t(type==="council_start"?"Running…":(data.status==="completed"?"Completed":data.status||"Completed"));
       scrollToBottom();
     } else if (type === "diff") {
       appendMessage({role: "tool", name: "Changes", diff: data.text});
       updateChanges();
       scrollToBottom();
-    } else if (type === "text_delta") {
-      if (currentPhase) { councilDelta(currentPhase,type,data.text||""); return; }
-      const message = ensureAssistantMessage(promptId);
-      message.content += data.text || "";
-      updateAssistantMessage(message);
-    } else if (type === "reasoning_delta") {
-      if (currentPhase) { councilDelta(currentPhase,type,data.text||""); return; }
-      const message = ensureAssistantMessage(promptId);
-      message.reasoning += data.text || "";
-      updateAssistantMessage(message);
-    } else if (type === "metrics" && currentPhase) {
-      currentPhase.closest(".council-agent").querySelector(".council-metrics").textContent=councilMetrics(data.metrics);
+    } else if (type === "text_delta" || type === "reasoning_delta") {
+      if (currentPhase) { councilDelta(currentPhase,type,data.text||"",data.reasoning_chars_per_second); return; }
+      if(!view)return;
+      const part=responsePart(view,data.response_index);
+      if(part.complete)return; // saved/replayed iteration
+      if(type==="reasoning_delta")part.reasoning+=data.text||"";
+      else part.text+=data.text||"";
+      renderTurn(view,data.reasoning_chars_per_second);
+    } else if (type === "message_complete" && view) {
+      const part=responsePart(view,data.response_index);
+      if(part.complete)return;
+      part.complete=true;
+      if(typeof data.text==="string")part.text=data.text;
+      if(typeof data.reasoning==="string")part.reasoning=data.reasoning;
+      part.interrupted=!!data.interrupted;
+      part.action=!!data.tool_calls?.length;
+      if(part.action)workNote(view,part);
+      view.next=Math.max(view.next,part.index+1);
+      renderTurn(view);
+    } else if (type === "metrics") {
+      if (currentPhase) {
+        currentPhase._metric=data.metrics;
+        currentPhase.closest(".council-agent").querySelector(".council-metrics").textContent=councilMetrics(data.metrics);
+        decorateThinking(currentPhase.querySelector(".council-thinking"),data.metrics);
+      }
+      else if(view) {
+        const part=responsePart(view,data.response_index);part.metrics=data.metrics;
+        view.metrics=data.metrics;renderTurn(view);
+      }
     } else if (type === "tool_start") {
-      const tool = { id: data.id, name: data.name, description: data.description, input: data.input, status: "running" };
-      tools.set(data.id, tool);
-      upsertToolCard(tool,target);
+      const key=keyFor(data.id), existing=callMap.get(key);
+      if(view) {
+        const part=Number.isSafeInteger(data.response_index)?view.parts.get(data.response_index):!existing?[...view.parts.values()].sort((a,b)=>a.index-b.index).at(-1):null;
+        if(part&&!part.action) {part.action=true;part.complete=true;workNote(view,part);view.next=Math.max(view.next,part.index+1);}
+        renderTurn(view);
+      }
+      const tool=existing||{id:data.id,key,name:data.name,status:"running"};
+      Object.assign(tool,{name:data.name,description:data.description,input:data.input,target});
+      if(tool.status==="unconfirmed")tool.status="running";
+      callMap.set(key,tool);upsertToolCard(tool,target);
     } else if (type === "tool_result") {
-      const tool = tools.get(data.id) || { id: data.id, name: data.name };
-      tool.status = data.is_error ? "error" : "done";
-      tool.output = data.output;
-      tool.diff = data.diff;
-      tools.set(data.id, tool);
-      upsertToolCard(tool,target);
-      updateChanges();
+      const key=keyFor(data.id),tool=callMap.get(key)||{id:data.id,key,name:data.name,target};
+      Object.assign(tool,{status:data.is_error?"error":"done",output:data.output,diff:data.diff,duration_ms:data.duration_ms,permission:null});
+      callMap.set(key,tool);upsertToolCard(tool,tool.target||target);updateChanges();
     } else if (type === "permission_request") {
-      const key = `perm-${data.request_id}`;
-      const tool = { id: key, name: data.tool, description: data.description, status: "pending", permission: data };
-      tools.set(key, tool);
-      upsertToolCard(tool,target);
+      // New servers send an exact call ID. Old servers call tools serially;
+      // only an unambiguous currently executing tool may be associated.
+      const matches=[...callMap.values()].filter(tool=>tool.name===data.tool&&tool.status==="running"&&(!tool.target||tool.target===target));
+      const tool=data.call_id?callMap.get(keyFor(data.call_id)):matches.length===1?matches[0]:null;
+      const approvalId=data.call_id||"approval-"+data.request_id;
+      const attach=tool||{id:approvalId,key:keyFor(approvalId),name:data.tool,target,status:"running"};
+      if(["done","error"].includes(attach.status))return;
+      callMap.set(keyFor(attach.id),attach);
+      const show=()=>{
+        if(state.currentSession?.id!==sessionId||!state.streaming||["done","error"].includes(attach.status)||attach.resolvedRequests?.has(data.request_id))return;
+        attach.permission=data;attach.status="pending";upsertToolCard(attach,target);
+      };
+      if(data.call_id) {
+        // A reconnect may replay an already answered request. Check the
+        // authenticated current pending list before creating the modal.
+        api(`/sessions/${encodeURIComponent(sessionId)}`).then(detail=>{
+          const pending=detail.running?.pending_permissions;
+          if(detail.running&&(!Array.isArray(pending)||pending.includes(data.request_id)))show();
+        }).catch(reportError);
+      } else show(); // compatibility with older, serial-tool servers
+    } else if (type === "permission_resolved") {
+      const tool=callMap.get(keyFor(data.call_id)) || [...callMap.values()].find(item=>item.permission?.request_id===data.request_id);
+      if(tool) {
+        (tool.resolvedRequests ||= new Set()).add(data.request_id);
+        if(tool.permission?.request_id===data.request_id)tool.permission=null;
+        if(tool.status==="pending")tool.status=data.accepted?"running":"unconfirmed";
+        upsertToolCard(tool,tool.target||target);
+      }
     } else if (type === "notice") {
       if (data.text) state.currentMessages.push({ role: "notice", content: data.text });
-      appendMessage({ role: "notice", content: data.text || "" });
+      appendMessage({ role: "notice", content: data.text || "" },view?.actions||el.messages);
     } else if (type === "error") {
-      if (data.message) appendMessage({ role: "error", content: data.message });
+      if (data.message) appendMessage({ role: "error", content: data.message },view?.actions||el.messages);
     } else if (type === "finished") {
       const grid=el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"]`);
       if (grid) { finishCouncil(grid,data); $("progress").textContent=t(data.interrupted?"Cancelled":data.ok?"Completed":"Stopped"); }
@@ -1071,8 +1461,18 @@
       el.messages.querySelectorAll("dialog").forEach(box => box.remove());
       markFinished();
       if (state.streamAbort) state.streamAbort.abort();
-      const assistant = state.currentMessages.find((m) => m.id === `assistant-${promptId}`);
-      if (assistant) assistant.streaming = false;
+      for (const tool of callMap.values()) {
+        if(tool.status==="pending"||tool.status==="running") {
+          tool.permission=null;tool.status=data.interrupted?"cancelled":"unconfirmed";
+          upsertToolCard(tool,tool.target||target);
+        }
+      }
+      if(view) {
+        const last=[...view.parts.values()].sort((a,b)=>a.index-b.index).at(-1);
+        if(last&&(data.interrupted||data.ok===false))last.interrupted=true;
+        if(data.interrupted) appendMessage({role:"notice",content:t("Generation cancelled.")},view.actions);
+        renderTurn(view);
+      }
       refreshDetail(sessionId);
       loadWorkspace().catch(()=>{});
     }
@@ -1127,7 +1527,7 @@
     try {
       const started = await api(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
         method: "POST",
-        body: { text, mode, budget: $("council").hidden ? undefined : $("budget").value.trim() || undefined },
+        body: { text, mode },
       });
       if (!state.token) return;
       if (state.prefs.scroll_on_send !== false) state.followOutput = true;
@@ -1179,19 +1579,16 @@
     document.documentElement.dataset.transcript = prefs.transcript;
     document.documentElement.style.setProperty('--size', `${prefs.font_size}px`);
     window.setLanguage(prefs.language);
-    if (!state.currentMessages.length && !state.streaming && el.modeSelect.value === previous.default_mode) {
-      el.modeSelect.value = prefs.default_mode;
-    }
+    if (!state.currentMessages.length && !state.streaming) el.modeSelect.value = preferredWorkMode(el.modeSelect.value.startsWith("council"));
     if (!state.currentMessages.length) el.sessionTitle.textContent = state.detail?.session?.first_message || t('New task');
     if (previous.show_environment !== prefs.show_environment && state.currentMessages.length) {
       el.appShell.classList.toggle('inspecting', prefs.show_environment && window.innerWidth >= 1060);
     }
     if (previous.transcript !== prefs.transcript) {
       el.messages.querySelectorAll('.tool-card, .thinking').forEach(card => {
-        if (!card.querySelector('dialog')) card.open = prefs.transcript === 'verbose' || (prefs.transcript === 'normal' && card.classList.contains('tool-card'));
+        if (!card.querySelector('dialog')) card.open = prefs.transcript === 'verbose' || card.querySelector(".tool-status.error")!=null;
       });
     }
-    $('budget').oninput();
     if (!state.streaming) showCouncil();
     updateStats(state.detail);
     updateChanges();
@@ -1343,6 +1740,8 @@
     if (!state.admin) return;
     const info = await api("/desktop/workspace");
     state.workspaceInfo = info;
+    state.canWrite = info.sandbox !== "read-only";
+    if (!state.streaming) syncModes();
     const folder = $("folder");
     if (popupIsOpen(projectPopup)) renderProjectMenu();
     if (folder && info.workspace) { folder.title = info.workspace; folder.textContent = info.workspace.split("/").pop() || "/"; }
@@ -1380,7 +1779,8 @@
       if ($("plugins-open")) $("plugins-open").hidden = !state.admin;
       if (state.admin) {
         await loadPreferences().catch(reportError);
-        loadWorkspace().catch(()=>{});
+        await loadWorkspace().catch(()=>{});
+        if (!state.streaming) el.modeSelect.value = preferredWorkMode(false);
       } else {
         state.prefs.default_mode = state.canWrite ? 'write' : 'plan';
         el.modeSelect.value = state.prefs.default_mode;
@@ -1465,13 +1865,13 @@
     $("details").setAttribute("aria-pressed", "true");
   }
   function modeAvailable(mode) {
-    return !el.modeSelect.disabled && [...el.modeSelect.options].some(option => option.value === mode && !option.disabled);
+    return !el.modeSelect.disabled && [...el.modeSelect.options].some(option => option.value === mode && !option.disabled && !option.hidden);
   }
   function slashCandidates() {
     if (state.pending || state.streaming || state.disconnected || state.currentSession?.archived || el.promptInput.readOnly) return [];
     return [
       ["/plan", "Plan · read only", () => setMode("plan"), modeAvailable("plan")],
-      ["/council", "Council · review", () => setMode("council"), modeAvailable("council")],
+      ["/council", state.canWrite ? "Council · confirm edits" : "Council · review", () => setMode(preferredWorkMode(true)), modeAvailable(preferredWorkMode(true))],
       ["/model", "Model", () => focusPicker(el.modelSelect), !el.modelSelect.disabled],
       ["/permissions", "Permissions", () => focusPicker(el.modeSelect), !el.modeSelect.disabled],
       ["/context", "Context", () => { const popup = $("context-panel"); if (!popupIsOpen(popup)) document.querySelector('[popovertarget="context-panel"]').click(); }, true],
@@ -1542,6 +1942,7 @@
     const menu = $("mode-top-menu");
     menu.replaceChildren();
     for (const option of el.modeSelect.options) {
+      if (option.hidden) continue;
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = option.textContent;
@@ -1577,38 +1978,32 @@
     el.statusStat.textContent = error.message;
   }
 
+  function preferredWorkMode(council) { return council ? (state.canWrite ? "council-write" : "council") : (state.canWrite ? "write" : "plan"); }
+
   function syncModes() {
     const allowed = state.admin && (!state.currentMessages.length || state.currentSession?.council);
     for (const option of el.modeSelect.options) {
       if (option.value.startsWith('council')) option.disabled = !allowed || (option.value==="council-write"&&!state.canWrite);
       else option.disabled=!!state.currentSession?.council || (option.value==='write'&&!state.canWrite);
+      // Keep read-only modes for an enforced read-only workspace or a running
+      // historical plan, never advertise them as selectable normal work modes.
+      option.hidden = state.canWrite && ["plan","council"].includes(option.value);
     }
-    if (el.modeSelect.selectedOptions[0]?.disabled) el.modeSelect.value = state.currentSession?.council ? "council" : state.prefs.default_mode;
+    if (el.modeSelect.selectedOptions[0]?.disabled || (!state.streaming && !state.detail?.running && el.modeSelect.selectedOptions[0]?.hidden)) el.modeSelect.value = preferredWorkMode(!!state.currentSession?.council || el.modeSelect.value.startsWith("council"));
     const council = el.modeSelect.value.startsWith('council');
-    $('council').hidden = !council;
+    $('council').hidden = !council || !state.streaming;
     $('council-intro').hidden = !council || !!state.currentMessages.length;
     $('review').hidden = council || !allowed;
-    $('resume').hidden = !state.currentSession?.council;
     el.appShell.classList.toggle('reviewing', council);
     $('council-hint').textContent = t(el.modeSelect.value === 'council-write' ? 'The Council plans, critiques, implements with tool approvals, and reviews the result.' : 'The Planner and Critic work without editing files. Implementer and Reviewer are skipped.');
-    if ($("council-mode-label")) $("council-mode-label").textContent=t(el.modeSelect.value==="council-write"?"Confirm edits":"Read-only planning");
   }
 
   function showCouncil() {
     syncModes();
     $("progress").textContent = t(el.modeSelect.value==="council-write"?"Plan → implement → review":"Planner & critic");
-    if ($("council-mode-label")) $("council-mode-label").textContent=t(el.modeSelect.value==="council-write"?"Confirm edits":"Read-only planning");
   }
 
-  $("budget").oninput = () => {
-    const limit = $("budget").value.trim();
-    $("advanced").textContent = limit ? t('Limit') + " · " + limit : t('Advanced');
-  };
   el.modeSelect.onchange = showCouncil;
-  $("resume").onclick = () => {
-    if (!el.promptInput.value) el.promptInput.value = t("Continue the previous Council task from the last recorded result.");
-    el.promptInput.focus();
-  };
   async function editTask(fields) {
     const id = state.currentSession?.id;
     if (!id || !state.admin || state.disconnected) return;
@@ -1739,7 +2134,7 @@
     showCouncil();
     el.promptInput.focus();
   }
-  $("review").onclick = () => setMode("council");
+  $("review").onclick = () => setMode(preferredWorkMode(true));
   $("instructions").onclick = () => {
     el.promptInput.value += t("Instructions") + ': ';
     el.promptInput.oninput();
@@ -1795,6 +2190,6 @@
 
   // Exposed for lightweight Node-based unit checks without a browser.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { escapeHtml, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt, parseSseStream };
+    module.exports = { escapeHtml, highlightCode, renderCodeBlock, renderToolDescription, renderToolInput, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt, parseSseStream };
   }
 })();

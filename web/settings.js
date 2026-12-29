@@ -22,7 +22,6 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
   };
   const fields = {
     work: [
-      ["default_mode", "Default mode", {write: "Confirm edits", plan: "Plan · read only"}],
       ["send_enter", "Send with Enter"],
       ["show_environment", "Show environment in wide windows"],
     ],

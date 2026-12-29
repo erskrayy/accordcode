@@ -74,9 +74,28 @@ def desktop_api(base, token, session, work):
     reply = prompt("SLOW", "plan")
     assert "".join(e["text"] for e in reply if e["type"] == "text_delta") == "partial finished"
     assert "partial finished" in json.dumps(api(base, token, "GET", path)["messages"])
+    timed = prompt("METRICS_SAMPLE", "plan")
+    reasoning = [event for event in timed if event["type"] == "reasoning_delta"]
+    assert "".join(event["text"] for event in reasoning) == "first reasoning burstёж", reasoning
+    assert reasoning[0]["reasoning_chars_per_second"] is None
+    assert 0 < reasoning[-1]["reasoning_chars_per_second"] < 20, reasoning
+    metric = [event["metrics"] for event in timed if event["type"] == "metrics"][-1]
+    assert metric["estimated"] is False and metric["reasoning_tokens"] == 12
+    assert metric["observed_ttft_ms"] >= 0
+    assert 0 < metric["text_tokens_per_second"] < 80, metric
+    assert 0 < metric["reasoning_chars_per_second"] < 20, metric
+    assistant = [message for message in api(base,token,"GET",path)["messages"] if message["role"] == "assistant"][-1]
+    assert assistant["metrics"] == metric, assistant
     for decision in ("deny", "allow"):
         events = prompt("USE_WRITE_TOOL " + decision, "write", decision)
-        assert any(e["type"] == "permission_request" for e in events)
+        requests = [e for e in events if e["type"] == "permission_request"]
+        assert requests and all(e.get("call_id") for e in requests)
+        starts = {e["id"]: e for e in events if e["type"] == "tool_start"}
+        results = {e["id"]: e for e in events if e["type"] == "tool_result"}
+        assert all(req["call_id"] in starts and req["call_id"] in results for req in requests)
+        assert all(isinstance(e["response_index"], int) for e in starts.values())
+        saved = api(base, token, "GET", path)["messages"]
+        assert all(any(m.get("id") == req["call_id"] and m["role"] == "tool" for m in saved) for req in requests)
         assert (work / "hello.txt").exists() == (decision == "allow")
     assert (work / "hello.txt").read_text() == "hello from tool"
     print("Chat, SSE reconnect, persisted messages and permission deny/allow passed")

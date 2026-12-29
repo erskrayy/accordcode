@@ -80,7 +80,7 @@ await new Promise((resolve, reject) => {
 const cdp = new Cdp(ws);
 await cdp.send("Page.enable");
 await cdp.send("Runtime.enable");
-const desktop = process.argv[5] === "--settings-only" && process.argv[7];
+const desktop = ["--settings-only","--council-only","--transcript-only"].includes(process.argv[5]) && process.argv[7];
 await cdp.send("Page.navigate", { url: `${baseUrl}/#token=${token}${desktop ? "&desktop=1&workspace="+encodeURIComponent(process.argv[7]) : ""}` });
 
 // Token gate boots into the app and loads models/sessions from the API.
@@ -108,6 +108,13 @@ if (process.argv[5] === "--council-only") {
   process.exit(0);
 }
 
+if (process.argv[5] === "--transcript-only") {
+  const {transcriptSmoke}=await import("./transcript_cdp.mjs");
+  await transcriptSmoke(cdp,waitFor);
+  ws.close();
+  process.exit(0);
+}
+
 // Create a new chat through the UI and send a prompt.
 await waitFor(cdp, "initial session selected", "!!document.querySelector('.session-item.active')");
 const previous = await cdp.evaluate("document.querySelector('.session-item.active').dataset.id");
@@ -119,9 +126,11 @@ assert(sessionId && sessionId.startsWith("ses-"), "new session id expected");
 // Neither client validation nor a rejected Council budget should commit a turn.
 await cdp.evaluate(`document.querySelector('#prompt-input').value = 'я'.repeat(16385); document.querySelector('#composer').requestSubmit()`);
 await waitFor(cdp, 'oversized UTF-8 draft', `document.querySelector('#feedback').textContent.includes('32 KiB') && document.querySelector('#prompt-input').value.length === 16385 && !document.querySelector('.message.user')`);
-await cdp.evaluate(`document.querySelector('#review').click(); document.querySelector('#budget').value='-1'; document.querySelector('#prompt-input').value='Check this'; document.querySelector('#composer').requestSubmit()`);
-await waitFor(cdp, 'server rejected budget', `!!document.querySelector('#feedback').textContent && !document.querySelector('#send-btn').disabled && document.querySelector('#prompt-input').value === 'Check this' && !document.querySelector('.message.user')`);
-await cdp.evaluate(`document.querySelector('#budget').value=''; document.querySelector('#mode-select').value='write'; document.querySelector('#mode-select').dispatchEvent(new Event('change'))`);
+await cdp.evaluate(`document.querySelector('#review').click()`);
+await waitFor(cdp, 'obsolete Council controls removed', "!document.querySelector('#budget') && !document.querySelector('#resume') && !document.querySelector('.limits')");
+const invalidBudget=await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/messages`,{method:"POST",headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},body:JSON.stringify({text:"Check this",mode:"council",budget:"-1"})});
+assert(invalidBudget.status===400,"API must still reject invalid Council budgets");
+await cdp.evaluate(`document.querySelector('#mode-select').value='write'; document.querySelector('#mode-select').dispatchEvent(new Event('change'))`);
 
 await cdp.evaluate(`(() => {
   const input = document.getElementById('prompt-input');
@@ -204,13 +213,13 @@ await waitFor(cdp, 'restored draft', `document.querySelector('#prompt-input').va
 await cdp.evaluate(`document.querySelector('#profile').click()`);
 await waitFor(cdp, 'profile menu', `document.querySelector('#settings-open').offsetWidth > 0`);
 await cdp.evaluate(`document.querySelector('#settings-open').click()`);
-await waitFor(cdp, 'work settings', `document.querySelector('#settings').open && !!document.querySelector('[name=default_mode]')`);
-await cdp.evaluate(`document.querySelector('[name=default_mode]').value='plan'; document.querySelector('[name=default_mode]').dispatchEvent(new Event('change')); document.querySelector('#settings-nav [data-page=appearance]').click()`);
+await waitFor(cdp, 'work settings', `document.querySelector('#settings').open && !document.querySelector('[name=default_mode]')`);
+await cdp.evaluate(`document.querySelector('#settings-nav [data-page=appearance]').click()`);
 await cdp.evaluate(`for (const [key,value] of [['language','ru'],['theme','light']]) { const input = document.querySelector('[name='+key+']'); input.value=value; input.dispatchEvent(new Event('change')); } document.querySelector('#settings-save').click()`);
 await waitFor(cdp, 'saved localized settings', `document.documentElement.lang === 'ru' && document.documentElement.dataset.theme === 'light' && !document.querySelector('#settings').open`);
 assert(await cdp.evaluate(`document.querySelector('#prompt-input').value === 'New task' && document.querySelector('#new-chat').textContent.includes('Новая задача')`), 'translation must preserve the draft');
 await cdp.send('Page.reload');
-await waitFor(cdp, 'preferences after reload', `document.querySelector('#app-shell')?.hidden === false && document.documentElement.dataset.theme === 'light' && document.documentElement.lang === 'ru' && document.querySelector('#mode-select').value === 'plan' && getComputedStyle(document.documentElement).colorScheme === 'light'`);
+await waitFor(cdp, 'preferences after reload', `document.querySelector('#app-shell')?.hidden === false && document.documentElement.dataset.theme === 'light' && document.documentElement.lang === 'ru' && document.querySelector('#mode-select').value === 'write' && getComputedStyle(document.documentElement).colorScheme === 'light'`);
 
 // Mobile layout check through Emulation.
 await cdp.send("Emulation.setDeviceMetricsOverride", {

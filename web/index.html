@@ -103,16 +103,14 @@
           <i class="flurry" style="--x:87%;--y:12%;--flake:4px;--delay:-9s;--drift:25s"></i>
         </div>
       <div id="council" hidden>
-        <strong>Council</strong><span id="council-mode-label" class="council-mode-label" data-ui>Read-only planning</span><span id="progress" role="status">Planner &amp; critic</span>
-        <details class="limits">
-          <summary id="advanced">Дополнительно</summary>
-          <label>Лимит запуска <input id="budget" placeholder="20000 или $2.50" aria-describedby="limit-help"></label>
-          <small id="limit-help">Пусто — без лимита. Расход проверяется после ответа. Сумма учитывается только для моделей с известной ценой.</small>
-        </details>
-
-        <button class="icon-btn" id="resume">Continue in context</button>
+        <strong>Council</strong><span id="progress" role="status">Planner &amp; critic</span>
       </div>
       <section id="messages" class="messages" aria-live="polite"></section>
+      <nav id="prompt-nav" class="prompt-nav" aria-label="Prompt navigation" data-ui hidden>
+        <div id="prompt-ticks" class="prompt-ticks"></div>
+        <span id="prompt-position" role="status" aria-live="polite" aria-atomic="true">1 / 1</span>
+      </nav>
+      <div id="prompt-preview" class="prompt-preview" aria-hidden="true" hidden></div>
 
       <div class="task-intro">
         <div class="intro-body">
@@ -147,18 +145,13 @@
           <h2>Council</h2><p id="council-hint"></p>
         </div>
         <div class="suggestions">
-          <button id="review"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v8H8l-4 4v-4H3zM7 8h6"/></svg> Start Council review</button>
+          <button id="review"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v8H8l-4 4v-4H3zM7 8h6"/></svg> Start Council</button>
           <button id="instructions"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 3h8l4 4v10H4zM12 3v4h4M7 11h6m-6 3h4"/></svg> Add instructions</button>
         </div>
         </div>
       </div>
       <div class="compose-area">
-        <nav id="prompt-nav" class="prompt-nav" aria-label="Prompt navigation" data-ui hidden>
-          <span class="prompt-nav-label" data-ui>Prompts</span>
-          <button id="prompt-prev" type="button" data-ui aria-label="Previous prompt" title="Previous prompt" aria-keyshortcuts="Alt+ArrowUp"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 12 5-5 5 5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-          <span id="prompt-position" role="status" aria-live="polite" aria-atomic="true">1 / 1</span>
-          <button id="prompt-next" type="button" data-ui aria-label="Next prompt" title="Next prompt" aria-keyshortcuts="Alt+ArrowDown"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 8 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-        </nav>
+
       <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Commands" data-ui hidden></div>
       <form id="composer" class="composer">
         <input id="file" type="file" hidden>
@@ -189,7 +182,7 @@
             <option value="council">Council · review</option>
             <option value="council-write">Council · confirm edits</option>
           </select>
-          <button type="button" id="context-open" aria-label="Context" data-ui popovertarget="context-panel"><span></span></button>
+          <button type="button" id="context-open" aria-label="Context" data-ui popovertarget="context-panel"><span id="context-percent">—</span><svg class="context-ring" aria-hidden="true" viewBox="0 0 20 20"><circle class="context-ring-track" cx="10" cy="10" r="7"/><circle id="context-ring-fill" cx="10" cy="10" r="7" pathLength="100" transform="rotate(-90 10 10)" stroke-dasharray="0 100"/></svg></button>
           <div id="context-panel" class="popup" popover></div>
         </div>
         <div id="feedback" role="status"></div>

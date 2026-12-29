@@ -64,7 +64,7 @@ def main():
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             subprocess.run(["node", str(ROOT / "tests/platform/web_cdp.mjs"), base,
-                            token, str(port), "--council-only"], check=True, timeout=60)
+                            token, str(port), "--council-only", "", str(work)], check=True, timeout=60)
         finally:
             for process in (browser, server):
                 if process:

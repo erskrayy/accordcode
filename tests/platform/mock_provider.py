@@ -80,6 +80,29 @@ class Handler(BaseHTTPRequestHandler):
             for message in messages[last_user_index + 1 :]
             if message.get("role") == "tool"
         ]
+        if "METRICS_SAMPLE" in user_text and not tool_results:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            events = [
+                {"choices":[{"index":0,"delta":{"reasoning_content":"first reasoning burst"},"finish_reason":None}]},
+                {"choices":[{"index":0,"delta":{"reasoning_content":"ёж"},"finish_reason":None}]},
+                {"choices":[{"index":0,"delta":{"content":"Final answer "},"finish_reason":None}]},
+                {"choices":[{"index":0,"delta":{"content":"from metrics fixture"},"finish_reason":None}]},
+                {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]},
+                {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":12}}},
+            ]
+            try:
+                for index, event in enumerate(events):
+                    if index in (1, 3):
+                        time.sleep(0.25)
+                    self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if "FAIL_500" in user_text and not tool_results:
             self.send_json(500, {"error": {"message": "mock server error"}})
             return
