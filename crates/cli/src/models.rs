@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use accordcode_domain::{
     AccordError, ConnectionId, ConnectionProfile, ConnectionStore, ModelCache, ModelInfo, Result,
@@ -105,20 +108,31 @@ pub async fn refresh_connection(
 }
 
 pub fn cache_models(profile: &ConnectionProfile) -> Vec<ModelInfo> {
-    if let Some(cache) = &profile.model_cache
-        && !cache.models.is_empty()
-    {
-        return cache.models.clone();
-    }
+    // Editing the manual/default model does not invalidate fetched metadata.
+    // List every routable ID, in configured order, without losing cache-only
+    // IDs or silently hiding a custom model when a cache is present.
+    let cached = profile
+        .model_cache
+        .as_ref()
+        .map_or(&[][..], |c| c.models.as_slice());
+    let metadata: HashMap<_, _> = cached.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut seen = HashSet::new();
     profile
         .model_ids
         .iter()
-        .map(|id| ModelInfo {
-            id: id.clone(),
-            context_window: None,
-            price_in: None,
-            price_out: None,
-            free: false,
+        .chain(cached.iter().map(|m| &m.id))
+        .filter(|id| seen.insert(id.as_str()))
+        .map(|id| {
+            metadata
+                .get(id.as_str())
+                .map(|info| (**info).clone())
+                .unwrap_or_else(|| ModelInfo {
+                    id: id.clone(),
+                    context_window: None,
+                    price_in: None,
+                    price_out: None,
+                    free: false,
+                })
         })
         .collect()
 }
@@ -176,6 +190,17 @@ mod context_window_tests {
                 fetched_at: 0,
             }),
         };
+        // A hand-entered default can coexist with an already-cached catalog.
+        profile.model_ids = vec!["manual".into(), "m".into()];
+        let listed = cache_models(&profile);
+        assert_eq!(
+            listed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["manual", "m"]
+        );
+        assert_eq!(listed[0].context_window, None);
+        assert_eq!(listed[1].context_window, Some(32768));
+        profile.model_ids.pop();
+        assert_eq!(cache_models(&profile), listed);
         assert_eq!(context_window(&profile, "m", 128000), (32768, true));
         assert_eq!(context_window(&profile, "other", 128000), (128000, false));
         profile.model_cache.as_mut().unwrap().models[0].context_window = Some(2);

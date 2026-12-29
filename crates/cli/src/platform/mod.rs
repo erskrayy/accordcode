@@ -4,8 +4,10 @@
 //! connection store; they do not implement a second agent core.
 
 pub mod acp;
+pub mod extensions;
 pub mod remote;
 pub mod runner;
 pub mod server;
 pub mod update;
 pub mod web;
+pub mod workspace;

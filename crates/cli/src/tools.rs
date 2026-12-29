@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 14] = [
+pub const TOOL_NAMES: [&str; 16] = [
     "lsp",
     "scout",
     "read_file",
@@ -32,9 +32,15 @@ pub const TOOL_NAMES: [&str; 14] = [
     "todo_write",
     "web_search",
     "web_fetch",
+    "mcp_list",
+    "mcp_call",
 ];
 
 /// File-modifying tools that require normal (non read-only) permissions.
+pub fn is_mcp_tool(name: &str) -> bool {
+    matches!(name, "mcp_list" | "mcp_call")
+}
+
 pub fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
@@ -89,6 +95,9 @@ impl ToolOutcome {
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
+        ToolDefinition { name:"mcp_list".into(), description:"List tools offered by an explicitly configured local MCP server. Launch requires one-time approval.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["server"],"properties":{"server":{"type":"string"}}}) },
+        ToolDefinition { name:"mcp_call".into(), description:"Call an MCP tool using its discovered name and input schema. Every launch and operation requires one-time approval.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["server","tool"],"properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}}}) },
+
         ToolDefinition {
             name: "lsp".into(),
             description: "Inspect workspace diagnostics or navigate to definitions/references. For navigation supply 1-based line and UTF-16 column.".into(),
@@ -254,6 +263,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 
 pub fn description_for(name: &str, input: &Value) -> String {
     match name {
+        "mcp_list" | "mcp_call" => format!("MCP {name}: {input}"),
         "read_file" => format!(
             "{} {}",
             input["path"].as_str().unwrap_or("?"),
@@ -634,7 +644,7 @@ pub async fn execute(
     if let Some(reason) = runtime.access.blocked(name) {
         return ToolOutcome::error(reason);
     }
-    if runtime.read_only && (is_write_tool(name) || name == "bash") {
+    if runtime.read_only && (is_write_tool(name) || name == "bash" || is_mcp_tool(name)) {
         return ToolOutcome::error("Plan mode is read-only: this tool is disabled");
     }
     match name {
@@ -1122,7 +1132,9 @@ impl ToolAccess {
     }
 
     pub fn blocked(&self, tool: &str) -> Option<&'static str> {
-        if self.no_network && matches!(tool, "web_fetch" | "web_search") {
+        if is_mcp_tool(tool) && (self.no_network || self.read_only()) {
+            Some("MCP disabled in read-only and no-network modes")
+        } else if self.no_network && matches!(tool, "web_fetch" | "web_search") {
             Some("Web tools are disabled by --no-network")
         } else if self.read_only() && (is_write_tool(tool) || tool == "bash") {
             Some("Writes and shell commands are disabled by --sandbox read-only")

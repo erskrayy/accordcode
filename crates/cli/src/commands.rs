@@ -15,6 +15,7 @@ use crate::{
 
 mod plugins;
 pub use plugins::handle_plugins;
+pub(crate) use plugins::{desktop_plugin_action, desktop_plugin_list};
 
 pub struct CommandSpec {
     pub name: &'static str,

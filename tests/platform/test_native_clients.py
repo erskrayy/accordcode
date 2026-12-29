@@ -1,0 +1,223 @@
+"""Private desktop IPC regressions. Set ACCORDCODE_TEST_GTK=1 under Xvfb for UI smoke."""
+import io
+import json
+import os
+import shutil
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop"))
+from native_rpc import Turn, discover, read_bootstrap
+
+ENGINE = '''#!/usr/bin/python3
+import json, sys
+def emit(kind, **args):
+    print(json.dumps(dict(type=kind, **args)), flush=True)
+assert sys.argv[1:4] == ["providers", "--stdio", "--storage"]
+envelope = json.loads(sys.stdin.readline())
+req = envelope["request"]
+if req["type"] == "discover":
+    emit("capabilities", catalog={"native":[{"client":"codex","installed":True},
+                                          {"client":"opencode","installed":False}]})
+    emit("finished")
+else:
+    assert req["type"] == "native" and req["client"] == "codex"
+    if req["prompt"] == "lost":
+        sys.exit(0)
+    emit("session", id="fixture-id", resumed="resume" in req)
+    emit("session_options", resume=True)
+    if "resume" in req:
+        assert req["resume"] == "fixture-id"
+        emit("message", text="Follow-up")
+        emit("finished")
+    else:
+        emit("approval", id="fixture-id", tool="Read", summary="README.md")
+        reply = json.loads(sys.stdin.readline())
+        if reply["type"] == "cancel":
+            emit("cancelled")
+        else:
+            assert reply == {"type":"decide","id":"fixture-id","allow":False}
+            emit("approval_closed", id="fixture-id")
+            emit("message", text="Denied; no action taken.")
+            emit("finished")
+'''
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name)
+        self.engine = self.path / "fixture"
+        self.engine.write_text(ENGINE)
+        self.engine.chmod(0o700)
+
+
+class Protocol(Fixture):
+    def test_discovery_and_streams(self):
+        self.assertTrue(discover(self.engine, self.path, self.path)["codex"]["installed"])
+        for control in ({"type": "decide", "id": "fixture-id", "allow": False}, {"type": "cancel"}):
+            turn = Turn(self.engine, self.path, self.path, "codex", "review")
+            seen = []
+            while True:
+                event = turn.events.get(timeout=3)
+                seen.append(event["type"])
+                if event["type"] == "approval":
+                    self.assertTrue(turn.control(control))
+                if event["type"] in ("finished", "cancelled", "error"):
+                    break
+            self.assertEqual(seen[:3], ["session", "session_options", "approval"])
+            expected = ["cancelled"] if control["type"] == "cancel" else ["approval_closed", "message", "finished"]
+            self.assertEqual(seen[3:], expected)
+            turn.thread.join(timeout=3)
+            self.assertFalse(turn.thread.is_alive())
+            self.assertEqual(turn.proc.returncode, 0)
+
+    def test_disconnect_not_success(self):
+        turn = Turn(self.engine, self.path, self.path, "codex", "lost")
+        self.assertEqual(turn.events.get(timeout=3), {"type": "error", "code": "disconnected"})
+        turn.thread.join(3)
+
+    def test_bootstrap_bounded_and_exact(self):
+        token = b"a" * 64
+        for data in (b"ACCORDCODE_SERVER_URL=http://127.0.0.1:8100\nACCORDCODE_SERVER_TOKEN=" + token + b"\n",
+                     b"ACCORDCODE_SERVER_URL=http://127.0.0.1:99999\nACCORDCODE_SERVER_TOKEN=" + token + b"\n",
+                     b"http://127.0.0.1:8100\n" + token + b"\n", b""):
+            read, write = os.pipe()
+            with io.FileIO(read) as src, io.FileIO(write, "wb") as dst:
+                dst.write(data)
+                if data.startswith(b"ACCORDCODE_SERVER_URL=http://127.0.0.1:8100"):
+                    self.assertEqual(read_bootstrap(src), ("http://127.0.0.1:8100", token.decode()))
+                else:
+                    with self.assertRaises(OSError):
+                        read_bootstrap(src, timeout=0.05)
+
+
+@unittest.skipUnless(os.environ.get("ACCORDCODE_TEST_ENGINE"), "Set to the built accordcode binary")
+class RustEngine(Fixture):
+    def test_all_client_adapters(self):
+        binary = Path(os.environ["ACCORDCODE_TEST_ENGINE"]).resolve()
+        assert binary.is_file()
+        project, home, storage, path = (self.path / n for n in ("project", "home", "storage", "bin"))
+        for d in (project, home, storage, path):
+            d.mkdir(mode=0o700)
+        fixture = Path(__file__).resolve().parents[2] / "crates/cli/tests/fixtures/native_client.py"
+        for name in ("codex", "claude", "opencode"):
+            shutil.copyfile(fixture, path / name)
+            (path / name).chmod(0o700)
+        (path / "python3").symlink_to(sys.executable)
+        with patch.dict(os.environ, {"HOME": str(home), "PATH": str(path)}, clear=True):
+            catalog = discover(binary, storage, project)
+            self.assertEqual(set(catalog), {"codex", "claude", "opencode"})
+            self.assertTrue(all(row["installed"] for row in catalog.values()))
+            self.assertFalse((project / "starts").exists())
+            for client in catalog:
+                session = None
+                for case in ("deny", "resume", "cancel"):
+                    with self.subTest(client=client, case=case):
+                        (project / "case").write_text(case)
+                        turn = Turn(binary, storage, project, client, "fixture private prompt\nsecond line",
+                                    session if case == "resume" else None)
+                        output = []
+                        while True:
+                            event = turn.events.get(timeout=8)
+                            if event["type"] == "session":
+                                session = event["id"]
+                            elif event["type"] == "message":
+                                output.append(event["text"])
+                            elif event["type"] == "approval":
+                                self.assertIn("git status", event["summary"])
+                                control = ({"type": "cancel"} if case == "cancel" else
+                                           {"type": "decide", "id": event["id"], "allow": False})
+                                self.assertTrue(turn.control(control))
+                            elif event["type"] in ("finished", "error", "cancelled"):
+                                self.assertEqual(event["type"], "cancelled" if case == "cancel" else "finished")
+                                break
+                        turn.thread.join(3)
+                        self.assertFalse(turn.thread.is_alive())
+                        self.assertNotIn("sk-fixture", "".join(output))
+
+
+@unittest.skipUnless(os.environ.get("ACCORDCODE_TEST_GTK") == "1", "Run under GTK display / Xvfb")
+class Graphical(Fixture):
+    def test_cross_workspace_resume_validates_saved_session(self):
+        from desktop import Desktop
+        window = object()
+        host = Desktop.__new__(Desktop)
+        host.windows = {window: self.path}
+        child = Mock()
+        child.poll.return_value = None
+        host.servers = {self.path: (child, "http://127.0.0.1:3456", "fixture-token", None)}
+        host.new = Mock()
+        output = io.BytesIO(json.dumps({"id": "archived-1", "cwd": str(self.path)}).encode())
+        output.status = 200
+        with patch("desktop.HTTPConnection") as http, patch("desktop.error") as error:
+            client = http.return_value
+            client.getresponse.return_value = output
+            host.open_recent(window, "resume", "archived-1")
+            client.request.assert_called_once_with("GET", "/api/v1/sessions/archived-1",
+                                                   headers={"Authorization": "Bearer fixture-token"})
+            host.new.assert_called_once_with(self.path, "archived-1")
+            host.open_recent(window, "resume", "../bad-path")
+            self.assertEqual(client.request.call_count, 1)
+            self.assertEqual(host.new.call_count, 1)
+            error.assert_called_once()
+
+    def test_ui_approval_followup_and_readonly(self):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import GLib, Gtk
+        from native_clients import ClientWindow
+
+        def wait(condition):
+            limit = time.monotonic() + 4
+            context = GLib.MainContext.default()
+            while not condition():
+                context.iteration(False)
+                if time.monotonic() > limit:
+                    self.fail("timed out waiting for GTK")
+                time.sleep(0.005)
+
+        Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
+        parent = Gtk.Window()
+        parent.show()
+        self.addCleanup(parent.destroy)
+        for sandbox in ("read-only", "workspace-write"):
+            panel = ClientWindow(parent, self.engine, self.path, self.path, sandbox)
+            wait(lambda: not panel.refreshing)
+            panel.input.get_buffer().set_text("Review")
+            self.assertFalse(panel.send.get_sensitive())
+            self.assertFalse(panel.trust.get_active())
+            if sandbox == "read-only":
+                self.assertFalse(panel.send.get_sensitive())
+            else:
+                panel.trust.set_active(True)
+                self.assertTrue(panel.send.get_sensitive())
+                panel.send.clicked()
+                wait(lambda: panel.pending)
+                panel.decide("fixture-id", False)
+                wait(lambda: not panel.turn)
+                self.assertFalse(panel.pending)
+                self.assertEqual(panel.session, "fixture-id")
+                self.assertTrue(panel.resume_allowed)
+                panel.input.get_buffer().set_text("Continue")
+                panel.send.clicked()
+                wait(lambda: not panel.turn)
+                buf = panel.log.get_buffer()
+                text = buf.get_text(*buf.get_bounds(), True)
+                self.assertIn("Denied; no action taken.", text)
+                self.assertIn("Follow-up", text)
+                panel.fresh.clicked()
+                self.assertIsNone(panel.session)
+                panel.combo.set_active_id("opencode")
+                panel.input.get_buffer().set_text("Test")
+                self.assertFalse(panel.send.get_sensitive())
+            panel.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

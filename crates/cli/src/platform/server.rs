@@ -98,7 +98,7 @@ struct AppState {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct DesktopPreferences {
     theme: String,
     font_size: u8,
@@ -107,17 +107,55 @@ struct DesktopPreferences {
     show_environment: bool,
     language: String,
     send_enter: bool,
+    transcript_width: String,
+    interface_font: String,
+    code_font: String,
+    code_font_size: u8,
+    reduced_motion: bool,
+    high_contrast: bool,
+    scroll_on_send: bool,
+}
+
+impl Default for DesktopPreferences {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            font_size: 14,
+            default_mode: "write".into(),
+            transcript: "normal".into(),
+            show_environment: true,
+            language: "en".into(),
+            send_enter: true,
+            transcript_width: "normal".into(),
+            interface_font: "system".into(),
+            code_font: "system".into(),
+            code_font_size: 13,
+            reduced_motion: false,
+            high_contrast: false,
+            scroll_on_send: true,
+        }
+    }
 }
 
 impl DesktopPreferences {
     fn parse(value: Value) -> std::result::Result<Self, Resp> {
         let invalid = || bad_request("Invalid desktop preferences");
         let prefs: Self = serde_json::from_value(value).map_err(|_| invalid())?;
-        if matches!(prefs.theme.as_str(), "dark" | "dim" | "light")
+        if matches!(prefs.theme.as_str(), "system" | "dark" | "dim" | "light")
             && (13..=19).contains(&prefs.font_size)
             && matches!(prefs.default_mode.as_str(), "write" | "plan")
             && matches!(prefs.transcript.as_str(), "normal" | "focus" | "verbose")
             && matches!(prefs.language.as_str(), "en" | "ru")
+            && matches!(
+                prefs.transcript_width.as_str(),
+                "narrow" | "normal" | "wide"
+            )
+            && matches!(prefs.interface_font.as_str(), "system" | "sans" | "serif")
+            && matches!(
+                prefs.code_font.as_str(),
+                "system" | "jetbrains" | "monospace"
+            )
+            && (11..=20).contains(&prefs.code_font_size)
         {
             Ok(prefs)
         } else {
@@ -154,15 +192,9 @@ impl AppState {
                 Ok(bytes) => DesktopPreferences::parse(
                     serde_json::from_slice(&bytes).map_err(|_| failure())?,
                 )?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => DesktopPreferences {
-                    theme: "dark".into(),
-                    font_size: 14,
-                    default_mode: "write".into(),
-                    transcript: "normal".into(),
-                    show_environment: true,
-                    language: "en".into(),
-                    send_enter: true,
-                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    DesktopPreferences::default()
+                }
                 Err(_) => return Err(failure()),
             }
         };
@@ -693,6 +725,70 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
 
     let role = caller.role()?;
     match segments.as_slice() {
+        ["api", "v1", "desktop", "usage"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            super::extensions::usage(&state.platform)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "extensions"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            super::extensions::snapshot(&state.platform)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "extensions", "plugins"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let body = read_json(req, 8192).await?;
+            super::extensions::plugins(&state.platform, body)
+                .await
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "extensions", "agent"] if method == hyper::Method::PUT => {
+            caller.require_admin()?;
+            let body = read_json(req, 8192).await?;
+            super::extensions::agent(&state.platform, body)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "extensions", "hooks"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let body = read_json(req, 8192).await?;
+            super::extensions::hooks(&state.platform, body)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "workspace"]
+            if method == hyper::Method::GET || method == hyper::Method::POST =>
+        {
+            caller.require_admin()?;
+            if method == hyper::Method::POST {
+                let body = read_json(req, 1024).await?;
+                if body
+                    .as_object()
+                    .is_none_or(|o| o.len() != 1 || o.get("trust") != Some(&Value::Bool(true)))
+                {
+                    return Err(bad_request("Confirm trust for the current workspace"));
+                }
+                if state.platform.config.access.read_only() {
+                    return Err(bad_request(
+                        "Read-only workspace: cannot change trust settings",
+                    ));
+                }
+                let _lock = super::extensions::config_lock(&state.platform.storage)
+                    .map_err(accord_error)?;
+                state
+                    .platform
+                    .config
+                    .trust_and_load(&state.platform.cwd)
+                    .map_err(accord_error)?;
+            }
+            super::workspace::get(&state.platform)
+                .await
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
         ["api", "v1", "desktop", "preferences"] => {
             caller.require_admin()?;
             let update = match method {
@@ -708,6 +804,71 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             };
             state.desktop_preferences(update)
         }
+        ["api", "v1", "desktop", "mcp"]
+            if method == hyper::Method::GET || method == hyper::Method::PUT =>
+        {
+            caller.require_admin()?;
+            let store = &state.platform.config;
+            if method == hyper::Method::PUT {
+                let body = read_json(req, 65536).await?;
+                let document: crate::mcp::Servers = serde_json::from_value(body)
+                    .map_err(|_| bad_request("Expected MCP servers configuration"))?;
+                store.save_mcp(&document).map_err(accord_error)?;
+            }
+            let document = store.load_mcp().map_err(accord_error)?;
+            let config = state.platform.load_config().map_err(accord_error)?;
+            let reason =
+                crate::mcp::availability(&state.platform.cwd, &store.mcp_path(), &store.access)
+                    .or_else(|| {
+                        (!config.is_directory_trusted(&state.platform.cwd))
+                            .then_some("Trust the workspace before enabling MCP tools")
+                    });
+            Ok(json_response(
+                StatusCode::OK,
+                json!({"servers":document.servers,"available":reason.is_none(),"reason":reason}),
+            ))
+        }
+        ["api", "v1", "desktop", "mcp", "test"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let body = read_json(req, 2048).await?;
+            let id = body
+                .as_object()
+                .filter(|v| v.len() == 1)
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|id| crate::mcp::valid_id(id))
+                .ok_or_else(|| bad_request("Expected configured MCP server ID"))?;
+            let store = &state.platform.config;
+            if let Some(reason) =
+                crate::mcp::availability(&state.platform.cwd, &store.mcp_path(), &store.access)
+            {
+                return Err(bad_request(reason));
+            }
+            let servers = store.load_mcp().map_err(accord_error)?;
+            let server = servers
+                .servers
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| bad_request("Unknown MCP server"))?;
+            let call = crate::mcp::Call {
+                server: id.to_owned(),
+                tool: None,
+                arguments: None,
+            };
+            let result = crate::mcp::run(
+                server,
+                &state.platform.cwd,
+                &store.access,
+                &call,
+                &accordcode_domain::Cancellation::default(),
+            )
+            .await
+            .map_err(bad_request)?;
+            Ok(json_response(
+                StatusCode::OK,
+                json!({"id":id,"tools":result["tools"]}),
+            ))
+        }
         ["api", "v1", "models"] if method == hyper::Method::GET => state
             .platform
             .connections_snapshot()
@@ -715,9 +876,14 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             .map_err(accord_error),
         ["api", "v1", "sessions"] if method == hyper::Method::GET => {
             let archived = query_param(query.as_deref(), "archived").as_deref() == Some("true");
+            let current = match query_param(query.as_deref(), "workspace").as_deref() {
+                None => false,
+                Some("current") => true,
+                Some(_) => return Err(bad_request("Expected workspace=current or omit workspace")),
+            };
             state
                 .platform
-                .list_sessions(archived)
+                .list_sessions(archived, current)
                 .map(|sessions| {
                     json_response(
                         StatusCode::OK,
@@ -742,11 +908,75 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         ["api", "v1", "sessions", id, "fork"] if method == hyper::Method::POST => {
             caller.require_admin()?;
             check_id(id)?;
+            let _existing = state
+                .platform
+                .sessions
+                .open_existing(id)
+                .map_err(accord_error)?;
+            let hub = state.platform.hub(id);
+            let _mutation = hub.mutation.lock().unwrap();
             if state.platform.running(id).is_some() {
                 return Err(bad_request("Stop the active prompt before forking"));
             }
             let fork = state.platform.sessions.fork(id).map_err(accord_error)?;
             Ok(json_response(StatusCode::CREATED, json!({"id": fork})))
+        }
+        ["api", "v1", "sessions", id] if method == hyper::Method::PATCH => {
+            caller.require_admin()?;
+            check_id(id)?;
+            let body = read_json(req, 2048).await?;
+            let fields = body
+                .as_object()
+                .ok_or_else(|| bad_request("Expected session settings"))?;
+            if fields.is_empty()
+                || fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "name" | "pinned" | "archived"))
+            {
+                return Err(bad_request("Expected name, pinned or archived"));
+            }
+            let name = match fields.get("name") {
+                Some(Value::Null) => Some(None),
+                Some(Value::String(value)) => Some(Some(
+                    super::runner::validate_session_name(value)
+                        .map_err(accord_error)?
+                        .to_owned(),
+                )),
+                Some(_) => return Err(bad_request("Expected a name string or null")),
+                None => None,
+            };
+            let boolean = |key: &str| {
+                fields
+                    .get(key)
+                    .map(|v| {
+                        v.as_bool()
+                            .ok_or_else(|| bad_request("Expected a boolean setting"))
+                    })
+                    .transpose()
+            };
+            let pinned = boolean("pinned")?;
+            let archived = boolean("archived")?;
+            let (_log, transcript) = state.platform.sessions.load(id).map_err(accord_error)?;
+            let hub = state.platform.hub(id);
+            let _mutation = hub.mutation.lock().unwrap();
+            if archived == Some(true) && state.platform.running(id).is_some() {
+                return Err(error_response(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "Stop the active prompt before archiving",
+                ));
+            }
+            state
+                .platform
+                .sessions
+                .patch_preferences(id, name, pinned, archived)
+                .map_err(accord_error)?;
+            let meta = state
+                .platform
+                .sessions
+                .metadata(&transcript)
+                .map_err(accord_error)?;
+            Ok(json_response(StatusCode::OK, json!({"session":meta})))
         }
         ["api", "v1", "sessions", id] if method == hyper::Method::GET => {
             check_id(id)?;
@@ -911,6 +1141,13 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad_request("Expected model field"))?;
             let connection_id = body.get("connection_id").and_then(Value::as_str);
+            let _existing = state
+                .platform
+                .sessions
+                .open_existing(id)
+                .map_err(accord_error)?;
+            let hub = state.platform.hub(id);
+            let _mutation = hub.mutation.lock().unwrap();
             if state.platform.running(id).is_some() {
                 return Err(error_response(
                     StatusCode::CONFLICT,
@@ -1301,7 +1538,9 @@ fn openapi_spec() -> Value {
                         "cost_usd": {"type": "number"},
                         "cost_known": {"type": "boolean"},
                         "has_council": {"type": "boolean"},
-                        "pinned": {"type": "boolean"}
+                        "pinned": {"type": "boolean"},
+                        "archived": {"type": "boolean"},
+                        "name": {"type": ["string","null"]}
                     }
                 },
                 "PromptRequest": {
@@ -1328,15 +1567,28 @@ fn openapi_spec() -> Value {
             "/health": {"get": {"summary": "Health check", "security": [], "responses": {"200": {"description": "OK"}}}},
             "/version": {"get": {"summary": "Server version", "security": [], "responses": {"200": {"description": "OK"}}}},
             "/openapi.json": {"get": {"summary": "OpenAPI description", "security": [], "responses": {"200": {"description": "OK"}}}},
+            "/desktop/extensions": {"get":{"summary":"Plugin, skill, command and hook metadata (admin)","responses":{"200":{"description":"Extension settings"}}}},
+            "/desktop/extensions/plugins": {"post":{"summary":"Browse, import disabled Markdown, enable or disable a plugin (admin)","responses":{"200":{"description":"Plugin operation result"},"400":{"description":"Invalid request"}}}},
+            "/desktop/extensions/agent": {"put":{"summary":"Update global reasoning and context preferences (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid request"}}}},
+            "/desktop/extensions/hooks": {"post":{"summary":"Remove an existing hook after explicit confirmation (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid or stale request"}}}},
+            "/desktop/usage": {"get":{"summary":"Retained local API usage metrics, not provider quota (admin)","responses":{"200":{"description":"Local counters"}}}},
             "/desktop/preferences": {
                 "get": {"summary":"Desktop preferences and workspace metadata (admin)", "responses":{"200":{"description":"Preferences"}}},
                 "put": {"summary":"Replace desktop preferences (admin)", "responses":{"200":{"description":"Saved preferences"}}}
             },
+            "/desktop/mcp": {
+                "get":{"summary":"Read private local MCP stdio settings (admin)","responses":{"200":{"description":"Server configurations and workspace availability"}}},
+                "put":{"summary":"Validate and replace local MCP stdio settings (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid configuration"}}}
+            },
+            "/desktop/mcp/test":{"post":{"summary":"Explicitly launch an installed MCP stdio server and list tools (admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
             "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
             "/sessions": {
                 "get": {
                     "summary": "List sessions",
-                    "parameters": [{"name": "archived", "in": "query", "schema": {"type": "boolean"}}],
+                    "parameters": [
+                        {"name": "archived", "in": "query", "schema": {"type": "boolean"}},
+                        {"name": "workspace","in":"query","schema":{"type":"string","enum":["current"]}}
+                    ],
                     "responses": {"200": {"description": "OK"}}
                 },
                 "post": {
@@ -1346,6 +1598,12 @@ fn openapi_spec() -> Value {
                 }
             },
             "/sessions/{id}": {
+                "patch": {
+                    "summary":"Rename, pin, archive or restore a session (admin)",
+                    "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"minProperties":1,"properties":{"name":{"type":["string","null"],"maxLength":120},"pinned":{"type":"boolean"},"archived":{"type":"boolean"}}}}}},
+                    "responses":{"200":{"description":"Updated session metadata"},"400":{"description":"Invalid settings"},"403":{"description":"Admin required"},"404":{"description":"Not found"},"409":{"description":"Session running"}}
+                },
                 "get": {
                     "summary": "Session detail with messages, cost and context",
                     "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],

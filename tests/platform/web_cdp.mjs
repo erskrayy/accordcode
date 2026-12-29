@@ -83,7 +83,7 @@ await cdp.send("Runtime.enable");
 await cdp.send("Page.navigate", { url: `${baseUrl}/#token=${token}` });
 
 // Token gate boots into the app and loads models/sessions from the API.
-await waitFor(cdp, "app shell boot", "!document.getElementById('app-shell').hidden && document.getElementById('session-list') !== null");
+await waitFor(cdp, "app shell boot", "document.getElementById('app-shell')?.hidden === false && document.getElementById('session-list') !== null");
 await waitFor(cdp, "models loaded", "document.getElementById('connection-summary').textContent.includes('Mock')");
 await waitFor(cdp, "sessions and models rendered", `
   document.querySelectorAll('#model-select option').length >= 1 &&
@@ -92,6 +92,13 @@ await waitFor(cdp, "sessions and models rendered", `
 const leaked = await cdp.evaluate("document.documentElement.outerHTML");
 assert(!leaked.includes(token), "token must not remain in DOM");
 assert(!leaked.includes("dummy-web-key"), "provider key must never reach the browser");
+
+if (process.argv[5] === "--settings-only") {
+  const {settingsSmoke} = await import("./settings_cdp.mjs");
+  await settingsSmoke(cdp,waitFor,process.argv[6]);
+  ws.close();
+  process.exit(0);
+}
 
 // Create a new chat through the UI and send a prompt.
 await waitFor(cdp, "initial session selected", "!!document.querySelector('.session-item.active')");
@@ -149,6 +156,38 @@ await waitFor(cdp, "partial output before cancel", "[...document.querySelectorAl
 await cdp.evaluate("document.getElementById('stop-btn').click()");
 await waitFor(cdp, "cancelled generation finished", "document.getElementById('stop-btn').hidden && document.getElementById('status-stat').textContent === 'Ready'");
 
+// Metadata changes use the actual authenticated API; archive is reversible and read-only here.
+async function taskAction(id) {
+  await cdp.evaluate(`document.querySelector('#task-menu-open').click();document.getElementById(${JSON.stringify(id)}).click()`);
+}
+await taskAction("task-rename");
+await waitFor(cdp, "rename dialog", "document.querySelector('#rename-task').open");
+await cdp.evaluate(`document.querySelector('#rename-value').value = 'Desktop review'; document.querySelector('#rename-form').requestSubmit()`);
+await waitFor(cdp, "renamed task", "document.querySelector('#session-title').textContent === 'Desktop review' && !document.querySelector('#task-menu-open').disabled");
+await taskAction("task-pin");
+await waitFor(cdp, "pinned marker", "document.querySelector('.session-item.active .pinned-badge')?.textContent === 'Pinned' && !document.querySelector('#task-menu-open').disabled");
+await taskAction("task-archive");
+await waitFor(cdp, "archived read-only view", "document.querySelector('#archive-view').getAttribute('aria-pressed') === 'true' && document.querySelector('#send-btn').disabled && !document.querySelector('#task-menu-open').disabled");
+await taskAction("task-archive");
+await waitFor(cdp, "restored task", "document.querySelector('#archive-view').getAttribute('aria-pressed') === 'false' && !document.querySelector('#send-btn').disabled");
+
+// Lose just the POST acknowledgement AFTER the server accepts the prompt. Recovery
+// must read the same task, never call POST /messages twice or silently discard a draft.
+await cdp.evaluate(`window.fixturePosts=0;
+  window.fixtureFetch=window.fetch.bind(window);
+  window.fetch=async (...args) => {
+    if (String(args[0]).endsWith('/messages') && args[1]?.method==='POST') {
+      window.fixturePosts++; const response=await window.fixtureFetch(...args);
+      if (window.fixturePosts === 1 && response.ok) throw new TypeError('fixture: lost response');
+      return response;
+    }
+    return window.fixtureFetch(...args);
+  };
+  document.querySelector('#prompt-input').value='Delivery audit'; document.querySelector('#composer').requestSubmit();`);
+await waitFor(cdp, "unknown delivery guarded", "document.querySelector('#feedback .feedback-action') && document.querySelector('#send-btn').disabled");
+await cdp.evaluate("document.querySelector('#feedback .feedback-action').click()");
+await waitFor(cdp, "reconnected without replay", "window.fixturePosts === 1 && !document.querySelector('#send-btn').disabled && [...document.querySelectorAll('.message.assistant')].some(e=>e.textContent.includes('Mock reply: Delivery audit'))");
+await cdp.evaluate("window.fetch=window.fixtureFetch;delete window.fixtureFetch;");
 // Keep drafts scoped to the task; never translate user input when switching languages.
 await cdp.evaluate(`document.querySelector('#prompt-input').value = 'New task'; document.querySelector('[data-id="${previous}"].session-item').click()`);
 await waitFor(cdp, 'empty draft in previous task', `document.querySelector('.session-item.active').dataset.id === '${previous}' && !document.querySelector('#prompt-input').value`);

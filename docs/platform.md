@@ -41,9 +41,10 @@ Endpoints (all under `/api/v1`, versioned; full schema at
 | GET | `/openapi.json` | OpenAPI 3.1 description |
 | GET | `/models` | connections + cached models (never auth/key/headers) |
 | GET/PUT | `/desktop/preferences` | read or replace shared desktop settings (admin) |
-| GET | `/sessions?archived=` | list persisted sessions |
+| GET | `/sessions?archived=false&workspace=current` | list active or archived sessions, pinned first then newest; omit `workspace` to include all folders |
 | POST | `/sessions` | create session (`name`, `model`, `connection_id`) |
 | GET | `/sessions/{id}` | messages, cost, context, todos, running state |
+| PATCH | `/sessions/{id}` | rename, pin, archive or restore (admin); accepts any of `{"name":"Build","pinned":true,"archived":false}`; `name:null` resets title |
 | GET | `/sessions/{id}/messages` | message history |
 | POST | `/sessions/{id}/fork` | copy an idle session (admin) -> 201 |
 | POST | `/sessions/{id}/messages` | send prompt (`text` up to 32 KiB UTF-8, `mode`, `model`, `connection_id`, `budget`) -> 202 |
@@ -59,11 +60,13 @@ Endpoints (all under `/api/v1`, versioned; full schema at
 | GET | `/devices/me` | device approval/file-access status |
 | POST | `/devices/pair` | pair using one-time code (public) |
 
+Session detail returns metadata even for archived sessions. Archiving does not delete messages or snapshots. An active generation must stop before its session can be archived; restore an archived session before sending. Reading an old transcript from a different folder is supported, but resuming requires opening its original workspace so tools operate on the correct project.
+
 ### Modes, permissions and streaming
 
 `mode` values: `plan` (read-only), `write` (confirm tool writes and `bash` via
 permission requests), `auto` (no prompts; still subject to config deny rules
-and sandbox). Only one generation may run per session at a time (409).
+and sandbox). Only one generation may run per session in a server process; a rejected duplicate prompt does not change the session model.
 
 Admins can start `council` (review) or `council-write` (confirm edits) in a
 new session or continue a previous Council discussion. Optional `budget` is a

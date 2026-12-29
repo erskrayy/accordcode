@@ -59,6 +59,8 @@ pub struct Price {
 pub struct AppConfig {
     #[serde(skip)]
     project: Preferences,
+    #[serde(skip)]
+    pub mcp: crate::mcp::Servers,
     #[serde(default)]
     pub reasoning_effort: accordcode_domain::ReasoningEffort,
     #[serde(default)]
@@ -85,6 +87,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             project: Preferences::default(),
+            mcp: Default::default(),
             reasoning_effort: Default::default(),
             permissions: Permissions::default(),
             hooks: Vec::new(),
@@ -177,7 +180,7 @@ impl ConfigStore {
     }
 
     pub fn load(&self) -> Result<AppConfig> {
-        match fs::read_to_string(&self.path) {
+        let mut config = match fs::read_to_string(&self.path) {
             Ok(text) => {
                 let mut config: AppConfig = serde_json::from_str(&text)
                     .map_err(|_| storage_error("Invalid AccordCode config.json"))?;
@@ -186,7 +189,21 @@ impl ConfigStore {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
             Err(_) => Err(storage_error("Cannot read AccordCode config.json")),
-        }
+        }?;
+        config.mcp = self.load_mcp().unwrap_or_default();
+        Ok(config)
+    }
+
+    pub fn mcp_path(&self) -> PathBuf {
+        self.path.with_file_name("mcp-servers.json")
+    }
+
+    pub fn load_mcp(&self) -> Result<crate::mcp::Servers> {
+        crate::mcp::Servers::load(&self.mcp_path())
+    }
+
+    pub fn save_mcp(&self, servers: &crate::mcp::Servers) -> Result<()> {
+        servers.save(&self.mcp_path())
     }
 
     pub fn load_for(&self, cwd: &Path) -> Result<AppConfig> {

@@ -783,6 +783,16 @@ impl SessionStore {
         title: Option<Option<String>>,
         pinned: Option<bool>,
     ) -> Result<()> {
+        self.patch_preferences(id, title, pinned, None)
+    }
+
+    pub fn patch_preferences(
+        &self,
+        id: &str,
+        title: Option<Option<String>>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    ) -> Result<()> {
         let _session = self.open_existing(id)?;
         let mut prefs = self.preferences(id)?;
         if let Some(title) = title {
@@ -790,6 +800,9 @@ impl SessionStore {
         }
         if let Some(pinned) = pinned {
             prefs.pinned = pinned;
+        }
+        if let Some(archived) = archived {
+            prefs.archived = archived;
         }
         self.save_preferences(id, &prefs)
     }
@@ -1002,11 +1015,12 @@ impl SessionStore {
             .map_err(|_| storage_error("Cannot write export"))
     }
 
+    pub fn is_archived(&self, id: &str) -> Result<bool> {
+        Ok(self.preferences(id)?.archived)
+    }
+
     pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
-        let _session = self.open_existing(id)?;
-        let mut prefs = self.preferences(id)?;
-        prefs.archived = archived;
-        self.save_preferences(id, &prefs)
+        self.patch_preferences(id, None, None, Some(archived))
     }
 
     pub fn delete_archived(&self, id: &str) -> Result<()> {
@@ -1156,34 +1170,22 @@ impl SessionStore {
                 continue;
             }
             let state = self.load(id).map(|(_, state)| state).unwrap_or_default();
-            let first = state
-                .checkpoints
-                .first()
-                .map_or_else(String::new, |point| point.user_text.clone());
-            let costs = summarize_costs(&state.metrics);
-            let has_council = state
-                .transcript
-                .iter()
-                .any(|entry| matches!(entry.kind, TranscriptKind::Council { .. }));
-            sessions.push(SessionMeta {
-                id: id.to_owned(),
-                updated_at,
-                created_at: state.created_at,
-                cwd: state.cwd,
-                model: state.model,
-                turns: state.checkpoints.len(),
-                first_message: preferences.title.unwrap_or(first),
-                input_tokens: costs.input_tokens,
-                output_tokens: costs.output_tokens,
-                cached_input_tokens: costs.cached_input_tokens,
-                cost_usd: costs.total_usd,
-                cost_known: costs.known,
-                has_council,
-                pinned: preferences.pinned,
-            });
+            sessions.push(SessionMeta::from_state(id, &state, updated_at, preferences));
         }
         sessions.sort_by_key(|meta| meta.updated_at);
         Ok(sessions)
+    }
+
+    /// Metadata for one already-loaded transcript, including archived sessions.
+    pub fn metadata(&self, state: &SessionState) -> Result<SessionMeta> {
+        let id = &state.id;
+        let preferences = self.preferences(id)?;
+        let updated_at = fs::metadata(self.path_for(id))
+            .and_then(|meta| meta.modified())
+            .map_err(|_| storage_error("Cannot read session timestamp"))?
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        Ok(SessionMeta::from_state(id, state, updated_at, preferences))
     }
 
     pub fn load(&self, id: &str) -> Result<(SessionLog, SessionState)> {
@@ -1597,6 +1599,47 @@ pub struct SessionMeta {
     pub has_council: bool,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl SessionMeta {
+    fn from_state(
+        id: &str,
+        state: &SessionState,
+        updated_at: u64,
+        preferences: SessionPreferences,
+    ) -> Self {
+        let first = state
+            .checkpoints
+            .first()
+            .map_or_else(String::new, |point| point.user_text.clone());
+        let costs = summarize_costs(&state.metrics);
+        let has_council = state
+            .transcript
+            .iter()
+            .any(|entry| matches!(entry.kind, TranscriptKind::Council { .. }));
+        Self {
+            id: id.to_owned(),
+            updated_at,
+            created_at: state.created_at,
+            cwd: state.cwd.clone(),
+            model: state.model.clone(),
+            turns: state.checkpoints.len(),
+            first_message: preferences.title.clone().unwrap_or(first),
+            name: preferences.title,
+            archived: preferences.archived,
+            input_tokens: costs.input_tokens,
+            output_tokens: costs.output_tokens,
+            cached_input_tokens: costs.cached_input_tokens,
+            cost_usd: costs.total_usd,
+            cost_known: costs.known,
+            has_council,
+            pinned: preferences.pinned,
+        }
+    }
 }
 
 pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option<f64> {
