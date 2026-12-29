@@ -1,0 +1,252 @@
+"""Installed client workspace. No credentials, session tokens or prompt logs."""
+import queue
+import subprocess
+import threading
+
+from gi.repository import Gdk, GLib, Gtk
+
+from native_rpc import CLIENTS, TERMINAL, Turn, discover
+
+
+class ClientWindow(Gtk.Window):
+    def __init__(self, parent, binary, storage, folder, sandbox):
+        super().__init__(title="Installed clients", transient_for=parent, destroy_with_parent=True)
+        self.binary, self.storage, self.folder = binary, storage, folder
+        self.read_only = sandbox == "read-only"
+        self.catalog, self.pending, self.turn = {}, {}, None
+        self.session = None
+        self.resume_allowed = False
+        self.dead = False
+        self.refreshing = False
+        self.has_turn = False
+        self.usage = ""
+        bar = Gtk.HeaderBar(title="Installed clients", subtitle=str(folder), show_close_button=True)
+        self.set_titlebar(bar)
+        self.set_default_size(640, 620)
+        self.connect("destroy", self.shutdown)
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=18)
+        self.add(layout)
+        header = Gtk.Box(spacing=8)
+        self.combo = Gtk.ComboBoxText()
+        for ident, (name, _) in CLIENTS.items():
+            self.combo.append(ident, name)
+        self.combo.set_active(0)
+        header.pack_start(self.combo, False, False, 0)
+        self.refresh_btn = Gtk.Button(label="Refresh")
+        self.refresh_btn.connect("clicked", lambda *_: self.refresh())
+        header.pack_start(self.refresh_btn, False, False, 0)
+        self.fresh = Gtk.Button(label="New conversation")
+        self.fresh.connect("clicked", lambda *_: self.reset())
+        header.pack_end(self.fresh, False, False, 0)
+        layout.pack_start(header, False, False, 0)
+        self.help = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        layout.pack_start(self.help, False, False, 0)
+        self.trust = Gtk.CheckButton(label="I trust this workspace to run installed clients")
+        self.trust.set_tooltip_text("The client may run project hooks and tools using its own permissions.")
+        layout.pack_start(self.trust, False, False, 0)
+        self.trust.connect("toggled", lambda *_: self.controls())
+        self.log = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                left_margin=12, right_margin=12, top_margin=10, bottom_margin=10)
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(self.log)
+        layout.pack_start(scroll, True, True, 0)
+        self.status = Gtk.Label(xalign=0, wrap=True)
+        layout.pack_start(self.status, False, False, 0)
+        self.actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        layout.pack_start(self.actions, False, False, 0)
+        self.input = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=8, right_margin=8)
+        self.input.connect("key-press-event", self.shortcut)
+        self.input.set_tooltip_text("Instruction for the selected client. Review before sending.")
+        composer = Gtk.ScrolledWindow()
+        composer.set_size_request(-1, 72)
+        composer.add(self.input)
+        layout.pack_start(composer, False, False, 0)
+        footer = Gtk.Box(spacing=8)
+        self.stop = Gtk.Button(label="Stop")
+        self.stop.connect("clicked", lambda *_: self.cancel())
+        footer.pack_start(self.stop, False, False, 0)
+        self.send = Gtk.Button(label="Send to client")
+        self.send.connect("clicked", lambda *_: self.submit())
+        footer.pack_end(self.send, False, False, 0)
+        layout.pack_start(footer, False, False, 0)
+        self.input.get_buffer().connect("changed", lambda *_: self.controls())
+        self.combo.connect("changed", lambda *_: self.reset())
+        self.show_all()
+        self.refresh()
+
+    def refresh(self):
+        if self.refreshing or self.turn:
+            return
+        self.refreshing = True
+        self.controls()
+        self.status.set_text("Checking installed clients…")
+
+        def worker():
+            try:
+                catalog = discover(self.binary, self.storage, self.folder)
+            except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+                catalog = None
+            GLib.idle_add(self.discovered, catalog)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def discovered(self, catalog):
+        if self.dead:
+            return False
+        self.catalog = catalog or {}
+        self.refreshing = False
+        self.status.set_text("Choose a client and write an instruction." if catalog is not None
+                             else "Could not read the client catalog. Check the engine and refresh.")
+        self.controls()
+        return False
+
+    def controls(self):
+        client = self.combo.get_active_id()
+        name, login = CLIENTS[client]
+        installed = self.catalog.get(client, {}).get("installed", False)
+        self.help.set_text((f"{name} is installed." if installed else f"{name} not detected.")
+                           + f" Account setup: {login} in your own terminal. Usage and permissions "
+                             "are managed by the client; account and remaining quota are unknown. "
+                             "Project hooks and tools can run outside AccordCode’s workspace sandbox.")
+        idle = self.turn is None and not self.refreshing
+        for widget in (self.refresh_btn, self.combo, self.fresh):
+            widget.set_sensitive(idle)
+        self.stop.set_sensitive(self.turn is not None)
+        buf = self.input.get_buffer()
+        text = buf.get_text(*buf.get_bounds(), True)
+        self.trust.set_sensitive(idle and not self.read_only)
+        can_continue = not self.has_turn or (self.session is not None and self.resume_allowed)
+        self.send.set_sensitive(idle and installed and self.trust.get_active() and not self.read_only
+                                and can_continue and bool(text.strip()) and len(text.encode()) <= 32768)
+        if self.read_only:
+            self.status.set_text("Native turns are disabled in a read-only window.")
+
+    def append(self, text):
+        buf = self.log.get_buffer()
+        buf.insert(buf.get_end_iter(), text)
+        if buf.get_char_count() > 180000:
+            buf.delete(buf.get_start_iter(), buf.get_iter_at_offset(buf.get_char_count() - 150000))
+        self.log.scroll_to_mark(buf.get_insert(), 0, True, 0, 1)
+
+    def reset(self):
+        if self.turn:
+            return
+        self.session, self.resume_allowed, self.has_turn = None, False, False
+        self.log.get_buffer().set_text("")
+        self.input.get_buffer().set_text("")
+        self.status.set_text("New conversation")
+        self.controls()
+
+    def shortcut(self, widget, event):
+        if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and event.state & Gdk.ModifierType.CONTROL_MASK:
+            self.submit()
+            return True
+        return False
+
+    def submit(self):
+        if not self.send.get_sensitive() or self.turn:
+            return
+        buf = self.input.get_buffer()
+        prompt = buf.get_text(*buf.get_bounds(), True)
+        client = self.combo.get_active_id()
+        # Never replay or silently start over if resume is unavailable.
+        if self.session and not self.resume_allowed:
+            self.status.set_text("This client did not confirm resume. Use New conversation to start over.")
+            return
+        try:
+            self.turn = Turn(self.binary, self.storage, self.folder, client, prompt, self.session)
+        except (OSError, ValueError):
+            self.status.set_text("Cannot open the provider adapter. No prompt was sent.")
+            return
+        self.resume_allowed, self.has_turn, self.usage = False, True, ""
+        self.append(f"\nYou\n{prompt}\n\n{CLIENTS[client][0]}\n")
+        buf.set_text("")
+        self.status.set_text("Starting…")
+        self.controls()
+        GLib.timeout_add(40, self.poll)
+
+    def cancel(self):
+        if not self.turn:
+            return
+        if not self.turn.control({"type": "cancel"}):
+            # Startup may not have accepted the initial frame yet.
+            self.turn.interrupt()
+        self.stop.set_sensitive(False)
+        self.status.set_text("Stopping…")
+
+    def approval(self, event):
+        ident = event["id"]
+        if ident in self.pending:
+            return
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        row.add(Gtk.Label(label=f'{event["tool"]}: {event["summary"]}', xalign=0, wrap=True,
+                          selectable=True))
+        buttons = Gtk.Box(spacing=8)
+        for label, allow in (("Deny", False), ("Allow once", True)):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _, a=allow: self.decide(ident, a))
+            buttons.add(button)
+        row.add(buttons)
+        self.actions.add(row)
+        self.pending[ident] = row
+        row.show_all()
+
+    def decide(self, ident, allow):
+        if self.turn and ident in self.pending:
+            self.pending[ident].set_sensitive(False)
+            if not self.turn.control({"type": "decide", "id": ident, "allow": allow}):
+                self.status.set_text("Decision could not be delivered; check the client before retrying.")
+
+    def poll(self):
+        if self.dead or self.turn is None:
+            return False
+        for _ in range(32):
+            try:
+                event = self.turn.events.get_nowait()
+            except queue.Empty:
+                break
+            kind = event["type"]
+            if kind == "message":
+                self.append(event["text"])
+            elif kind == "approval":
+                self.approval(event)
+            elif kind == "approval_closed":
+                row = self.pending.pop(event["id"], None)
+                if row:
+                    row.destroy()
+            elif kind == "session":
+                self.session = event["id"]
+            elif kind == "session_options":
+                self.resume_allowed = bool(event["resume"])
+            elif kind in ("status", "progress"):
+                self.status.set_text(event.get("state") or event.get("stage") or "Running")
+            elif kind == "tool":
+                self.status.set_text(f'{event["name"]}: {event["phase"]}')
+            elif kind == "usage":
+                measured = [f"{label}: {event[key]}" for key, label in (("input", "in"), ("output", "out"))
+                            if event.get(key) is not None]
+                if measured:
+                    self.usage = f"Tokens ({event['scope']}): " + ", ".join(measured)
+            elif kind in TERMINAL:
+                self.turn = None
+                for row in self.pending.values():
+                    row.destroy()
+                self.pending.clear()
+                self.controls()
+                info = {"finished": "Turn finished", "cancelled": "Stopped", "error": "Turn failed"}[kind]
+                detail = event.get("code") or event.get("reason")
+                message = info + (f": {detail}" if detail else "")
+                if detail == "disconnected":
+                    message += ". Check the workspace; the outcome is uncertain."
+                if self.usage:
+                    message += "  ·  " + self.usage
+                if not self.session or not self.resume_allowed:
+                    message += "  ·  Use New conversation to start again."
+                self.status.set_text(message)
+                return False
+        return True
+
+    def shutdown(self, *_):
+        self.dead = True
+        if self.turn:
+            self.turn.close()

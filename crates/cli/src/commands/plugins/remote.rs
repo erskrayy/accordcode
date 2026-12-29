@@ -414,7 +414,7 @@ mod tests {
         assert!(!stage.join("other").exists());
         let home = tmp.path().join("home");
         fs::create_dir(&home).unwrap();
-        super::super::from_folder(&home, "kit", stage, "")
+        super::super::from_folder(&home, "kit", stage, "", true)
             .await
             .unwrap();
         assert_eq!(

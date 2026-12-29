@@ -7,7 +7,7 @@ use std::{
 
 use super::{component_dirs, installed_plugins, plugin_body, plugin_subdir, valid_component};
 use accordcode_domain::{AccordError, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 mod remote;
 
@@ -26,6 +26,82 @@ pub async fn handle_plugins(cwd: &Path, args: &str) -> Result<String> {
 
 pub(super) fn enabled(package: &Path) -> bool {
     fs::symlink_metadata(package.join(DISABLED)).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+/// Structured metadata only. A failed package scan must not return filesystem
+/// diagnostics or the Markdown bodies.
+pub(crate) fn desktop_plugin_list(home: &Path) -> Vec<Value> {
+    installed_plugins(home)
+        .into_iter()
+        .map(|(name, path)| {
+            let active = enabled(&path);
+            let summary =
+                installed_summary(&name, path).unwrap_or_else(|_| "Metadata unavailable".into());
+            json!({"name": name, "enabled": active, "summary": summary})
+        })
+        .collect()
+}
+
+/// Same vetted Markdown importer as the terminal. Desktop imports are disabled
+/// until the user explicitly enables them. The caller supplies a trusted
+/// workspace and an owner-approved, strictly structured action.
+pub(crate) async fn desktop_plugin_action(
+    home: &Path,
+    cwd: &Path,
+    action: &str,
+    name: Option<&str>,
+    source: Option<&str>,
+) -> Result<String> {
+    let invalid = || AccordError::invalid("Specify a valid plugin name and source for this action");
+    let outcome = match action {
+        "enable" | "disable" if source.is_none() => {
+            let id = name
+                .filter(|n| n.len() <= 128 && valid_component(n))
+                .ok_or_else(invalid)?;
+            run(home, cwd, &format!("{action} {id}")).await
+        }
+        "browse" | "install" => {
+            let id = if action == "install" {
+                name.filter(|n| n.len() <= 128 && valid_component(n))
+                    .ok_or_else(invalid)?
+            } else if name.is_none() {
+                ""
+            } else {
+                return Err(invalid());
+            };
+            let source = source
+                .filter(|s| {
+                    !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
+                })
+                .ok_or_else(invalid)?;
+            if !id.is_empty() && installed_plugins(home).iter().any(|(n, _)| n == id) {
+                return Err(AccordError::invalid("Plugin already exists"));
+            }
+            match remote::parse(source) {
+                Ok(Some(remote)) => match remote.download().await {
+                    Ok((stage, pinned)) => {
+                        from_folder(home, id, stage.path().to_owned(), "", false)
+                            .await
+                            .map(|result| format!("{pinned}\n{result}"))
+                    }
+                    Err(error) => Err(error),
+                },
+                Ok(None) => {
+                    let root = source
+                        .strip_prefix("~/")
+                        .map_or_else(|| cwd.join(source), |v| home.join(v));
+                    from_folder(home, id, root, "", false).await
+                }
+                Err(error) => Err(error),
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    outcome.map_err(|_| {
+        AccordError::invalid(
+            "Plugin action failed. Check the name, source and Markdown compatibility.",
+        )
+    })
 }
 
 fn split(text: &str) -> (&str, &str) {
@@ -87,13 +163,13 @@ async fn run(home: &Path, cwd: &Path, args: &str) -> io::Result<String> {
             }
             if let Some(remote) = remote::parse(folder)? {
                 let (stage, pinned) = remote.download().await?;
-                let result = from_folder(home, name, stage.path().to_owned(), filter).await?;
+                let result = from_folder(home, name, stage.path().to_owned(), filter, true).await?;
                 return Ok(format!("{pinned}\n{result}"));
             }
             let root = folder
                 .strip_prefix("~/")
                 .map_or_else(|| cwd.join(folder), |v| home.join(v));
-            from_folder(home, name, root, filter).await
+            from_folder(home, name, root, filter, true).await
         }
         _ => Err(Error::other(HELP)),
     }
@@ -109,7 +185,13 @@ enum Entry {
 }
 type Catalog = BTreeMap<String, Option<Entry>>;
 
-async fn from_folder(home: &Path, name: &str, root: PathBuf, filter: &str) -> io::Result<String> {
+async fn from_folder(
+    home: &Path,
+    name: &str,
+    root: PathBuf,
+    filter: &str,
+    activate: bool,
+) -> io::Result<String> {
     if !fs::symlink_metadata(&root)?.is_dir() {
         return Err(Error::other(
             "Expected a local plugin or marketplace directory",
@@ -139,7 +221,7 @@ async fn from_folder(home: &Path, name: &str, root: PathBuf, filter: &str) -> io
             .ok_or_else(|| Error::other("No installable entry with that name"))?,
     };
     match entry {
-        Entry::Local(source) => install(home, name, &source),
+        Entry::Local(source) => install(home, name, &source, activate),
         Entry::External { spec, selection } => {
             // Resolve just this entry. Nested catalogs cannot trigger more downloads.
             let remote = remote::parse(&spec)?.ok_or_else(|| Error::other("Invalid source"))?;
@@ -148,7 +230,7 @@ async fn from_folder(home: &Path, name: &str, root: PathBuf, filter: &str) -> io
                 root: stage.path().to_owned(),
                 selection,
             };
-            let result = install(home, name, &source)?;
+            let result = install(home, name, &source, activate)?;
             Ok(format!("{pinned}\n{result}"))
         }
     }
@@ -445,7 +527,7 @@ fn summary(source: &Source) -> io::Result<String> {
     Ok(format!("{counts}\n  {preview}"))
 }
 
-fn install(home: &Path, name: &str, source: &Source) -> io::Result<String> {
+fn install(home: &Path, name: &str, source: &Source, activate: bool) -> io::Result<String> {
     let files = import_files(source)?;
     if files.is_empty() {
         return Err(Error::other("No compatible Markdown components to install"));
@@ -475,8 +557,13 @@ fn install(home: &Path, name: &str, source: &Source) -> io::Result<String> {
         fs::create_dir_all(path.parent().unwrap())?;
         fs::File::create_new(path)?.write_all(text.as_bytes())?;
     }
-    fs::remove_dir(package.join(DISABLED))?;
-    Ok(format!("Installed {name} · Markdown only · enabled"))
+    if activate {
+        fs::remove_dir(package.join(DISABLED))?;
+    }
+    Ok(format!(
+        "Installed {name} · Markdown only · {}",
+        if activate { "enabled" } else { "disabled" }
+    ))
 }
 
 #[cfg(test)]

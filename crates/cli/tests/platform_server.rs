@@ -128,12 +128,227 @@ fn server_health_auth_web_devices_and_limits() {
     );
     let (_, body) = request(port, "GET", prefs, Some(token), None);
     assert!(body.contains(r#""font_size":17"#));
+    let mut appearance =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["preferences"].clone();
+    appearance["theme"] = "system".into();
+    appearance["transcript_width"] = "wide".into();
+    appearance["interface_font"] = "serif".into();
+    appearance["code_font"] = "jetbrains".into();
+    appearance["code_font_size"] = 18.into();
+    appearance["reduced_motion"] = true.into();
+    appearance["high_contrast"] = true.into();
+    appearance["scroll_on_send"] = false.into();
+    assert_eq!(
+        request(
+            port,
+            "PUT",
+            prefs,
+            Some(token),
+            Some(&appearance.to_string())
+        )
+        .0,
+        200
+    );
+    appearance["code_font_size"] = 99.into();
+    assert_eq!(
+        request(
+            port,
+            "PUT",
+            prefs,
+            Some(token),
+            Some(&appearance.to_string())
+        )
+        .0,
+        400
+    );
+    let workspace = "/api/v1/desktop/workspace";
+    assert_eq!(request(port, "GET", workspace, None, None).0, 401);
+    let (status, workspace_info) = request(port, "GET", workspace, Some(token), None);
+    assert_eq!(status, 200, "{workspace_info}");
+    let info: serde_json::Value = serde_json::from_str(&workspace_info).unwrap();
+    assert_eq!(info["trusted"], false);
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            workspace,
+            Some(token),
+            Some(r#"{"trust":true,"path":"/"}"#)
+        )
+        .0,
+        400
+    );
+    let (status, trusted) = request(
+        port,
+        "POST",
+        workspace,
+        Some(token),
+        Some(r#"{"trust":true}"#),
+    );
+    assert_eq!(status, 200, "{trusted}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&trusted).unwrap()["trusted"],
+        true
+    );
+
     let (status, body) = request(port, "GET", "/api/v1/models", Some(token), None);
     assert_eq!(status, 200);
     assert!(body.contains("\"connections\":[]"), "{body}");
     let (status, body) = request(port, "GET", "/api/v1/sessions", Some(token), None);
     assert_eq!(status, 200);
     assert!(body.contains("\"sessions\":[]"), "{body}");
+
+    let mcp = "/api/v1/desktop/mcp";
+    assert_eq!(request(port, "GET", mcp, None, None).0, 401);
+    let (status, body) = request(port, "GET", mcp, Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["servers"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let doc = r#"{"servers":[{"id":"fixture","command":"/usr/bin/python3","args":["--version"],"enabled":false}]}"#;
+    assert_eq!(request(port, "PUT", mcp, Some(token), Some(doc)).0, 200);
+    assert_eq!(
+        request(
+            port,
+            "PUT",
+            mcp,
+            Some(token),
+            Some(r#"{"servers":[{"id":"fixture","command":"python3","args":[],"enabled":true}]}"#)
+        )
+        .0,
+        400
+    );
+    assert_eq!(request(port,"PUT",mcp,Some(token),Some(r#"{"servers":[{"id":"fixture","command":"/usr/bin/python3","env":{"TOKEN":"dummy"}}]}"#)).0,400);
+    let (_, body) = request(port, "GET", mcp, Some(token), None);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["servers"][0]["enabled"],
+        false
+    );
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            &format!("{mcp}/test"),
+            Some(token),
+            Some(r#"{"id":"not-configured"}"#)
+        )
+        .0,
+        400
+    );
+    // A rejected title must not leave behind an empty session.
+    let (status, body) = request(
+        port,
+        "POST",
+        "/api/v1/sessions",
+        Some(token),
+        Some(r#"{"name":"  "}"#),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Session name"), "{body}");
+    assert_eq!(
+        std::fs::read_dir(storage.join("sessions")).unwrap().count(),
+        0
+    );
+
+    // A stored transcript is enough for library operations: no provider or API key.
+    let id = "library-test";
+    let path = format!("/api/v1/sessions/{id}");
+    let transcript = serde_json::json!({"type":"session_start","data":{
+        "cwd":work.to_string_lossy(), "connection_id":"fixture", "model":"offline", "timestamp":1
+    }})
+    .to_string();
+    for name in [id, "newer-session"] {
+        std::fs::write(
+            storage.join("sessions").join(format!("{name}.jsonl")),
+            &transcript,
+        )
+        .unwrap();
+    }
+    let patch = |body: &str| request(port, "PATCH", &path, Some(token), Some(body));
+    for invalid in [
+        "{}",
+        r#"{"pinned":"yes"}"#,
+        r#"{"name":" "}"#,
+        r#"{"archived":null}"#,
+        r#"{"name":123}"#,
+        r#"{"name":"no change","unknown":true}"#,
+    ] {
+        assert_eq!(patch(invalid).0, 400, "{invalid}");
+    }
+    let (status, body) = patch(r#"{"name":"  Рабочая сессия  ","pinned":true}"#);
+    assert_eq!(status, 200, "{body}");
+    let meta = &serde_json::from_str::<serde_json::Value>(&body).unwrap()["session"];
+    assert_eq!(meta["first_message"], "Рабочая сессия");
+    assert_eq!(meta["name"], "Рабочая сессия");
+    assert_eq!(meta["pinned"], true);
+    let list = |url: &str| {
+        let (status, body) = request(port, "GET", url, Some(token), None);
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+    assert_eq!(list("/api/v1/sessions")["sessions"][0]["id"], id);
+    assert_eq!(patch(r#"{"archived":true}"#).0, 200);
+    assert_eq!(list(&path)["session"]["archived"], true);
+    assert_eq!(
+        list("/api/v1/sessions")["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        list("/api/v1/sessions?archived=true")["sessions"][0]["id"],
+        id
+    );
+    let (status, body) = request(
+        port,
+        "POST",
+        &format!("{path}/messages"),
+        Some(token),
+        Some(r#"{"text":"test"}"#),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Restore"), "{body}");
+    assert_eq!(
+        patch(r#"{"archived":false,"name":null,"pinned":false}"#).0,
+        200
+    );
+    let restored = list(&path);
+    assert_eq!(restored["session"]["pinned"], false);
+    assert_eq!(restored["session"]["archived"], false);
+    assert!(restored["session"]["name"].is_null());
+    assert_eq!(restored["session"]["first_message"], "");
+
+    let other = storage.join("sessions").join("other-project.jsonl");
+    let foreign = transcript.replace(&*work.to_string_lossy(), "/fixture/another-project");
+    std::fs::write(&other, &foreign).unwrap();
+    assert_eq!(
+        list("/api/v1/sessions")["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        list("/api/v1/sessions?workspace=current")["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (status, body) = request(
+        port,
+        "POST",
+        "/api/v1/sessions/other-project/messages",
+        Some(token),
+        Some(r#"{"text":"test","model":"do-not-change"}"#),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("original workspace"), "{body}");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), foreign);
 
     // Oversized request bodies are rejected.
     let big = format!("{{\"name\":\"{}\"}}", "x".repeat(1024 * 1024 + 100));
@@ -178,6 +393,33 @@ fn server_health_auth_web_devices_and_limits() {
     let (status, body) = request(port, "GET", "/api/v1/devices/me", Some(device_token), None);
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"approved\""), "{body}");
+    assert_eq!(
+        request(
+            port,
+            "PATCH",
+            &path,
+            Some(device_token),
+            Some(r#"{"pinned":true}"#)
+        )
+        .0,
+        403
+    );
+    assert_eq!(request(port, "GET", mcp, Some(device_token), None).0, 403);
+    assert_eq!(
+        request(port, "PUT", mcp, Some(device_token), Some(doc)).0,
+        403
+    );
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            &format!("{mcp}/test"),
+            Some(device_token),
+            Some(r#"{"id":"fixture"}"#)
+        )
+        .0,
+        403
+    );
     for method in ["GET", "PUT"] {
         assert_eq!(
             request(port, method, prefs, Some(device_token), None).0,

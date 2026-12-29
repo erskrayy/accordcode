@@ -1,6 +1,6 @@
 # Installed clients and API connections
 
-`accordcode providers --stdio` is the private backend for a local desktop host. It runs one discovery or one turn per process. The existing TUI, headless commands, session files, Council checkpoints and `accordcode claude` bridge keep their original entry points. This feature does not add desktop controls or an HTTP route.
+`accordcode providers --stdio` is the private backend for a local desktop host. It runs one discovery or one turn per process. The existing TUI, headless commands, session files, Council checkpoints and `accordcode claude` bridge keep their original entry points. The Linux desktop exposes these adapters in the Installed clients window. Native turns use the private subprocess pipe, not an HTTP route; the user must acknowledge the selected workspace and the installed client’s own permissions before sending an instruction.
 
 ## Choose the billing source before sending a prompt
 

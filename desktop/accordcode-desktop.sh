@@ -9,4 +9,4 @@ if [ -z "${ACCORDCODE_BIN:-}" ]; then
         fi
     done
 fi
-exec /usr/bin/python -I "$here/desktop.py" "$@"
+exec /usr/bin/python3 -I "$here/desktop.py" "$@"

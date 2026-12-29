@@ -47,27 +47,43 @@ run. It cannot restore an interrupted phase. The optional limit under
 Дополнительно is checked after usage arrives. Unknown prices are excluded
 from dollar totals, so a dollar limit cannot guarantee a billing cap.
 
-## Native boundary and future providers
+## Installed clients
 
-GTK 3 and WebKitGTK 4.1 host the existing web client. Windows for one folder
-share an ephemeral context and a Rust server bound to 127.0.0.1 on a random
-port. The host reads the generated bearer from a private stdout pipe. The page
-clears the bootstrap fragment and uses sessionStorage and authenticated fetch.
-The bearer grants local admin access. Keep the bundled frontend trusted.
+Open **Settings → Connections → Installed clients** (also available in the tray).
+Choose Codex CLI, Claude Code or OpenCode. Refresh checks the executable through
+the Rust adapter, without running it or reading an account. Set up the official
+client in your own terminal; installation does not establish sign-in, model
+availability, remaining quota or billing. This route never changes the active
+API connection, forwards a saved API key, or automatically switches providers.
+
+For a trusted project, check **I trust this workspace to run installed clients**,
+write an instruction, and click **Send to client**. The selected client can
+run its own project hooks and tools under its own permissions, not AccordCode's
+workspace sandbox. Native turns are disabled in read-only windows. A pending
+tool request needs **Allow once** or **Deny**. **Stop** requests cancellation;
+closing the panel also cancels, but cannot undo work already performed.
+
+The conversation continues in the same window only when the client reports
+resume support. **New conversation** discards the window's local transcript
+and in-memory resume ID, not the official client's history. No native session
+is written into API history. Council and API chat remain separate.
+
+## Native boundary
+
+GTK 3 and WebKitGTK 4.1 host the existing web workspace. Windows for one
+folder share an ephemeral context and a Rust server bound to 127.0.0.1 on
+a random port. The host reads a bounded startup handshake from a private pipe.
+The page clears its bootstrap fragment and uses authenticated fetch. The bearer
+grants local admin access. The bundled frontend must be trusted.
 Navigation is restricted to the server and fixed, user-initiated host actions.
-Quit from the tray to end all workspace servers.
+Closing a project's last window stops its workspace server, unless that window
+is the last app window and remains available in the tray. Quit stops all servers.
 
-The native dialog reads `connections DIR list-json` for profile metadata,
-`capabilities.api_protocols` and the reserved `capabilities.native_clients`
-list. Rust receives a new API key through `connections DIR add-stdin` on stdin
-without a newline. Only the OS keyring stores it. No key-entry form or
-credential retrieval bridge exists in the web client.
-
-An adapter can advertise native client names there and expose usable models
-through authenticated GET /api/v1/models with connection ID, model IDs and
-active status. Implement sign-in actions in the native host only once the
-provider crate defines its contract. Keep authentication, tokens and client
-state outside the web API. No OAuth or subscription adapter ships here.
+The Connections dialog reads profile metadata using `connections DIR list-json`.
+New API keys go through `add-stdin` to the OS keyring; the WebView has no key-entry
+or credential-retrieval bridge. The installed-client window uses a separate private
+`providers --stdio` pipe for each turn; it does not expose prompt, session or
+approval controls to HTTP. See [native provider protocol](../docs/native-providers.md).
 
 ## Local checks
 
@@ -77,6 +93,8 @@ check needs the running graphical desktop. The browser check uses Chromium
 and Node for the shared web UI.
 
 ```sh
+python3 tests/platform/test_native_clients.py
+ACCORDCODE_TEST_GTK=1 ACCORDCODE_TEST_ENGINE="$PWD/target/debug/accordcode" python3 tests/platform/test_native_clients.py
 node web/app.test.cjs
 python tests/platform/test_web.py --native
 python tests/platform/test_web.py --desktop-api
