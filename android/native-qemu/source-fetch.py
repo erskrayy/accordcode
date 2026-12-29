@@ -1,7 +1,12 @@
-import json,pathlib,re,shlex,subprocess,hashlib,concurrent.futures
-base=pathlib.Path('/tmp/aqemu/termux-recipes/packages')
-out=pathlib.Path('accord-qemu-sources-private');out.mkdir(exist_ok=True)
-j=json.loads(pathlib.Path('accord-qemu-payload-private/manifest/shipped-packages.json').read_text())
+import argparse,json,pathlib,re,shlex,subprocess,hashlib,concurrent.futures
+parser=argparse.ArgumentParser(description="Download simple upstream source URLs/hashes from pinned Termux packaging recipes. Complex recipes are documented in the final source lock and need separate handling.")
+parser.add_argument('--recipe-dir',type=pathlib.Path,required=True)
+parser.add_argument('--package-manifest',type=pathlib.Path,required=True)
+parser.add_argument('--output',type=pathlib.Path,required=True)
+args=parser.parse_args()
+base=args.recipe_dir/'packages'
+out=args.output;out.mkdir(parents=True,exist_ok=True)
+j=json.loads(args.package_manifest.read_text())
 maps={'qemu-system-aarch64-headless':'qemu-system-x86-64-headless','libdw':'libelf','qemu-utils':'qemu-system-x86-64-headless','qemu-common':'qemu-system-x86-64-headless'}
 def get(s,k):
   m=re.search(r'^'+re.escape(k)+r'=(.*)$',s,re.M)
@@ -15,6 +20,7 @@ def expand(u,vars):
     if k.endswith('%.*'):return vars[k[:-3]].rsplit('.',1)[0]
     if k.endswith('//./_'):return vars[k[:-5]].replace('.','_')
     if k.endswith(':2'):return vars[k[:-2]][2:]
+    if k.endswith('#*really'):return vars[k[:-8]].split('really')[-1]
     raise ValueError(k)
   return re.sub(r'\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z_0-9]*)',x,u)
 manifest={}

@@ -82,7 +82,8 @@ def main():
         relocated=inspect(dst)[0]
         assert all(n in system or n in names for n in relocated),str(relocated)
         records.append(dict(source=str(path.relative_to(args.unpack.resolve())),file=out,
-                            sha256=hashlib.sha256(dst.read_bytes()).hexdigest(),size=dst.stat().st_size,needed=relocated))
+                            sha256=hashlib.sha256(dst.read_bytes()).hexdigest(),size=dst.stat().st_size,needed=relocated,
+                            modification=('One exact NUL-terminated resolver path literal changed from /data/data/com.termux/files/usr/etc/resolv.conf to ./resolv.conf, NUL-padded in place.' if out=='libslirp.so' else None)))
     data=pref/'share/qemu'
     if not data.is_dir():raise ValueError('QEMU data directory not found')
     assets=output/'assets/qemu-data'
