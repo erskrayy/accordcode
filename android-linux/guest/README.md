@@ -8,18 +8,42 @@ official Debian ARM64 cloud disk, with no host directory sharing. Seed root:
   exactly the binary's basename; validated by the Android app and again by the guest)
 * `provision.sh`, `accordcode-embedded.service`, `bootstrap.py`.
 
-First boot needs a reachable Debian archive if the packages checked by
-`provision.sh` are not already installed. The bootcmd job retries each boot until
-its root-owned success marker exists; apt retries are bounded and interrupted package
-configuration is repaired without deleting workspaces, connections, or keyrings. No interactive Android terminal, password, SSH, or host directory
-mount is needed. If dependencies cannot be installed, provisioning refuses
-activation. For a fully offline future release, prepare a **fresh verified**
-official Debian image in a disposable build VM, install these packages using
-signed Debian repository metadata, then remove all build-only users, SSH host
-and authorized keys, cloud-init instance state, logs, and machine-id before
-converting to a release disk. The provisioning script skips package downloads when the necessary guest tools
-are already installed. Never ship a development/test user's
-disk overlay or keyring.
+First boot does **not** require guest network access. Android fetches the
+official archived Debian ARM64 genericcloud image and the exact package closure
+using the immutable `runtime-manifest.json` bundled with the app. The seed has
+two extra root files `debian-packages.json` (that same manifest) and
+`debian-packages.tar` (USTAR flat regular-file .deb members). Android verifies
+image SHA512/size and each package SHA256/size before writing the archive.
+The guest independently verifies every archive member against its pin,
+rejecting links/traversal, repeated, missing, extra, wrong-size or corrupt
+members, then installs the local dependency closure using APT with
+`--no-download` and all remote package source lists disabled. It never falls
+back to guest package network downloads. Root-only package extraction cache is
+removed after the attempt. If provisioning fails, the same instance retries
+on next boot without deleting projects, connection configuration or keyrings.
+Package installation is skipped if the required guest tools already exist.
+
+## Source provenance and refreshing pins
+
+Image: official Debian archived build 20261217-2695, verified against its
+published SHA512SUMS with exact byte size. Package pins: 106 selected ARM64/all
+.deb dependencies, 47,985,476 bytes, against the pristine archived image's
+dpkg status using signed Debian trixie/trixie-updates/trixie-security main
+indexes. `prepare_offline_manifest.py` verifies GPG signatures with the Debian
+archive keyring, checks the decompressed package index bytes against their
+SHA256 in signed InRelease, and validates each downloaded package against the
+signed index before writing the manifest. Package sources are official
+versioned Debian pool paths, with official snapshot content-addressed fallback
+(the latter still requires matching SHA256 and size). No Debian package/image
+binaries are distributed from this repository. To refresh, fetch a specific
+official archived image and its SHA512SUMS, get its pristine dpkg status, update
+APT lists from official signed Debian repositories, simulate and download the
+closure for bubblewrap, gnome-keyring, libsecret-tools, dbus, python3, git, curl,
+ca-certificates against that exact guest status, then run the manifest script.
+Validate a fresh isolated guest boot, failed retry, and persistent reboot
+before replacing the app asset. Snapshot availability depends on the official
+archive; network errors before downloads complete remain retryable at the
+Android host.
 
 ## Guest handshake
 
