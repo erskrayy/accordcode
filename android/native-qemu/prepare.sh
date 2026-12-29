@@ -20,4 +20,10 @@ for arch in aarch64 x86_64; do
     python3 "$here/relocate.py" --abi "$abi" --unpack "$cache/$arch/unpack" --output "$output" --package-metadata "$cache/$arch/packages.json" --patchelf "$patchelf"
 done
 cp InRelease aarch64.gz x86_64.gz "$output/manifest"/
+python3 "$here/owners.py" --debs "$cache/x86_64" --manifest "$output/manifest/x86_64.json" --output "$output/manifest"
 sha256sum "$output"/manifest/*.json
+
+# Optional documented headless-only ABI shim, never silently substituted.
+if [ "${ACCORD_HEADLESS_JACK_SHIM:-0}" = 1 ]; then
+    "$here/headless/build-shim.sh" "$output"
+fi
