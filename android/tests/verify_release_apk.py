@@ -123,7 +123,7 @@ with zipfile.ZipFile(args.apk) as z:
                     and isinstance(p["size"], int) and 0 < p["size"] < 2**31
                     and re.fullmatch(r"[0-9a-f]{64}", p["sha256"]), "Malformed Debian package lock entry")
             path = official(p["url"], "deb.debian.org")
-            require(path.startswith("/debian/pool/") and
+            require(path.startswith(("/debian/pool/", "/debian-security/pool/updates/")) and
                     urllib.parse.unquote(path.rsplit("/", 1)[-1]) == p["filename"],
                     "Package lock filename does not match upstream path")
             if p.get("fallback_url"):
