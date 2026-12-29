@@ -221,7 +221,8 @@ class Desktop:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cwd", type=Path)
+    desktop = Path.home() / "Desktop"
+    parser.add_argument("--cwd", type=Path, default=desktop if desktop.is_dir() else None)
     parser.add_argument("--storage", type=Path, default=os.getenv("ACCORDCODE_STORAGE", DATA / "accordcode/connections"))
     parser.add_argument("--sandbox", choices=["workspace-write", "read-only"], default="workspace-write")
     args = parser.parse_args()

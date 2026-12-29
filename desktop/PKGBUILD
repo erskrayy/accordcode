@@ -1,7 +1,7 @@
 # Local checkout build. Run makepkg from the desktop directory.
 pkgname=accordcode-desktop
 pkgver=0.1.2
-pkgrel=1
+pkgrel=2
 pkgdesc='AccordCode workspace and Council for GTK'
 arch=('x86_64')
 url='https://github.com/erskrayy/accordcode'

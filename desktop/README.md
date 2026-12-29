@@ -17,7 +17,7 @@ build. Set ACCORDCODE_BIN to an absolute trusted binary path to override it.
 The packaged engine is private to /usr/lib/accordcode, so an existing CLI
 installation can coexist. No browser or system service is required.
 
-Without --cwd a native folder chooser opens. The default storage directory is
+Without --cwd the app opens ~/Desktop. If that folder is missing, the native folder chooser opens. The default storage directory is
 $XDG_DATA_HOME/accordcode/connections (normally ~/.local/share/accordcode/connections).
 Override with --storage or ACCORDCODE_STORAGE. Use --sandbox read-only for
 read-only tools. Workspace-write retains the engine's approval checks.
