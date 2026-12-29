@@ -650,7 +650,12 @@
     const text = el.promptInput.value.trim();
     if (!text || state.streaming) return;
     if (!state.currentSession) {
-      try { await createSession(); } catch (error) {
+      const requestedMode = el.modeSelect.value;
+      try {
+        await createSession();
+        el.modeSelect.value = requestedMode;
+        showCouncil();
+      } catch (error) {
         appendMessage({ role: "error", content: `Cannot create session: ${error.message}` });
         return;
       }
@@ -807,6 +812,6 @@
 
   // Exposed for lightweight Node-based unit checks without a browser.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { escapeHtml, renderMarkdown, renderDiff };
+    module.exports = { escapeHtml, renderMarkdown, renderDiff, handleEvent, updateStats };
   }
 })();
