@@ -59,7 +59,17 @@ try:
     GLib.timeout_add(100, cancel_settings)
     settings(window, storage)
     assert dialogs
-    app.new(work)
+    session_id = evaluate("document.querySelector('.session-item.active').dataset.id")
+    other = work / "other"
+    other.mkdir()
+    app.new(other)
+    second = list(app.windows)[-1]
+    app.open_recent(second, "resume", session_id)
+    reopened = list(app.windows)[-1]
+    assert len(app.windows) == 3 and app.windows[reopened] == work
+    assert "resume=" + session_id in reopened.get_child().get_uri()
+    reopened.destroy()
+    del app.windows[reopened]
     assert len(app.windows) == 2
     app.close(list(app.windows)[-1], None)
     assert len(app.windows) == 1

@@ -1,6 +1,8 @@
 #!/usr/bin/python -I
 """GTK host for AccordCode's authenticated, embedded workspace UI."""
 import argparse
+from http.client import HTTPConnection, HTTPException
+import re
 import json
 import os
 from pathlib import Path
@@ -110,6 +112,9 @@ class Desktop:
     def choose(self):
         dialog = Gtk.FileChooserDialog(title="Open workspace in AccordCode",
                                        action=Gtk.FileChooserAction.SELECT_FOLDER)
+        desktop = Path.home() / "Desktop"
+        if desktop.is_dir():
+            dialog.set_current_folder(str(desktop))
         dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK)
         path = dialog.get_filename() if dialog.run() == Gtk.ResponseType.OK else None
         dialog.destroy()
@@ -140,7 +145,7 @@ class Desktop:
             proc.wait()
             raise
 
-    def new(self, folder=None):
+    def new(self, folder=None, resume=""):
         if folder is None:
             if not self.windows:
                 return self.choose()
@@ -164,7 +169,34 @@ class Desktop:
         window.connect("delete-event", self.close)
         window.add(view)
         window.show_all()
-        view.load_uri(f"{origin}/#token={token}&desktop=1&workspace={quote(str(folder))}")
+        fragment = f"token={token}&desktop=1&workspace={quote(str(folder))}"
+        if resume:
+            fragment += "&resume=" + quote(resume)
+        view.load_uri(f"{origin}/#{fragment}")
+
+    def open_recent(self, window, action, session_id):
+        # Resolve only stored session IDs, never a path supplied by the WebView.
+        if window not in self.windows:
+            return
+        proc, origin, token, _ = self.servers[self.windows[window]]
+        client = HTTPConnection(origin.removeprefix("http://"), timeout=3)
+        try:
+            if proc.poll() is not None:
+                raise OSError
+            client.request("GET", "/api/v1/sessions", headers={"Authorization": f"Bearer {token}"})
+            response = client.getresponse()
+            if response.status != 200:
+                raise OSError
+            sessions = json.load(response)["sessions"]
+            folder = Path(next(s["cwd"] for s in sessions if s["id"] == session_id))
+            if not folder.is_absolute() or not folder.is_dir() or folder.resolve() != folder:
+                raise OSError
+        except (HTTPException, OSError, ValueError, KeyError, TypeError, StopIteration):
+            error(window, "The saved workspace is unavailable. Open its folder manually.")
+            return
+        finally:
+            client.close()
+        self.new(folder, session_id if action == "resume" else "")
 
     @staticmethod
     def deny(view, request):
@@ -180,7 +212,12 @@ class Desktop:
             return False
         decision.ignore()
         if action.is_user_gesture():
-            actions = {"accordcode://minimize": window.iconify,
+            recent = re.fullmatch(r"accordcode://(resume|folder)/([a-zA-Z0-9_][a-zA-Z0-9_-]{0,127})", uri)
+            if recent:
+                GLib.idle_add(self.open_recent, window, *recent.groups())
+                return True
+            actions = {"accordcode://quit": Gtk.main_quit,
+                       "accordcode://minimize": window.iconify,
                        "accordcode://maximize": window.unmaximize if window.is_maximized() else window.maximize,
                        "accordcode://close": window.close,
                        "accordcode://new": lambda: self.new(self.windows[window]),
@@ -195,7 +232,9 @@ class Desktop:
         if event.state & Gdk.ModifierType.CONTROL_MASK:
             action = {Gdk.KEY_N: lambda: self.new(self.windows[window]), Gdk.KEY_o: self.choose,
                       Gdk.KEY_w: window.close, Gdk.KEY_q: Gtk.main_quit,
-                      Gdk.KEY_comma: lambda: settings(window, self.args.storage)}.get(event.keyval)
+                      Gdk.KEY_comma: lambda: window.get_child().evaluate_javascript(
+                          'document.getElementById("settings-open").click()', -1, None, None,
+                          None, None, None)}.get(event.keyval)
             if action:
                 action()
                 return True
