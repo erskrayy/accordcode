@@ -19,7 +19,7 @@ audit="$(dpkg --audit)"
 repair=0
 if [[ -n "$audit" ]]; then
     # A previous interrupted install may need to complete package configuration.
-    if ! timeout --kill-after=15s 90s dpkg --configure -a; then repair=1; fi
+    if ! timeout --kill-after=15s 90s /usr/bin/unshare --net -- /usr/bin/dpkg --configure -a; then repair=1; fi
 fi
 missing=0
 for tool in "${tools[@]}"; do
@@ -120,12 +120,17 @@ ACCORD_OFFLINE_PY
     done
     # No online fallback or remote package indexes: if a dependency is missing,
     # fail and retry from the same verified local seed on a later boot.
-    mkdir -m 0700 "$cache/apt-lists"
-    apt_opts=(--no-download --no-install-recommends -o Acquire::Retries=0
-              -o DPkg::Lock::Timeout=60 -o Dir::Etc::sourcelist=/dev/null
-              -o Dir::Etc::sourceparts=- -o Dir::State::lists="$cache/apt-lists")
+    mkdir -m 0700 "$cache/apt-lists" "$cache/apt-sourceparts"
+    : > "$cache/apt-sources.list"
+    # Debian APT 3 cannot use --no-download with explicit local .deb paths
+    # (it loses the absolute pathname). Permit local file acquisition only:
+    # the solver has no remote indexes/sources and its entire process tree,
+    # including package maintainer scripts, runs without network interfaces.
+    apt_opts=(--no-install-recommends -o Acquire::Retries=0
+              -o DPkg::Lock::Timeout=60 -o Dir::Etc::sourcelist="$cache/apt-sources.list"
+              -o Dir::Etc::sourceparts="$cache/apt-sourceparts" -o Dir::State::lists="$cache/apt-lists")
     if (( repair )); then apt_opts+=(--fix-broken); fi
-    timeout --kill-after=20s 720s apt-get "${apt_opts[@]}" -y install "${debs[@]}"
+    timeout --kill-after=20s 720s /usr/bin/unshare --net -- /usr/bin/apt-get "${apt_opts[@]}" -y install "${debs[@]}"
     cleanup_packages
     trap - EXIT
 fi

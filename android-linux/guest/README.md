@@ -17,7 +17,10 @@ image SHA512/size and each package SHA256/size before writing the archive.
 The guest independently verifies every archive member against its pin,
 rejecting links/traversal, repeated, missing, extra, wrong-size or corrupt
 members, then installs the local dependency closure using APT with
-`--no-download` and all remote package source lists disabled. It never falls
+all remote package source lists disabled and a kernel-isolated network namespace.
+APT 3.0 cannot combine explicit local .deb paths with `--no-download` (it loses
+the absolute path); the isolated namespace instead enforces zero network
+interfaces for APT and its child processes, while permitting local file acquisition. It never falls
 back to guest package network downloads. Root-only package extraction cache is
 removed after the attempt. If provisioning fails, the same instance retries
 on next boot without deleting projects, connection configuration or keyrings.
