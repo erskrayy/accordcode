@@ -380,7 +380,8 @@ fn sse_response(
         let mut rx_events = hub.subscribe();
         let notify = hub.notify();
         let mut last = since;
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        // WebKitGTK can hold the last SSE chunk until another frame arrives.
+        let mut tick = tokio::time::interval(Duration::from_millis(300));
         tick.tick().await;
         loop {
             let events = hub.since(last);
