@@ -149,6 +149,8 @@ impl EventHub {
 }
 
 pub struct PendingPermission {
+    pub call_id: String,
+    pub response_index: u64,
     pub sender: Option<oneshot::Sender<PermissionReply>>,
 }
 
@@ -164,6 +166,7 @@ pub struct ToolState {
 }
 
 pub struct RunState {
+    hub: EventHub,
     pub prompt_id: String,
     pub cancel: Cancellation,
     pub done: Arc<AtomicBool>,
@@ -175,16 +178,23 @@ pub struct RunState {
 
 impl RunState {
     pub fn resolve_permission(&self, request_id: &str, reply: PermissionReply) -> bool {
-        let sender = {
-            let mut pending = self.pending.lock().unwrap();
-            pending
-                .remove(request_id)
-                .and_then(|mut entry| entry.sender.take())
+        let entry = self.pending.lock().unwrap().remove(request_id);
+        let Some(mut entry) = entry else {
+            return false;
         };
-        match sender {
-            Some(sender) => sender.send(reply).is_ok(),
-            None => false,
-        }
+        let ok = entry
+            .sender
+            .take()
+            .is_some_and(|sender| sender.send(reply).is_ok());
+        self.hub.publish(json!({
+            "type": "permission_resolved",
+            "prompt_id": self.prompt_id,
+            "request_id": request_id,
+            "call_id": entry.call_id,
+            "response_index": entry.response_index,
+            "accepted": ok,
+        }));
+        ok
     }
 }
 
@@ -439,6 +449,7 @@ impl Platform {
                 "prompt_id": run.prompt_id,
                 "mode": run.mode.as_str(),
                 "started_at": run.started_at,
+                "pending_permissions": run.pending.lock().unwrap().keys().cloned().collect::<Vec<_>>(),
             })),
         }))
     }
@@ -646,7 +657,9 @@ impl Platform {
                 "The session model is not configured for its connection",
             ));
         }
+        let hub = self.hub(session_id);
         let run_state = Arc::new(RunState {
+            hub: hub.clone(),
             prompt_id: format!("prompt-{}", random_hex()),
             cancel: Cancellation::default(),
             done: Arc::new(AtomicBool::new(false)),
@@ -662,7 +675,6 @@ impl Platform {
         let prompt_id = run_state.prompt_id.clone();
         let platform = Arc::clone(self);
         let session_key = session_id.to_owned();
-        let hub = self.hub(&session_key);
         tokio::spawn(async move {
             let _ = log;
             let result = platform
@@ -774,20 +786,26 @@ impl Platform {
         let session_owned = session_id.to_owned();
         let hub_for_cb = hub.clone();
         let run_for_cb = Arc::clone(&run_state);
+        let mut reasoning_rate = crate::session::StreamRate::default();
+        let mut response_index = 0u64;
         let mut callback = move |event: AgentEvent| -> Result<()> {
             match event {
                 AgentEvent::TextDelta(text) => {
                     hub_for_cb.publish(json!({
                         "type": "text_delta",
                         "prompt_id": prompt_id,
+                        "response_index": response_index,
                         "text": text,
                     }));
                 }
                 AgentEvent::ReasoningDelta(text) => {
+                    reasoning_rate.observe(&text, std::time::Instant::now());
                     hub_for_cb.publish(json!({
                         "type": "reasoning_delta",
                         "prompt_id": prompt_id,
+                        "response_index": response_index,
                         "text": text,
+                        "reasoning_chars_per_second": reasoning_rate.chars_per_second(),
                     }));
                 }
                 AgentEvent::ToolStart {
@@ -808,6 +826,7 @@ impl Platform {
                     hub_for_cb.publish(json!({
                         "type": "tool_start",
                         "prompt_id": prompt_id,
+                        "response_index": response_index.saturating_sub(1),
                         "id": id,
                         "name": name,
                         "description": description,
@@ -834,6 +853,7 @@ impl Platform {
                     hub_for_cb.publish(json!({
                         "type": "tool_result",
                         "prompt_id": prompt_id,
+                        "response_index": response_index.saturating_sub(1),
                         "id": id,
                         "name": name,
                         "output": output,
@@ -843,6 +863,7 @@ impl Platform {
                     }));
                 }
                 AgentEvent::PermissionRequest {
+                    call_id,
                     tool,
                     description,
                     pattern,
@@ -852,6 +873,8 @@ impl Platform {
                     run_for_cb.pending.lock().unwrap().insert(
                         request_id.clone(),
                         PendingPermission {
+                            call_id: call_id.clone(),
+                            response_index: response_index.saturating_sub(1),
                             sender: Some(reply),
                         },
                     );
@@ -860,6 +883,8 @@ impl Platform {
                         "prompt_id": prompt_id,
                         "session_id": session_owned,
                         "request_id": request_id,
+                        "call_id": call_id,
+                        "response_index": response_index.saturating_sub(1),
                         "tool": tool,
                         "description": description,
                         "pattern": pattern,
@@ -872,10 +897,12 @@ impl Platform {
                     });
                 }
                 AgentEvent::Metrics(metrics) => {
+                    reasoning_rate = crate::session::StreamRate::default();
                     let value = serde_json::to_value(&metrics).unwrap_or_else(|_| json!({}));
                     hub_for_cb.publish(json!({
                         "type": "metrics",
                         "prompt_id": prompt_id,
+                        "response_index": response_index,
                         "metrics": value,
                     }));
                 }
@@ -885,18 +912,26 @@ impl Platform {
                     interrupted,
                 } => {
                     let mut text = String::new();
+                    let mut tool_calls = Vec::new();
                     for block in &message.content {
-                        if let ContentBlock::Text { text: part } = block {
-                            text.push_str(part);
+                        match block {
+                            ContentBlock::Text { text: part } => text.push_str(part),
+                            ContentBlock::ToolUse { id, name, input } => {
+                                tool_calls.push(json!({"id": id, "name": name, "input": input}))
+                            }
+                            _ => {}
                         }
                     }
                     hub_for_cb.publish(json!({
                         "type": "message_complete",
                         "prompt_id": prompt_id,
+                        "response_index": response_index,
                         "text": text,
                         "reasoning": reasoning,
+                        "tool_calls": tool_calls,
                         "interrupted": interrupted,
                     }));
+                    response_index += 1;
                 }
                 AgentEvent::Notice { text, .. } => {
                     hub_for_cb.publish(json!({
@@ -1066,6 +1101,7 @@ pub fn transcript_messages(state: &SessionState) -> Vec<Value> {
                 value
             }
             crate::session::TranscriptKind::ToolResult {
+                id,
                 name,
                 output,
                 is_error,
@@ -1074,6 +1110,7 @@ pub fn transcript_messages(state: &SessionState) -> Vec<Value> {
             } => json!({
                 "turn": entry.turn,
                 "role": "tool",
+                "id": id,
                 "name": name,
                 "content": output,
                 "is_error": is_error,

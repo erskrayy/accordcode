@@ -108,8 +108,8 @@ def main():
             evaluate("document.querySelector('#project-open').click(); const input=document.querySelector('#prompt-input'); input.focus(); input.value='/'; input.dispatchEvent(new Event('input')); true")
             expect("!document.querySelector('#slash-menu').hidden && document.querySelector('#slash-menu').textContent.includes('/council')")
             capture("native-slash.png")
-            evaluate("document.querySelector('#slash-menu button:nth-child(2)').click(); true")
-            expect("document.querySelector('#mode-select').value === 'council' && !document.querySelector('#council').hidden")
+            evaluate("[...document.querySelectorAll('#slash-menu button')].find(b=>b.textContent.includes('/council')).click(); true")
+            expect("document.querySelector('#mode-select').value === 'council-write' && document.querySelector('#council').hidden")
             capture("native-council.png")
             print("NATIVE_UI_OK: profile, 10+ settings pages, workspace menu, slash commands, Council mode")
         finally:

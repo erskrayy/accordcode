@@ -1,6 +1,7 @@
 (() => {
   const ru = new Map(Object.entries({
-    "Prompt navigation": "Навигация по запросам", "Prompts": "Запросы",
+    "Prompt navigation": "Навигация по запросам", "Prompt": "Запрос", "Prompts": "Запросы",
+    "output tok/s": "ток/с вывода", "chars/s": "симв/с", "Observed reasoning character rate from the streamed text, not a token estimate.": "Измеренная скорость символов рассуждения в потоке, не оценка токенов.", "Provider-reported output usage and observed first-token latency. No estimated token rates.": "Расход вывода от провайдера и измеренная задержка первого токена. Без оценочной скорости токенов.",
     "Previous prompt": "Предыдущий запрос", "Next prompt": "Следующий запрос",
     "Account menu": "Меню аккаунта", "Current project": "Текущий проект", "Copy path": "Копировать путь", "Change folder…": "Выбрать другую папку…", "New window in this folder": "Новое окно в этой папке", "Recent projects": "Недавние проекты", "Copied path": "Путь скопирован", "Could not copy. Select and copy the path above.": "Не удалось скопировать. Выделите и скопируйте путь выше.", "Settings unavailable": "Настройки недоступны", "Could not load settings": "Не удалось загрузить настройки", "Retry": "Повторить",
     "New": "Создать", "New task": "Новая задача", "New session": "Новый сеанс",
@@ -39,7 +40,7 @@
     "Message": "Сообщение", "Send": "Отправить", "Stop": "Стоп", "Local": "Локально",
     "Plan · read only": "План · только чтение", "Confirm edits": "Подтверждать правки",
     "Council · review": "Совет · проверка", "Council · confirm edits": "Совет · подтверждать правки",
-    "Planner & critic": "Планировщик и критик", "Start Council review": "Запустить проверку советом",
+    "Planner & critic": "Планировщик и критик", "Start Council review": "Запустить проверку советом", "Start Council": "Запустить Council",
     "Continue in context": "Продолжить с контекстом", "Add instructions": "Добавить инструкции",
     "Advanced": "Дополнительно", "Run limit": "Лимит запуска", "20000 or $2.50": "20000 или $2.50",
     "Leave blank for no limit. Usage is checked after each response. Dollar limits require known model prices.":
@@ -208,6 +209,10 @@
     "Fix": "Исправление",
     "Observed": "Наблюдалось",
     "Council report": "Отчёт совета",
+    "Status unavailable": "Статус неизвестен",
+    "Steps": "Шаги",
+    "Files to touch": "Файлы",
+    "Risks": "Риски",
     "Reviewing results": "Проверка результатов",
     "Read-only planning": "Планирование без записи",
     "Plan → implement → review": "План → выполнение → проверка",
@@ -220,6 +225,10 @@
     "Partial output": "Частичный результат",
     "Winter decorations": "Зимнее оформление",
     "Decorate the empty workspace from December through February; hide snow during work.": "Украшать пустое рабочее пространство с декабря по февраль. Во время работы снег скрыт.",
+    "Working update": "Промежуточный ответ",
+    "No recorded result": "Нет результата",
+    "Approval required": "Нужно подтверждение",
+    "Generation cancelled.": "Генерация отменена.",
     "Ready": "Готово", "Generating…": "Генерация…", "Stopping…": "Остановка…",
   }));
   const en = new Map([...ru].map(([key, value]) => [value, key]));

@@ -11,7 +11,7 @@ global.document = {
 };
 global.sessionStorage = { getItem() {} };
 global.location = { hash: "" };
-const { handleEvent, updateStats, renderDiff, fitsPrompt } = require("./app.js");
+const { handleEvent, updateStats, renderDiff, renderMarkdown, highlightCode, renderToolDescription, renderToolInput, fitsPrompt } = require("./app.js");
 
 assert.equal(fitsPrompt('я'.repeat(16384)), true);
 assert.equal(fitsPrompt('я'.repeat(16384) + 'x'), false);
@@ -22,6 +22,18 @@ handleEvent("s", "current", "finished", {prompt_id: "previous"}, new Map(), () =
 updateStats({cost: {known: false, total_usd: 0}});
 assert.match(elements.get("cost-stat").textContent, /Cost: —/);
 assert.match(renderDiff("+<script>"), /&lt;script&gt;/);
+const python = highlightCode('def main():\n    # comment\n    print("hello")', 'python');
+assert.match(python, /syn-keyword">def/);
+assert.match(python, /syn-comment"># comment/);
+assert.match(python, /syn-string">&quot;hello&quot;/);
+assert.match(highlightCode('{"foo":42}', 'json'), /syn-property">&quot;foo&quot;/);
+assert.match(highlightCode('<script>alert(1)</script>', 'unknown'), /&lt;script&gt;/);
+assert.match(renderMarkdown('```python\ndef main():\n    pass\n```'), /syn-keyword">def/);
+const coloredDiff=renderDiff('--- a/example.py\n+++ b/example.py\n@@ -1 +1 @@\n-def old():\n+def new():');
+assert.match(coloredDiff,/diff-hunk/); assert.match(coloredDiff,/diff-line add/); assert.match(coloredDiff,/syn-keyword">def/);
+assert.match(renderToolDescription('Proposed change\n--- a/example.py\n+++ b/example.py\n+print("hi")'),/diff-line add/);
+assert.match(renderToolInput({name:'write_file',input:{path:'example.py',content:'def f(): pass'}}),/syn-keyword">def/);
+
 
 // Decode UTF-8 split in the middle of a character and never advance the cursor
 // past a torn SSE frame (a reconnect must ask for that event again).

@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use accordcode_domain::{
@@ -53,6 +53,61 @@ pub fn truncate_trace_output(text: &str) -> String {
     format!("{}… [truncated]", &text[..end])
 }
 
+/// Timing is observed on the server, not reconstructed from SSE arrival/replay.
+#[derive(Default)]
+pub(crate) struct StreamRate {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    after_first_chars: u64,
+}
+impl StreamRate {
+    pub(crate) fn observe(&mut self, delta: &str, at: Instant) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.first.is_none() {
+            self.first = Some(at);
+        } else {
+            self.after_first_chars = self
+                .after_first_chars
+                .saturating_add(delta.chars().count() as u64);
+        }
+        self.last = Some(at);
+    }
+
+    pub(crate) fn elapsed_seconds(&self) -> Option<f64> {
+        let duration = self.last?.checked_duration_since(self.first?)?;
+        // A single chunk or a burst in one scheduler tick is not a usable measurement.
+        (duration.as_millis() >= 100).then_some(duration.as_secs_f64())
+    }
+
+    pub(crate) fn chars_per_second(&self) -> Option<f64> {
+        Some(self.after_first_chars as f64 / self.elapsed_seconds()?)
+    }
+}
+
+/// The normalized usage count is total provider output (potentially includes
+/// reasoning and tool arguments); don't report a text-only rate when it cannot
+/// be separated. Never infer tokens from characters.
+pub(crate) fn text_output_rate(
+    usage: &Usage,
+    reported: bool,
+    had_reasoning: bool,
+    had_tools: bool,
+    stream: &StreamRate,
+) -> Option<f64> {
+    if !reported || had_tools || (had_reasoning && usage.reasoning_tokens.is_none()) {
+        return None;
+    }
+    let tokens = usage
+        .output_tokens
+        .checked_sub(usage.reasoning_tokens.unwrap_or(0))?;
+    if tokens == 0 {
+        return None;
+    }
+    Some(tokens as f64 / stream.elapsed_seconds()?)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ResponseMetrics {
     pub ttft_ms: u64,
@@ -73,6 +128,13 @@ pub struct ResponseMetrics {
     /// Provider-reported subset of output tokens, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// Observed request-to-first-generated-event latency, absent for older or empty responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tokens_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_chars_per_second: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -168,6 +230,7 @@ pub enum TranscriptKind {
         metrics: Option<ResponseMetrics>,
     },
     ToolResult {
+        id: String,
         name: String,
         output: String,
         is_error: bool,
@@ -446,6 +509,7 @@ impl SessionState {
                 self.transcript.push(TranscriptEntry {
                     turn: *turn,
                     kind: TranscriptKind::ToolResult {
+                        id: id.clone(),
                         name: name.clone(),
                         output: output.clone(),
                         is_error: *is_error,
@@ -595,6 +659,9 @@ impl ResponseMetrics {
             cached_input_tokens: 0,
             reasoning_tokens: None,
             cache_write_tokens: 0,
+            observed_ttft_ms: None,
+            text_tokens_per_second: None,
+            reasoning_chars_per_second: None,
         }
     }
 
@@ -1790,6 +1857,45 @@ mod tests {
         });
         assert_eq!(state.context_usage("connection", "m"), None);
     }
+    #[test]
+    fn separate_stream_rates_are_observed_and_provider_scoped() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let mut rate = StreamRate::default();
+        rate.observe("first burst", start);
+        assert_eq!(rate.chars_per_second(), None);
+        rate.observe("éёж", start + Duration::from_millis(500));
+        assert_eq!(rate.chars_per_second(), Some(6.0));
+        let usage = Usage {
+            input_tokens: 50,
+            output_tokens: 20,
+            reasoning_tokens: Some(8),
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        assert_eq!(
+            text_output_rate(&usage, true, true, false, &rate),
+            Some(24.0)
+        );
+        assert_eq!(text_output_rate(&usage, false, false, false, &rate), None);
+        assert_eq!(text_output_rate(&usage, true, false, true, &rate), None);
+        let usage = Usage {
+            reasoning_tokens: None,
+            ..usage
+        };
+        assert_eq!(text_output_rate(&usage, true, true, false, &rate), None);
+        assert_eq!(
+            text_output_rate(&usage, true, false, false, &rate),
+            Some(40.0)
+        );
+        let old:ResponseMetrics=serde_json::from_value(serde_json::json!({
+            "ttft_ms":200,"decode_ms":500,"input_tokens":12,"output_tokens":20,"tps":40.0,"model":"fixture","role":"assistant","cost_usd":null,"estimated":false
+        })).unwrap();
+        assert_eq!(old.observed_ttft_ms, None);
+        assert_eq!(old.text_tokens_per_second, None);
+        assert_eq!(old.reasoning_chars_per_second, None);
+    }
+
     #[test]
     fn speed_label_distinguishes_ttft_and_estimated_tokens() {
         let mut metric = super::ResponseMetrics::new(

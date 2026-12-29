@@ -70,6 +70,7 @@ pub enum AgentEvent {
         duration_ms: Option<u64>,
     },
     PermissionRequest {
+        call_id: String,
         tool: String,
         description: String,
         pattern: String,
@@ -678,6 +679,9 @@ pub async fn run(
         let mut first_token: Option<Instant> = None;
         let mut last_token: Option<Instant> = None;
         let mut output_chars = 0u64;
+        let mut observed_first = None::<Instant>;
+        let mut text_rate = crate::session::StreamRate::default();
+        let mut reasoning_rate = crate::session::StreamRate::default();
         let mut usage_from_gateway: Option<Usage> = None;
         let mut finish_reason = FinishReason::Stop;
         let mut text = String::new();
@@ -692,6 +696,10 @@ pub async fn run(
                     match event {
                         StreamEvent::TextDelta { text: delta, .. } => {
                             let now = Instant::now();
+                            if !delta.is_empty() {
+                                observed_first.get_or_insert(now);
+                            }
+                            text_rate.observe(&delta, now);
                             if first_token.is_none() {
                                 first_token = Some(now);
                             }
@@ -703,6 +711,10 @@ pub async fn run(
                         }
                         StreamEvent::ReasoningDelta { text: delta, .. } => {
                             let now = Instant::now();
+                            if !delta.is_empty() {
+                                observed_first.get_or_insert(now);
+                            }
+                            reasoning_rate.observe(&delta, now);
                             if first_token.is_none() {
                                 first_token = Some(now);
                             }
@@ -718,6 +730,7 @@ pub async fn run(
                             name,
                         } => {
                             let now = Instant::now();
+                            observed_first.get_or_insert(now);
                             if first_token.is_none() {
                                 first_token = Some(now);
                             }
@@ -733,6 +746,9 @@ pub async fn run(
                             partial_json,
                         } => {
                             let now = Instant::now();
+                            if !partial_json.is_empty() {
+                                observed_first.get_or_insert(now);
+                            }
                             if first_token.is_none() {
                                 first_token = Some(now);
                             }
@@ -839,6 +855,16 @@ pub async fn run(
         metrics.cached_input_tokens = usage.cached_input_tokens;
         metrics.cache_write_tokens = usage.cache_write_tokens;
         metrics.reasoning_tokens = usage.reasoning_tokens;
+        metrics.observed_ttft_ms =
+            observed_first.map(|time| time.saturating_duration_since(started).as_millis() as u64);
+        metrics.reasoning_chars_per_second = reasoning_rate.chars_per_second();
+        metrics.text_tokens_per_second = crate::session::text_output_rate(
+            &usage,
+            !estimated,
+            !reasoning.is_empty(),
+            !tool_calls.is_empty(),
+            &text_rate,
+        );
         {
             let mut budget = run.budget.lock().unwrap();
             budget.add(usage.input_tokens.saturating_add(usage.output_tokens), cost);
@@ -985,6 +1011,7 @@ pub async fn run(
                 } else {
                     let permitted = check_permission(
                         &mut run,
+                        &id,
                         &name,
                         &description,
                         &input,
@@ -1286,6 +1313,7 @@ fn unavailable_tool_message(name: &str, read_only: bool) -> String {
 
 async fn check_permission(
     run: &mut AgentRun,
+    call_id: &str,
     name: &str,
     description: &str,
     input: &Value,
@@ -1348,6 +1376,7 @@ async fn check_permission(
     let pattern = permission_pattern(name, input);
     let (sender, receiver) = oneshot::channel();
     events(AgentEvent::PermissionRequest {
+        call_id: call_id.to_owned(),
         tool: name.to_owned(),
         description,
         pattern: pattern.clone(),
@@ -1907,18 +1936,32 @@ mod tests {
         };
         for _ in 0..2 {
             assert!(
-                check_permission(&mut run, "mcp_call", "", &input, &cancel, &mut events)
-                    .await
-                    .unwrap()
+                check_permission(
+                    &mut run,
+                    "fixture-call",
+                    "mcp_call",
+                    "",
+                    &input,
+                    &cancel,
+                    &mut events
+                )
+                .await
+                .unwrap()
             );
         }
         assert_eq!(prompts, 2);
         assert_eq!(run.config.permissions.allow, ["*"]);
         run.config.permissions.deny.push("mcp_call".into());
         assert!(
-            !check_permission(&mut run, "mcp_call", "", &input, &cancel, &mut |_| panic!(
-                "Denied MCP must not prompt"
-            ))
+            !check_permission(
+                &mut run,
+                "fixture-call",
+                "mcp_call",
+                "",
+                &input,
+                &cancel,
+                &mut |_| panic!("Denied MCP must not prompt")
+            )
             .await
             .unwrap()
         );

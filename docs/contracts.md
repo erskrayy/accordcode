@@ -165,3 +165,9 @@ Domain DTO и CONTRACT_VERSION остались прежними.
 Входной `ContentBlock::Image` содержит `media_type` (PNG, JPEG, GIF, WebP) и base64 `data`, допускается только в сообщении пользователя. CLI раскрывает маркеры `[image:/absolute/path]` текущего запроса только в копии для API; история сохраняет маркер, а не содержимое изображения. Размер файла ограничен 10 МиБ.
 
 `ModelInfo.context_window` — необязательный размер контекста модели из `/models`; старые записи кэша без этого поля остаются совместимыми. Неподтверждённое значение заменяется настройкой `context_window`.
+
+## Desktop transcript (0.1.4)
+
+События platform SSE `text_delta`, `reasoning_delta`, `metrics` и `message_complete` содержат `prompt_id` и нулевой `response_index`. Последнее событие содержит итоговые `text`, `reasoning`, `tool_calls` и `interrupted`. `tool_start`, `tool_result`, `permission_request` и `permission_resolved` используют индекс ответа, породившего вызов. Ключ карточки — пара `response_index` и ID вызова внутри текущего prompt; запрос разрешения связывается через `call_id` и уникальный `request_id`, а не имя инструмента. События и восстановление истории согласуются без дублей; старые записи без ID используют совместимый fallback.
+
+Метрики ответа расширены необязательными `observed_ttft_ms`, `text_tokens_per_second`, `reasoning_chars_per_second`. Последняя измеряется по поступившим Unicode-символам reasoning; скорость текстовых токенов показывается лишь при наличии подходящей статистики провайдера. Отсутствующие значения не подменяются оценками. Старые сессии читаются без миграции.

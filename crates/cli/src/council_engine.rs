@@ -158,10 +158,10 @@ pub async fn run_council(
     if !interrupted && !budget_exhausted(&request) {
         // Phase 2: Critic
         let critic_prompt = format!(
-            "Task: {}\nPlan JSON:\n{}\nReview the plan. Respond with either APPROVE or REVISE followed by a list of issues. Tag each issue severity blocking or nit.",
+            "Task: {}\nPlan JSON:\n{}\nReview the plan. First line must be exactly APPROVE if no blocking issue exists, or REVISE if a blocking issue exists. Give only concrete blocking issues or brief optional nits. Nits alone do not require revision.",
             request.task, plan_text
         );
-        let critic_system = "You are the Critic in an AccordCode Council. Find gaps, risks and unnecessary work. Report only concrete issues with severity blocking or nit, in the language of the Task. Do not edit files. Use read-only tools sparingly; usually the plan JSON is enough to answer promptly.".to_owned();
+        let critic_system = "You are the Critic in an AccordCode Council. Find concrete gaps and risks. First line exactly APPROVE or REVISE. Choose REVISE only for an actual blocking issue; label blocking and optional nit separately. Keep feedback concise, in the language of the Task. Do not edit files. Read-only tools only when the plan is insufficient.".to_owned();
         let critic = run_phase(
             transport,
             &request,
@@ -183,9 +183,7 @@ pub async fn run_council(
             interrupted = true;
             ok = false;
         }
-        let needs_revision = !critic.cancelled
-            && (!critic.text.to_uppercase().contains("APPROVE")
-                || critic.text.to_uppercase().contains("REVISE"));
+        let needs_revision = !critic.cancelled && council_needs_revision(&critic.text, true);
         // One revision round, strictly capped.
         if needs_revision && !interrupted && !budget_exhausted(&request) {
             let revision_prompt = format!(
@@ -293,7 +291,7 @@ pub async fn run_council(
         && !budget_exhausted(&request)
     {
         let reviewer_prompt = format!(
-            "Task: {}\nPlan JSON:\n{}\nImplementer summary:\n{}\nCurrent diff:\n{}\nReview the implementation. Report ONLY blocking issues. Respond APPROVE if there are no blocking issues; otherwise respond REVISE with blocking issues marked severity blocking. Write explanations in the language of the Task.",
+            "Task: {}\nPlan JSON:\n{}\nImplementer summary:\n{}\nCurrent diff:\n{}\nReview the implementation. First line must be exactly APPROVE if no blocking issue exists, or REVISE if a blocking issue exists. Report only concrete blocking issues, briefly, in the language of the Task.",
             request.task, plan_text, implementer_text, diff
         );
         let reviewer_system = "You are the Reviewer in an AccordCode Council. Check correctness against the task and plan. Ignore nits. Report only blocking issues, or APPROVE. Do not edit files. Use read-only tools only for targeted checks and answer promptly.".to_owned();
@@ -318,10 +316,7 @@ pub async fn run_council(
             interrupted = true;
             ok = false;
         }
-        let needs_fix = !reviewer.cancelled
-            && !reviewer.text.to_uppercase().contains("APPROVE")
-            && (reviewer.text.to_uppercase().contains("REVISE")
-                || reviewer.text.to_lowercase().contains("blocking"));
+        let needs_fix = !reviewer.cancelled && council_needs_revision(&reviewer.text, false);
         if needs_fix && !interrupted && !budget_exhausted(&request) {
             let fix_prompt = format!(
                 "Task: {}\nBlocking review findings:\n{}\nDiff so far:\n{}\nFix only these blocking issues using tools. Make targeted edits and verify, then summarize.",
@@ -651,6 +646,42 @@ fn role_model(roles: &[RoleConfig], role: &str, main: &ModelRef) -> (ModelRef, f
     (model, temperature)
 }
 
+/// Use the actual first-line verdict, not a quoted word in the explanation.
+/// A contradictory explicitly blocking finding always wins. Unknown critic
+/// verdicts keep the conservative revision path; reviewers only fix concrete
+/// blocking instructions, never mere nits or a quoted example.
+fn council_needs_revision(text: &str, critic: bool) -> bool {
+    let verdict = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '*' | '#' | ':' | '`' | ' '))
+        .to_ascii_uppercase();
+    let blocking = text.lines().any(|line| {
+        let line = line
+            .trim()
+            .trim_start_matches(['-', '*', '[', ' '])
+            .to_ascii_lowercase();
+        line.starts_with("blocking:")
+            || line.starts_with("blocking]")
+            || line.starts_with("severity: blocking")
+            || line.starts_with("severity blocking")
+    });
+    if blocking || verdict == "REVISE" {
+        return true;
+    }
+    if verdict == "APPROVE" {
+        return false;
+    }
+    if critic {
+        return true;
+    }
+    // Compatibility with old providers that prefix an explicit verdict.
+    let first = verdict.split_whitespace().next().unwrap_or("");
+    first.trim_end_matches(':') == "REVISE"
+}
+
 pub fn extract_plan_json(text: &str) -> Value {
     let trimmed = text.trim();
     // Decode one object at a time: model prose can contain braces before or
@@ -877,6 +908,31 @@ fn line_diff(old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn council_uses_explicit_verdict_and_blocking_findings() {
+        assert!(!council_needs_revision(
+            "APPROVE\nNit: don't use REVISE for this.",
+            true
+        ));
+        assert!(council_needs_revision(
+            "REVISE\nBlocking: missing file ownership check.",
+            true
+        ));
+        assert!(council_needs_revision(
+            "**APPROVE**\n- [blocking] dangerous path",
+            false
+        ));
+        assert!(!council_needs_revision(
+            "APPROVE\nNo blocking issues.",
+            false
+        ));
+        assert!(council_needs_revision("Review omitted the verdict", true));
+        assert!(!council_needs_revision(
+            "No blocking issues, minor nit",
+            false
+        ));
+    }
 
     #[test]
     fn plan_json_survives_prose_braces_and_fences() {
