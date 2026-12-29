@@ -30,3 +30,6 @@ if [ -n "${JSON_JAR:-}" ]; then
   javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/GuestProtocol.java" "$src/SeedReader.java" "$src/SeedPackageVerifier.java" tests/GuestRepairTest.java
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.GuestRepairTest "$tmp"
 fi
+
+javac -d "$tmp" "$src/GuestBootConsole.java" tests/GuestBootConsoleTest.java
+java -cp "$tmp" su.accordcode.work.GuestBootConsoleTest

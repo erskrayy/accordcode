@@ -44,7 +44,7 @@ final class EmbeddedLinux {
     private volatile boolean initialSetup,repairRequested,guestPhaseReceived;
     private volatile String bootConsolePhase;
     private volatile long bootConsoleAt;
-    private volatile boolean bootConsoleFailed;
+    private volatile String bootConsoleError;
     /** Called only by the bounded console milestone detector, never raw output. */
     void reportBootConsole(String stage){
         if(guestPhaseReceived)return;
@@ -54,7 +54,11 @@ final class EmbeddedLinux {
             case "kernel":text="Debian kernel starting";break;
             case "systemd":text="Debian system services starting";break;
             case "cloud-init":text="Debian cloud-init starting";break;
-            case "panic":bootConsoleFailed=true;return;
+            case "provisioning":text="Debian provisioning service starting";break;
+            case "panic":bootConsoleError="Debian kernel reported a boot failure";return;
+            case "rootfs":bootConsoleError="Debian kernel could not mount its root filesystem";return;
+            case "vm-error":bootConsoleError="QEMU reported a virtual machine startup error";return;
+            case "storage":bootConsoleError="insufficient storage reported during guest boot";return;
             default:return;
         }
         if(!text.equals(bootConsolePhase)){bootConsolePhase=text;bootConsoleAt=SystemClock.elapsedRealtime();}
@@ -110,7 +114,7 @@ final class EmbeddedLinux {
         if(busy||ready||stopping)return false;
         if(!available()){status="Embedded runtime is missing from this APK or unsupported by this phone.";return false;}
         busy=true;ready=false;stopping=false;forcedStop=false;token=null;downloads=new PinnedDownload.Transfer();
-        initialSetup=!readyMarker().isFile()||repairRequested;guestPhaseReceived=false;bootConsolePhase=null;bootConsoleAt=0;bootConsoleFailed=false;keepSetupAwake();report("Preparing Linux…",-1);
+        initialSetup=!readyMarker().isFile()||repairRequested;guestPhaseReceived=false;bootConsolePhase=null;bootConsoleAt=0;bootConsoleError=null;keepSetupAwake();report("Preparing Linux…",-1);
         Thread t=new Thread(()->{try{recoverPreviousVm();setup();boot();if(!stopping)report("Linux stopped.",-1);}
             catch(Exception e){if(!stopping)report(safeError(e),-1);}
             finally{
@@ -216,6 +220,36 @@ final class EmbeddedLinux {
         builder.redirectErrorStream(true);return builder;
     }
     private void drain(Process p){Thread t=new Thread(()->{try(InputStream in=p.getInputStream()){byte[] b=new byte[8192];while(in.read(b)!=-1){}}catch(IOException ignored){}},"linux-output");t.setDaemon(true);t.start();}
+    private void drainGuestBoot(Process p){
+        GuestBootConsole console=new GuestBootConsole(new GuestBootConsole.Sink(){
+            public void stage(GuestBootConsole.Stage stage){
+                switch(stage){
+                    case FIRMWARE:reportBootConsole("firmware");break;
+                    case KERNEL:reportBootConsole("kernel");break;
+                    case SYSTEMD:reportBootConsole("systemd");break;
+                    case CLOUD_INIT:reportBootConsole("cloud-init");break;
+                    case PROVISIONING:reportBootConsole("provisioning");break;
+                }
+            }
+            public void issue(GuestBootConsole.Issue issue){
+                switch(issue){
+                    case KERNEL_PANIC:reportBootConsole("panic");break;
+                    case ROOT_FILESYSTEM:reportBootConsole("rootfs");break;
+                    case HOST_VM:reportBootConsole("vm-error");break;
+                    case STORAGE:reportBootConsole("storage");break;
+                }
+            }
+        });
+        Thread t=new Thread(()->{
+            try(InputStream in=p.getInputStream()){
+                byte[] buffer=new byte[8192];
+                for(int n;(n=in.read(buffer))!=-1;){
+                    if(!guestPhaseReceived&&!ready&&!stopping&&qemu==p)console.accept(buffer,n);
+                }
+            }catch(IOException ignored){}
+        },"linux-boot-console");
+        t.setDaemon(true);t.start();
+    }
     private void resize(File f)throws Exception{
         Process p=command("libaccordqemuimg.so","resize","-f","qcow2",f.getAbsolutePath(),"8G").start();drain(p);
         if(!p.waitFor(60,TimeUnit.SECONDS)||p.exitValue()!=0){p.destroyForcibly();throw new IOException("Linux failed to prepare its virtual disk.");}
@@ -381,7 +415,7 @@ final class EmbeddedLinux {
         for(;;){
             cancelled();if(qemu==null||!qemu.isAlive())throw new IOException("Linux failed: QEMU exited before the Debian guest was ready. Existing disk preserved.");
             long now=SystemClock.elapsedRealtime();
-            if(!guestPhaseReceived){if(bootConsoleFailed)throw new IOException("Linux failed: Debian kernel reported a boot failure. Original disk preserved.");wait.last=Math.max(wait.last,bootConsoleAt);}
+            if(!guestPhaseReceived){if(bootConsoleError!=null)throw new IOException("Linux failed: "+bootConsoleError+". Original disk preserved.");wait.last=Math.max(wait.last,bootConsoleAt);}
             if(now>=wait.deadline)throw new IOException("Linux failed: initial guest setup exceeded the 90-minute limit. Retry Repair bootstrap; existing disk preserved.");
             if(now-wait.last>=GuestProtocol.SILENCE_LIMIT_MS)throw new IOException("Linux failed: QEMU is running but the Debian guest sent no status for 15 minutes. Retry Repair bootstrap; existing disk preserved.");
             showGuestWait(wait);
@@ -428,15 +462,15 @@ final class EmbeddedLinux {
         String guestMemory=memory.totalMem>=6L*1024*1024*1024?"1536":memory.totalMem>=3L*1024*1024*1024?"1024":"768";
         synchronized(this){
             cancelled();
-            qemu=command("libaccordqemu.so","-machine","virt","-accel","tcg,split-wx=on","-cpu","max","-smp","2","-m",guestMemory,"-nodefaults","-nographic","-no-reboot",
+            qemu=command("libaccordqemu.so","-machine","virt","-accel","tcg,split-wx=on","-cpu","max","-smp","2","-m",guestMemory,"-nodefaults","-display","none","-no-reboot",
                 "-L",data.getAbsolutePath(),"-bios",new File(data,"edk2-aarch64-code.fd").getAbsolutePath(),
                 "-drive","if=none,format=qcow2,id=root,file="+disk.getAbsolutePath(),"-device","virtio-blk-device,drive=root",
                 "-drive","if=none,format=raw,readonly=on,id=seed,file="+seed.getAbsolutePath(),"-device","virtio-blk-device,drive=seed",
                 "-netdev","user,id=n0,hostfwd=tcp:127.0.0.1:8787-:8788","-device","virtio-net-device,netdev=n0",
                 "-chardev","socket,id=bootstrap,path="+socket.getAbsolutePath()+",server=on,wait=off","-device","virtio-serial-device",
-                "-device","virtserialport,chardev=bootstrap,name=accordcode.bootstrap","-serial","none","-monitor","none","-qmp","unix:"+qmpSocket.getAbsolutePath()+",server=on,wait=off").start();
+                "-device","virtserialport,chardev=bootstrap,name=accordcode.bootstrap","-serial","stdio","-monitor","none","-qmp","unix:"+qmpSocket.getAbsolutePath()+",server=on,wait=off").start();
         }
-        drain(qemu);
+        reportBootConsole("firmware");drainGuestBoot(qemu);
         GuestWait wait=new GuestWait();long deadline=wait.began+60000;
         LocalSocket s=null;
         while(SystemClock.elapsedRealtime()<deadline){cancelled();if(!qemu.isAlive())throw new IOException("Linux failed: QEMU exited before opening its bootstrap socket.");
