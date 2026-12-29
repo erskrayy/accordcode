@@ -421,6 +421,7 @@ public final class MainActivity extends Activity {
     }
     private void clearSettingsPage(boolean refresh){
         settingsEpoch++;
+        if(harnessTerminal!=null){harnessTerminal.close();harnessTerminal=null;}
         if(settingsKey!=null){settingsKey.setText("");settingsKey=null;}
         if(settingsSecure){getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);settingsSecure=false;}
         if(settingsPage!=null){
@@ -471,10 +472,15 @@ public final class MainActivity extends Activity {
             else if(remote)Toast.makeText(this,"Edit providers on the server that owns this workspace.",Toast.LENGTH_LONG).show();
             else {clearSettingsPage(true);showLinuxHelp();}
         });
+        if(!remote)settingsRow(body,"Harnesses",providers?"Codex · Claude Code · OpenCode":"Start local Linux to manage optional clients",()->{
+            if(canManageProviders(endpoint,token))showHarnesses(endpoint,token,()->showSettings(endpoint,token,details,refresh));
+            else {clearSettingsPage(true);showLinuxHelp();}
+        });
         if(!details.isEmpty())settingsRow(body,"Workspace",details,()->{
             if(refresh!=null){clearSettingsPage(true);refresh.run();}
         });
         settingsRow(body,"Linux runtime",vm.ready?"Running":vm.installed()?"Installed":"Not installed",()->{clearSettingsPage(true);showLinuxHelp();});
+        settingsRow(body,"Linux memory",memoryLabel(vm.memorySetting()),()->showMemorySettings(()->showSettings(endpoint,token,details,refresh)));
         spacer(body,10);sectionLabel(body,"APPEARANCE");
         String preference=prefs.getString("android_theme","system");
         settingsRow(body,"Theme",preference.equals("dark")?"Dark":preference.equals("light")?"Light":"System",()->{
@@ -491,6 +497,39 @@ public final class MainActivity extends Activity {
         daily.setOnCheckedChangeListener((v,checked)->prefs.edit().putBoolean("daily_update_check",checked).apply());
         body.addView(daily,fill(54));
     }
+    private String memoryLabel(int mib){
+        return mib==0?"Automatic":mib>=1024&&mib%1024==0?(mib/1024)+" GiB":mib+" MiB";
+    }
+    private void showMemorySettings(Runnable back){
+        LinearLayout body=settingsScreen("Linux memory",back,false);
+        int selected=vm.memorySetting(),max=vm.maximumSafeMemory();
+        TextView budget=label("Phone memory budget · up to "+max+" MiB",14,MUTED);body.addView(budget);spacer(body,6);
+        body.addView(label("Linux checks free memory and reserves RAM for Android before every start. More memory does not change CPU settings.",13,MUTED));spacer(body,10);
+        body.addView(label("Claude Code needs at least 4 GiB of guest memory. Devices without enough safe RAM cannot run it.",13,MUTED));spacer(body,14);
+        boolean locked=vm.busy||vm.ready||vm.stopping;
+        if(locked){
+            TextView notice=label("Stop Linux before changing its memory setting.",14,BLUE);body.addView(notice);spacer(body,8);
+            body.addView(button("Open Linux runtime",false,v->{clearSettingsPage(true);showLinuxHelp();}),fill(48));spacer(body,14);
+        }
+        sectionLabel(body,"GUEST MEMORY");
+        java.util.LinkedHashSet<Integer> choices=new java.util.LinkedHashSet<>();choices.add(0);
+        for(int option:vm.memoryChoices())if(option>0)choices.add(option);
+        if(!choices.contains(selected)){
+            TextView unavailable=label("Saved choice: "+memoryLabel(selected)+" · not safe right now",13,RED);body.addView(unavailable);spacer(body,6);
+        }
+        for(int option:choices){
+            RadioButton radio=new RadioButton(this);radio.setText(option==0?"Automatic (default)":memoryLabel(option)+(option>=4096?"  ·  Claude target (checked at start)":""));
+            radio.setTextColor(TEXT);radio.setTextSize(15);radio.setButtonTintList(ColorStateList.valueOf(BLUE));radio.setChecked(option==selected);radio.setPadding(dp(8),dp(6),dp(8),dp(6));radio.setEnabled(!locked);
+            body.addView(radio,fill(52));radio.setOnClickListener(v->{
+                if(option==selected){radio.setChecked(true);return;}
+                if(vm.setMemorySetting(option)){Toast.makeText(this,"Memory saved for next Linux start.",Toast.LENGTH_SHORT).show();}
+                else Toast.makeText(this,"Memory setting could not be changed safely. Stop Linux or choose a lower amount.",Toast.LENGTH_LONG).show();
+                showMemorySettings(back);
+            });
+        }
+        spacer(body,8);body.addView(label("Only safe choices are shown. Linux does not restart automatically.",12,MUTED));
+    }
+
     private void providerNotice(TextView info,String text,boolean error){
         info.setText(text);info.setTextColor(error?RED:GREEN);info.setVisibility(text.isEmpty()?View.GONE:View.VISIBLE);
     }
@@ -643,6 +682,165 @@ public final class MainActivity extends Activity {
     private void showConnectionForm(JSONObject item,Endpoint endpoint,String token){
         if(!canManageProviders(endpoint,token))return;
         showProviderList(endpoint,token,"",false,()->clearSettingsPage(true));
+    }
+
+    private final ExecutorService harnessWorker=Executors.newSingleThreadExecutor();
+    private final java.util.Map<String,String> harnessJobs=new java.util.HashMap<>();
+    private HarnessTerminal harnessTerminal;
+    private void showHarnesses(Endpoint endpoint,String token,Runnable back){
+        if(!canManageProviders(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
+        LinearLayout body=settingsScreen("Harnesses",back,false);int request=settingsEpoch;
+        body.addView(label("Optional native clients inside your private Linux workspace.",13,MUTED));spacer(body,8);
+        TextView info=label("Loading…",13,MUTED);info.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(info);
+        LinearLayout list=column();body.addView(list,fill(-2));
+        harnessWorker.execute(()->{
+            JSONArray profiles=null;String error="";
+            try{
+                if(!canManageProviders(endpoint,token))throw new IOException();
+                profiles=new HarnessApi(endpoint,token).status();
+            }catch(Exception ex){
+                error="Harnesses unavailable. Update the Linux engine or retry.";
+            }
+            final JSONArray data=profiles;final String failure=error;
+            runOnUiThread(()->{
+                if(request!=settingsEpoch||isFinishing()||isDestroyed())return;
+                if(data==null){providerNotice(info,failure,true);body.addView(button("Retry",false,v->showHarnesses(endpoint,token,back)),fill(48));return;}
+                info.setVisibility(View.GONE);
+                for(int i=0;i<data.length();i++){
+                    JSONObject item=data.optJSONObject(i);if(item==null)continue;
+                    try{addHarnessRow(list,item,endpoint,token,back,request);}catch(IllegalArgumentException ignored){}
+                }
+            });
+        });
+    }
+    private void addHarnessRow(LinearLayout list,JSONObject item,Endpoint endpoint,String token,Runnable back,int request){
+        String client=HarnessPolicy.client(item.optString("client")),title=HarnessPolicy.name(client),state=item.optString("state");
+        String version=item.optString("version");boolean managed=state.equals("managed"),external=state.equals("external");
+        boolean memoryOk=item.optBoolean("memory_ok",false);
+        boolean canLaunch=item.optBoolean("launch_ready",false)&&managed&&memoryOk;
+        LinearLayout card=column();card.setBackground(shape(PANEL,16));pad(card,14);spacer(list,8);list.addView(card,fill(-2));
+        LinearLayout heading=row();heading.addView(strong(title,16,TEXT),grow());
+        TextView badge=label(managed?"Installed":external?"External":"Not installed",12,managed?GREEN:MUTED);heading.addView(badge);card.addView(heading);spacer(card,4);
+        if(!version.isEmpty())card.addView(label("Version "+version,12,MUTED));
+        String provenance=item.optString("provenance");if(!provenance.isEmpty()&&managed)card.addView(label(provenance,12,MUTED));
+        if(!memoryOk){int required=item.optInt("minimum_guest_mib",0);card.addView(label("Requires "+required+" MiB guest RAM",13,RED));
+            spacer(card,6);card.addView(button("Linux memory settings",false,v->showMemorySettings(()->showHarnesses(endpoint,token,back))),fill(48));}
+
+        TextView progress=label("",13,MUTED);progress.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);card.addView(progress,fill(-2));progress.setVisibility(View.GONE);
+        if(external){card.addView(label("Installed outside AccordCode; manage in your own Linux terminal.",12,MUTED));return;}
+        if(!managed&&!state.equals("not_installed")){card.addView(label("Client status unavailable.",12,MUTED));return;}
+        LinearLayout actions=row();spacer(card,8);card.addView(actions,fill(-2));
+        if(canLaunch){
+            Button run=button("Open",true,v->showHarnessTerminal(endpoint,token,client,"run",back));
+            Button login=button("Login",false,v->showHarnessTerminal(endpoint,token,client,"login",back));
+            actions.addView(run,new LinearLayout.LayoutParams(0,dp(48),1));actions.addView(new View(this),new LinearLayout.LayoutParams(dp(6),1));
+            actions.addView(login,new LinearLayout.LayoutParams(0,dp(48),1));
+        }
+        String verb=managed?"Update":"Install";
+        String downloadEstimate=client.equals("codex")?"about 200 MB":client.equals("claude")?"about 350 MB":"about 130 MB";
+        Button install=button(verb,!managed,v->{
+            new AlertDialog.Builder(this).setTitle(verb+" "+title+"?")
+                .setMessage("Downloads the official verified client into your private Linux environment (recent releases "+downloadEstimate+", size may vary). Requires 2 GiB free guest disk; Wi-Fi recommended. Your subscription or API access remains separate. No credentials are copied.")
+                .setNegativeButton("Cancel",null).setPositiveButton(verb,(d,w)->startHarnessJob(endpoint,token,client,managed?"update":"install",back,progress,card,request))
+                .show();
+        });
+        if(memoryOk||managed){
+            if(canLaunch){spacer(card,6);card.addView(install,fill(48));}
+            else actions.addView(install,new LinearLayout.LayoutParams(-1,dp(48)));
+        }
+        String existing=harnessJobs.get(client);
+        if(existing!=null){setHarnessEnabled(card,false);attachHarnessJob(endpoint,token,client,existing,back,progress,card,request);}
+    }
+    private void setHarnessEnabled(View view,boolean enabled){
+        if(view instanceof Button)view.setEnabled(enabled);
+        if(view instanceof ViewGroup){ViewGroup group=(ViewGroup)view;for(int i=0;i<group.getChildCount();i++)setHarnessEnabled(group.getChildAt(i),enabled);}
+    }
+    private void startHarnessJob(Endpoint endpoint,String token,String client,String action,Runnable back,TextView progress,LinearLayout card,int request){
+        setHarnessEnabled(card,false);progress.setVisibility(View.VISIBLE);progress.setTextColor(MUTED);progress.setText("Starting…");
+        harnessWorker.execute(()->{
+            String id=null;try{
+                if(!canManageProviders(endpoint,token))throw new IOException();
+                id=new HarnessApi(endpoint,token).install(client,action);
+            }catch(Exception ignored){}
+            final String job=id;
+            runOnUiThread(()->{
+                if(job!=null)harnessJobs.put(client,job);
+                if(request!=settingsEpoch||isDestroyed())return;
+                if(job==null){setHarnessEnabled(card,true);providerNotice(progress,"Could not start installation.",true);}
+                else attachHarnessJob(endpoint,token,client,job,back,progress,card,request);
+            });
+        });
+    }
+    private void attachHarnessJob(Endpoint endpoint,String token,String client,String id,Runnable back,TextView progress,LinearLayout card,int request){
+        Button cancel=button("Cancel download",false,v->{});
+        spacer(card,8);card.addView(cancel,fill(48));
+        cancel.setOnClickListener(v->{
+            cancel.setEnabled(false);progress.setText("Cancelling…");
+            harnessWorker.execute(()->{
+                boolean cancelled=false;try{if(canManageProviders(endpoint,token)){new HarnessApi(endpoint,token).cancelJob(id);cancelled=true;}}catch(Exception ignored){}
+                final boolean result=cancelled;
+                runOnUiThread(()->{
+                    if(request!=settingsEpoch||isDestroyed())return;
+                    if(!result){cancel.setEnabled(true);providerNotice(progress,"Unable to cancel. Check Linux and retry.",true);}
+                });
+            });
+        });
+        pollHarnessJob(endpoint,token,client,id,back,progress,card,cancel,request);
+    }
+    private void pollHarnessJob(Endpoint endpoint,String token,String client,String id,Runnable back,TextView progress,LinearLayout card,Button cancel,int request){
+        if(request!=settingsEpoch||isDestroyed())return;
+        progress.setVisibility(View.VISIBLE);progress.setTextColor(MUTED);progress.setText("Installing or updating…");
+        harnessWorker.execute(()->{
+            JSONObject result=null;try{if(canManageProviders(endpoint,token))result=new HarnessApi(endpoint,token).job(id);}catch(Exception ignored){}
+            final JSONObject status=result;
+            runOnUiThread(()->{
+                if(request!=settingsEpoch||isDestroyed())return;
+                if(status==null){
+                    providerNotice(progress,"Cannot check progress. Reopen Harnesses to check again.",true);
+                    return;
+                }
+                String state=status.optString("state");
+                if("running".equals(state)){
+                    String text=status.optString("progress","Installing or updating…");progress.setText(text);
+                    ui.postDelayed(()->pollHarnessJob(endpoint,token,client,id,back,progress,card,cancel,request),1800);
+                }else{
+                    harnessJobs.remove(client);
+                    if("done".equals(state)){Toast.makeText(this,HarnessPolicy.name(client)+" ready",Toast.LENGTH_SHORT).show();showHarnesses(endpoint,token,back);}
+                    else{cancel.setVisibility(View.GONE);providerNotice(progress,"Installation failed or was cancelled. Retry when ready.",true);setHarnessEnabled(card,true);}
+                }
+            });
+        });
+    }
+    private void showHarnessTerminal(Endpoint endpoint,String token,String client,String action,Runnable back){
+        if(!canManageProviders(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
+        Runnable close=()->showHarnesses(endpoint,token,back);
+        LinearLayout body=settingsScreen(HarnessPolicy.name(client),()->{},true);
+        // Replace the normal scrollable settings content with a terminal occupying
+        // the entire remaining height. IME adjustResize keeps it above the keyboard.
+        View pageScroll=(View)body.getParent();if(pageScroll instanceof android.widget.ScrollView){settingsPage.removeView(pageScroll);}
+        else {View last=settingsPage.getChildAt(settingsPage.getChildCount()-1);settingsPage.removeView(last);}
+        TextView info=label("Starting "+action+"…",12,MUTED);info.setPadding(dp(12),0,dp(12),dp(5));info.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);settingsPage.addView(info,fill(-2));
+        HarnessTerminal terminal=new HarnessTerminal(this,endpoint,token,client,action,lightTheme,(text,error)->{if(settingsPage!=null){info.setText(text);info.setTextColor(error?RED:MUTED);}});
+        harnessTerminal=terminal;
+        if("login".equals(action)){
+            TextView hint=label("Use the vendor's login prompt. Copy a printed sign-in URL to your browser if needed.",12,MUTED);
+            hint.setPadding(dp(12),0,dp(12),dp(5));settingsPage.addView(hint,fill(-2));
+        }
+        settingsPage.addView(terminal.view(),new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout shortcuts=row();shortcuts.setPadding(dp(6),dp(3),dp(6),dp(3));shortcuts.setBackgroundColor(PANEL);
+        HorizontalScrollView horizontal=new HorizontalScrollView(this);horizontal.setHorizontalScrollBarEnabled(false);horizontal.addView(shortcuts,new ViewGroup.LayoutParams(-2,-2));
+        String[] names={"Esc","Tab","Ctrl+C","↑","↓","←","→","Enter"};
+        String[] codes={"\u001b","\t","\u0003","\u001b[A","\u001b[B","\u001b[D","\u001b[C","\r"};
+        for(int i=0;i<names.length;i++){final String code=codes[i];Button key=button(names[i],false,v->terminal.sendKey(code));LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-2,dp(44));params.setMargins(0,0,dp(4),0);shortcuts.addView(key,params);}
+        Button select=button("Select output",false,v->terminal.selectOutput());shortcuts.addView(select,new LinearLayout.LayoutParams(-2,dp(44)));
+        Button copy=button("Copy selection",false,v->terminal.copySelection(this));shortcuts.addView(copy,new LinearLayout.LayoutParams(-2,dp(44)));
+        settingsPage.addView(horizontal,fill(-2));
+        settingsBack=()->{
+            if(!terminal.running()){close.run();return;}
+            new AlertDialog.Builder(this).setTitle("Close terminal?")
+                .setMessage("This ends the native client process, not the Linux workspace.")
+                .setNegativeButton("Keep open",null).setPositiveButton("Close",(d,w)->close.run()).show();
+        };
     }
 
     private void showPending(JSONObject item) {

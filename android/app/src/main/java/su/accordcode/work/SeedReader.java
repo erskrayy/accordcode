@@ -12,6 +12,13 @@ final class SeedReader {
     static final int[] LFN={1,3,5,7,9,14,16,18,20,22,24,28,30};
     private static IOException invalid(){return new IOException("Linux failed: existing seed is invalid; original disk and seed preserved.");}
     static void extract(File source,Map<String,File> requested,Map<String,Long> limits,RuntimeFiles.Progress progress)throws IOException{
+        extract(source,requested,limits,Collections.emptyMap(),progress);
+    }
+    /** An installed prior release may lack the entire new signed-asset group.
+     * Partial groups, unknown files and excess sizes are still rejected. */
+    static void extract(File source,Map<String,File> requested,Map<String,Long> required,Map<String,Long> optional,RuntimeFiles.Progress progress)throws IOException{
+        Map<String,Long> limits=new LinkedHashMap<>(required);
+        for(Map.Entry<String,Long> e:optional.entrySet())if(limits.put(e.getKey(),e.getValue())!=null)throw invalid();
         try(RandomAccessFile disk=new RandomAccessFile(source,"r")){
             byte[] boot=new byte[Cidata.SECTOR];disk.readFully(boot);
             if(disk.length()!=(long)Cidata.SECTORS*Cidata.SECTOR||u16(boot,11)!=Cidata.SECTOR||(boot[13]&255)!=Cidata.SPC||
@@ -61,7 +68,7 @@ final class SeedReader {
                     if(out!=null)out.getFD().sync();
                 }
             }
-            if(name!=null||!seen.equals(limits.keySet())||!seen.containsAll(requested.keySet()))throw invalid();
+            if(name!=null||!(seen.equals(required.keySet())||seen.equals(limits.keySet()))||!seen.containsAll(requested.keySet()))throw invalid();
         }
     }
 }

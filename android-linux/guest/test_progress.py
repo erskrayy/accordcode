@@ -130,7 +130,7 @@ class WorkerHandoffTest(unittest.TestCase):
             entry.write_text(source)
             for name, script in {
                 "mountpoint": "exit 0", "findmnt": "echo ro,nodev,nosuid,noexec",
-                "uname": "echo aarch64", "id": "echo 1000",
+                "uname": "echo aarch64", "id": 'if [ "$#" -eq 1 ]; then echo 0; else echo 1000; fi',
                 "systemd-run": 'printf "queue %s\\n" "$*" >>"$LOG"',
                 "systemctl": 'printf "systemctl %s\\n" "$*" >>"$LOG"',
                 "mount": 'printf "mount %s\\n" "$*" >>"$LOG"',

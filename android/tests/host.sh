@@ -12,6 +12,8 @@ java -cp "$tmp" su.accordcode.work.ProviderFormTest
 if [ -n "${JSON_JAR:-}" ]; then
   javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/ApiClient.java" "$src/ReleaseVersion.java" "$src/Updates.java" tests/ApiTest.java tests/UpdatesTest.java
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.ApiTest
+  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/HarnessPolicy.java" "$src/HarnessApi.java" tests/HarnessApiTest.java
+  java -cp "$JSON_JAR:$tmp" su.accordcode.work.HarnessApiTest
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.UpdatesTest
   javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/QmpProtocol.java" tests/QmpTest.java
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.QmpTest
@@ -29,7 +31,7 @@ if [ -n "${JSON_JAR:-}" ]; then
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.RuntimeManifestTest "${args[@]}"
 fi
 if [ -n "${JSON_JAR:-}" ]; then
-  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/GuestProtocol.java" "$src/EngineUpgrade.java" "$src/SeedReader.java" "$src/SeedPackageVerifier.java" tests/GuestRepairTest.java
+  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/GuestProtocol.java" "$src/EngineUpgrade.java" "$src/SeedReader.java" "$src/HarnessSeed.java" "$src/SeedPackageVerifier.java" tests/GuestRepairTest.java
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.GuestRepairTest "$tmp"
 fi
 
@@ -39,3 +41,6 @@ if [ -n "${JSON_JAR:-}" ]; then
   javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/PollingInputStream.java" "$src/LinuxFailure.java" tests/PollingInputTest.java
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.PollingInputTest
 fi
+
+javac -d "$tmp" "$src/VmMemoryPolicy.java" tests/VmMemoryPolicyTest.java
+java -cp "$tmp" su.accordcode.work.VmMemoryPolicyTest

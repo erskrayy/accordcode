@@ -32,9 +32,13 @@ class TransactionTest(unittest.TestCase):
         executable(self.files["engine"],'echo old-version; exit 0')
         self.files["bootstrap"].write_text("old bootstrap")
         self.files["service"].write_text("old service")
-        executable(self.seed/"accordcode-linux-aarch64",'echo "accordcode 0.1.8 (contract 1)"; exit 0')
+        executable(self.seed/"accordcode-linux-aarch64",'echo "accordcode 0.1.9 (contract 1)"; exit 0')
         (self.seed/"bootstrap.py").write_text("new bootstrap")
         (self.seed/"accordcode-embedded.service").write_text("new service")
+        self.harness=self.base/"harness"
+        for name in ("harness.py","harness_pty.py"):
+            (self.seed/name).write_text("never execute "+name)
+        (self.seed/"harness.sha256").write_text("".join(self.hash(self.seed/name)+"  "+name+"\n" for name in ("harness.py","harness_pty.py")))
         self.old=self.hash(self.files["engine"])
         self.new=self.hash(self.seed/"accordcode-linux-aarch64")
         (self.seed/"engine.sha256").write_text(self.new+"  accordcode-linux-aarch64\n")
@@ -50,7 +54,7 @@ class TransactionTest(unittest.TestCase):
         self.events=[]
         self.scope.update(STATE=self.state,MARKER=self.marker,PENDING=self.pending,ROLLBACK=self.rollback,
                           FLAG=self.flag,DROPIN=self.dropin,RUN=self.run,ACK=self.ack,RECEIPT=self.receipt,
-                          FILES=self.files,ctl=lambda *args:self.commands.append(args),
+                          FILES=self.files,HARNESS_DIR=self.harness,HARNESS_OWNER=os.getuid(),HARNESS_GROUP=os.getgid(),ctl=lambda *args:self.commands.append(args),
                           emit=lambda *args,**kwargs:self.events.append((args,kwargs)))
         self.old_bytes={k:v.read_bytes() for k,v in self.files.items()}
         self.user=self.base/"user-project"; self.user.mkdir()
@@ -75,6 +79,8 @@ class TransactionTest(unittest.TestCase):
         self.assertTrue(self.flag.exists())
         self.assertEqual(self.hash(self.files["engine"]),self.new)
         self.assertIn(self.new,self.dropin.read_text())
+        self.assertEqual((self.harness/"harness.py").read_bytes(),(self.seed/"harness.py").read_bytes())
+        self.assertEqual((self.harness/"harness_pty.py").stat().st_mode & 0o777,0o644)
     def test_success_commit_and_previous_runtime_preserved(self):
         self.scope["wait_receipt"]=self.successful_receipt
         self.scope["upgrade"](self.seed)
@@ -96,6 +102,14 @@ class TransactionTest(unittest.TestCase):
             self.scope["upgrade"](self.seed)
         self.check_old()
         self.assertFalse(self.ack.exists())
+    def test_corrupt_harness_rejected_before_service_stop(self):
+        (self.seed/"harness_pty.py").write_text("corrupt")
+        with self.assertRaises(ValueError):
+            self.scope["upgrade"](self.seed)
+        self.check_old()
+        self.assertFalse(self.harness.exists())
+        self.assertNotIn(("stop","accordcode-embedded.service"),self.commands)
+
     def test_failed_version_preflight_does_not_swap(self):
         executable(self.seed/"accordcode-linux-aarch64","exit 7")
         (self.seed/"engine.sha256").write_text(self.hash(self.seed/"accordcode-linux-aarch64")+"  accordcode-linux-aarch64\n")

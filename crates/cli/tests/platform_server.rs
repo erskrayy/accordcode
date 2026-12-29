@@ -110,6 +110,12 @@ fn server_health_auth_web_devices_and_limits() {
     assert!(body.contains("AccordCode"), "{body}");
     let (status, _) = request(port, "GET", "/api/v1/models", None, None);
     assert_eq!(status, 401);
+    // Ordinary desktop does not expose the guest harness feature.
+    assert_eq!(request(port, "GET", "/api/v1/harnesses", None, None).0, 401);
+    assert_eq!(
+        request(port, "GET", "/api/v1/harnesses", Some(token), None).0,
+        404
+    );
     let prefs = "/api/v1/desktop/preferences";
     assert_eq!(request(port, "GET", prefs, None, None).0, 401);
     let (status, body) = request(port, "GET", prefs, Some(token), None);
@@ -393,6 +399,32 @@ fn server_health_auth_web_devices_and_limits() {
     let (status, body) = request(port, "GET", "/api/v1/devices/me", Some(device_token), None);
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"approved\""), "{body}");
+    // Even an approved paired device cannot launch or read native harnesses.
+    for (method, route, body) in [
+        ("GET", "/api/v1/harnesses", None),
+        (
+            "POST",
+            "/api/v1/harnesses/install",
+            Some(r#"{"client":"codex","action":"install","confirm":true}"#),
+        ),
+        (
+            "POST",
+            "/api/v1/harnesses/terminal",
+            Some(r#"{"client":"codex","action":"run","rows":24,"cols":80}"#),
+        ),
+        ("GET", "/api/v1/harnesses/terminal/unknown/poll", None),
+        (
+            "POST",
+            "/api/v1/harnesses/terminal/unknown/input",
+            Some(r#"{"type":"cancel"}"#),
+        ),
+    ] {
+        assert_eq!(
+            request(port, method, route, Some(device_token), body).0,
+            403
+        );
+    }
+
     assert_eq!(
         request(
             port,

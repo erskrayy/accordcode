@@ -72,6 +72,13 @@ pub(crate) struct Decoder {
 
 impl Decoder {
     pub fn push(&mut self, frame: &Frame) -> Result<Vec<StreamEvent>> {
+        self.push_with_replay(frame, None)
+    }
+    pub(crate) fn push_with_replay(
+        &mut self,
+        frame: &Frame,
+        mut replay: Option<&mut crate::DeepSeekTurn>,
+    ) -> Result<Vec<StreamEvent>> {
         if frame.data == "[DONE]" {
             let reason = self.reason.take().ok_or_else(invalid_stream)?;
             let mut events = Vec::new();
@@ -161,6 +168,24 @@ impl Decoder {
         let mut events = Vec::new();
         for key in ["reasoning_content", "reasoning"] {
             if let Some(reasoning) = delta.get(key).filter(|value| !value.is_null()) {
+                if let Some(turn) = replay.as_deref_mut() {
+                    // Only the exact official reasoning_content string is a
+                    // valid continuation. Alternate shapes are never guessed.
+                    turn.capture(if key == "reasoning_content" {
+                        reasoning.as_str()
+                    } else {
+                        None
+                    });
+                    if !reasoning.as_str().is_some_and(str::is_empty) {
+                        // Preserve stream activity/timeout semantics without
+                        // delivering any raw reasoning to the agent or logs.
+                        events.push(StreamEvent::ReasoningDelta {
+                            block_index: 0,
+                            text: String::new(),
+                        });
+                    }
+                    continue;
+                }
                 let text = if let Some(text) = reasoning.as_str() {
                     text.to_owned()
                 } else if let Some(text) = reasoning.get("text").and_then(Value::as_str) {

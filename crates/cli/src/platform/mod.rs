@@ -5,6 +5,7 @@
 
 pub mod acp;
 pub mod extensions;
+mod harness;
 pub mod remote;
 pub mod runner;
 pub mod server;

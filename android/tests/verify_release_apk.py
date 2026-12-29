@@ -100,6 +100,13 @@ with zipfile.ZipFile(args.apk) as z:
     for name in ("user-data", "provision.sh", "accordcode-embedded.service", "bootstrap.py"):
         require(z.read(prefix + name) == (root / "android-linux/guest" / name).read_bytes(),
                 f"Shipped guest {name} differs from repository")
+    harness_names = ("harness.py", "harness_pty.py")
+    harness_sums = z.read(prefix + "harness.sha256").decode("ascii")
+    require(harness_sums == "".join(sha(prefix + n) + "  " + n + "\n" for n in harness_names),
+            "Bundled harness manager manifest mismatch")
+    for name in harness_names:
+        require(z.read(prefix + name) == (root / "mobile-linux" / name).read_bytes(),
+                f"Shipped manager {name} differs from repository")
     if args.require_offline_manifest:
         name = prefix + "runtime-manifest.json"
         require(name in fileset, "Offline Debian download manifest missing")

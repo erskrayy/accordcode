@@ -149,3 +149,28 @@ provider-specific reasoning state. Coding/tool-enabled requests therefore
 use explicit DeepSeek non-thinking compatibility; the tool loop still works,
 and text-only requests retain provider-native thinking. Other provider
 endpoints are unaffected.
+
+### Future 1.0.6: private DeepSeek same-turn reasoning replay
+
+The official DeepSeek Chat Completions tool-loop contract requires exact
+prior assistant `reasoning_content` when thinking is enabled. The 1.0.6
+engine can retain that field privately for a **fresh live tool turn** and
+replay it only to the same authenticated official endpoint, unchanged model,
+credential, system/tool scope and exact preceding message history.
+
+The gateway holds opaque receipts on the individual agent run's stack; no
+session schema, database, provider-neutral message or tool-input format gains
+a reasoning field. The **raw DeepSeek reasoning for this replay path is not
+shown or saved in the transcript**. The UI receives a private-thinking
+indicator instead, and provider usage still supplies actual reasoning-token
+statistics where available. Exact upstream reasoning is put only in the
+assistant message's top-level wire field. Private storage and temporary wire
+JSON are wiped on drop (normal TLS/network/parser buffers are transient; this
+is not a guarantee against privileged process-memory inspection).
+
+A new run that already contains assistant history, a resumed/restarted VM,
+history compaction, modified messages, changed model/endpoint/credential or
+tool scope, incomplete response, malformed tool arguments, cancellation,
+or a replay size limit will use explicit DeepSeek non-thinking compatibility.
+It will not invent or reconstruct missing reasoning. Text-only calls retain
+provider-native thinking, and other providers' contracts are unchanged.

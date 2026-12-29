@@ -23,13 +23,22 @@ public final class GuestRepairTest {
         ok(!GuestProtocol.failure(new JSONObject().put("code","attacker text")).getMessage().contains("attacker"));
         String target=String.join("",Collections.nCopies(64,"b"));
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_105_SHA,target));
+        ok(!EngineUpgrade.acceptVersion(target,"0.1.8"));
         ok(EngineUpgrade.trustedPrevious(target,target));
         ok(!EngineUpgrade.trustedPrevious("untrusted",target));
         JSONObject attestation=new JSONObject().put("version",1).put("status","progress").put("phase","engine-upgrade-ready").put("engine_sha256",target);
         EngineUpgrade.verifyAttestation(attestation,target);checks++;
+        JSONObject oldAttestation=new JSONObject().put("phase","engine-upgrade-ready").put("engine_sha256",EngineUpgrade.PREVIOUS_105_SHA);
+        ok(EngineUpgrade.isPreviousAttestation(oldAttestation,target,true,false));
+        ok(!EngineUpgrade.isPreviousAttestation(oldAttestation,target,false,false));
+        ok(!EngineUpgrade.isPreviousAttestation(oldAttestation,target,true,true));
+        ok(!EngineUpgrade.isPreviousAttestation(attestation,target,true,false));
+        ok(!EngineUpgrade.isPreviousAttestation(new JSONObject().put("engine_sha256",String.join("",Collections.nCopies(64,"c"))),target,true,false));
+        reject(()->EngineUpgrade.verifyAttestation(oldAttestation,target));
         ok(GuestProtocol.description(attestation).contains("Verified engine update"));
         reject(()->EngineUpgrade.verifyAttestation(attestation,EngineUpgrade.PREVIOUS_SHA));
-        ok(!EngineUpgrade.acceptVersion(target,"0.1.7")&&EngineUpgrade.acceptVersion(target,"0.1.8"));
+        ok(!EngineUpgrade.acceptVersion(target,"0.1.7")&&EngineUpgrade.acceptVersion(target,"0.1.9"));
         ok(EngineUpgrade.acceptVersion(null,"0.1.7"));
         ok(GuestProtocol.failure(new JSONObject().put("code","upgrade")).getMessage().contains("rollback"));
         byte[] line="{\"version\":1,\"status\":\"ready\"}\n".getBytes(StandardCharsets.UTF_8);
@@ -76,7 +85,23 @@ public final class GuestRepairTest {
         // Rebuilt verified seed accepts original package/archive data.
         Cidata.create(seed,files);SeedReader.extract(seed,Collections.emptyMap(),limits,(a,b)->{});checks++;
     }
+    static void harness(File dir)throws Exception{
+        Map<String,File> files=new LinkedHashMap<>();Map<String,Long> required=new LinkedHashMap<>();
+        File base=new File(dir,"meta-data");Files.write(base.toPath(),new byte[]{1});files.put("meta-data",base);required.put("meta-data",4096L);
+        File seed=new File(dir,"harness-seed.img");
+        Cidata.create(seed,files);SeedReader.extract(seed,Collections.emptyMap(),required,HarnessSeed.limits(),(a,b)->{});checks++;
+        StringBuilder sums=new StringBuilder();
+        for(String name:new String[]{"harness.py","harness_pty.py"}){
+            File f=new File(dir,name);Files.write(f.toPath(),name.getBytes(StandardCharsets.US_ASCII));
+            files.put(name,f);sums.append(RuntimeFiles.digest(f,"SHA-256")).append("  ").append(name).append("\n");
+        }
+        File manifest=new File(dir,"harness.sha256");Files.write(manifest.toPath(),sums.toString().getBytes(StandardCharsets.US_ASCII));files.put("harness.sha256",manifest);
+        HarnessSeed.verify(files);checks++;
+        Cidata.create(seed,files);SeedReader.extract(seed,Collections.emptyMap(),required,HarnessSeed.limits(),(a,b)->{});checks++;
+        Files.write(files.get("harness.py").toPath(),new byte[]{2});reject(()->HarnessSeed.verify(files));
+        files.remove("harness.py");Cidata.create(seed,files);reject(()->SeedReader.extract(seed,Collections.emptyMap(),required,HarnessSeed.limits(),(a,b)->{}));
+    }
     public static void main(String[] args)throws Exception{
-        protocol();seed(new File(args[0]));System.out.println("GUEST_REPAIR_TEST_OK "+checks);
+        protocol();seed(new File(args[0]));harness(new File(args[0]));System.out.println("GUEST_REPAIR_TEST_OK "+checks);
     }
 }

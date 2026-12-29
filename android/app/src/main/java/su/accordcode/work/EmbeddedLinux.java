@@ -26,7 +26,8 @@ final class EmbeddedLinux {
     static final String PROJECT="workspace";
     static final long MAX_IMAGE=900*1024*1024L;
     static final long MAX_ENGINE=64*1024*1024L;
-    private static final String[] GUEST={"user-data","provision.sh","accordcode-embedded.service","bootstrap.py"};
+    private static final String[] LEGACY_GUEST={"user-data","provision.sh","accordcode-embedded.service","bootstrap.py"};
+    private static final String[] GUEST={"user-data","provision.sh","accordcode-embedded.service","bootstrap.py","harness.py","harness_pty.py","harness.sha256"};
     private static final SecureRandom RNG=new SecureRandom();
     private static final int GRACEFUL_SHUTDOWN_SECONDS=60;
     private static EmbeddedLinux instance;
@@ -44,7 +45,7 @@ final class EmbeddedLinux {
     private volatile PowerManager.WakeLock setupWakeLock;
     private volatile boolean initialSetup,repairRequested,guestPhaseReceived;
     private String targetEngine;
-    private boolean upgradePending,upgradeAttested;
+    private boolean upgradePending,upgradeAttested,previousAttestationSeen;
     private volatile String bootConsolePhase;
     private volatile long bootConsoleAt;
     private volatile String bootConsoleError;
@@ -90,6 +91,11 @@ final class EmbeddedLinux {
             for(int n;(n=in.read(b))!=-1;){if(data.size()+n>4096)throw new IOException("Linux failed: invalid bundled engine checksum.");data.write(b,0,n);}
             return RuntimeFiles.checksum(data.toString("US-ASCII"),"accordcode-linux-aarch64",64);
         }
+    }
+    private boolean requiresEngineSetup(){
+        if(existingLegacy())return false;
+        try{return upgradeMarker().isFile()||!bundledEngineHash().equals(readHashMarker(readyEngineMarker()));}
+        catch(IOException failure){return true;}
     }
     boolean setupActive(){return initialSetup&&busy&&!ready&&!stopping;}
     boolean canRepair(){return installed()&&!existingLegacy()&&!busy&&!ready&&!stopping;}
@@ -141,7 +147,7 @@ final class EmbeddedLinux {
         if(busy||ready||stopping)return false;
         if(!available()){status="Embedded runtime is missing from this APK or unsupported by this phone.";return false;}
         busy=true;ready=false;stopping=false;forcedStop=false;token=null;downloads=new PinnedDownload.Transfer();
-        initialSetup=!readyMarker().isFile()||repairRequested||(!existingLegacy()&&(!readyEngineMarker().isFile()||upgradeMarker().isFile()));targetEngine=null;upgradePending=false;upgradeAttested=false;guestPhaseReceived=false;bootConsolePhase=null;bootConsoleAt=0;bootConsoleError=null;keepSetupAwake();report("Preparing Linux…",-1);
+        initialSetup=!readyMarker().isFile()||repairRequested||requiresEngineSetup();targetEngine=null;upgradePending=false;upgradeAttested=false;previousAttestationSeen=false;guestPhaseReceived=false;bootConsolePhase=null;bootConsoleAt=0;bootConsoleError=null;keepSetupAwake();report("Preparing Linux…",-1);
         Thread t=new Thread(()->{
             String failure=null;
             try{stage(LinuxFailure.Stage.RECOVER);recoverPreviousVm();stage(LinuxFailure.Stage.STORAGE);setup();boot();}
@@ -329,13 +335,13 @@ final class EmbeddedLinux {
         File stage=new File(root,"seed-repair-v3");mkdir(stage);
         File replacement=new File(root,"seed-repair.partial");
         Map<String,Long> limits=new LinkedHashMap<>();
-        for(String name:GUEST)limits.put(name,1024L*1024);
+        for(String name:LEGACY_GUEST)limits.put(name,1024L*1024);
         limits.put("meta-data",4096L);limits.put("engine.sha256",4096L);limits.put("accordcode-linux-aarch64",64L*1024*1024);
         limits.put(RuntimeManifest.PACKAGE_JSON,1024L*1024);limits.put(RuntimeManifest.PACKAGE_TAR,RuntimeManifest.MAX_PACKAGES+1024*1024);
         Map<String,File> extracts=new LinkedHashMap<>();
         for(String name:new String[]{"meta-data","engine.sha256","accordcode-linux-aarch64",RuntimeManifest.PACKAGE_JSON,RuntimeManifest.PACKAGE_TAR})extracts.put(name,new File(stage,name));
         try{
-            SeedReader.extract(seed,extracts,limits,progress("Reading existing bootstrap seed"));
+            SeedReader.extract(seed,extracts,limits,HarnessSeed.limits(),progress("Reading existing bootstrap seed"));
             String metadata=new String(Files.readAllBytes(extracts.get("meta-data").toPath()),StandardCharsets.UTF_8);
             if(!metadata.equals("instance-id: "+id+"\nlocal-hostname: accordcode\n"))throw new IOException("Linux failed: existing seed identity mismatch; original disk preserved.");
             if(!Arrays.equals(Files.readAllBytes(extracts.get(RuntimeManifest.PACKAGE_JSON).toPath()),manifest.bytes))throw new IOException("Linux failed: existing offline manifest mismatch; original disk preserved.");
@@ -351,12 +357,14 @@ final class EmbeddedLinux {
             if(!migrate&&!trustedHash.equals(oldHash))throw new IOException("Linux failed: previous engine requires verified upgrade; original disk preserved.");
             Map<String,File> inputs=new LinkedHashMap<>();
             for(String name:GUEST){File f=new File(stage,name);copyAsset("embedded-guest/"+name,f);inputs.put(name,f);}
+            HarnessSeed.verify(inputs);
             inputs.putAll(extracts);
             // Only the engine and guest bootstrap code change; the same verified
             // Debian archive, manifest and cloud-init instance identity are kept.
             inputs.put("accordcode-linux-aarch64",packagedEngine);inputs.put("engine.sha256",packagedHash);
             stage(LinuxFailure.Stage.BUILD_SEED);Cidata.create(replacement,inputs,progress("Rebuilding verified Linux bootstrap"));
             cancelled();report("Checking repaired bootstrap image…",-1);
+            limits.putAll(HarnessSeed.limits());
             SeedReader.extract(replacement,Collections.emptyMap(),limits,(a,b)->cancelled());
             String sha=hash(replacement,"SHA-256");cancelled();
             File backup=migrate?upgradeBackup():seedBackup();
@@ -447,6 +455,7 @@ final class EmbeddedLinux {
         cancelled();report("Preparing first boot…",-1);
         Map<String,File> inputs=new LinkedHashMap<>();
         for(String name:GUEST){File f=new File(stage,name);copyAsset("embedded-guest/"+name,f);inputs.put(name,f);}
+        HarnessSeed.verify(inputs);
         SharedPreferences prefs=context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE);
         String id=prefs.getString("instance-id",null);
         if(id==null){id=UUID.randomUUID().toString();if(!prefs.edit().putString("instance-id",id).commit())throw new IOException("Cannot save VM identity.");}
@@ -490,6 +499,10 @@ final class EmbeddedLinux {
             String state=m.optString("status");
             if("progress".equals(state)){
                 if("engine-upgrade-ready".equals(m.optString("phase"))){
+                    if(EngineUpgrade.isPreviousAttestation(m,targetEngine,upgradePending,upgradeAttested)){
+                        if(!previousAttestationSeen){previousAttestationSeen=true;guestPhaseReceived=true;wait.phase="Waiting for the previous engine to stop and update";wait.progress=-1;wait.last=SystemClock.elapsedRealtime();}
+                        continue;
+                    }
                     EngineUpgrade.verifyAttestation(m,targetEngine);upgradeAttested=true;
                 }
                 guestPhaseReceived=true;wait.phase=GuestProtocol.description(m);wait.progress=GuestProtocol.progress(m);wait.last=SystemClock.elapsedRealtime();continue;
@@ -524,6 +537,19 @@ final class EmbeddedLinux {
         for(String address:addresses)text.append("nameserver ").append(address).append("\n");
         write(new File(root,"resolv.conf"),text.toString());
     }
+    private android.app.ActivityManager.MemoryInfo memoryInfo(){
+        android.app.ActivityManager manager=(android.app.ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
+        android.app.ActivityManager.MemoryInfo info=new android.app.ActivityManager.MemoryInfo();
+        if(manager!=null)manager.getMemoryInfo(info);
+        return info;
+    }
+    int maximumSafeMemory(){android.app.ActivityManager.MemoryInfo m=memoryInfo();return VmMemoryPolicy.maximumSafe(m.totalMem,m.availMem,m.threshold);}
+    int[] memoryChoices(){return VmMemoryPolicy.choices(maximumSafeMemory());}
+    int memorySetting(){return context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).getInt("vm-memory-mib",0);}
+    synchronized boolean setMemorySetting(int mib){
+        if(busy||ready||stopping||!VmMemoryPolicy.validChoice(mib,maximumSafeMemory()))return false;
+        return context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putInt("vm-memory-mib",mib).commit();
+    }
     private void boot()throws Exception{
         cancelled();stage(LinuxFailure.Stage.START_QEMU);report("Starting Debian…",-1);
         writeResolver();
@@ -532,9 +558,11 @@ final class EmbeddedLinux {
         if(previousQmpListening())throw new IOException("Linux failed to stop a previous VM safely. Existing disk was preserved.");
         if((socket.exists()&&!socket.delete())||(qmpSocket.exists()&&!qmpSocket.delete()))throw new IOException("Linux failed to remove stale bootstrap socket.");
         String password=keyring();String bootToken=secret();
-        android.app.ActivityManager am=(android.app.ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
-        android.app.ActivityManager.MemoryInfo memory=new android.app.ActivityManager.MemoryInfo();am.getMemoryInfo(memory);
-        String guestMemory=memory.totalMem>=6L*1024*1024*1024?"1536":memory.totalMem>=3L*1024*1024*1024?"1024":"768";
+        android.app.ActivityManager.MemoryInfo memory=memoryInfo();
+        int requestedMemory=memorySetting();
+        int cap=VmMemoryPolicy.maximumSafe(memory.totalMem,memory.availMem,memory.threshold);
+        if(requestedMemory!=0&&!VmMemoryPolicy.validChoice(requestedMemory,cap))throw new IOException("Linux failed: selected VM memory is no longer safe with current available RAM. Close other apps or choose Automatic / a lower memory setting.");
+        String guestMemory=Integer.toString(requestedMemory==0?VmMemoryPolicy.automatic(memory.totalMem):requestedMemory);
         synchronized(this){
             cancelled();
             qemu=command("libaccordqemu.so","-machine","virt","-accel","tcg,split-wx=on","-cpu","max","-smp","2","-m",guestMemory,"-nodefaults","-display","none","-no-reboot",

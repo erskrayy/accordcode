@@ -6,6 +6,7 @@ cd /run/accord-seed
 mountpoint -q .
 findmnt -no OPTIONS . | grep -qE '(^|,)ro(,|$)'
 test "$(uname -m)" = aarch64
+test "$(id -u)" -eq 0
 test "$(id -u accord)" -gt 0
 
 # Existing 1.0.2 cloud-init caches the old 15-minute launcher unit. Hand off
@@ -99,6 +100,69 @@ SEED_FILES = {"engine": "accordcode-linux-aarch64", "bootstrap": "bootstrap.py",
 MODES = {"engine": 0o755, "bootstrap": 0o755, "service": 0o644}
 SERVICE = "accordcode-embedded.service"
 HEX = re.compile(r"[0-9a-f]{64}")
+
+# Verified, signed-APK harness manager payload, never run as root.
+HARNESS_DIR = Path("/usr/local/lib/accordcode")
+HARNESS_NAMES = ("harness.py", "harness_pty.py")
+HARNESS_OWNER = 0
+HARNESS_GROUP = 0
+
+def harness_payload(seed):
+    path = seed / "harness.sha256"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+        raise ValueError("invalid harness manifest")
+    text = path.read_bytes().decode("ascii")
+    expected = r"([0-9a-f]{64})  harness\.py\n([0-9a-f]{64})  harness_pty\.py\n"
+    match = re.fullmatch(expected, text)
+    if match is None:
+        raise ValueError("invalid harness manifest")
+    payload = {}
+    for name, pin in zip(HARNESS_NAMES, match.groups()):
+        source = seed / name
+        if source.is_symlink() or not source.is_file() or not 0 < source.stat().st_size <= 65536:
+            raise ValueError("invalid harness file")
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != pin:
+            raise ValueError("harness checksum mismatch")
+        payload[name] = data
+    return payload
+
+def deploy_harness(payload):
+    # All payload has already been verified. Service is stopped, or this is
+    # the original fresh provisioning before the service has ever been enabled.
+    # Each replacement is durable and atomic; a crash leaves scripts inert
+    # until next boot retries the same verified seed transaction.
+    try:
+        HARNESS_DIR.mkdir(mode=0o755)
+        fd = os.open(HARNESS_DIR.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        pass
+    info = HARNESS_DIR.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != HARNESS_OWNER or info.st_gid != HARNESS_GROUP or info.st_mode & 0o022:
+        raise ValueError("unsafe harness installation directory")
+    # Root cloud-init uses umask 077. Directory and scripts must be readable
+    # by the unprivileged accord service, never writable by that account.
+    os.chmod(HARNESS_DIR, 0o755)
+    for name in HARNESS_NAMES:
+        fd, temp = tempfile.mkstemp(prefix=".accord-harness-", dir=HARNESS_DIR)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                os.fchmod(f.fileno(), 0o644)
+                f.write(payload[name])
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, HARNESS_DIR / name)
+            fd = os.open(HARNESS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            Path(temp).unlink(missing_ok=True)
 
 def digest(path):
     with path.open("rb") as f:
@@ -233,7 +297,7 @@ def prepare(seed, old_hash, target):
         # even execute before touching the existing runtime.
         version = subprocess.run([str(stage / "new-engine"), "--version"], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120, check=True).stdout.strip()
-        if version != b"accordcode 0.1.8 (contract 1)":
+        if version != b"accordcode 0.1.9 (contract 1)":
             raise ValueError("unexpected staged engine version")
         atomic_write(stage/"journal.json", (json.dumps(pins, sort_keys=True)+"\n").encode("ascii"), 0o600)
         fsync_dir(stage)
@@ -304,6 +368,7 @@ def wait_receipt(target):
 def upgrade(seed):
     target = seed_target(seed)
     recover()
+    harness = harness_payload(seed)
     old = marker_value()
     if old == target:
         if digest(FILES["engine"]) != target:
@@ -324,6 +389,7 @@ def upgrade(seed):
         ctl("stop", SERVICE)
         emit("progress")
         verified_slot(journal, "new")
+        deploy_harness(harness)
         for name, dest in FILES.items():
             atomic_copy(PENDING/("new-" + name), dest, MODES[name])
         DROPIN.parent.mkdir(parents=True, exist_ok=True)
@@ -638,6 +704,80 @@ test -s /etc/ssl/certs/ca-certificates.crt
 for tool in "${tools[@]}"; do
     test -x "$tool"
 done
+/usr/bin/python3 - /run/accord-seed <<'ACCORD_HARNESS_INSTALL_PY'
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+# Verified, signed-APK harness manager payload, never run as root.
+HARNESS_DIR = Path("/usr/local/lib/accordcode")
+HARNESS_NAMES = ("harness.py", "harness_pty.py")
+HARNESS_OWNER = 0
+HARNESS_GROUP = 0
+
+def harness_payload(seed):
+    path = seed / "harness.sha256"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+        raise ValueError("invalid harness manifest")
+    text = path.read_bytes().decode("ascii")
+    expected = r"([0-9a-f]{64})  harness\.py\n([0-9a-f]{64})  harness_pty\.py\n"
+    match = re.fullmatch(expected, text)
+    if match is None:
+        raise ValueError("invalid harness manifest")
+    payload = {}
+    for name, pin in zip(HARNESS_NAMES, match.groups()):
+        source = seed / name
+        if source.is_symlink() or not source.is_file() or not 0 < source.stat().st_size <= 65536:
+            raise ValueError("invalid harness file")
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != pin:
+            raise ValueError("harness checksum mismatch")
+        payload[name] = data
+    return payload
+
+def deploy_harness(payload):
+    # All payload has already been verified. Service is stopped, or this is
+    # the original fresh provisioning before the service has ever been enabled.
+    # Each replacement is durable and atomic; a crash leaves scripts inert
+    # until next boot retries the same verified seed transaction.
+    try:
+        HARNESS_DIR.mkdir(mode=0o755)
+        fd = os.open(HARNESS_DIR.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        pass
+    info = HARNESS_DIR.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != HARNESS_OWNER or info.st_gid != HARNESS_GROUP or info.st_mode & 0o022:
+        raise ValueError("unsafe harness installation directory")
+    # Root cloud-init uses umask 077. Directory and scripts must be readable
+    # by the unprivileged accord service, never writable by that account.
+    os.chmod(HARNESS_DIR, 0o755)
+    for name in HARNESS_NAMES:
+        fd, temp = tempfile.mkstemp(prefix=".accord-harness-", dir=HARNESS_DIR)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                os.fchmod(f.fileno(), 0o644)
+                f.write(payload[name])
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, HARNESS_DIR / name)
+            fd = os.open(HARNESS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+
+deploy_harness(harness_payload(Path(sys.argv[1])))
+ACCORD_HARNESS_INSTALL_PY
 install -D -o root -g root -m 0755 accordcode-linux-aarch64 /usr/local/bin/accordcode
 /usr/local/bin/accordcode --version >/dev/null
 install -D -o root -g root -m 0755 bootstrap.py /usr/local/lib/accordcode-embedded/bootstrap.py

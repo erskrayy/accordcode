@@ -1,4 +1,6 @@
 mod anthropic;
+mod deepseek_replay;
+pub use deepseek_replay::{DeepSeekReplayMode, DeepSeekTurn};
 pub mod headers;
 mod oauth;
 mod openai_chat;

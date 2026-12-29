@@ -89,6 +89,7 @@ struct DeviceDocument {
 }
 
 struct AppState {
+    harnesses: super::harness::Harnesses,
     platform: Arc<Platform>,
     admin_token_hash: [u8; 32],
     devices_path: PathBuf,
@@ -367,6 +368,33 @@ fn accord_error(error: AccordError) -> Resp {
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| "error".to_owned());
     error_response(status, &kind, &error.message)
+}
+
+fn harness_error(error: super::harness::HarnessError) -> Resp {
+    use super::harness::HarnessError::*;
+    match error {
+        Unavailable => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Optional harness manager is unavailable in this workspace",
+        ),
+        Invalid => bad_request("Invalid harness request"),
+        Busy => error_response(
+            StatusCode::CONFLICT,
+            "busy",
+            "A harness operation is already active or its input queue is full",
+        ),
+        Missing => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Unknown or closed harness operation",
+        ),
+        Failed => error_response(
+            StatusCode::BAD_GATEWAY,
+            "harness_error",
+            "The guest harness operation failed",
+        ),
+    }
 }
 
 fn bad_request(message: &str) -> Resp {
@@ -961,6 +989,46 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 "Unknown session",
             ));
         }
+    }
+    // Original harness actions are available only to the embedded guest's
+    // local administrator. Neither approved nor pending paired devices can use them.
+    if segments.as_slice().starts_with(&["api", "v1", "harnesses"]) {
+        caller.require_admin()?;
+        let h = &state.harnesses;
+        let project = h.available(&state.platform.cwd).map_err(harness_error)?;
+        let value = match segments.as_slice() {
+            ["api", "v1", "harnesses"] if method == hyper::Method::GET => h.status().await,
+            ["api", "v1", "harnesses", "install"] if method == hyper::Method::POST => {
+                h.install(read_json(req, 8192).await?)
+            }
+            ["api", "v1", "harnesses", "jobs", id] if method == hyper::Method::GET => {
+                h.job_status(id)
+            }
+            ["api", "v1", "harnesses", "jobs", id, "cancel"] if method == hyper::Method::POST => {
+                h.job_cancel(id)
+            }
+            ["api", "v1", "harnesses", "terminal"] if method == hyper::Method::POST => {
+                h.start_terminal(&project, read_json(req, 8192).await?)
+                    .await
+            }
+            ["api", "v1", "harnesses", "terminal", id, "poll"] if method == hyper::Method::GET => {
+                h.poll(id)
+            }
+            ["api", "v1", "harnesses", "terminal", id, "input"]
+                if method == hyper::Method::POST =>
+            {
+                h.input(id, read_json(req, 48 * 1024).await?)
+            }
+            _ => {
+                return Err(error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Unknown harness route",
+                ));
+            }
+        }
+        .map_err(harness_error)?;
+        return Ok(json_response(StatusCode::OK, value));
     }
     match segments.as_slice() {
         ["api", "v1", "desktop", "usage"] if method == hyper::Method::GET => {
@@ -2173,6 +2241,7 @@ pub async fn run(options: ServerOptions) -> Result<()> {
     ));
     let (shutdown, _) = watch::channel(false);
     let state = Arc::new(AppState {
+        harnesses: super::harness::Harnesses::new(options.host.is_loopback()),
         platform,
         admin_token_hash: hash_token(&token),
         devices_path,
@@ -2224,6 +2293,7 @@ pub async fn run(options: ServerOptions) -> Result<()> {
             }
         }
     }
+    state.harnesses.shutdown().await;
     state.platform.shutdown().await;
     let _ = state.shutdown.send(true);
     let deadline = Instant::now() + Duration::from_secs(3);

@@ -11,10 +11,12 @@ use reqwest::{
 };
 use serde_json::Value;
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    ClientAdapters, anthropic, openai_chat, openai_responses,
+    ClientAdapters, DeepSeekTurn, anthropic,
+    deepseek_replay::PrivateRequestBody,
+    openai_chat, openai_responses,
     private::{Delivery, Guard, TransportUpdate},
     sse::{Frame, SseDecoder},
 };
@@ -280,10 +282,21 @@ impl Decoder {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, frame: &Frame) -> Result<Vec<StreamEvent>> {
+        self.push_with_replay(frame, None)
+    }
+    fn push_with_replay(
+        &mut self,
+        frame: &Frame,
+        replay: Option<&mut DeepSeekTurn>,
+    ) -> Result<Vec<StreamEvent>> {
         match self {
             Self::Anthropic(decoder) => decoder.push(frame),
-            Self::Chat(decoder) => decoder.push(frame),
+            Self::Chat(decoder) => match replay {
+                Some(turn) if turn.suppress_raw() => decoder.push_with_replay(frame, Some(turn)),
+                _ => decoder.push(frame),
+            },
             Self::Responses(decoder) => decoder.push(frame),
         }
     }
@@ -371,8 +384,36 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 Delivery::Normal(emit),
                 &mut false,
                 &mut rejected,
+                None,
             )
             .await;
+        (result, rejected)
+    }
+
+    /// A private, live agent-turn continuation. The caller must create the
+    /// turn locally and commit only assistant messages actually appended to
+    /// history. Other stream entry points retain non-thinking compatibility.
+    pub async fn stream_attempt_with_reasoning(
+        &self,
+        request: &NormalizedRequest,
+        cancellation: &Cancellation,
+        turn: &mut DeepSeekTurn,
+        emit: EventSink<'_, StreamEvent>,
+    ) -> (Result<()>, bool) {
+        let mut rejected = false;
+        let result = self
+            .run(
+                request,
+                cancellation,
+                Delivery::Normal(emit),
+                &mut false,
+                &mut rejected,
+                Some(turn),
+            )
+            .await;
+        if result.is_err() || cancellation.is_cancelled() {
+            turn.discard();
+        }
         (result, rejected)
     }
 
@@ -390,6 +431,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             Delivery::Private(emit),
             &mut false,
             &mut false,
+            None,
         )
         .await
     }
@@ -401,6 +443,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         mut delivery: Delivery<'_>,
         sink_failed: &mut bool,
         rejected: &mut bool,
+        mut replay: Option<&mut DeepSeekTurn>,
     ) -> Result<()> {
         request.validate()?;
         cancellation.check()?;
@@ -433,11 +476,20 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         )
         .await?;
         let profile = lease.profile();
-        let adapted = ClientAdapters.adapt_with_override(
-            profile,
-            request,
-            lease.model_override(&request.model.model_id),
-        )?;
+        let settings = lease.model_override(&request.model.model_id);
+        let mut adapted = ClientAdapters.adapt_with_override(profile, request, settings)?;
+        if let Some(turn) = replay.as_deref_mut() {
+            turn.prepare(
+                profile,
+                lease.secret().expose(),
+                request,
+                &mut adapted.body,
+                !settings.is_some_and(|metadata| metadata.reasoning == Some(false)),
+            );
+        }
+        // This guard zeroizes any transient provider-private reasoning strings
+        // inserted into the wire JSON on every exit.
+        let wire_body = PrivateRequestBody(adapted.body);
         crate::headers::record_request(profile, lease.secret().expose());
         let url = generation_url(&profile.base_url, profile.protocol, &adapted.path)?;
         let credential = Zeroizing::new(if profile.protocol == ApiProtocol::AnthropicMessages {
@@ -462,7 +514,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 .client
                 .post(url.clone())
                 .header("accept", "text/event-stream")
-                .json(&adapted.body);
+                .json(&wire_body.0);
             for (name, value) in &adapted.headers {
                 if name.eq_ignore_ascii_case("authorization")
                     || name.eq_ignore_ascii_case("x-api-key")
@@ -581,7 +633,16 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 return Err(invalid_stream());
             };
             for frame in sse.push(&chunk) {
-                for event in decoder.push(&frame?)? {
+                let mut frame = frame?;
+                let decoded = decoder.push_with_replay(&frame, replay.as_deref_mut());
+                // Best-effort wipe of the joined raw SSE frame in the private
+                // replay path, including malformed frames. HTTP/parser buffers
+                // are transient and never persisted; this is not an OS RAM
+                // zeroization guarantee.
+                if replay.as_deref().is_some_and(DeepSeekTurn::suppress_raw) {
+                    frame.data.zeroize();
+                }
+                for event in decoded? {
                     cancellation.check()?;
                     if matches!(
                         event,
@@ -593,12 +654,19 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         idle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
                     }
                     let done = matches!(event, StreamEvent::Finished(_));
+                    let eligible = matches!(
+                        &event,
+                        StreamEvent::Finished(FinishReason::Stop | FinishReason::ToolUse)
+                    );
                     if let Err(error) = guard.deliver(&mut delivery, lease.secret().expose(), event)
                     {
                         *sink_failed = true;
                         return Err(error);
                     }
                     if done {
+                        if let Some(turn) = replay.as_deref_mut() {
+                            turn.finish(lease.secret().expose(), eligible);
+                        }
                         return Ok(());
                     }
                 }
@@ -646,6 +714,7 @@ impl<S: SecretStore + 'static> ModelTransport for HttpModelTransport<S> {
                     Delivery::Normal(emit),
                     &mut sink_failed,
                     &mut false,
+                    None,
                 )
                 .await;
             if let Err(error) = &result

@@ -819,7 +819,7 @@ impl Platform {
             hub.publish(json!({
                 "type": "notice",
                 "prompt_id": run_state.prompt_id,
-                "text": "DeepSeek tool compatibility: requests with tools use non-thinking mode until exact reasoning history is supported. Text-only requests retain provider thinking.",
+                "text": "DeepSeek tool turns can think using private, in-memory replay when the complete reasoning history is available. Older/restarted history uses explicit non-thinking compatibility; private traces are never saved.",
             }));
         }
         let mut config = self.config.load_for(&self.cwd)?;

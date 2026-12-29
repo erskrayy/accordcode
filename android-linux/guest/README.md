@@ -150,3 +150,18 @@ returned 200 across hostfwd. The cloud sandbox disallows AF_UNIX bind, so the
 test used a temporary localhost TCP chardev; Android uses the private UNIX
 socket instead. The pristine-cloud-image package download path and actual
 Android application must still be tested separately.
+
+### Optional original agent CLIs (engine 0.1.9)
+The signed Android APK supplies only the two original manager Python scripts
+under its embedded guest assets, with a strict ordered SHA-256 manifest
+(`harness.py`, `harness_pty.py`). Both scripts are verified and copied,
+without executing them, to root-owned `/usr/local/lib/accordcode` mode 0755
+with files mode 0644. Fresh provisioning performs this before enabling the
+engine service; an existing guest performs it in the verified engine upgrade
+transaction after stopping the service and before the new engine starts.
+The two file replacements are individually atomic and fsynced. An interrupted
+upgrade restores the old engine and leaves these new manager files inert;
+only engine 0.1.9 exposes the optional harness API. No project files, keys,
+home directories, package pins or credentials are changed by this stage.
+The actual original CLI installation is optional, explicit and unprivileged
+through the new API; provisioning never downloads or executes any CLI.
