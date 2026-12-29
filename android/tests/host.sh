@@ -11,6 +11,8 @@ if [ -n "${JSON_JAR:-}" ]; then
   javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/ApiClient.java" "$src/ReleaseVersion.java" "$src/Updates.java" tests/ApiTest.java tests/UpdatesTest.java
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.ApiTest
   java -cp "$JSON_JAR:$tmp" su.accordcode.work.UpdatesTest
+  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/QmpProtocol.java" tests/QmpTest.java
+  java -cp "$JSON_JAR:$tmp" su.accordcode.work.QmpTest
 else
   echo "Optional API fixture: set JSON_JAR=/path/to/org.json.jar"
 fi

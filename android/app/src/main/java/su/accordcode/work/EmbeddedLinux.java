@@ -26,6 +26,7 @@ final class EmbeddedLinux {
     static final long MAX_ENGINE=64*1024*1024L;
     private static final String[] GUEST={"user-data","provision.sh","accordcode-embedded.service","bootstrap.py"};
     private static final SecureRandom RNG=new SecureRandom();
+    private static final int GRACEFUL_SHUTDOWN_SECONDS=60;
     private static EmbeddedLinux instance;
     static synchronized EmbeddedLinux get(Context c){if(instance==null)instance=new EmbeddedLinux(c.getApplicationContext());return instance;}
     final Context context;final File root, disk,seed,nativeDir,data,socket,qmpSocket;
@@ -35,6 +36,7 @@ final class EmbeddedLinux {
     volatile String token;
     private volatile Process qemu;
     private volatile PinnedDownload.Transfer downloads;
+    private boolean forcedStop;
     private volatile LocalSocket bootstrap;
     private EmbeddedLinux(Context c){
         context=c;root=new File(c.getFilesDir(),"linux");disk=new File(root,"disk.qcow2");seed=new File(root,"seed.img");
@@ -67,12 +69,23 @@ final class EmbeddedLinux {
         return (done,total)->{cancelled();report(label+" · "+(done/1048576)+" MiB"+(total>0?" / "+(total/1048576)+" MiB":""),total>0?(int)(done*100/total):-1);};
     }
     synchronized boolean start(Runnable ended){
-        if(busy||ready)return false;
+        if(busy||ready||stopping)return false;
         if(!available()){status="Embedded runtime is missing from this APK or unsupported by this phone.";return false;}
-        busy=true;ready=false;stopping=false;token=null;downloads=new PinnedDownload.Transfer();report("Preparing Linux…",-1);
-        Thread t=new Thread(()->{try{setup();boot();report("Linux stopped.",-1);}
-            catch(Exception e){report(stopping?"Linux stopped. Setup can be resumed.":safeError(e),-1);}
-            finally{if(stopping){Process running=qemu;if(running!=null&&running.isAlive())try{running.waitFor(24,TimeUnit.SECONDS);}catch(InterruptedException ignored){}}stopProcess();qemu=null;bootstrap=null;busy=false;ready=false;token=null;ended.run();}},"accordcode-linux");
+        busy=true;ready=false;stopping=false;forcedStop=false;token=null;downloads=new PinnedDownload.Transfer();report("Preparing Linux…",-1);
+        Thread t=new Thread(()->{try{recoverPreviousVm();setup();boot();if(!stopping)report("Linux stopped.",-1);}
+            catch(Exception e){if(!stopping)report(safeError(e),-1);}
+            finally{
+                // stop() holds this same monitor until graceful shutdown (or
+                // its explicit forced-stop fallback) completes. The worker
+                // must not race that wait with an earlier unconditional kill.
+                synchronized(this){
+                    boolean stoppedDuringSetup=qemu==null;
+                    stopProcess();
+                    if(stopping)report(forcedStop?"Linux stopped after a forced shutdown. Uncommitted guest writes may have been lost.":stoppedDuringSetup?"Linux stopped. Setup can be resumed.":"Linux stopped.",-1);
+                    qemu=null;bootstrap=null;downloads=null;busy=false;ready=false;stopping=false;token=null;
+                }
+                ended.run();
+            }},"accordcode-linux");
         t.start();return true;
     }
     private static String safeError(Exception e){
@@ -84,32 +97,54 @@ final class EmbeddedLinux {
         return "Linux setup failed ("+e.getClass().getSimpleName()+"). Retry without deleting projects.";
     }
     synchronized void stop(){
-        if(stopping)return;stopping=true;report("Stopping Linux safely…",-1);
+        if(stopping||(!busy&&!ready&&qemu==null))return;stopping=true;report("Stopping Linux safely…",-1);
         PinnedDownload.Transfer transfer=downloads;if(transfer!=null)transfer.cancel();
         LocalSocket s=bootstrap;if(s!=null){try{s.close();}catch(IOException ignored){}}
         // The boot thread owns cleanup. Request ACPI powerdown while VM is still running.
         Process p=qemu;
         if(p!=null&&p.isAlive()){
-            try(LocalSocket qmp=new LocalSocket()){
-                qmp.connect(new LocalSocketAddress(qmpSocket.getAbsolutePath(),LocalSocketAddress.Namespace.FILESYSTEM));qmp.setSoTimeout(3000);
-                InputStream in=qmp.getInputStream();OutputStream out=qmp.getOutputStream();
-                qmpMessage(in);
-                out.write("{\"execute\":\"qmp_capabilities\"}\n".getBytes(StandardCharsets.UTF_8));out.flush();qmpReply(in);
-                out.write("{\"execute\":\"system_powerdown\"}\n".getBytes(StandardCharsets.UTF_8));out.flush();qmpReply(in);
-                p.waitFor(20,TimeUnit.SECONDS);
-            }catch(Exception ignored){}
-            if(p.isAlive()){report("Linux did not respond to shutdown; stopping VM.",-1);stopProcess();}
+            // A newly spawned QEMU may not have opened QMP yet. Try briefly
+            // rather than forcing it down while it is opening the disk.
+            for(int attempt=0;attempt<4&&p.isAlive();attempt++){
+                try{requestPowerdown();break;}catch(Exception ignored){try{Thread.sleep(500);}catch(InterruptedException e){Thread.currentThread().interrupt();break;}}
+            }
+            try{p.waitFor(GRACEFUL_SHUTDOWN_SECONDS,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}
+            if(p.isAlive()){forcedStop=true;report("Linux did not respond to graceful shutdown; stopping VM may lose uncommitted writes.",-1);stopProcess();}
         }
     }
-    private JSONObject qmpMessage(InputStream in)throws Exception{
-        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
-        for(int n;(n=in.read())!=-1;){if(n=='\n')return new JSONObject(new String(bytes.toByteArray(),StandardCharsets.UTF_8));
-            if(bytes.size()>16384)throw new IOException("Invalid QMP reply");bytes.write(n);}
-        throw new EOFException();
+    private void requestPowerdown() throws Exception {
+        try(LocalSocket qmp=new LocalSocket()){
+            qmp.connect(new LocalSocketAddress(qmpSocket.getAbsolutePath(),LocalSocketAddress.Namespace.FILESYSTEM));
+            qmp.setSoTimeout(3000);
+            QmpProtocol.powerdown(qmp.getInputStream(),qmp.getOutputStream());
+        }
     }
-    private void qmpReply(InputStream in)throws Exception{
-        for(int i=0;i<12;i++){JSONObject reply=qmpMessage(in);if(reply.has("return"))return;if(reply.has("error"))throw new IOException("QMP command failed");}
-        throw new IOException("No QMP reply");
+    private boolean previousQmpListening(){
+        if(!qmpSocket.exists())return false;
+        try(LocalSocket qmp=new LocalSocket()){
+            qmp.connect(new LocalSocketAddress(qmpSocket.getAbsolutePath(),LocalSocketAddress.Namespace.FILESYSTEM));
+            return true;
+        }catch(IOException e){return false;}
+    }
+    private void recoverPreviousVm()throws Exception{
+        // Android can kill the Java app independently of its native QEMU child.
+        // Recover before touching firmware, sockets or disk; never kill a PID or
+        // a foreign process just because it listens on the public loopback port.
+        if(!previousQmpListening())return;
+        report("Stopping previous local Linux safely…",-1);
+        boolean sent=false;
+        for(int attempt=0;attempt<3;attempt++){
+            cancelled();
+            try{requestPowerdown();sent=true;break;}catch(Exception ignored){if(!previousQmpListening())return;Thread.sleep(500);}
+        }
+        if(!sent)throw new IOException("Linux failed to stop a previous VM safely. Close AccordCode and retry; existing disk was preserved.");
+        long deadline=android.os.SystemClock.elapsedRealtime()+GRACEFUL_SHUTDOWN_SECONDS*1000L;
+        while(android.os.SystemClock.elapsedRealtime()<deadline){
+            cancelled();
+            if(!previousQmpListening())return;
+            Thread.sleep(1000);
+        }
+        throw new IOException("Linux failed to stop a previous VM safely. Close AccordCode and retry; existing disk was preserved.");
     }
     private void stopProcess(){
         LocalSocket s=bootstrap;if(s!=null){try{s.close();}catch(IOException ignored){}}
@@ -251,18 +286,22 @@ final class EmbeddedLinux {
         writeResolver();
         try(ServerSocket probe=new ServerSocket()){probe.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"),8787));}
         catch(IOException e){throw new IOException("Local port 8787 is already occupied. Stop the other Linux engine first.");}
+        if(previousQmpListening())throw new IOException("Linux failed to stop a previous VM safely. Existing disk was preserved.");
         if((socket.exists()&&!socket.delete())||(qmpSocket.exists()&&!qmpSocket.delete()))throw new IOException("Linux failed to remove stale bootstrap socket.");
         String password=keyring();String bootToken=secret();
         android.app.ActivityManager am=(android.app.ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
         android.app.ActivityManager.MemoryInfo memory=new android.app.ActivityManager.MemoryInfo();am.getMemoryInfo(memory);
         String guestMemory=memory.totalMem>=6L*1024*1024*1024?"1536":memory.totalMem>=3L*1024*1024*1024?"1024":"768";
-        qemu=command("libaccordqemu.so","-machine","virt","-accel","tcg,split-wx=on","-cpu","max","-smp","2","-m",guestMemory,"-nodefaults","-nographic","-no-reboot",
-            "-L",data.getAbsolutePath(),"-bios",new File(data,"edk2-aarch64-code.fd").getAbsolutePath(),
-            "-drive","if=none,format=qcow2,id=root,file="+disk.getAbsolutePath(),"-device","virtio-blk-device,drive=root",
-            "-drive","if=none,format=raw,readonly=on,id=seed,file="+seed.getAbsolutePath(),"-device","virtio-blk-device,drive=seed",
-            "-netdev","user,id=n0,hostfwd=tcp:127.0.0.1:8787-:8788","-device","virtio-net-device,netdev=n0",
-            "-chardev","socket,id=bootstrap,path="+socket.getAbsolutePath()+",server=on,wait=off","-device","virtio-serial-device",
-            "-device","virtserialport,chardev=bootstrap,name=accordcode.bootstrap","-serial","none","-monitor","none","-qmp","unix:"+qmpSocket.getAbsolutePath()+",server=on,wait=off").start();
+        synchronized(this){
+            cancelled();
+            qemu=command("libaccordqemu.so","-machine","virt","-accel","tcg,split-wx=on","-cpu","max","-smp","2","-m",guestMemory,"-nodefaults","-nographic","-no-reboot",
+                "-L",data.getAbsolutePath(),"-bios",new File(data,"edk2-aarch64-code.fd").getAbsolutePath(),
+                "-drive","if=none,format=qcow2,id=root,file="+disk.getAbsolutePath(),"-device","virtio-blk-device,drive=root",
+                "-drive","if=none,format=raw,readonly=on,id=seed,file="+seed.getAbsolutePath(),"-device","virtio-blk-device,drive=seed",
+                "-netdev","user,id=n0,hostfwd=tcp:127.0.0.1:8787-:8788","-device","virtio-net-device,netdev=n0",
+                "-chardev","socket,id=bootstrap,path="+socket.getAbsolutePath()+",server=on,wait=off","-device","virtio-serial-device",
+                "-device","virtserialport,chardev=bootstrap,name=accordcode.bootstrap","-serial","none","-monitor","none","-qmp","unix:"+qmpSocket.getAbsolutePath()+",server=on,wait=off").start();
+        }
         drain(qemu);
         long deadline=System.currentTimeMillis()+20*60*1000L;
         LocalSocket s=null;

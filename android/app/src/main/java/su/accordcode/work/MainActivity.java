@@ -626,9 +626,19 @@ public final class MainActivity extends Activity {
         else message+=(newer?"Update available: ":"Newest official Android APK: ")+release.tag+"\n"+release.asset+
             (release.digest.isEmpty()?"":"\nGitHub asset digest: "+release.digest)+
             (newer?"\n\nYour browser will open the official release page. Android verifies the APK signature when updating. Nothing is installed automatically.":"");
+        boolean localActive=vm.busy||vm.ready||vm.stopping;
+        if(release!=null&&localActive)message+="\n\nStop local Linux before installing an APK update so Android cannot interrupt writes to its virtual disk.";
         AlertDialog.Builder dialog=new AlertDialog.Builder(this).setTitle(newer?"Android update available":"Android update check")
             .setMessage(message).setNegativeButton("Close",null);
-        if(release!=null)dialog.setPositiveButton("Open official release",(d,w)->{
+        if(release!=null)dialog.setPositiveButton(localActive?"Stop Linux first":"Open official release",(d,w)->{
+            // Recheck state in case Linux started after the dialog opened.
+            if(vm.busy||vm.ready||vm.stopping){
+                if(vm.stopping){Toast.makeText(this,"Linux is stopping. Check updates again when it has stopped.",Toast.LENGTH_LONG).show();return;}
+                new AlertDialog.Builder(this).setTitle("Stop Linux before updating?")
+                    .setMessage("This requests a graceful guest shutdown. Running local agent tasks will stop. When Linux has stopped, open Check updates again.")
+                    .setNegativeButton("Cancel",null).setPositiveButton("Stop Linux",(stop,i)->new Thread(()->vm.stop(),"linux-before-update").start()).show();
+                return;
+            }
             // The release page and exact asset URL were verified against the official repository.
             try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(release.page)));}
             catch(ActivityNotFoundException e){Toast.makeText(this,"No browser available.",Toast.LENGTH_LONG).show();}
