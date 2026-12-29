@@ -110,3 +110,36 @@ blocked by DNS UnknownHostException. Real physical ARM64 phone and complete
 remote network first-run remain unverified. Do not treat source packaging alone
 as proof of those runtime paths or as a legal review of all upstream combined
 license compatibility.
+
+## Headless preview variant: explicit JACK unavailability shim
+The recommended headless preview replaces the original libjack binary with the
+independent, MIT-licensed, freestanding implementation in packaging/headless/.
+It is a source-built ABI adapter, **not an audio implementation**: opening any
+JACK client always returns NULL with JackFailure | JackServerFailed (0x11);
+client operations fail or return empty values. Do not use this variant for audio.
+QEMU's headless guest needs no JACK. The actual QEMU ELF import set has 21 JACK
+symbols and the shim exports precisely those symbols, with zero DT_NEEDED,
+zero unresolved runtime symbols, no GLIBC symbol versions, and 16 KiB LOAD
+alignment. Original QEMU and qemu-img binaries are unchanged. The original
+QEMU → JACK → Oracle Berkeley DB (AGPL-3.0) dynamic dependency and unused
+libsamplerate are gone from the final APK ELF closure. This is independently
+written source rather than a license exception, stripped dependency list, or
+concealed substitute. The binary manifest records every replaced/pruned file.
+The full upstream source archive is retained as a superset including original
+JACK/DB sources, but those original binaries are not part of this variant.
+
+To reproduce this explicit variant, set these environment variables:
+
+    export ACCORD_HEADLESS_JACK_SHIM=1
+    export ACCORD_SHIM_CC_ARM64=aarch64-linux-gnu-gcc
+    export ACCORD_SHIM_CC_X86_64=gcc
+    ./packaging/prepare.sh CACHE OUTPUT /usr/bin/patchelf
+
+The shim is freestanding: a standard cross GCC and host GCC are used only to
+emit ELF machine code with a compatible C ABI and no dynamic libc dependency;
+it is not a host Linux executable. The script uses -nostdlib, -fPIC,
+-fno-stack-protector, -Wl,--no-undefined, SONAME libjack.so.0.so and 16 KiB
+maximum/common page size, then verifies imports/exports and dependencies via
+readelf. Independently replacing JACK with a full implementation would require
+new dependency/notice/source verification. A proper minimal from-source QEMU
+build without audio/GUI/SPICE extras remains preferable long term.
