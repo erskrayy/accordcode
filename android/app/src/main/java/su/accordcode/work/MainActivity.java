@@ -676,7 +676,7 @@ public final class MainActivity extends Activity {
         spacer(box,10);rule(box);spacer(box,10);
         box.addView(label("2  Linux runtime",12,MUTED));spacer(box,5);
         box.addView(label("Downloads verified Debian/AccordCode runtime into Termux private storage. Existing projects are retained.",13,MUTED));spacer(box,8);
-        
+
         Button copy=button("Copy command & open Termux",false,v->copySetupCommand());copy.setEnabled(installed);box.addView(copy,fill(44));spacer(box,5);
         TextView details=label("Fixed command · expand to review",12,BLUE);details.setClickable(true);details.setFocusable(true);box.addView(details,fill(38));
         TextView command=label(LinuxSetup.COMMAND,12,TEXT);command.setTypeface(Typeface.MONOSPACE);command.setTextIsSelectable(true);
