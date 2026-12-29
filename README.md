@@ -30,6 +30,7 @@ cargo install --path crates/cli --locked
 
 ## Документация
 
+- [Установленные Codex CLI, Claude Code и OpenCode, API-подключения и протокол для desktop](docs/native-providers.md)
 - [Установка и настройка](docs/quickstart.md) · [Инструменты, Council и диагностика](docs/usage.md)
 - [Настройки проекта](docs/config-layers.md) · [Запуск без интерфейса](docs/headless.md) · [Интеграция с Claude Code](docs/claude-integration.md)
 - [Лицензия](LICENSE) · [Источники и лицензии компонентов](docs/source-inventory.md) · [Уведомление MIT для OpenCode](docs/notices/opencode-MIT.txt)
