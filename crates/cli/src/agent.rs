@@ -184,8 +184,10 @@ pub struct AgentResult {
 }
 
 pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let memory = crate::memory::discover(Path::new(cwd), home.as_deref());
+    system_prompt(cwd, extra, true)
+}
+
+pub fn system_prompt(cwd: &str, extra: Option<&str>, trusted: bool) -> String {
     let mut system = format!(
         "You are AccordCode, a terminal coding agent working in {cwd}.\n\
          Use the available tools to inspect and modify files. Prefer read_file with line ranges over dumping whole files.\n\
@@ -195,6 +197,19 @@ pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
          Use todo_write to keep a concise task list.\n\
          Tool calls must follow the provided JSON schemas. Continue working until the task is complete, then answer clearly."
     );
+    if trusted {
+        append_local_instructions(&mut system, cwd);
+    }
+    if let Some(extra) = extra.filter(|value| !value.trim().is_empty()) {
+        system.push_str("\n\n");
+        system.push_str(extra);
+    }
+    system
+}
+
+fn append_local_instructions(system: &mut String, cwd: &str) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let memory = crate::memory::discover(Path::new(cwd), home.as_deref());
     if !memory.is_empty() {
         system.push_str(
             "\n\nProject memory (AGENTS.md/CLAUDE.md; follow unless the user says otherwise):\n",
@@ -219,11 +234,6 @@ pub fn base_system_prompt(cwd: &str, extra: Option<&str>) -> String {
             ));
         }
     }
-    if let Some(extra) = extra.filter(|value| !value.trim().is_empty()) {
-        system.push_str("\n\n");
-        system.push_str(extra);
-    }
-    system
 }
 
 fn truncate_text(text: &str, limit: usize) -> String {
@@ -1679,6 +1689,11 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: test\ndisable-model-invocation: {disabled}\n---\n")).unwrap();
         }
+        std::fs::write(project.join("AGENTS.md"), "project instruction marker").unwrap();
+        let untrusted = system_prompt(project.to_str().unwrap(), Some("plan only"), false);
+        assert!(!untrusted.contains("project instruction marker"));
+        assert!(!untrusted.contains("prompt-visible-test"));
+        assert!(untrusted.contains("plan only"));
         let prompt = base_system_prompt(project.to_str().unwrap(), None);
         assert!(prompt.contains("prompt-visible-test"));
         assert!(!prompt.contains("prompt-hidden-test"));

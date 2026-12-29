@@ -907,7 +907,11 @@ impl Platform {
             fallback_model: None,
             model,
             connection_id: profile.id.as_str().to_owned(),
-            system: agent::base_system_prompt(&self.cwd.to_string_lossy(), extra.as_deref()),
+            system: agent::system_prompt(
+                &self.cwd.to_string_lossy(),
+                extra.as_deref(),
+                config.is_directory_trusted(&self.cwd),
+            ),
             messages,
             cwd: self.cwd.clone(),
             role: "assistant".to_owned(),
