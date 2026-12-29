@@ -46,7 +46,11 @@ Previously installed preview guests keep their existing Linux engine and seed;
 the updated APK explicitly labels them as preserved environments, rather than
 rerunning cloud-init and risking guest state. The pinned/offline first-run
 workflow applies to fresh environments. No automatic in-place guest engine
-or distro migration is promised by this release.
+or distro migration is promised by this release. Old Termux workspaces remain
+inside Termux's own app-private storage; Android does not permit AccordCode to
+silently copy another app's private files. Existing workspace connections and
+the optional manual Termux route remain available. New built-in Debian
+environments are separate from those projects.
 
 Removing a connection from the list does not remove its project files.
 Android uninstall or clearing app storage **does** remove the private VM disk.
@@ -63,8 +67,16 @@ keyring password is encrypted using Android Keystore. Credentials cross an
 app-private UNIX socket and virtio serial channel, never QEMU arguments or seed
 files. The API requires authentication including for loopback requests.
 
-Release builds require `ACCORD_REQUIRE_EMBEDDED_LINUX=1`, the pinned manifest,
+The official download lock and signed-index provenance are documented in
+[`android-linux/guest`](../android-linux/guest/README.md). The application
+downloads the original Debian packages directly from official mirrors/snapshot
+URLs; no third-party Debian package image or credentials are distributed in
+the APK.
+
+Release builds require `ACCORD_REQUIRE_EMBEDDED_LINUX=1` and
+`ACCORD_REQUIRE_HEADLESS_JACK_SHIM=1`, the pinned manifest,
 engine asset and checksum, verified firmware/native payload and both host ABIs.
-Run deterministic tests with `android/tests/host.sh` and actual Android guest
-boot tests separately. Distribution must include the QEMU and dependency
+Run deterministic tests with `android/tests/host.sh`; verify the signed APK
+using `android/tests/verify_release_apk.py` and actual Android guest boot tests
+separately. Distribution must include the QEMU and dependency
 license/source obligations described in `android/native-qemu`.
