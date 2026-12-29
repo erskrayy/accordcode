@@ -1,13 +1,15 @@
 # Local checkout build. Run makepkg from the desktop directory.
 pkgname=accordcode-desktop
-pkgver=0.1.2
-pkgrel=3
-pkgdesc='AccordCode workspace and Council for GTK'
+pkgver=0.1.3
+pkgrel=1
+pkgdesc='AccordCode CLI, workspace and Council for GTK'
 arch=('x86_64')
 url='https://github.com/erskrayy/accordcode'
 license=('LicenseRef-AccordCode')
 depends=('python-gobject' 'gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'libsecret' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'desktop-file-utils')
+provides=('accordcode')
+conflicts=('accordcode')
 options=('!debug' '!lto')
 
 build() {
@@ -20,6 +22,7 @@ build() {
 check() {
     desktop-file-validate "$startdir/accordcode.desktop"
     /usr/bin/python3 -I "$startdir/desktop.py" --help >/dev/null
+    "$startdir/../target/release/accordcode" --version
 }
 
 package() {
@@ -29,6 +32,7 @@ package() {
     install -m644 desktop/native_clients.py desktop/native_rpc.py "$pkgdir/usr/lib/accordcode/desktop/"
     install -d "$pkgdir/usr/bin"
     ln -s ../lib/accordcode/desktop/desktop.py "$pkgdir/usr/bin/accordcode-desktop"
+    ln -s ../lib/accordcode/accordcode "$pkgdir/usr/bin/accordcode"
     install -Dm644 desktop/accordcode.desktop "$pkgdir/usr/share/applications/accordcode.desktop"
     install -Dm644 assets/accordcode-logo.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/accordcode.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

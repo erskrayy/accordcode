@@ -42,13 +42,14 @@
       </div>
       <div id="session-list" class="session-list"></div>
       <div class="sidebar-footer">
-        <button id="profile" popovertarget="account-menu"><b id="initial">A</b><span id="username">AccordCode</span><span class="caret"></span></button>
+        <button id="settings-direct" type="button" data-page="work" data-ui hidden title="Settings" aria-label="Settings"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M7 3l1-2h4l1 2 3 1 2 3-1 3 1 3-2 3-3 1-1 2H8l-1-2-3-1-2-3 1-3-1-3 2-3z"/><circle cx="10" cy="10" r="3"/></svg> Settings <kbd>Ctrl+,</kbd></button>
+        <button id="profile" aria-label="Account menu" title="Account menu" aria-haspopup="true" popovertarget="account-menu"><b id="initial">A</b><span id="username">AccordCode</span><span class="caret"></span></button>
         <div id="account-menu" popover class="popup">
           <small id="account-label"></small>
           <button id="settings-open" data-page="work"><svg viewBox="0 0 20 20"><path d="M7 3l1-2h4l1 2 3 1 2 3-1 3 1 3-2 3-3 1-1 2H8l-1-2-3-1-2-3 1-3-1-3 2-3z"/><circle cx="10" cy="10" r="3"/></svg> Settings <kbd>Ctrl+,</kbd></button>
           <button id="usage-open" data-page="usage" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 16V9h3v7m3 0V4h3v12m3 0v-5h3v5"/></svg> Usage</button>
           <button data-page="appearance"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><ellipse cx="10" cy="10" rx="4" ry="8"/><path d="M2 10h16"/></svg> Language</button>
-          <button data-page="connections"><svg viewBox="0 0 20 20"><path d="M6 2v5m8-5v5M4 7h12v2a6 6 0 01-12 0zM10 15v4"/></svg> Setup</button>
+          <button data-page="connections"><svg viewBox="0 0 20 20"><path d="M6 2v5m8-5v5M4 7h12v2a6 6 0 01-12 0zM10 15v4"/></svg> Connections</button>
           <button data-page="plugins" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 3h6v6H3zM11 3h6v6h-6zM3 11h6v6H3zM14 11v6m-3-3h6"/></svg> Plugins</button>
           <button data-page="help"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M7 8a3 3 0 115 2l-2 2m0 2v1"/></svg> Help <kbd>›</kbd></button>
           <a class="native" href="accordcode://quit"><svg viewBox="0 0 20 20"><path d="M9 2H2v16h7m-2-8h11m-4-4 4 4-4 4"/></svg> Quit AccordCode</a>
@@ -68,12 +69,41 @@
           <button id="task-pin" type="button" data-ui>Pin</button>
           <button id="task-archive" type="button" data-ui>Archive</button>
         </div>
-        <button id="details" title="Environment" aria-label="Toggle environment"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="M14 3v14"/></svg></button>
+        <button id="settings-fallback" type="button" data-page="work" data-ui hidden title="Settings" aria-label="Settings"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M7 3l1-2h4l1 2 3 1 2 3-1 3 1 3-2 3-3 1-1 2H8l-1-2-3-1-2-3 1-3-1-3 2-3z"/><circle cx="10" cy="10" r="3"/></svg></button>
+        <button id="mode-top" type="button" title="Mode" aria-label="Mode" data-ui popovertarget="mode-top-menu"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14"/><circle cx="7" cy="5" r="2"/><circle cx="13" cy="10" r="2"/><circle cx="8" cy="15" r="2"/></svg></button>
+        <div id="mode-top-menu" class="popup" popover></div>
+        <button id="details" title="Environment" aria-label="Toggle environment" aria-pressed="false"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="M14 3v14"/></svg></button>
         <div class="native controls"><a href="accordcode://minimize" aria-label="Minimize">−</a><a href="accordcode://maximize" aria-label="Maximize">□</a><a href="accordcode://close" aria-label="Close">×</a></div>
       </header>
       <div class="conversation">
+        <div class="winter-weather" aria-hidden="true">
+          <i class="flake" style="--x:8%;--y:12%;--flake:7px;--delay:-2s;--drift:16s"></i>
+          <i class="flurry" style="--x:24%;--y:8%;--flake:4px;--delay:-4s;--drift:19s"></i>
+          <i class="flurry" style="--x:43%;--y:14%;--flake:5px;--delay:-10s;--drift:22s"></i>
+          <i class="flake" style="--x:72%;--y:8%;--flake:8px;--delay:-5s;--drift:25s"></i>
+          <i class="flurry" style="--x:93%;--y:17%;--flake:5px;--delay:-7s;--drift:28s"></i>
+          <i class="flurry" style="--x:14%;--y:25%;--flake:5px;--delay:-9s;--drift:16s"></i>
+          <i class="flake" style="--x:33%;--y:21%;--flake:8px;--delay:-1s;--drift:19s"></i>
+          <i class="flurry" style="--x:63%;--y:22%;--flake:4px;--delay:-13s;--drift:22s"></i>
+          <i class="flurry" style="--x:85%;--y:29%;--flake:7px;--delay:-3s;--drift:25s"></i>
+          <i class="flake" style="--x:4%;--y:43%;--flake:5px;--delay:-6s;--drift:28s"></i>
+          <i class="flurry" style="--x:19%;--y:52%;--flake:7px;--delay:-12s;--drift:16s"></i>
+          <i class="flurry" style="--x:81%;--y:49%;--flake:4px;--delay:-9s;--drift:19s"></i>
+          <i class="flake" style="--x:95%;--y:44%;--flake:6px;--delay:-1s;--drift:22s"></i>
+          <i class="flurry" style="--x:9%;--y:65%;--flake:8px;--delay:-7s;--drift:25s"></i>
+          <i class="flurry" style="--x:30%;--y:72%;--flake:5px;--delay:-11s;--drift:28s"></i>
+          <i class="flake" style="--x:69%;--y:74%;--flake:7px;--delay:-6s;--drift:16s"></i>
+          <i class="flurry" style="--x:91%;--y:64%;--flake:5px;--delay:-10s;--drift:19s"></i>
+          <i class="flurry" style="--x:17%;--y:87%;--flake:5px;--delay:-8s;--drift:22s"></i>
+          <i class="flake" style="--x:45%;--y:88%;--flake:7px;--delay:-2s;--drift:25s"></i>
+          <i class="flurry" style="--x:79%;--y:86%;--flake:4px;--delay:-5s;--drift:28s"></i>
+          <i class="flurry" style="--x:96%;--y:87%;--flake:8px;--delay:-11s;--drift:16s"></i>
+          <i class="flake" style="--x:57%;--y:9%;--flake:5px;--delay:-7s;--drift:19s"></i>
+          <i class="flurry" style="--x:51%;--y:77%;--flake:4px;--delay:-3s;--drift:22s"></i>
+          <i class="flurry" style="--x:87%;--y:12%;--flake:4px;--delay:-9s;--drift:25s"></i>
+        </div>
       <div id="council" hidden>
-        <strong>Council</strong><span id="progress">Planner &amp; critic</span>
+        <strong>Council</strong><span id="council-mode-label" class="council-mode-label" data-ui>Read-only planning</span><span id="progress" role="status">Planner &amp; critic</span>
         <details class="limits">
           <summary id="advanced">Дополнительно</summary>
           <label>Лимит запуска <input id="budget" placeholder="20000 или $2.50" aria-describedby="limit-help"></label>
@@ -86,9 +116,34 @@
 
       <div class="task-intro">
         <div class="intro-body">
-          <h1 data-ui>New task</h1>
+          <div class="intro-identity"><svg class="work-mascot" aria-hidden="true" viewBox="0 -13 130 107" shape-rendering="crispEdges"><g class="mascot-agent mascot-agent-1" fill="#34D399">
+    <rect x="20" y="10" width="30" height="10"/><rect x="10" y="20" width="10" height="10"/><rect x="30" y="20" width="10" height="10"/><rect x="50" y="20" width="10" height="10"/><rect x="10" y="30" width="50" height="10"/>
+  </g>
+  <!-- Agent 2: Sky -->
+  <g class="mascot-agent mascot-agent-2" fill="#38BDF8">
+    <rect x="70" y="10" width="50" height="10"/><rect x="70" y="20" width="10" height="10"/><rect x="90" y="20" width="10" height="10"/><rect x="110" y="20" width="10" height="10"/><rect x="70" y="30" width="50" height="10"/>
+  </g>
+  <!-- Agent 3: Violet -->
+  <g class="mascot-agent mascot-agent-3" fill="#A78BFA">
+    <rect x="20" y="50" width="30" height="10"/><rect x="10" y="60" width="20" height="10"/><rect x="40" y="60" width="20" height="10"/><rect x="10" y="70" width="50" height="10"/>
+  </g>
+  <!-- Agent 4: Amber -->
+  <g class="mascot-agent mascot-agent-4" fill="#FBBF24">
+    <rect x="70" y="50" width="20" height="10"/><rect x="100" y="50" width="20" height="10"/><rect x="70" y="60" width="10" height="10"/><rect x="90" y="60" width="10" height="10"/><rect x="110" y="60" width="10" height="10"/><rect x="70" y="70" width="50" height="10"/>
+  </g>
+<g class="winter-pixels">
+  <!-- Pixel hats and scarves: the iconic four agents stay the same. -->
+  <path fill="#c64e54" d="M20 4h5V-3h5v-7h20v7h5v7z"/>
+  <path fill="#eaf4f8" d="M15 4h45v8H15zM50-10h10v10H50z"/>
+  <path fill="#739ed4" d="M81-3h33v7h6v8H73V4h8z"/>
+  <path fill="#eaf4f8" d="M73 4h47v7H73zM94-10h11v8H94z"/>
+  <path fill="#bf6171" d="M20 77h30v6H20zM46 77h7v12h-7z"/>
+  <path fill="#6cb7bf" d="M80 77h31v6H80zM107 77h7v12h-7z"/>
+  <path fill="#dceaf4" opacity=".8" d="M3 91h16v3H3zM22 91h28v3H22zM63 91h18v3H63zM88 91h32v3H88z"/>
+</g><g class="mascot-blink"><path fill="#34D399" d="M20 20h10v10H20zm20 0h10v10H40z"/><path fill="#38BDF8" d="M80 20h10v10H80zm20 0h10v10h-10z"/><path fill="#A78BFA" d="M30 60h10v10H30z"/><path fill="#FBBF24" d="M80 60h10v10H80zm20 0h10v10h-10z"/></g></svg>
+          <h1 data-ui>New task</h1></div>
         <div id="council-intro" hidden>
-          <div class="orbits" aria-hidden="true"><i>P</i><i>C</i><i>R</i></div>
+          <div class="council-role-intro" aria-hidden="true"><i>P</i><i>C</i><i>I</i><i>R</i></div>
           <h2>Council</h2><p id="council-hint"></p>
         </div>
         <div class="suggestions">
@@ -98,17 +153,32 @@
         </div>
       </div>
       <div class="compose-area">
+        <nav id="prompt-nav" class="prompt-nav" aria-label="Prompt navigation" data-ui hidden>
+          <span class="prompt-nav-label" data-ui>Prompts</span>
+          <button id="prompt-prev" type="button" data-ui aria-label="Previous prompt" title="Previous prompt" aria-keyshortcuts="Alt+ArrowUp"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 12 5-5 5 5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <span id="prompt-position" role="status" aria-live="polite" aria-atomic="true">1 / 1</span>
+          <button id="prompt-next" type="button" data-ui aria-label="Next prompt" title="Next prompt" aria-keyshortcuts="Alt+ArrowDown"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 8 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        </nav>
+      <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Commands" data-ui hidden></div>
       <form id="composer" class="composer">
         <input id="file" type="file" hidden>
-        <textarea id="prompt-input" aria-label="Message" rows="1" placeholder="Describe a task" required></textarea>
+        <textarea id="prompt-input" aria-label="Message" aria-autocomplete="list" aria-controls="slash-menu" rows="1" placeholder="Describe a task" required></textarea>
         <div class="composer-actions">
           <button type="submit" id="send-btn" aria-label="Send" title="Send" disabled><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 10h11m-4-4 4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-          <button type="button" id="stop-btn" class="danger-btn" hidden>Stop</button>
+          <button type="button" id="stop-btn" aria-label="Stop" title="Stop" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="1"/></svg></button>
         </div>
       </form>
         <div class="options">
           <button type="button" id="attach" class="icon-btn" aria-label="Insert text file" title="Insert text file (32 KiB per prompt)"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M7 11l5-5a2 2 0 1 1 3 3l-7 7a4 4 0 0 1-6-6l8-8"/></svg></button>
-          <a class="native" href="accordcode://project"><svg viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg><span id="folder">Project</span></a>
+          <button id="project-open" class="native" type="button" popovertarget="project-menu" aria-label="Project" aria-haspopup="true"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg><span id="folder">Project</span><svg aria-hidden="true" class="project-caret" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg></button>
+          <div id="project-menu" class="popup native" popover>
+            <div class="project-menu-current"><small data-ui>Current project</small><strong id="project-current-name"></strong><span id="project-current-path"></span></div>
+            <button id="project-copy" type="button"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V2H2v11h3"/></svg> <span data-ui>Copy path</span></button>
+            <a id="project-choose" href="accordcode://project"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg> <span data-ui>Change folder…</span></a>
+            <a id="project-new-window" href="accordcode://new"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="12" height="10" rx="1"/><path d="M6 17h12V8"/></svg> <span data-ui>New window in this folder</span></a>
+            <section id="project-recent-section" hidden><h3 data-ui>Recent projects</h3><div id="project-recent"></div></section>
+            <p id="project-feedback" role="status" hidden></p>
+          </div>
           <button type="button" id="branch-open" data-ui hidden aria-label="Git branch" title="Git branch" popovertarget="branch-panel"></button>
           <div id="branch-panel" class="popup" popover></div>
           <span class="local"><svg viewBox="0 0 20 20"><path d="M4 5h12v9H4zM1 16h18"/></svg>Local</span>
@@ -131,7 +201,7 @@
           <a class="native" href="accordcode://project">Open another project…</a>
         </section>
         <section><h3>Connections</h3><p id="connection-summary"></p>
-          <a class="native" href="accordcode://settings">Manage connections…</a>
+          <a class="native" href="accordcode://connections">Manage connections…</a>
           <a class="native" href="accordcode://clients">Local clients…</a>
         </section>
         <section><h3>Usage</h3>

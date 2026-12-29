@@ -20,12 +20,25 @@ cargo install --path crates/cli --locked
 
 ## Приложение для Linux
 
-Для запуска из исходников установите [зависимости GTK и WebKitGTK](desktop/README.md) и выполните в корне репозитория:
+Установка и обновление **CLI и десктопа вместе**, без sudo (Arch Linux:
+[системные зависимости](desktop/README.md)):
 
 ```sh
-cargo build --locked --bin accordcode
-desktop/accordcode-desktop.sh --cwd "$PWD"
+installer="$(mktemp)"
+curl -fL --proto '=https' https://raw.githubusercontent.com/erskrayy/accordcode/main/scripts/install.sh -o "$installer" && bash "$installer"
+~/.local/bin/accordcode-desktop --version
+~/.local/bin/accordcode-desktop
 ```
+
+Установщик собирает официальный исходный код с `Cargo.lock`, проверяет версию
+и переключает CLI и десктоп на одну сборку. Повторите те же команды для
+обновления. Для воспроизводимой сборки укажите `--ref <полный commit SHA>`
+или `--source /путь/к/чистому/репозиторию`. Пользовательские сессии, настройки и
+ключи не изменяются. Перед запуском обновлённого окна полностью завершите
+старый AccordCode через трей. `cargo install` обновляет только CLI, не GTK-приложение.
+
+Для разработки используйте `desktop/accordcode-desktop.sh --cwd "$PWD"`
+из корня репозитория; скрипт пересоберёт актуальный встроенный интерфейс.
 
 Нажмите `Ctrl+,`, чтобы выбрать язык, тему и режим новых задач. В разделе «Подключения» можно добавить API-профиль. В боковой панели можно искать, переименовывать, закреплять и архивировать задачи; для проверки через Council создайте задачу или откройте прошлое обсуждение.
 

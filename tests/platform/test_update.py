@@ -6,6 +6,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -100,7 +101,8 @@ def main():
         checked = json.loads(result.stdout)
         assert checked["update_available"] is True, checked
         assert checked["latest_version"] == "9.9.9", checked
-        assert checked["current_version"] == "0.1.2", checked
+        version = subprocess.check_output([BIN, "--version"], text=True).split()[1]
+        assert checked["current_version"] == version, checked
 
         # Update --apply into temporary binary.
         bin_dir = temp / "bin"
@@ -200,3 +202,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # Keep the unified source installer regression in the existing CI entrypoint.
+    subprocess.run([sys.executable, str(ROOT / "tests/platform/test_install_desktop.py")], check=True)

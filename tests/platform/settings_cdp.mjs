@@ -1,6 +1,15 @@
 // Run only in an isolated temporary HOME/storage with a synthetic local provider.
 export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   const wait = (label, expression) => waitFor(cdp,label,expression);
+  // Optional screenshots are generated only from the isolated synthetic profile.
+  const capture = async name => {
+    if (!process.env.ACCORDCODE_TEST_SCREENSHOTS) return;
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const {writeFileSync} = await import("node:fs");
+    const shot = await cdp.send("Page.captureScreenshot", {format:"png", captureBeyondViewport:false});
+    writeFileSync(process.env.ACCORDCODE_TEST_SCREENSHOTS + "/profile-v2-" + name + ".png", Buffer.from(shot.data,"base64"));
+  };
+  if (process.env.ACCORDCODE_TEST_SCREENSHOTS) await cdp.send("Emulation.setDeviceMetricsOverride", {width:1200,height:800,deviceScaleFactor:1,mobile:false});
   const click = async label => cdp.evaluate(`[...document.querySelectorAll('#settings-body button')].find(b=>b.textContent===${JSON.stringify(label)}).click()`);
   const page = async key => cdp.evaluate(`document.querySelector('#settings-nav [data-page=${key}]').click()`);
   const text = async (label,value) => cdp.evaluate(`(()=>{ const field=[...document.querySelectorAll('#settings-body label')].find(e=>e.firstChild.textContent.trim()===${JSON.stringify(label)});const input=field.querySelector('input,textarea');input.value=${JSON.stringify(value)};input.dispatchEvent(new Event('input'));})()`);
@@ -15,8 +24,26 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await wait("multiline composer expands", "document.querySelector('#composer').getBoundingClientRect().height > 60");
   await cdp.evaluate(`(()=>{const input=document.querySelector('#prompt-input');input.value='';input.dispatchEvent(new Event('input'));})()`);
   await wait("cleared prompt compact and disabled again", "document.querySelector('#send-btn').disabled && document.querySelector('#composer').getBoundingClientRect().height <= 60");
+  await wait("desktop entry","document.body.classList.contains('desktop')");
+  await cdp.evaluate("document.querySelector('#profile').click()");
+  await wait("profile opens account menu","document.querySelector('#account-menu').matches(':popover-open')");
+  await wait("actual settings is the first profile action","document.querySelector('#account-menu button').id === 'settings-open'");
+  await capture("account-menu");
   await cdp.evaluate("document.querySelector('#settings-open').click()");
   await wait("settings open","document.getElementById('settings').open");
+  await wait("settings has actual tabs","['work','appearance','agent','usage','connections','mcp','plugins','skills','hooks','trust','help'].every(page=>document.querySelector('#settings-nav [data-page='+page+']'))");
+  await capture("settings");
+  await cdp.evaluate("document.querySelector('#settings-close').click()");
+  await cdp.evaluate("document.querySelector('#settings-direct').click()");
+  await wait("direct settings open","document.getElementById('settings').open");
+  await cdp.evaluate("document.querySelector('#settings-close').click()");
+  await cdp.evaluate("document.querySelector('#project-open').click()");
+  await wait("project contextual menu opens","document.querySelector('#project-menu').matches(':popover-open')");
+  await wait("actual current and recent folders","document.querySelector('#project-current-path').textContent.endsWith('/work') && document.querySelector('#project-recent a').getAttribute('href')==='accordcode://folder/other-fixture'");
+  await wait("explicit chooser only","document.querySelector('#project-choose').getAttribute('href')==='accordcode://project'");
+  await capture("project-menu");
+  await cdp.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:',',ctrlKey:true,bubbles:true}))");
+  await wait("shortcut closes menu and opens preferences","document.getElementById('settings').open && !document.querySelector('#project-menu').matches(':popover-open')");
   await wait("Git branch loaded","document.querySelector('#branch-open').textContent==='desktop-fixture' && !document.querySelector('#branch-open').hidden");
   await page("trust");
   await wait("workspace trust details","[...document.querySelectorAll('#settings-body button')].some(b=>b.textContent==='Trust current folder')");
@@ -26,8 +53,16 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await click("Confirm");
   await wait("explicit workspace trust saved","document.querySelector('#settings-body')?.textContent.includes('Folder trusted') && [...document.querySelectorAll('#settings-body button')].some(b=>b.textContent==='Trust current folder' && b.disabled)");
   await page("appearance");
+  await wait("winter preference defaults on", "document.querySelector('[name=winter_decorations]')?.checked===true");
+  await cdp.evaluate("document.querySelector('[name=winter_decorations]').click();document.querySelector('#settings-save').click()");
+  await wait("winter decorations disabled", "document.documentElement.dataset.season==='none' && !document.querySelector('#settings').open && getComputedStyle(document.querySelector('.winter-weather')).display==='none'");
+  await cdp.evaluate("document.querySelector('#settings-open').click()");
+  await page("appearance");
+  await wait("off preference persisted", "document.querySelector('[name=winter_decorations]')?.checked===false");
+  await cdp.evaluate("document.querySelector('[name=winter_decorations]').click()");
   await cdp.evaluate(`for (const [name,value] of [['theme','dim'],['transcript_width','wide'],['code_font_size','17']]){const select=document.querySelector('[name='+name+']');select.value=value;select.dispatchEvent(new Event('change'))};document.querySelector('#settings-save').click()`);
   await wait("appearance persisted", "document.documentElement.dataset.transcriptWidth==='wide' && document.documentElement.style.getPropertyValue('--code-size')==='17px' && !document.querySelector('#settings').open");
+  await wait("winter setting observes local season", "document.documentElement.dataset.season===((new Date().getMonth()===11||new Date().getMonth()<2)?'winter':'none')");
   await cdp.evaluate("document.querySelector('#settings-open').click()");
   await page("agent");
   await wait("agent defaults loaded","!!document.querySelector('[name=reasoning_effort]')");

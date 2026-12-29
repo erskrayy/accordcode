@@ -25,7 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_clients import ClientWindow
 from native_rpc import read_bootstrap, stop_process
 
-BIN = os.environ.get("ACCORDCODE_BIN", "/usr/lib/accordcode/accordcode")
+HOST_DIR = Path(__file__).resolve().parent
+PACKAGED_BIN = HOST_DIR.parent / "accordcode"
+BIN = os.environ.get("ACCORDCODE_BIN", str(PACKAGED_BIN))
 DATA = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share"))
 ICON = Path(__file__).resolve().parent.parent / "assets/accordcode-logo.png"
 
@@ -130,17 +132,112 @@ class Desktop:
         self.tray.set_menu(menu)
         self.tray.set_status(Indicator.IndicatorStatus.ACTIVE)
 
-    def choose(self):
-        dialog = Gtk.FileChooserDialog(title="Open workspace in AccordCode",
-                                       action=Gtk.FileChooserAction.SELECT_FOLDER)
-        desktop = Path.home() / "Desktop"
-        if desktop.is_dir():
-            dialog.set_current_folder(str(desktop))
-        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK)
-        path = dialog.get_filename() if dialog.run() == Gtk.ResponseType.OK else None
+    def choose(self, parent=None):
+        if parent is None and self.windows:
+            parent = next((w for w in self.windows if w.is_active()), next(reversed(self.windows)))
+        current = self.windows.get(parent) or Path.home()
+        dialog = Gtk.Dialog(title="Open project", transient_for=parent, modal=True,
+                            destroy_with_parent=True, use_header_bar=True)
+        dialog.set_resizable(True)
+        dialog.set_default_size(520, 370)
+        dialog.set_position(Gtk.WindowPosition.CENTER_ON_PARENT if parent else Gtk.WindowPosition.CENTER)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open project", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        content = dialog.get_content_area()
+        content.set_border_width(14)
+        content.set_spacing(10)
+
+        # A compact folder-only navigator. No system file chooser's remembered
+        # geometry or large sidebar; typing a path or navigating both work.
+        path_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        up = Gtk.Button.new_from_icon_name("go-up-symbolic", Gtk.IconSize.BUTTON)
+        up.set_tooltip_text("Parent folder")
+        home = Gtk.Button.new_from_icon_name("go-home-symbolic", Gtk.IconSize.BUTTON)
+        home.set_tooltip_text("Home")
+        location = Gtk.Entry(placeholder_text="Workspace folder path")
+        location.set_hexpand(True)
+        go = Gtk.Button(label="Go")
+        for widget in (up, home, location, go):
+            path_row.pack_start(widget, widget is location, widget is location, 0)
+        content.pack_start(path_row, False, False, 0)
+        folders = Gtk.ListStore(str, str)
+        listing = Gtk.TreeView(model=folders, headers_visible=False, enable_search=True)
+        listing.append_column(Gtk.TreeViewColumn("Folders", Gtk.CellRendererPixbuf(), icon_name=0))
+        listing.append_column(Gtk.TreeViewColumn("Name", Gtk.CellRendererText(), text=1))
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.add(listing)
+        content.pack_start(scroll, True, True, 0)
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        note = Gtk.Label(xalign=0, wrap=True)
+        hidden = Gtk.CheckButton(label="Hidden folders")
+        footer.pack_start(note, True, True, 0)
+        footer.pack_end(hidden, False, False, 0)
+        content.pack_start(footer, False, False, 0)
+
+        def navigate(raw):
+            nonlocal current
+            try:
+                folder = Path(raw).expanduser()
+                if not folder.is_absolute():
+                    folder = current / folder
+                folder = folder.resolve(strict=True)
+                if not folder.is_dir():
+                    raise OSError
+                current = folder
+            except (OSError, RuntimeError, ValueError):
+                note.set_text("That folder is unavailable.")
+                return
+            location.set_text(str(current))
+            folders.clear()
+            names = []
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if (hidden.get_active() or not entry.name.startswith(".")) and entry.is_dir(follow_symlinks=True):
+                            names.append(entry.name)
+                            if len(names) > 2000:
+                                break
+                for name in sorted(names[:2000], key=str.casefold):
+                    folders.append(["folder-symbolic", name])
+                note.set_text("Enter a path or double-click a folder." if len(names) <= 2000
+                              else "Showing first 2,000 folders. Enter a path.")
+            except OSError:
+                note.set_text("Cannot list folders here. Enter a different path.")
+            up.set_sensitive(current.parent != current)
+
+        def open_row(tree, tree_path, column):
+            navigate(current / folders[tree_path][1])
+
+        def select_row(selection):
+            model, row = selection.get_selected()
+            if row is not None:
+                location.set_text(str(current / model[row][1]))
+
+        listing.get_selection().connect("changed", select_row)
+        listing.connect("row-activated", open_row)
+        up.connect("clicked", lambda *_: navigate(current.parent))
+        home.connect("clicked", lambda *_: navigate(Path.home()))
+        go.connect("clicked", lambda *_: navigate(location.get_text()))
+        location.connect("activate", lambda *_: navigate(location.get_text()))
+        hidden.connect("toggled", lambda *_: navigate(current))
+        navigate(current if current.is_dir() else Path.home())
+        dialog.show_all()
+        chosen = None
+        while dialog.run() == Gtk.ResponseType.OK:
+            try:
+                candidate = Path(location.get_text()).expanduser()
+                candidate = (current / candidate).resolve(strict=True)
+                if not candidate.is_dir():
+                    raise OSError
+                chosen = candidate
+                break
+            except (OSError, RuntimeError, ValueError):
+                note.set_text("Choose an existing directory before opening.")
         dialog.destroy()
-        if path:
-            self.new(Path(path))
+        if chosen is not None:
+            self.new(chosen)
 
     def show(self):
         if not self.windows:
@@ -237,6 +334,12 @@ class Desktop:
         self.new(folder, session_id if action == "resume" else "")
 
     @staticmethod
+    def open_settings(window):
+        window.get_child().evaluate_javascript(
+            'document.getElementById("settings-open")?.click()', -1, None, None,
+            None, None, None)
+
+    @staticmethod
     def deny(view, request):
         request.deny()
         return True
@@ -259,10 +362,11 @@ class Desktop:
                        "accordcode://maximize": window.unmaximize if window.is_maximized() else window.maximize,
                        "accordcode://close": window.close,
                        "accordcode://new": lambda: self.new(self.windows[window]),
-                       "accordcode://settings": lambda: settings(window, self.args.storage,
-                                                                  lambda: self.clients(window)),
+                       "accordcode://settings": lambda: self.open_settings(window),
+                       "accordcode://connections": lambda: settings(window, self.args.storage,
+                                                                     lambda: self.clients(window)),
                        "accordcode://clients": lambda: self.clients(window),
-                       "accordcode://project": self.choose}
+                       "accordcode://project": lambda: self.choose(window)}
             callback = actions.get(uri.rstrip("/"))
             if callback:
                 GLib.idle_add(callback)
@@ -270,11 +374,9 @@ class Desktop:
 
     def shortcut(self, window, event):
         if event.state & Gdk.ModifierType.CONTROL_MASK:
-            action = {Gdk.KEY_N: lambda: self.new(self.windows[window]), Gdk.KEY_o: self.choose,
+            action = {Gdk.KEY_N: lambda: self.new(self.windows[window]), Gdk.KEY_o: lambda: self.choose(window),
                       Gdk.KEY_w: window.close, Gdk.KEY_q: Gtk.main_quit,
-                      Gdk.KEY_comma: lambda: window.get_child().evaluate_javascript(
-                          'document.getElementById("settings-open").click()', -1, None, None,
-                          None, None, None)}.get(event.keyval)
+                      Gdk.KEY_comma: lambda: self.open_settings(window)}.get(event.keyval)
             if action:
                 action()
                 return True
@@ -306,14 +408,24 @@ def main():
     parser.add_argument("--cwd", type=Path, default=desktop if desktop.is_dir() else None)
     parser.add_argument("--storage", type=Path, default=os.getenv("ACCORDCODE_STORAGE", DATA / "accordcode/connections"))
     parser.add_argument("--sandbox", choices=["workspace-write", "read-only"], default="workspace-write")
+    parser.add_argument("--version", action="store_true", help="Show the matched engine version and source revision")
     args = parser.parse_args()
+    if args.version:
+        try:
+            version = subprocess.check_output([BIN, "--version"], text=True, timeout=10).strip()
+        except (OSError, subprocess.SubprocessError):
+            parser.exit(1, "Cannot find the matching AccordCode engine. Run the installer again.\n")
+        revision = HOST_DIR.parent / "revision"
+        if revision.is_file():
+            version += " (" + revision.read_text().strip()[:40] + ")"
+        print(f"AccordCode Desktop · {version}")
+        return
     args.storage = args.storage.resolve()
     args.storage.mkdir(mode=0o700, parents=True, exist_ok=True)
     GLib.set_prgname("accordcode")
     gtk_settings = Gtk.Settings.get_default()
     if gtk_settings is None:
         parser.exit(1, "AccordCode Desktop needs a running X11 or Wayland session.\n")
-    gtk_settings.set_property("gtk-application-prefer-dark-theme", True)
     if ICON.exists():
         Gtk.Window.set_default_icon_from_file(str(ICON))
     else:

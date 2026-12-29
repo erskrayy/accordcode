@@ -48,7 +48,7 @@ try:
     evaluate("""document.querySelector('#review').click();
                 document.querySelector('#prompt-input').value = 'Review this change';
                 document.querySelector('#composer').requestSubmit(); true""")
-    expect("document.querySelectorAll('.agents article').length >= 2 && document.querySelector('#stop-btn').hidden")
+    expect("document.querySelectorAll('.council-grid > .council-agent').length === 4 && document.querySelectorAll('.council-agent[data-status=completed]').length === 2 && document.querySelectorAll('.council-agent[data-status=skipped]').length === 2 && !!document.querySelector('.council-report') && document.querySelector('#stop-btn').hidden")
     assert evaluate("document.querySelector('.limits').open") == "false"
     dialogs = []
 
@@ -74,7 +74,7 @@ try:
     assert "resume=" + session_id in reopened.get_child().get_uri()
     view = reopened.get_child()
     expect(f"document.querySelector('.session-item.active')?.dataset.id === '{session_id}' && !location.hash")
-    expect("document.querySelector('#mode-select').value === 'council'")
+    expect("document.querySelector('#mode-select').value === 'council' && document.querySelectorAll('.council-grid > .council-agent').length === 4 && !!document.querySelector('.council-result')")
     view = window.get_child()
     reopened.destroy()
     del app.windows[reopened]
@@ -85,7 +85,7 @@ try:
     assert not window.get_visible()
     app.show()
     assert window.get_visible()
-    expect("document.querySelectorAll('.agents article').length >= 2")
+    expect("document.querySelectorAll('.council-grid > .council-agent').length === 4 && !!document.querySelector('.council-result')")
     print("Native WebKit chat, Council, settings and window lifecycle passed")
 finally:
     app.stop()

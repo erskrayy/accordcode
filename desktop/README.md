@@ -1,21 +1,52 @@
 # AccordCode for Arch Linux
 
-Build from the checkout with the pinned Rust toolchain and Arch base-devel.
-Install the dependencies listed in [PKGBUILD](PKGBUILD), including an unlocked
-Secret Service implementation for API keys.
+## Install or update both CLI and desktop
+
+For Arch Linux, install the dependencies listed in [PKGBUILD](PKGBUILD) first,
+including an unlocked Secret Service implementation. For example:
+
+```sh
+sudo pacman -S --needed base-devel git rust python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator libsecret
+```
+
+Update as your regular user. The desktop and CLI have to be updated together;
+`cargo install` alone only replaces the terminal executable.
+
+```sh
+installer="$(mktemp)"
+curl -fL --proto '=https' https://raw.githubusercontent.com/erskrayy/accordcode/main/scripts/install.sh -o "$installer" && bash "$installer"
+~/.local/bin/accordcode-desktop --version
+~/.local/bin/accordcode-desktop
+```
+
+The official source checkout and locked Cargo dependencies are built locally.
+No signed desktop release manifest is available; the installer does not
+download an unauthenticated desktop binary. To pin an exact revision pass
+`--ref <40-character commit SHA>`, or for your own committed checkout use
+`bash scripts/install.sh --source "$PWD"`. Existing launchers are backed up
+on migration. New launches use one generation selected by an atomic
+`current` pointer in `${XDG_DATA_HOME:-$HOME/.local/share}/accordcode-app`.
+A failed build keeps the previous generation, and old generations remain
+available for deliberate manual rollback. A desktop entry is created in
+`${XDG_DATA_HOME:-$HOME/.local/share}/applications`.
+User configuration, connection keys and session storage are not part of
+the installation. Quit the old tray process before launching the updated
+application. Make sure `~/.local/bin` is first in PATH if another Cargo or
+system installation exists.
+
+For Arch packaging from a local checkout:
 
 ```sh
 cd desktop
 makepkg -si
-accordcode-desktop
+accordcode-desktop --version
 ```
 
-For development, run `cargo build --locked --bin accordcode` from the repository
-root, then `desktop/accordcode-desktop.sh --cwd "$PWD"`. Rebuild after editing
-web assets, which are compiled into the server. The launcher prefers the debug
-build. Set ACCORDCODE_BIN to an absolute trusted binary path to override it.
-The packaged engine is private to /usr/lib/accordcode, so an existing CLI
-installation can coexist. No browser or system service is required.
+For development, run `desktop/accordcode-desktop.sh --cwd "$PWD"` from
+the repository root. The development launcher rebuilds compiled web assets
+on each launch when needed. Installed launchers select the matched adjacent
+engine rather than a stale binary from PATH. Override ACCORDCODE_BIN only
+for deliberate tests with a trusted, absolute binary path.
 
 Without --cwd the app opens ~/Desktop. If that folder is missing, the native folder chooser opens. The default storage directory is
 $XDG_DATA_HOME/accordcode/connections (normally ~/.local/share/accordcode/connections).

@@ -104,7 +104,13 @@ def desktop_api(base, token, session, work):
     events = prompt("Continue the design review", "council")
     roles = {e["role"] for e in events if e["type"] == "council_done" and e["text"]}
     assert len(roles) >= 2, roles
-    print("Session fork, Council stop and multi-agent continuation passed")
+    assert "Council report" in events[-1].get("text", "")
+    completed = [e for e in events if e["type"] == "council_done"]
+    assert all(isinstance(e["elapsed_ms"], int) and e["elapsed_ms"] >= 0 for e in completed)
+    transcript = api(base, token, "GET", path)["messages"]
+    saved = [m for m in transcript if m["role"] == "council"]
+    assert saved and all("metrics" in m and "reasoning" in m and "tools" in m for m in saved)
+    print("Session fork, Council stop, multi-agent continuation, report and history passed")
 
 
 def main():

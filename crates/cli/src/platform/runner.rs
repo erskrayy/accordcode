@@ -938,13 +938,18 @@ impl Platform {
                 },
                 permission_policy,
             };
+            let mut phase_started = None::<std::time::Instant>;
             let summary = run_council(&self.transport, request, &mut |event| {
                 let mut value = match event {
                     CouncilEvent::Agent {event} => return callback(event),
-                    CouncilEvent::PhaseStart {role,phase,model,read_only} =>
-                        json!({"type":"council_start","role":role,"phase":phase,"model":model,"read_only":read_only}),
-                    CouncilEvent::PhaseDone {role,phase,status,text,metrics,..} =>
-                        json!({"type":"council_done","role":role,"phase":phase,"status":status,"text":text,"metrics":metrics}),
+                    CouncilEvent::PhaseStart {role,phase,model,read_only} => {
+                        phase_started = Some(std::time::Instant::now());
+                        json!({"type":"council_start","role":role,"phase":phase,"model":model,"read_only":read_only})
+                    }
+                    CouncilEvent::PhaseDone {role,phase,status,text,reasoning,metrics} => {
+                        let elapsed_ms = phase_started.take().map(|start| start.elapsed().as_millis() as u64);
+                        json!({"type":"council_done","role":role,"phase":phase,"status":status,"text":text,"reasoning":reasoning,"metrics":metrics,"elapsed_ms":elapsed_ms})
+                    }
                     CouncilEvent::Diff {text} => json!({"type":"diff","text":text}),
                     CouncilEvent::Finished {..} => return Ok(()),
                 };
@@ -1080,7 +1085,9 @@ pub fn transcript_messages(state: &SessionState) -> Vec<Value> {
                 phase,
                 status,
                 text,
-                ..
+                reasoning,
+                tools,
+                metrics,
             } => json!({
                 "turn": entry.turn,
                 "role": "council",
@@ -1088,6 +1095,9 @@ pub fn transcript_messages(state: &SessionState) -> Vec<Value> {
                 "phase": phase,
                 "status": status,
                 "content": text,
+                "reasoning": reasoning,
+                "tools": tools,
+                "metrics": metrics,
             }),
             crate::session::TranscriptKind::Notice(text) => json!({
                 "turn": entry.turn,

@@ -112,6 +112,7 @@ struct DesktopPreferences {
     code_font: String,
     code_font_size: u8,
     reduced_motion: bool,
+    winter_decorations: bool,
     high_contrast: bool,
     scroll_on_send: bool,
 }
@@ -131,6 +132,7 @@ impl Default for DesktopPreferences {
             code_font: "system".into(),
             code_font_size: 13,
             reduced_motion: false,
+            winter_decorations: true,
             high_contrast: false,
             scroll_on_send: true,
         }
