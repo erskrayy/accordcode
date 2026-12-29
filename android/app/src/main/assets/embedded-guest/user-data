@@ -49,7 +49,7 @@ bootcmd:
     [Service]
     Type=oneshot
     ExecStart=/bin/bash /run/accordcode-provision-launcher
-    TimeoutStartSec=12min
+    TimeoutStartSec=15min
     TimeoutStopSec=20s
     KillMode=control-group
     ACCORD_UNIT
