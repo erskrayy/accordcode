@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import urllib.parse
 import zipfile
 
 parser = argparse.ArgumentParser()
@@ -102,18 +103,38 @@ with zipfile.ZipFile(args.apk) as z:
     if args.require_offline_manifest:
         name = prefix + "debian-packages.json"
         require(name in fileset, "Offline Debian download manifest missing")
-        data = json.loads(z.read(name))
+        manifest_bytes = z.read(name)
+        manifest_path = root / "android/app/src/main/assets/embedded-guest/debian-packages.json"
+        require(manifest_path.is_file() and manifest_bytes == manifest_path.read_bytes(),
+                "Signed Debian download lock differs from repository")
+        data = json.loads(manifest_bytes)
         require(data.get("version") == 1 and data.get("architecture") == "arm64",
                 "Unexpected Debian offline manifest ABI")
         packages = data.get("packages", [])
         require(isinstance(packages, list) and bool(packages), "Package lock is empty")
         require(len({p["filename"] for p in packages}) == len(packages), "Duplicate package lock entry")
+        def official(url, host):
+            u = urllib.parse.urlsplit(url)
+            require(u.scheme == "https" and u.netloc == host and not u.query and not u.fragment,
+                    f"Unexpected upstream download endpoint: {url}")
+            return u.path
         for p in packages:
             require(re.fullmatch(r"[A-Za-z0-9.+_:%~=-]+\.deb", p["filename"])
                     and isinstance(p["size"], int) and 0 < p["size"] < 2**31
-                    and re.fullmatch(r"[0-9a-f]{64}", p["sha256"])
-                    and str(p["url"]).startswith("https://"), "Malformed Debian package lock entry")
-        require(isinstance(data.get("image"), dict), "Pinned Debian image missing")
-        print(f"Signed Debian lock: {len(packages)} verified upstream artifact references.")
+                    and re.fullmatch(r"[0-9a-f]{64}", p["sha256"]), "Malformed Debian package lock entry")
+            path = official(p["url"], "deb.debian.org")
+            require(path.startswith("/debian/pool/") and
+                    urllib.parse.unquote(path.rsplit("/", 1)[-1]) == p["filename"],
+                    "Package lock filename does not match upstream path")
+            if p.get("fallback_url"):
+                require(re.fullmatch(r"/file/[a-f0-9]{40}", official(p["fallback_url"], "snapshot.debian.org")),
+                        "Invalid Debian snapshot fallback")
+        image = data.get("image")
+        require(isinstance(image, dict), "Pinned Debian image missing")
+        image_path = official(image["url"], "cloud.debian.org")
+        require(re.fullmatch(r"/images/cloud/trixie/([0-9]{8}-[0-9]+)/debian-13-genericcloud-arm64-\1\.qcow2", image_path)
+                and isinstance(image["size"], int) and 0 < image["size"] <= 900*1024*1024
+                and re.fullmatch(r"[0-9a-f]{128}", image["sha512"]), "Malformed pinned Debian image")
+        print(f"Signed APK Debian lock: {len(packages)} pinned upstream artifact references.")
     print("Guest engine and source assets verified.")
 print("RELEASE_APK_OK")
