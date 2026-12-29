@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+src=app/src/main/java/su/accordcode/work
+javac -d "$tmp" "$src/Endpoint.java" tests/EndpointTest.java
+java -cp "$tmp" su.accordcode.work.EndpointTest
+if [ -n "${JSON_JAR:-}" ]; then
+  javac -cp "$JSON_JAR:$tmp" -d "$tmp" "$src/ApiClient.java" "$src/ReleaseVersion.java" "$src/Updates.java" tests/ApiTest.java tests/UpdatesTest.java
+  java -cp "$JSON_JAR:$tmp" su.accordcode.work.ApiTest
+  java -cp "$JSON_JAR:$tmp" su.accordcode.work.UpdatesTest
+else
+  echo "Optional API fixture: set JSON_JAR=/path/to/org.json.jar"
+fi

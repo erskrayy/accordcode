@@ -204,3 +204,4 @@ if __name__ == "__main__":
     main()
     # Keep the unified source installer regression in the existing CI entrypoint.
     subprocess.run([sys.executable, str(ROOT / "tests/platform/test_install_desktop.py")], check=True)
+    subprocess.run([sys.executable, str(ROOT / "tests/platform/test_desktop_update.py")], check=True)

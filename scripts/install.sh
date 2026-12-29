@@ -110,7 +110,7 @@ PYROOTS
   printf '%s\n' "$version" > "$stage/version"
   if [ "$cli_only" = 0 ]; then
     install -Dm755 "$work/desktop/desktop.py" "$stage/desktop/desktop.py"
-    install -m644 "$work/desktop/native_clients.py" "$work/desktop/native_rpc.py" "$stage/desktop/"
+    install -m644 "$work/desktop/native_clients.py" "$work/desktop/native_rpc.py" "$work/desktop/update_check.py" "$stage/desktop/"
     install -Dm644 "$work/assets/accordcode-logo.png" "$stage/assets/accordcode-logo.png"
     install -Dm644 "$work/assets/accordcode-logo.svg" "$stage/assets/accordcode-logo.svg"
     local desktop_ver

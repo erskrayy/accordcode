@@ -1,6 +1,6 @@
 # Local checkout build. Run makepkg from the desktop directory.
 pkgname=accordcode-desktop
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc='AccordCode CLI, workspace and Council for GTK'
 arch=('x86_64')
@@ -29,7 +29,7 @@ package() {
     cd "$startdir/.."
     install -Dm755 target/release/accordcode "$pkgdir/usr/lib/accordcode/accordcode"
     install -Dm755 desktop/desktop.py "$pkgdir/usr/lib/accordcode/desktop/desktop.py"
-    install -m644 desktop/native_clients.py desktop/native_rpc.py "$pkgdir/usr/lib/accordcode/desktop/"
+    install -m644 desktop/native_clients.py desktop/native_rpc.py desktop/update_check.py "$pkgdir/usr/lib/accordcode/desktop/"
     install -d "$pkgdir/usr/bin"
     ln -s ../lib/accordcode/desktop/desktop.py "$pkgdir/usr/bin/accordcode-desktop"
     ln -s ../lib/accordcode/accordcode "$pkgdir/usr/bin/accordcode"

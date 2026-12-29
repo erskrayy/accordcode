@@ -171,3 +171,20 @@ Domain DTO и CONTRACT_VERSION остались прежними.
 События platform SSE `text_delta`, `reasoning_delta`, `metrics` и `message_complete` содержат `prompt_id` и нулевой `response_index`. Последнее событие содержит итоговые `text`, `reasoning`, `tool_calls` и `interrupted`. `tool_start`, `tool_result`, `permission_request` и `permission_resolved` используют индекс ответа, породившего вызов. Ключ карточки — пара `response_index` и ID вызова внутри текущего prompt; запрос разрешения связывается через `call_id` и уникальный `request_id`, а не имя инструмента. События и восстановление истории согласуются без дублей; старые записи без ID используют совместимый fallback.
 
 Метрики ответа расширены необязательными `observed_ttft_ms`, `text_tokens_per_second`, `reasoning_chars_per_second`. Последняя измеряется по поступившим Unicode-символам reasoning; скорость текстовых токенов показывается лишь при наличии подходящей статистики провайдера. Отсутствующие значения не подменяются оценками. Старые сессии читаются без миграции.
+
+## Platform prompt and approval lifecycle
+
+`POST /api/v1/sessions/{id}/messages` сохраняет отдельное пользовательское сообщение до ответа 202. В ответе есть номер `turn`; в `running.turn` возвращается тот же номер. История передаётся провайдеру без второго добавления текущего сообщения. Событие `finished` публикуется после освобождения слота текущего запроса; новый запрос не может вклиниться между очисткой и этим событием.
+
+`/sessions/{id}/tools` дополнительно возвращает `response_index` для каждого инструмента; одинаковые provider ID в разных ответах не объединяются. `permission_request` связывает точный вызов с уникальным `request_id`; каждое разрешение разрешается один раз. Отмена закрывает ожидающие запросы и запрещает позднее подтверждение; уже начатое изменение не откатывается автоматически. Парное устройство без согласия на доступ к файлам не может разрешить инструменты, а разрешения Council требуют администратора. ACP использует идентификатор вида `prompt_id:response_index:call_id` и обновляет ту же карточку вызова при запросе разрешения.
+
+## Platform lifecycle (0.1.5)
+
+A prompt accepted with HTTP 202 has already been persisted as one UserMessage.
+Provider history uses that durable message exactly once. While a prompt is
+running, approvals are bound to its session, prompt and tool call, and a
+terminal event releases the runner for the next prompt. Cancellation invalidates
+pending approvals; a late reply cannot dispatch a tool. Paired read-only
+devices cannot resolve write approvals. The Android client uses the same
+loopback HTTP API and SSE, not a second agent implementation. The optional
+ARM64 Linux guest preserves the engine's real Bubblewrap namespace boundary.

@@ -1019,7 +1019,9 @@ pub async fn run(
                         events,
                     )
                     .await?;
-                    if !permitted {
+                    if cancellation.is_cancelled() {
+                        tools::ToolOutcome::error("Tool cancelled before execution")
+                    } else if !permitted {
                         tools::ToolOutcome {
                             output: format!("Permission denied for tool {name}"),
                             is_error: true,
@@ -1048,6 +1050,9 @@ pub async fn run(
                                 files_changed: Vec::new(),
                                 image: None,
                             },
+                            Ok(()) if cancellation.is_cancelled() => {
+                                tools::ToolOutcome::error("Tool cancelled before execution")
+                            }
                             Ok(()) => {
                                 let outcome = if name == "scout" {
                                     match scout_task(&input) {
@@ -1387,6 +1392,9 @@ async fn check_permission(
         _ = wait_cancel(cancellation) => return Ok(false),
         reply = receiver => reply.map_err(|_| AccordError::invalid("Permission prompt closed"))?,
     };
+    if cancellation.is_cancelled() {
+        return Ok(false);
+    }
     if tools::is_mcp_tool(name) {
         return Ok(matches!(
             reply,
@@ -1450,6 +1458,12 @@ async fn run_hooks(
     cancellation: Cancellation,
 ) -> Result<()> {
     for hook in hooks.iter().filter(|hook| hook.event == event) {
+        if cancellation.is_cancelled() {
+            return Err(AccordError {
+                kind: ErrorKind::Cancelled,
+                message: "Hook cancelled".to_owned(),
+            });
+        }
         if !hooks_match(&hook.matcher, tool) {
             continue;
         }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the Web UI in Chromium or use --desktop-api for the native shell API smoke test."""
 import json
+import math
 import os
 import shutil
 import socket
@@ -51,29 +52,44 @@ def desktop_api(base, token, session, work):
                     yield json.loads(line[5:])
 
     def prompt(text, mode, decision=None):
-        api(base, token, "POST", path + "/messages", {"text": text, "mode": mode})
+        started = api(base, token, "POST", path + "/messages", {"text": text, "mode": mode})
+        # HTTP acceptance must include a durable user event, even before the
+        # provider starts or an interrupted client reconnects.
+        accepted = api(base, token, "GET", path)
+        assert sum(m["role"] == "user" and m["content"] == text for m in accepted["messages"]) == 1, accepted
+        assert accepted["turn"] == started["turn"]
+        if accepted["running"] is not None:
+            assert accepted["running"]["turn"] == started["turn"]
         events = []
         # Disconnect after one chunk and resume from the last processed SSE id.
         if text == "SLOW":
             for event in stream():
                 events.append(event)
+                assert event["type"] not in ("error", "finished"), event
                 if event["type"] == "text_delta":
                     break
         for event in stream():
             events.append(event)
             if event["type"] == "permission_request":
                 assert decision and not (work / "hello.txt").exists()
+                tools = api(base, token, "GET", path + "/tools")["tools"]
+                assert any(tool["id"] == event["call_id"] and tool["response_index"] == event["response_index"]
+                           and tool["status"] == "pending" for tool in tools), tools
                 api(base, token, "POST", path + "/permissions/" + event["request_id"],
                     {"decision": decision})
             assert event["type"] != "error", event
             if event["type"] == "finished":
                 break
         assert events[-1]["type"] == "finished" and events[-1]["ok"], events[-1]
+        assert api(base, token, "GET", path)["running"] is None, "Finished run still occupies the session"
         return events
 
     reply = prompt("SLOW", "plan")
     assert "".join(e["text"] for e in reply if e["type"] == "text_delta") == "partial finished"
     assert "partial finished" in json.dumps(api(base, token, "GET", path)["messages"])
+    for suffix in ("first", "second"):
+        once = prompt("VERIFY_PROMPT_ONCE " + suffix, "plan")
+        assert "".join(e["text"] for e in once if e["type"] == "text_delta") == "Prompt copies: 1", once
     timed = prompt("METRICS_SAMPLE", "plan")
     reasoning = [event for event in timed if event["type"] == "reasoning_delta"]
     assert "".join(event["text"] for event in reasoning) == "first reasoning burstёж", reasoning
@@ -85,7 +101,43 @@ def desktop_api(base, token, session, work):
     assert 0 < metric["text_tokens_per_second"] < 80, metric
     assert 0 < metric["reasoning_chars_per_second"] < 20, metric
     assistant = [message for message in api(base,token,"GET",path)["messages"] if message["role"] == "assistant"][-1]
-    assert assistant["metrics"] == metric, assistant
+    # JSON persistence may differ by one floating-point ULP on reload.
+    # Compare timing/rate numerics tightly, and all identity/count fields exactly.
+    assert assistant["metrics"].keys() == metric.keys()
+    for key, value in metric.items():
+        restored = assistant["metrics"][key]
+        assert math.isclose(restored, value, rel_tol=1e-12) if isinstance(value, float) else restored == value, (key, restored, value)
+    # A read-only paired device cannot approve another session's write.
+    code = api(base, token, "POST", "/devices/pairing", {})["code"]
+    device = api(base, "", "POST", "/devices/pair", {"name": "read-only fixture", "code": code})
+    api(base, token, "POST", f"/devices/{device['device_id']}/approve", {"allow_files": False})
+    api(base, token, "POST", path + "/messages", {"text": "USE_WRITE_TOOL stop-before-approval", "mode": "write"})
+    request_id = None
+    for event in stream():
+        if event["type"] == "permission_request":
+            request_id = event["request_id"]
+            permission_path = path + "/permissions/" + request_id
+            pending = api(base, token, "GET", path)["running"]
+            assert request_id in pending["pending_permissions"], pending
+            try:
+                api(base, device["token"], "POST", permission_path, {"decision": "allow"})
+                raise AssertionError("Read-only device approved an administrator write")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 403, exc
+            assert not (work / "hello.txt").exists()
+            assert api(base, token, "POST", path + "/cancel", {})["cancelled"]
+            try:
+                api(base, token, "POST", permission_path, {"decision": "allow"})
+                raise AssertionError("Cancelled permission accepted a late approval")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 404, exc
+        if event["type"] == "finished":
+            assert event["interrupted"] and not event["ok"], event
+            break
+    assert request_id and not (work / "hello.txt").exists()
+    assert api(base, token, "GET", path)["running"] is None
+    api(base, token, "DELETE", f"/devices/{device['device_id']}")
+    print("Durable prompt acceptance, single-copy context, read-only approval denial and stop-before-approval passed")
     for decision in ("deny", "allow"):
         events = prompt("USE_WRITE_TOOL " + decision, "write", decision)
         requests = [e for e in events if e["type"] == "permission_request"]
@@ -98,7 +150,17 @@ def desktop_api(base, token, session, work):
         assert all(any(m.get("id") == req["call_id"] and m["role"] == "tool" for m in saved) for req in requests)
         assert (work / "hello.txt").exists() == (decision == "allow")
     assert (work / "hello.txt").read_text() == "hello from tool"
-    print("Chat, SSE reconnect, persisted messages and permission deny/allow passed")
+    (work / "hello.txt").unlink()
+    repeated = prompt("USE_REPEAT_TOOL", "write", "allow")
+    repeated_requests = [e for e in repeated if e["type"] == "permission_request"]
+    repeated_results = [e for e in repeated if e["type"] == "tool_result"]
+    assert len(repeated_requests) == len(repeated_results) == 2
+    assert {e["call_id"] for e in repeated_requests} == {"same_raw_id"}
+    assert [e["response_index"] for e in repeated_requests] == [0, 1]
+    assert [e["response_index"] for e in repeated_results] == [0, 1]
+    assert len({e["request_id"] for e in repeated_requests}) == 2
+    assert [(work / f"repeat-{n}.txt").read_text() for n in (1,2)] == ["execution 1","execution 2"]
+    print("Chat, SSE reconnect, persisted messages and permission deny/allow passed; repeated provider IDs are distinct")
     fork = api(base, token, "POST", path + "/fork", {})["id"]
     assert fork != session
     assert "partial finished" in json.dumps(api(base, token, "GET", "/sessions/" + fork)["messages"])

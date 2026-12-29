@@ -641,6 +641,9 @@ pub async fn execute(
     cancellation: &Cancellation,
     _config: &AppConfig,
 ) -> ToolOutcome {
+    if cancellation.is_cancelled() {
+        return ToolOutcome::error("Tool cancelled before execution");
+    }
     if let Some(reason) = runtime.access.blocked(name) {
         return ToolOutcome::error(reason);
     }
@@ -654,17 +657,22 @@ pub async fn execute(
             let name = name.to_owned();
             let input = input.clone();
             let cancellation = cancellation.clone();
-            tokio::task::spawn_blocking(move || match name.as_str() {
-                "read_file" => read_file(&runtime, &input),
-                "apply_patch" => apply_patch(&runtime, &input, false),
-                "edit_file" => edit_file(&runtime, &input),
-                "write_file" => write_file(&runtime, &input),
-                "delete_file" => delete_file(&runtime, &input),
-                "move_file" => move_file(&runtime, &input),
-                "glob" => glob(&runtime, &input, &cancellation),
-                "grep" => grep(&runtime, &input, &cancellation),
-                "todo_write" => todo_write(&runtime, &input),
-                _ => unreachable!(),
+            tokio::task::spawn_blocking(move || {
+                if cancellation.is_cancelled() {
+                    return ToolOutcome::error("Tool cancelled before execution");
+                }
+                match name.as_str() {
+                    "read_file" => read_file(&runtime, &input),
+                    "apply_patch" => apply_patch(&runtime, &input, false),
+                    "edit_file" => edit_file(&runtime, &input),
+                    "write_file" => write_file(&runtime, &input),
+                    "delete_file" => delete_file(&runtime, &input),
+                    "move_file" => move_file(&runtime, &input),
+                    "glob" => glob(&runtime, &input, &cancellation),
+                    "grep" => grep(&runtime, &input, &cancellation),
+                    "todo_write" => todo_write(&runtime, &input),
+                    _ => unreachable!(),
+                }
             })
             .await
             .unwrap_or_else(|_| ToolOutcome::error("Tool execution task failed"))
@@ -2448,6 +2456,25 @@ mod tests {
             todos: Arc::new(Mutex::new(Vec::new())),
             read_only: false,
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_tool_does_not_write() {
+        let root = temp_dir("cancelled-write");
+        let runtime = runtime(&root);
+        let cancellation = Cancellation::default();
+        cancellation.cancel();
+        let outcome = execute(
+            &runtime,
+            "write_file",
+            &json!({"path":"never.txt","content":"no"}),
+            &cancellation,
+            &AppConfig::default(),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(!root.join("never.txt").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

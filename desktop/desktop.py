@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import sys
 import subprocess
+import threading
 from urllib.parse import quote
 
 import gi
@@ -24,6 +25,7 @@ from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, GLib, GLibUnix
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_clients import ClientWindow
 from native_rpc import read_bootstrap, stop_process
+from update_check import check as check_source_update, INSTALL_COMMAND
 
 HOST_DIR = Path(__file__).resolve().parent
 PACKAGED_BIN = HOST_DIR.parent / "accordcode"
@@ -119,11 +121,13 @@ class Desktop:
         self.servers = {}
         self.windows = {}
         self.client_windows = {}
+        self.checking_update = False
         self.tray = Indicator.Indicator.new("accordcode", str(ICON) if ICON.exists() else "accordcode",
                                            Indicator.IndicatorCategory.APPLICATION_STATUS)
         menu = Gtk.Menu()
         for label, action in [("Show AccordCode", self.show), ("New window", self.new),
                               ("Open project…", self.choose), ("Installed clients…", self.tray_clients),
+                              ("Check for updates", self.check_updates),
                               ("Quit", Gtk.main_quit)]:
             item = Gtk.MenuItem(label=label)
             item.connect("activate", lambda _, callback=action: callback())
@@ -333,6 +337,43 @@ class Desktop:
             client.close()
         self.new(folder, session_id if action == "resume" else "")
 
+    def check_updates(self, parent=None):
+        if self.checking_update:
+            return
+        if parent is None and self.windows:
+            parent = next((w for w in self.windows if w.is_active()), next(reversed(self.windows)))
+        self.checking_update = True
+
+        def show_result(result):
+            self.checking_update = False
+            if parent not in self.windows:
+                window = next(iter(self.windows), None)
+            else:
+                window = parent
+            if result is None:
+                error(window, "Could not check for updates. Verify your Internet connection and try again.")
+                return False
+            current, latest, available = result
+            dialog = Gtk.MessageDialog(transient_for=window, modal=True,
+                text="Update available" if available else "AccordCode is up to date",
+                message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE)
+            dialog.format_secondary_text(f"Installed: {current}\nLatest source: {latest}" +
+                ("\n\nUse the official installation command to update both CLI and Desktop." if available else ""))
+            if available:
+                dialog.add_button("Copy update command", Gtk.ResponseType.APPLY)
+            if dialog.run() == Gtk.ResponseType.APPLY:
+                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(INSTALL_COMMAND, -1)
+            dialog.destroy()
+            return False
+
+        def work():
+            try:
+                result = check_source_update(BIN)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                result = None
+            GLib.idle_add(show_result, result)
+        threading.Thread(target=work, daemon=True).start()
+
     @staticmethod
     def open_settings(window):
         window.get_child().evaluate_javascript(
@@ -363,6 +404,7 @@ class Desktop:
                        "accordcode://close": window.close,
                        "accordcode://new": lambda: self.new(self.windows[window]),
                        "accordcode://settings": lambda: self.open_settings(window),
+                       "accordcode://check-updates": lambda: self.check_updates(window),
                        "accordcode://connections": lambda: settings(window, self.args.storage,
                                                                      lambda: self.clients(window)),
                        "accordcode://clients": lambda: self.clients(window),

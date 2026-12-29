@@ -1,0 +1,11 @@
+<resources>
+    <style name="AccordTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#141619</item>
+        <item name="android:navigationBarColor">#141619</item>
+        <item name="android:windowBackground">#141619</item>
+        <item name="android:colorAccent">#A8C7FA</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>
