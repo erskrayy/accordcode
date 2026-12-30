@@ -115,7 +115,7 @@ final class EmbeddedLinux {
         context=c;root=new File(c.getFilesDir(),"linux");disk=new File(root,"disk.qcow2");seed=new File(root,"seed.img");
         nativeDir=new File(c.getApplicationInfo().nativeLibraryDir);data=new File(root,"qemu-data");
         socket=new File(c.getFilesDir(),"boot.sock");qmpSocket=new File(c.getFilesDir(),"qmp.sock");
-        String saved=c.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).getString("last-safe-failure",null);if(saved!=null&&!saved.isEmpty())status=saved;
+        String saved=StartupPrefs.string(c.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).getAll(),"last-safe-failure",null);if(saved!=null&&!saved.isEmpty())status=saved;
     }
     boolean available(){
         if(!(Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a")||Arrays.asList(Build.SUPPORTED_ABIS).contains("x86_64"))||

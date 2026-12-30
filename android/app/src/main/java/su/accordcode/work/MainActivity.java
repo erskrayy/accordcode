@@ -61,39 +61,93 @@ public final class MainActivity extends Activity {
     private int generation = 0;
     private boolean busy = false;
 
+    private boolean compatibilityUi;
+    private static final String UI_STATE_VERSION="accordcode_ui_state_version";
+    private static final int CURRENT_UI_STATE=10008;
+    private String startupStage="theme";
+    private boolean sameUiState(Bundle state){
+        try{return state!=null&&state.getInt(UI_STATE_VERSION,-1)==CURRENT_UI_STATE;}
+        catch(RuntimeException|LinkageError invalid){startupWarning("old UI state",invalid);return false;}
+    }
+    @Override protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putInt(UI_STATE_VERSION,CURRENT_UI_STATE);}
+    @Override protected void onRestoreInstanceState(Bundle state){
+        if(sameUiState(state))try{super.onRestoreInstanceState(state);}catch(RuntimeException|LinkageError invalid){startupWarning("restore UI state",invalid);}
+    }
     @Override public void onCreate(Bundle state) {
-        prefs=getSharedPreferences("workspaces",MODE_PRIVATE);
-        String theme=prefs.getString("android_theme","system");
-        lightTheme=theme.equals("light")||(theme.equals("system")&&(getResources().getConfiguration().uiMode&android.content.res.Configuration.UI_MODE_NIGHT_MASK)!=android.content.res.Configuration.UI_MODE_NIGHT_YES);
-        if(lightTheme){setTheme(R.style.AccordLightTheme);BG=0xfff9f9ff;PANEL=0xffeceef6;HIGH=0xffe0e4ef;TEXT=0xff191b25;MUTED=0xff444754;BLUE=0xff3c5dad;ON_BLUE=0xffffffff;GREEN=0xff226a43;RED=0xffba1a1a;DIVIDER=0xffc4c6d0;SECONDARY=0xffdce5ff;}
-        super.onCreate(state);
-        try(java.io.InputStream in=getAssets().open("mobile-material.css")){
-            java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();byte[] buffer=new byte[4096];for(int n;(n=in.read(buffer))!=-1;)bytes.write(buffer,0,n);
-            mobileStyle=bytes.toString("UTF-8");
-        }catch(Exception ignored){}
-        applySystemBars();
-        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        prefs = getSharedPreferences("workspaces", MODE_PRIVATE);
-        vm = EmbeddedLinux.get(this);
-        try { entries = new JSONArray(prefs.getString("entries", "[]")); }
-        catch (Exception ignored) { entries = new JSONArray(); }
-        showWorkspaces("");
-        openNotificationTarget(getIntent());
-        if(prefs.getBoolean("daily_update_check",true)&&System.currentTimeMillis()-prefs.getLong("last_update_check_ms",0)>=86400000L) checkUpdates(false);
-    }
-
-    private void applySystemBars(){
-        getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
-        if(android.os.Build.VERSION.SDK_INT>=30&&getWindow().getInsetsController()!=null){
-            int mask=android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-            getWindow().getInsetsController().setSystemBarsAppearance(lightTheme?mask:0,mask);
-        }else{
-            int flags=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            View decor=getWindow().getDecorView();int existing=decor.getSystemUiVisibility();
-            decor.setSystemUiVisibility(lightTheme?existing|flags:existing&~flags);
+        // Existing workspaces, Linux disks, keys and connection credentials remain untouched.
+        // A bad preference or an OEM window/drawable implementation must not make launch fatal.
+        try {
+            prefs=getSharedPreferences("workspaces",MODE_PRIVATE);
+            String theme=StartupPrefs.theme(prefs.getAll());
+            compatibilityUi=StartupPrefs.safeMode(prefs.getAll());
+            lightTheme=theme.equals("light")||(theme.equals("system")&&(getResources().getConfiguration().uiMode&android.content.res.Configuration.UI_MODE_NIGHT_MASK)!=android.content.res.Configuration.UI_MODE_NIGHT_YES);
+            if(lightTheme){setTheme(compatibilityUi?android.R.style.Theme_Material_Light_NoActionBar:R.style.AccordLightTheme);BG=0xfff9f9ff;PANEL=0xffeceef6;HIGH=0xffe0e4ef;TEXT=0xff191b25;MUTED=0xff444754;BLUE=0xff3c5dad;ON_BLUE=0xffffffff;GREEN=0xff226a43;RED=0xffba1a1a;DIVIDER=0xffc4c6d0;SECONDARY=0xffdce5ff;}
+            else if(compatibilityUi)setTheme(android.R.style.Theme_Material_NoActionBar);
+        } catch(RuntimeException|LinkageError failure) {
+            startupWarning("theme",failure);compatibilityUi=true;
+            try{setTheme(android.R.style.Theme_Material_NoActionBar);}catch(RuntimeException ignored){}
         }
+        // Only transient view state is versioned; durable workspace preferences and VM data are untouched.
+        super.onCreate(sameUiState(state)?state:null);
+        try {
+            startupStage="assets";
+            try(java.io.InputStream in=getAssets().open("mobile-material.css")){
+                java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();byte[] buffer=new byte[4096];for(int n;(n=in.read(buffer))!=-1;)bytes.write(buffer,0,n);
+                mobileStyle=bytes.toString("UTF-8");
+            }catch(Exception ignored){}
+            startupStage="window";
+            try{getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);}catch(RuntimeException failure){startupWarning("window",failure);}
+            startupStage="workspace preferences";
+            prefs = getSharedPreferences("workspaces", MODE_PRIVATE);
+            try { entries = new JSONArray(StartupPrefs.string(prefs.getAll(),"entries","[]")); }
+            catch (Exception ignored) { entries = new JSONArray(); }
+            startupStage="Linux state";
+            vm = EmbeddedLinux.get(this);
+            startupStage="workspace screen";
+            showWorkspaces("");
+            startupStage="notification target";
+            try{openNotificationTarget(getIntent());}catch(RuntimeException failure){startupWarning(startupStage,failure);}
+            startupStage="update check";
+            try{if(StartupPrefs.updateDue(prefs.getAll(),System.currentTimeMillis()))checkUpdates(false);}catch(RuntimeException failure){startupWarning(startupStage,failure);}
+        }catch(RuntimeException|LinkageError failure){showStartupRecovery(startupStage,failure);}
     }
-    @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused)applySystemBars();}
+    private static String startupDiagnostic(String stage,Throwable failure){
+        String location="";
+        for(StackTraceElement frame:failure.getStackTrace()){
+            if(frame.getClassName().startsWith("su.accordcode.work.")){location=" / "+frame.getClassName().substring("su.accordcode.work.".length())+"."+frame.getMethodName()+":"+frame.getLineNumber();break;}
+        }
+        // Exception messages can include user paths, endpoint addresses or credentials. Never copy them.
+        return stage+": "+failure.getClass().getSimpleName()+location;
+    }
+    private static void startupWarning(String stage,Throwable failure){android.util.Log.w("AccordCodeStartup",startupDiagnostic(stage,failure));}
+    private void showStartupRecovery(String stage,Throwable failure){
+        final String diagnostic=startupDiagnostic(stage,failure);startupWarning(stage,failure);
+        LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(28),dp(20),dp(20));
+        panel.setBackgroundColor(BG);root=panel;setContentView(panel);
+        TextView title=new TextView(this);title.setText("AccordCode recovery");title.setTextSize(24);title.setTextColor(TEXT);panel.addView(title);
+        TextView note=new TextView(this);note.setText("Could not restore the normal screen. Your workspaces, API connections and Linux disk have not been deleted.\n\n"+diagnostic);note.setTextSize(15);note.setTextColor(TEXT);note.setPadding(0,dp(12),0,dp(16));panel.addView(note);
+        Button retry=new Button(this);retry.setText(compatibilityUi?"Retry launch":"Start with compatible interface");retry.setAllCaps(false);retry.setOnClickListener(v->{
+            try{getSharedPreferences("workspaces",MODE_PRIVATE).edit().putBoolean("startup_compatibility_ui",true).apply();}catch(RuntimeException ignored){}
+            recreate();
+        });panel.addView(retry);
+        Button copy=new Button(this);copy.setText("Copy error details");copy.setAllCaps(false);copy.setOnClickListener(v->{
+            try{ClipboardManager clip=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);if(clip!=null)clip.setPrimaryClip(ClipData.newPlainText("AccordCode startup",diagnostic));}catch(RuntimeException ignored){}
+        });panel.addView(copy);
+        applySystemBars();
+    }
+    private void applySystemBars(){
+        // These cosmetic calls are not part of startup correctness. Some Android OEM
+        // windows do not have an InsetsController until attached; use the stable
+        // legacy decor flags instead of accessing a not-yet-attached controller.
+        try{
+            android.view.Window window=getWindow();if(window==null)return;
+            window.setStatusBarColor(BG);window.setNavigationBarColor(BG);
+            View decor=window.getDecorView();if(decor==null)return;
+            int flags=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            int existing=decor.getSystemUiVisibility();decor.setSystemUiVisibility(lightTheme?existing|flags:existing&~flags);
+        }catch(RuntimeException|LinkageError failure){startupWarning("system bars",failure);}
+    }
+    @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused&&root!=null)applySystemBars();}
 
     private int dp(float n) { return (int) (getResources().getDisplayMetrics().density * n + .5f); }
     private LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
@@ -112,19 +166,25 @@ public final class MainActivity extends Activity {
     private GradientDrawable shape(int color, int radius) {
         GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(radius)); return d;
     }
-    private RippleDrawable buttonBg(int color, int radius) {
-        return new RippleDrawable(ColorStateList.valueOf(lightTheme?0x19000000:0x28ffffff), shape(color,radius), shape(Color.WHITE,radius));
+    private android.graphics.drawable.Drawable buttonBg(int color, int radius) {
+        if(compatibilityUi)return shape(color,radius);
+        try{return new RippleDrawable(ColorStateList.valueOf(lightTheme?0x19000000:0x28ffffff),shape(color,radius),shape(Color.WHITE,radius));}
+        catch(RuntimeException|LinkageError failure){startupWarning("ripple",failure);return shape(color,radius);}
     }
     private Button button(String text, boolean accent, View.OnClickListener action) {
         Button b = new Button(this); b.setText(text); b.setAllCaps(false); b.setTextSize(14); b.setTypeface(Typeface.DEFAULT,Typeface.NORMAL);
         b.setMinHeight(dp(48)); b.setMinimumHeight(dp(48)); b.setMinWidth(dp(48)); b.setMinimumWidth(dp(48));
         b.setPadding(dp(12), dp(5), dp(12), dp(5)); b.setTextColor(accent ? ON_BLUE : TEXT);
-        GradientDrawable normal=shape(accent?BLUE:SECONDARY,24);
-        android.graphics.drawable.StateListDrawable states=new android.graphics.drawable.StateListDrawable();
-        states.addState(new int[]{-android.R.attr.state_enabled},shape(HIGH,24));
-        states.addState(new int[]{},new RippleDrawable(ColorStateList.valueOf(lightTheme?0x18000000:0x30ffffff),normal,shape(Color.WHITE,24)));
-        b.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled},new int[]{}},new int[]{MUTED,accent?ON_BLUE:TEXT}));
-        b.setBackground(states); b.setElevation(0); b.setStateListAnimator(null); b.setOnClickListener(action); return b;
+        if(!compatibilityUi){
+            try{
+                GradientDrawable normal=shape(accent?BLUE:SECONDARY,24);
+                android.graphics.drawable.StateListDrawable states=new android.graphics.drawable.StateListDrawable();
+                states.addState(new int[]{-android.R.attr.state_enabled},shape(HIGH,24));
+                states.addState(new int[]{},new RippleDrawable(ColorStateList.valueOf(lightTheme?0x18000000:0x30ffffff),normal,shape(Color.WHITE,24)));
+                b.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled},new int[]{}},new int[]{MUTED,accent?ON_BLUE:TEXT}));b.setBackground(states);
+            }catch(RuntimeException|LinkageError failure){startupWarning("button appearance",failure);b.setBackground(shape(accent?BLUE:SECONDARY,24));}
+        }
+        b.setElevation(0); b.setStateListAnimator(null); b.setOnClickListener(action); return b;
     }
     private void spacer(LinearLayout parent, int height) { parent.addView(new View(this), fill(height)); }
     private void pad(LinearLayout l, int n) { l.setPadding(dp(n),dp(n),dp(n),dp(n)); }
@@ -482,7 +542,7 @@ public final class MainActivity extends Activity {
         settingsRow(body,"Linux runtime",vm.ready?"Running":vm.installed()?"Installed":"Not installed",()->{clearSettingsPage(true);showLinuxHelp();});
         settingsRow(body,"Linux memory",memoryLabel(vm.memorySetting()),()->showMemorySettings(()->showSettings(endpoint,token,details,refresh)));
         spacer(body,10);sectionLabel(body,"APPEARANCE");
-        String preference=prefs.getString("android_theme","system");
+        String preference=StartupPrefs.theme(prefs.getAll());
         settingsRow(body,"Theme",preference.equals("dark")?"Dark":preference.equals("light")?"Light":"System",()->{
             String[] values={"system","light","dark"};String[] titles={"Use system theme","Light","Dark"};int selected=preference.equals("light")?1:preference.equals("dark")?2:0;
             new AlertDialog.Builder(this).setTitle("Theme").setSingleChoiceItems(titles,selected,(dialog,index)->{
@@ -492,8 +552,9 @@ public final class MainActivity extends Activity {
         });
         spacer(body,10);sectionLabel(body,"APP");
         settingsRow(body,"Check for updates","AccordCode "+appVersion(),()->checkUpdates(true));
+        if(compatibilityUi)settingsRow(body,"Restore normal appearance","Turn off temporary compatibility mode",()->{prefs.edit().remove("startup_compatibility_ui").apply();clearSettingsPage(false);recreate();});
         Switch daily=new Switch(this);daily.setText("Daily update check");daily.setTextColor(TEXT);daily.setTextSize(15);
-        daily.setPadding(dp(4),dp(8),dp(4),dp(8));daily.setChecked(prefs.getBoolean("daily_update_check",true));
+        daily.setPadding(dp(4),dp(8),dp(4),dp(8));daily.setChecked(StartupPrefs.bool(prefs.getAll(),"daily_update_check",true));
         daily.setOnCheckedChangeListener((v,checked)->prefs.edit().putBoolean("daily_update_check",checked).apply());
         body.addView(daily,fill(54));
     }

@@ -44,3 +44,7 @@ fi
 
 javac -d "$tmp" "$src/VmMemoryPolicy.java" tests/VmMemoryPolicyTest.java
 java -cp "$tmp" su.accordcode.work.VmMemoryPolicyTest
+
+# Launch preference migration compatibility.
+javac -d "$tmp" "$src/StartupPrefs.java" tests/StartupPrefsTest.java
+java -cp "$tmp" su.accordcode.work.StartupPrefsTest
