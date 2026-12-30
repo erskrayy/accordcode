@@ -38,6 +38,18 @@ pub fn effective_reasoning_effort(
     }
 }
 
+/// The official DeepSeek Chat Completions dialect has provider-specific token
+/// limits and requires reasoning history for tool-enabled requests. Do not
+/// inject these parameters into other OpenAI-compatible providers.
+pub fn is_official_deepseek_chat(connection: &ConnectionProfile) -> bool {
+    connection.protocol == ApiProtocol::OpenAiChatCompletions
+        && url::Url::parse(&connection.base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("api.deepseek.com")
+                && url.port_or_known_default() == Some(443)
+        })
+}
+
 pub(crate) fn supported_reasoning_model(model_id: &str) -> bool {
     matches!(
         model_id,
@@ -109,6 +121,37 @@ impl ClientAdapters {
             }
         }
         let mut adapted = encode(&effective)?;
+        if is_official_deepseek_chat(connection) {
+            // DeepSeek documents max_tokens, not OpenAI's max_completion_tokens.
+            let fields = adapted
+                .body
+                .as_object_mut()
+                .ok_or_else(|| AccordError::invalid("Invalid DeepSeek request"))?;
+            if let Some(limit) = fields.remove("max_completion_tokens") {
+                fields.insert("max_tokens".into(), limit);
+            }
+            fields.remove("n"); // DeepSeek's stream has exactly one choice.
+            let uses_tools = !effective.tools.is_empty()
+                || effective
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.content)
+                    .any(|block| {
+                        matches!(
+                            block,
+                            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                        )
+                    });
+            if uses_tools || settings.is_some_and(|s| s.reasoning == Some(false)) {
+                // The normalized message history does not carry DeepSeek's
+                // reasoning_content. Its thinking mode rejects tool follow-ups
+                // without that exact prior reasoning. Explicit non-thinking
+                // mode remains tool-capable; text-only chats retain thinking.
+                fields.insert("thinking".into(), serde_json::json!({"type":"disabled"}));
+                fields.remove("reasoning_effort");
+            }
+        }
+
         crate::headers::merge_headers(
             &mut adapted.headers,
             &crate::headers::effective_headers(connection),

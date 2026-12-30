@@ -9,10 +9,11 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
   const status = $("save-status");
   const t = window.uiText;
   const endpoint = "/desktop/preferences";
-  const pages = {work: "General", appearance: "Appearance", agent: "Agent & models", usage:"Usage", connections: "Connections", mcp: "MCP servers", plugins: "Plugins", skills: "Skills & commands", hooks: "Hooks", trust: "Security & trust", help: "Shortcuts"};
+  const pages = {work: "General", appearance: "Appearance", agent: "Agent & models", usage:"Usage", connections: "Connections", devices: "Paired devices", mcp: "MCP servers", plugins: "Plugins", skills: "Skills & commands", hooks: "Hooks", trust: "Security & trust", help: "Shortcuts"};
   const extraSearch = {
     agent: ["Reasoning effort", "Context window"],
     usage:["Input tokens","Output tokens","Cost","Requests"],
+    devices:["Pair phone","Pairing code","Read-only access","Confirm edits","Revoke device"],
     mcp: ["Add server", "Test server", "Command", "Arguments"],
     plugins: ["Browse plugins", "Install plugin"],
     skills: ["Skills", "Commands"],
@@ -58,7 +59,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
     scroll_on_send:"Jump to the new message when you submit a prompt."
   };
   let current, draft, page, saving = false;
-  let workspaceInfo, usage, extensions, mcp, mcpDraft, loading = null, loadError = "", notice = "", confirmation = null;
+  let workspaceInfo, usage, extensions, mcp, mcpDraft, devices, pairing, loading = null, loadError = "", notice = "", confirmation = null;
   let pluginName="", pluginSource="", epoch=0;
   const extensionPages = new Set(["agent", "plugins", "skills", "hooks"]);
   const setText = value => value == null ? "" : String(value);
@@ -121,21 +122,60 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
     }
   }
   function ensureExtra(kind) {
-    if (loading || loadError || (kind === "mcp" ? mcp : kind === "usage" ? usage : kind === "workspace" ? workspaceInfo : extensions)) return;
+    if (loading || loadError || (kind === "mcp" ? mcp : kind === "usage" ? usage : kind === "workspace" ? workspaceInfo : kind === "devices" ? devices : extensions)) return;
     loading = kind;
     const generation=epoch;
     // Render only after the current draw has finished, don't block the other pages.
-    api(kind === "mcp" ? "/desktop/mcp" : kind === "usage" ? "/desktop/usage" : kind === "workspace" ? "/desktop/workspace" : "/desktop/extensions").then(data => {
+    api(kind === "mcp" ? "/desktop/mcp" : kind === "usage" ? "/desktop/usage" : kind === "workspace" ? "/desktop/workspace" : kind === "devices" ? "/devices" : "/desktop/extensions").then(data => {
       if (generation!==epoch) return;
       if (kind === "mcp") {
         mcp = data;
         mcpDraft = clone(data.servers || []).map(s => ({...s, argsText: JSON.stringify(s.args || [])}));
-      } else if (kind === "usage") usage = data; else if (kind === "workspace") workspaceInfo=data; else extensions = data;
+      } else if (kind === "usage") usage = data; else if (kind === "workspace") workspaceInfo=data; else if (kind === "devices") devices=data.devices || []; else extensions = data;
     }).catch(error => { if (generation===epoch) loadError = errorText(error); }).finally(() => {
       if (generation!==epoch) return;
       loading = null;
       if (dialog.open) draw();
     });
+  }
+  function devicePage() {
+    hint("Pair another AccordCode client for this folder only. A remote PC needs a trusted HTTPS or authenticated SSH tunnel; 127.0.0.1 on your phone is not your PC.");
+    const validCode = pairing && Number(pairing.expires_at) * 1000 > Date.now();
+    const pairCard = card(t("Pair phone"), t("Open AccordCode on your phone, choose Add workspace, then enter the engine address and this one-time code."));
+    if (validCode) {
+      const code = node("code", pairing.code);
+      code.className = "pairing-code";
+      code.setAttribute("aria-label", t("Pairing code"));
+      pairCard.append(code, node("small", t("Expires at") + " " + new Date(pairing.expires_at * 1000).toLocaleTimeString()));
+    } else if (pairing) pairCard.append(node("p", t("Pairing code expired.")));
+    controls(pairCard, action("New pairing code", () => transact(async () => {
+      const result = await api("/devices/pairing", {method:"POST", body:{}});
+      if (!/^[0-9a-f]{8}$/i.test(result.code) || !Number.isFinite(Number(result.expires_at))) throw Error(t("Invalid pairing response."));
+      pairing = result;
+      notice = t("Enter the code on your phone, then refresh this list.");
+    })));
+    heading("Paired devices");
+    controls(body, action("Refresh devices", () => { devices=null; loadError=""; draw(); }));
+    if (!devices) { ensureExtra("devices"); return; }
+    if (!devices.length) hint("No paired devices yet.");
+    const reload = async () => { devices = (await api("/devices")).devices || []; };
+    for (const device of devices) {
+      const pending = device.status !== "approved";
+      const box = card(String(device.name || t("Unnamed device")), pending ? t("Pending approval") : device.file_access ? t("File access allowed") : t("Read-only access"));
+      box.dataset.deviceId = String(device.id);
+      const approve = allow => confirmAction((allow ? t("Allow this device to access and edit workspace files? Tool permissions and sandbox still apply.") : t("Approve this device for read-only access?")) + "\n" + device.name, () => transact(async () => {
+        await api("/devices/" + encodeURIComponent(device.id) + "/approve", {method:"POST", body:{allow_files:allow}});
+        await reload(); pairing = null; notice = t("Device permissions saved.");
+      }));
+      const buttons = [];
+      if (pending || device.file_access) buttons.push(action("Approve read-only", () => approve(false)));
+      if (pending || !device.file_access) buttons.push(action("Allow file access", () => approve(true)));
+      buttons.push(action("Revoke device", () => confirmAction(t("Revoke this device’s future access to AccordCode?") + "\n" + device.name, () => transact(async () => {
+        await api("/devices/" + encodeURIComponent(device.id), {method:"DELETE"});
+        await reload(); notice = t("Device revoked.");
+      }))));
+      controls(box, ...buttons);
+    }
   }
   function validateMcp() {
     return mcpDraft.map(s => {
@@ -325,6 +365,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
     if (!page) return body.append(node("p", t("No matches")));
     body.append(node("h2", t(pages[page])));
     for (const [key, title, choices] of fields[page] || []) {
+      if (key === "theme" && document.body.classList.contains("android-app")) continue;
       if (!(key in draft)) continue; // Older server: do not invent unsupported preferences.
       const label = node("label");
       label.className = "setting-row";
@@ -361,12 +402,12 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
       controls(box,action("Cancel",()=>{ confirmation=null;draw(); }),action("Confirm",pending.run));
       return;
     }
-    if (page === "mcp" || page === "usage" || extensionPages.has(page)) {
+    if (page === "mcp" || page === "usage" || page === "devices" || extensionPages.has(page)) {
       if (loadError) {
         hint(loadError);
         controls(body,action("Retry",()=>{loadError="";draw();}));
       } else {
-        if (page === "mcp") mcpPage(); else if (page === "usage") usagePage(); else extensionPage();
+        if (page === "mcp") mcpPage(); else if (page === "usage") usagePage(); else if (page === "devices") devicePage(); else extensionPage();
         if (loading) hint("Loading…");
       }
       if (notice) {
@@ -403,7 +444,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
         line.append(node("span", profile.default_model || profile.protocol));
         body.append(line);
       }
-      if (document.body.classList.contains("desktop")) {
+      if ((document.body.classList.contains("desktop") || document.body.classList.contains("android-native"))) {
         const manage = node("a", t("Manage connections…"));
         manage.href = "accordcode://connections";
         manage.onclick = () => dialog.close();
@@ -448,7 +489,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
     page = key;
     epoch++; loading=null;
     pluginName=pluginSource="";
-    workspaceInfo = usage = extensions = mcp = mcpDraft = null; loadError = notice = ""; confirmation = null;
+    workspaceInfo = usage = extensions = mcp = mcpDraft = devices = pairing = null; loadError = notice = ""; confirmation = null;
     status.textContent = search.value = "";
     draw();
     dialog.showModal();
@@ -469,6 +510,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
   search.oninput = () => { confirmation=null; loadError=""; draw(); };
   $("settings-close").onclick = $("settings-cancel").onclick = () => dialog.close();
   dialog.oncancel = event => { if (saving) event.preventDefault(); };
+  dialog.addEventListener("close", () => { pairing = null; epoch++; loading = null; body.replaceChildren(); });
   save.onclick = async () => {
     if (saving) return;
     saving = true;

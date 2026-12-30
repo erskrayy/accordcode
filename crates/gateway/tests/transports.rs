@@ -201,6 +201,7 @@ impl Drop for Setup {
 
 #[derive(Clone)]
 struct Captured {
+    method: String,
     path: String,
     headers: BTreeMap<String, String>,
     body: Value,
@@ -277,17 +278,31 @@ async fn capture(socket: &mut TcpStream) -> Captured {
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    let length: usize = headers["content-length"].parse().unwrap();
+    let length: usize = headers
+        .get("content-length")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(0);
     while bytes.len() < header_end + length {
         let mut buffer = [0; 1024];
         let size = socket.read(&mut buffer).await.unwrap();
         assert!(size > 0);
         bytes.extend_from_slice(&buffer[..size]);
     }
+    let method = std::str::from_utf8(&bytes[..header_end])
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
     Captured {
+        method,
         path,
         headers,
-        body: serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap(),
+        body: if length == 0 {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap()
+        },
     }
 }
 
@@ -547,7 +562,14 @@ async fn http_errors_are_redacted_and_retry_is_bounded_before_output() {
         let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
         assert_terminal(&events, &result);
         if status < 429 {
-            assert!(result.unwrap_err().message.contains(&status.to_string()));
+            let error = result.unwrap_err().message;
+            assert!(error.contains(&status.to_string()));
+            if status == 401 {
+                assert!(error.contains("API key rejected"));
+            }
+            if status == 404 {
+                assert!(error.contains("check base URL"));
+            }
             assert_eq!(server.requests().len(), 1);
             assert_eq!(events.len(), 1);
         } else {
@@ -1255,4 +1277,112 @@ async fn fallback_only_after_transient_http_rejection() {
         assert!(result.is_err());
         assert_eq!(rejected, matches!(status, 429 | 503));
     }
+}
+
+#[tokio::test]
+async fn pasted_chat_endpoint_and_model_check_use_exact_routes() {
+    let listing = Reply {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: br#"{"data":[{"id":"dummy-model"},{"id":"deepseek-flash"}]}"#.to_vec(),
+        end: End::Complete,
+    };
+    let server = MockServer::new(vec![listing, Reply::sse(CHAT)]).await;
+    let setup = Setup::new(
+        format!("{}/v1/chat/completions", server.url),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let lease = setup.store.acquire(&setup.profile.id).unwrap();
+    let models = accordcode_gateway::check_connection_detailed(&lease)
+        .await
+        .unwrap();
+    assert!(models.models.iter().any(|m| m.id == "deepseek-flash"));
+    drop(lease);
+    let (events, result) = setup.run(&setup.request(), Cancellation::default()).await;
+    assert_terminal(&events, &result);
+    result.unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/v1/models");
+    assert!(requests[0].body.is_null());
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/v1/chat/completions");
+    assert_eq!(requests[1].body["model"], "dummy-model");
+
+    let wrong = Setup::new(
+        format!("{}/v1/chat/completions", server.url),
+        ApiProtocol::OpenAiResponses,
+        ClientProfile::Default,
+    );
+    let (_, err) = wrong.run(&wrong.request(), Cancellation::default()).await;
+    assert!(err.unwrap_err().message.contains("selected API protocol"));
+    let lease = wrong.store.acquire(&wrong.profile.id).unwrap();
+    assert!(
+        accordcode_gateway::check_connection_detailed(&lease)
+            .await
+            .unwrap_err()
+            .message
+            .contains("selected API protocol")
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn official_deepseek_chat_supports_tool_followups_without_breaking_other_providers() {
+    use accordcode_domain::ClientAdapter;
+    use accordcode_gateway::ClientAdapters;
+    let fixture = Setup::new(
+        "https://api.deepseek.com".into(),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let mut profile = fixture.profile.clone();
+    profile.model_ids = vec!["deepseek-flash".into()];
+    let mut first = fixture.request();
+    first.model.model_id = "deepseek-flash".into();
+    // The fixture history normally contains assistant/tool turns; test both
+    // initial user-only request with tools and a subsequent tool response.
+    let followup = first.clone();
+    first.messages.truncate(1);
+    for req in [&first, &followup] {
+        let body = ClientAdapters.adapt(&profile, req).unwrap().body;
+        assert_eq!(body["model"], "deepseek-flash");
+        assert_eq!(body["max_tokens"], 100);
+        assert!(body.get("max_completion_tokens").is_none());
+        assert!(body.get("n").is_none());
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body["tools"].is_array());
+        assert!(body.get("reasoning_effort").is_none());
+    }
+    let mut text = first.clone();
+    text.tools.clear();
+    let body = ClientAdapters.adapt(&profile, &text).unwrap().body;
+    assert_eq!(body["max_tokens"], 100);
+    assert!(
+        body.get("thinking").is_none(),
+        "text-only keeps provider default thinking"
+    );
+    let mut history_only = followup.clone();
+    history_only.tools.clear();
+    assert_eq!(
+        ClientAdapters.adapt(&profile, &history_only).unwrap().body["thinking"]["type"],
+        "disabled"
+    );
+    // A different origin, even using a DeepSeek model ID, retains its own
+    // OpenAI-compatible contract.
+    profile.base_url = "https://proxy.example.invalid/v1".into();
+    let body = ClientAdapters.adapt(&profile, &first).unwrap().body;
+    assert_eq!(body["max_completion_tokens"], 100);
+    assert!(body.get("max_tokens").is_none() && body.get("thinking").is_none());
+    profile.base_url = "https://api.deepseek.com.evil.invalid/v1".into();
+    assert!(
+        ClientAdapters
+            .adapt(&profile, &first)
+            .unwrap()
+            .body
+            .get("thinking")
+            .is_none()
+    );
 }

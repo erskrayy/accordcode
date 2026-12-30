@@ -1071,7 +1071,7 @@ impl<S: SecretStore> FileConnectionStore<S> {
         profile: &ConnectionProfile,
         key: Option<&SecretValue>,
     ) -> Result<SaveOutcome> {
-        self.save_checked(profile, key, false)
+        self.save_checked(profile, key, None)
     }
 
     /// Replace a credential only if the profile shown at sign-in is still current.
@@ -1080,7 +1080,21 @@ impl<S: SecretStore> FileConnectionStore<S> {
         expected: &ConnectionProfile,
         key: &SecretValue,
     ) -> Result<SaveOutcome> {
-        self.save_checked(expected, Some(key), true)
+        self.save_checked(expected, Some(key), Some(expected))
+    }
+
+    /// Apply an edit only while the reviewed connection has not changed. This
+    /// prevents another client rotating credentials between read and update.
+    pub fn edit_if_current(
+        &self,
+        expected: &ConnectionProfile,
+        edited: &ConnectionProfile,
+        key: Option<&SecretValue>,
+    ) -> Result<SaveOutcome> {
+        if expected.id != edited.id {
+            return Err(AccordError::invalid("Cannot change connection identity"));
+        }
+        self.save_checked(edited, key, Some(expected))
     }
 
     /// Disconnect future leases before attempting vault cleanup. Existing leases
@@ -1105,7 +1119,7 @@ impl<S: SecretStore> FileConnectionStore<S> {
         &self,
         profile: &ConnectionProfile,
         key: Option<&SecretValue>,
-        require_current: bool,
+        expected: Option<&ConnectionProfile>,
     ) -> Result<SaveOutcome> {
         validate_profile(profile)?;
         if let Some(key) = key {
@@ -1118,9 +1132,9 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .iter()
             .find(|entry| entry.id == profile.id)
             .cloned();
-        if require_current && previous.as_ref() != Some(profile) {
+        if expected.is_some() && previous.as_ref() != expected {
             return Err(storage_error(
-                "Connection changed during sign-in; review and sign in again",
+                "Connection changed; review the current connection and retry",
             ));
         }
         let mut saved = profile.clone();

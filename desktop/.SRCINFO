@@ -1,0 +1,43 @@
+pkgbase = accordcode-desktop
+	pkgdesc = AccordCode CLI, workspace and Council for GTK
+	pkgver = 0.1.5
+	pkgrel = 1
+	url = https://github.com/erskrayy/accordcode
+	arch = x86_64
+	license = LicenseRef-AccordCode
+	makedepends = rust>=1:1.99.1
+	makedepends = cmake
+	makedepends = ninja
+	makedepends = perl
+	makedepends = pkgconf
+	makedepends = desktop-file-utils
+	depends = bash
+	depends = bubblewrap
+	depends = ca-certificates
+	depends = coreutils
+	depends = git
+	depends = glib2
+	depends = glibc
+	depends = libgcc
+	depends = gtk3
+	depends = libayatana-appindicator
+	depends = libsecret
+	depends = org.freedesktop.secrets
+	depends = python
+	depends = python-gobject
+	depends = ripgrep
+	depends = util-linux
+	depends = webkit2gtk-4.1
+	optdepends = poppler: PDF reading
+	optdepends = tmux: persistent terminal sessions
+	optdepends = zenity: terminal file picker
+	provides = accordcode=0.1.5
+	conflicts = accordcode
+	options = !debug
+	options = !lto
+	source = https://github.com/erskrayy/accordcode/releases/download/1.0.0/AccordCode-1.0.0-source.tar.gz
+	source = aur-update.patch
+	sha256sums = e20fe4754049ad148f5954871c6fddd3dd0a0127fd7adb05a5fafbe6ddad0f34
+	sha256sums = 4680e603e192e00f6592a4d4dd7565fad9e78a99086754e0bbba2e240702e336
+
+pkgname = accordcode-desktop

@@ -2,7 +2,7 @@
 Type=Application
 Name=AccordCode
 Comment=Local coding agent and Council
-Exec=accordcode-desktop
+Exec=/usr/bin/accordcode-desktop
 Icon=accordcode
 Terminal=false
 Categories=Development;

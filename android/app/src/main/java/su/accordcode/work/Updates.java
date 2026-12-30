@@ -10,7 +10,7 @@ import java.net.URL;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 
-/** Read-only release metadata from the fixed official repository. No user authentication. */
+/** Read-only stable release metadata from the fixed official repository. No user authentication. */
 final class Updates {
     private static final String API="https://api.github.com/repos/erskrayy/accordcode/releases?per_page=20";
     private static final String REPO_PATH="/erskrayy/accordcode/releases/";
@@ -23,7 +23,7 @@ final class Updates {
     }
 
     static Release findLatest()throws Exception{
-        HttpURLConnection conn=(HttpURLConnection)new URL(API).openConnection(java.net.Proxy.NO_PROXY);
+        HttpURLConnection conn=(HttpURLConnection)new URL(API).openConnection();
         conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(5000);conn.setReadTimeout(5000);conn.setUseCaches(false);
         conn.setRequestProperty("Accept","application/vnd.github+json");conn.setRequestProperty("User-Agent","AccordCode-Android");
         try{
@@ -44,11 +44,11 @@ final class Updates {
         Release best=null;
         for(int i=0;i<releases.length();i++){
             JSONObject r=releases.optJSONObject(i);
-            if(r==null||r.optBoolean("draft",true))continue;
+            if(r==null||r.optBoolean("draft",true)||r.optBoolean("prerelease",true))continue;
             String tag=r.optString("tag_name",""), page=r.optString("html_url","");
             String versionText=tag.startsWith("android-v")?tag.substring("android-v".length()):tag.startsWith("v")?tag.substring(1):tag;
             ReleaseVersion version=ReleaseVersion.parse(versionText);
-            if(version==null||!safeGitHub(page,REPO_PATH+"tag/"+tag))continue;
+            if(version==null||version.pre.length!=0||!safeGitHub(page,REPO_PATH+"tag/"+tag))continue;
             JSONArray assets=r.optJSONArray("assets");
             if(assets==null)continue;
             for(int j=0;j<assets.length();j++){

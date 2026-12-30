@@ -63,3 +63,50 @@ the host because its virtual guest could not reach the package mirrors; on a
 phone, normal guest provisioning requires working Internet. The physical
 Android device's QEMU performance and the Termux package setup still need
 device testing.
+
+## Automatic setup from AccordCode or Termux
+
+On supported ARM64 Termux, the repository bootstrap can download and
+checksum-verify the official GitHub release's prebuilt runtime and initialize
+Debian without importing an archive from the phone. It preserves existing
+VM disks and projects. The original download-only form remains available.
+The fully guided form starts (or resumes) the private Debian VM, waits for its
+pinned SSH identity and first-boot packages, repairs missing packages without
+resetting the disk, then installs the verified release engine and opens the
+guest keyring prompt in the foreground. It will not replace an unknown engine,
+downgrade a newer engine, or interrupt an existing guest/API server.
+
+```sh
+# First open the foreground Termux application; this is explicit consent
+# to the QEMU packages and several-hundred-MiB Debian download.
+pkg install -y curl && curl -fsSL https://raw.githubusercontent.com/erskrayy/accordcode/main/mobile-linux/bootstrap.sh | bash -s -- --setup-and-start
+```
+
+After startup, enter the existing guest keyring passphrase (or choose one on
+first use). Copy the local token printed by the engine once into AccordCode
+at `http://127.0.0.1:8787`; keep the original Termux terminal open. It is not
+sent in an Android intent, command-line argument, or setup log. Stop that
+server using Ctrl+C in its original terminal; starting setup again preserves
+VM data. If Android terminated QEMU in the background, the setup will only
+clear a stale PID marker after proving its PID is dead and its SSH port free.
+If another service is active, setup refuses to compete with it.
+
+Android cannot silently install another app. Install a supported Termux
+distribution first, and explicitly grant its RUN_COMMAND permission and the
+Termux external-app command setting only if choosing the AccordCode foreground
+launcher; the manual Termux command above needs neither. Never grant root,
+shared-storage access, or disable a sandbox for this setup.
+
+For download-only use, omit `--setup-and-start` and follow the printed
+start/install/serve commands. The bootstrap
+requires a published numeric release with one ARM64 runtime asset and the
+versioned SHA-256 checksum file; `ACCORDCODE_ANDROID_TAG` can select another
+official numeric release. The automatic setup uses the already-verified
+runtime archive, including releases that predate this bootstrap option.
+
+Host tests: `python3 mobile-linux/test_automatic_setup.py` and
+`python3 mobile-linux/test_vm.py`. The optional PTY fixture
+`mobile-linux/test_bootstrap_fixture.sh <runtime.tar.gz> <SHA256SUMS.txt>`
+checks download/extract/install/foreground handoff/resume with real release
+asset bytes and simulated Termux/VM processes. It does not substitute for
+the actual Android device timing and provisioning test.

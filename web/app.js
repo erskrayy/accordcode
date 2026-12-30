@@ -11,6 +11,7 @@
     streaming: false,
     streamAbort: null,
     currentPrompt: null,
+    promptFailure: null,
     admin: false,
     canWrite: false,
     pending: false,
@@ -1132,6 +1133,10 @@
     renderModels();
   }
 
+  if (typeof window !== "undefined") window.addEventListener("accordcode:connections-changed", () => {
+    if (state.token) loadModels().catch(reportError);
+  });
+
   async function loadSessions(archived = state.archivedView) {
     const turn = ++state.listRequest;
     const data = await api(archived ? "/sessions?archived=true" : "/sessions");
@@ -1312,6 +1317,7 @@
     const tools = new Map();
     const controller = new AbortController();
     state.streamAbort = controller;
+    if(state.promptFailure?.sessionId!==sessionId||state.promptFailure?.promptId!==promptId)state.promptFailure=null;
     state.currentPrompt = promptId;
     try {
       for (let attempt = 0; attempt < 5 && !finished; attempt++) {
@@ -1467,11 +1473,21 @@
       if (data.text) state.currentMessages.push({ role: "notice", content: data.text });
       appendMessage({ role: "notice", content: data.text || "" },view?.actions||el.messages);
     } else if (type === "error") {
-      if (data.message) appendMessage({ role: "error", content: data.message },view?.actions||el.messages);
+      if (data.message) {
+        appendMessage({ role: "error", content: data.message },view?.actions||el.messages);
+        state.promptFailure={sessionId,promptId,message:data.message};
+        reportError(new Error(data.message));
+      }
     } else if (type === "finished") {
       const grid=el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"]`);
       if (grid) { finishCouncil(grid,data); $("progress").textContent=t(data.interrupted?"Cancelled":data.ok?"Completed":"Stopped"); }
+      const failure=state.promptFailure;
       setBusy(false);
+      if(failure?.sessionId===sessionId&&failure?.promptId===promptId){
+        if(!data.interrupted&&data.ok===false) reportError(new Error(failure.message));
+        else $("feedback").textContent="";
+        state.promptFailure=null;
+      }
       el.messages.querySelectorAll("dialog").forEach(box => box.remove());
       markFinished();
       if (state.streamAbort) state.streamAbort.abort();

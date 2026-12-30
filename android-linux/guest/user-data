@@ -1,0 +1,57 @@
+#cloud-config
+hostname: accordcode
+manage_etc_hosts: true
+disable_root: true
+ssh_pwauth: false
+ssh_deletekeys: true
+ssh_genkeytypes: []
+users:
+  - name: accord
+    homedir: /home/accord
+    shell: /bin/bash
+    lock_passwd: true
+    groups: []
+    sudo: []
+# bootcmd runs on each boot, including retries with the same instance-id.
+# Queue a separate network-ready systemd job instead of running apt in cloud-init.
+bootcmd:
+  - |
+    set -eu
+    # Always let the seed script compare its target engine hash to the
+    # installed marker. A successful guest skips provisioning when they match;
+    # a signed app update can migrate the same disk and instance-id otherwise.
+    umask 077
+    timeout 2 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"progress","phase":"boot"}' || true
+    cat > /run/accordcode-provision-launcher <<'ACCORD_LAUNCHER'
+    #!/bin/bash
+    set -euo pipefail
+    umask 077
+    report_failure() {
+      timeout 3 sh -c 'printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"failed","phase":"mount-seed","code":"seed"}' || true
+    }
+    cleanup() {
+      code=$?
+      if [ "$code" -ne 0 ]; then report_failure; fi
+      umount /run/accord-seed 2>/dev/null || true
+    }
+    trap cleanup EXIT
+    mkdir -p /run/accord-seed
+    mount -o ro,nodev,nosuid,noexec -L CIDATA /run/accord-seed
+    /bin/bash /run/accord-seed/provision.sh
+    ACCORD_LAUNCHER
+    chmod 0700 /run/accordcode-provision-launcher
+    cat > /run/systemd/system/accordcode-provision.service <<'ACCORD_UNIT'
+    [Unit]
+    Description=AccordCode guest provisioning (retry until complete)
+    After=network-online.target cloud-final.service
+    Wants=network-online.target cloud-final.service
+
+    [Service]
+    Type=oneshot
+    ExecStart=/bin/bash /run/accordcode-provision-launcher
+    TimeoutStartSec=15min
+    TimeoutStopSec=20s
+    KillMode=control-group
+    ACCORD_UNIT
+    systemctl daemon-reload
+    systemctl start --no-block accordcode-provision.service

@@ -11,10 +11,12 @@ use reqwest::{
 };
 use serde_json::Value;
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    ClientAdapters, anthropic, openai_chat, openai_responses,
+    ClientAdapters, DeepSeekTurn, anthropic,
+    deepseek_replay::PrivateRequestBody,
+    openai_chat, openai_responses,
     private::{Delivery, Guard, TransportUpdate},
     sse::{Frame, SseDecoder},
 };
@@ -24,6 +26,88 @@ pub(crate) fn failure(message: &'static str) -> AccordError {
         kind: ErrorKind::Transport,
         message: message.to_owned(),
     }
+}
+
+/// Classify connection failures without returning reqwest's raw URL or source text.
+pub(crate) fn network_failure_detail(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return "timeout";
+    }
+    let mut current = std::error::Error::source(error);
+    let mut depth = 0;
+    while let Some(source) = current {
+        if depth >= 16 {
+            break;
+        }
+        let text = source.to_string().to_ascii_lowercase();
+        if text.contains("dns error")
+            || text.contains("failed to lookup address")
+            || text.contains("name or service not known")
+            || text.contains("temporary failure in name resolution")
+        {
+            return "dns";
+        }
+        if text.contains("certificate")
+            || text.contains("unknownissuer")
+            || text.contains("tls handshake")
+            || text.contains("invalidcertificate")
+        {
+            return "tls";
+        }
+        current = source.source();
+        depth += 1;
+    }
+    "unreachable"
+}
+
+fn model_connection_failure(error: &reqwest::Error) -> AccordError {
+    match network_failure_detail(error) {
+        "dns" => failure(
+            "Model connection failed before response: guest DNS could not resolve the provider. Check Linux network or VPN.",
+        ),
+        "tls" => failure(
+            "Model connection failed before response: TLS certificate or handshake failed. Check device date, guest trust store and network.",
+        ),
+        "timeout" => failure(
+            "Model connection failed before response: provider connection timed out. Check network or try again.",
+        ),
+        _ => failure(
+            "Model connection failed before response: provider is unreachable from Linux. Check Internet, VPN or firewall.",
+        ),
+    }
+}
+
+/// Accept a conventional base URL or an explicitly pasted full request URL
+/// for the selected protocol, without appending the route a second time.
+pub(crate) fn provider_base_path(url: &Url, protocol: ApiProtocol) -> Result<(String, bool)> {
+    let path = url.path().trim_end_matches('/');
+    for (suffix, expected) in [
+        ("/chat/completions", ApiProtocol::OpenAiChatCompletions),
+        ("/responses", ApiProtocol::OpenAiResponses),
+        ("/messages", ApiProtocol::AnthropicMessages),
+    ] {
+        if let Some(prefix) = path.strip_suffix(suffix) {
+            if protocol != expected {
+                return Err(AccordError::invalid(
+                    "Provider endpoint path does not match the selected API protocol",
+                ));
+            }
+            return Ok((prefix.to_owned(), true));
+        }
+    }
+    Ok((path.to_owned(), false))
+}
+
+fn generation_url(base: &str, protocol: ApiProtocol, route: &str) -> Result<Url> {
+    let mut url = Url::parse(base).map_err(|_| AccordError::invalid("Invalid connection URL"))?;
+    let (prefix, explicit) = provider_base_path(&url, protocol)?;
+    let prefix = if !explicit && prefix.is_empty() {
+        "/v1"
+    } else {
+        prefix.as_str()
+    };
+    url.set_path(&format!("{prefix}/{route}"));
+    Ok(url)
 }
 
 pub(crate) fn invalid_stream() -> AccordError {
@@ -198,10 +282,21 @@ impl Decoder {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, frame: &Frame) -> Result<Vec<StreamEvent>> {
+        self.push_with_replay(frame, None)
+    }
+    fn push_with_replay(
+        &mut self,
+        frame: &Frame,
+        replay: Option<&mut DeepSeekTurn>,
+    ) -> Result<Vec<StreamEvent>> {
         match self {
             Self::Anthropic(decoder) => decoder.push(frame),
-            Self::Chat(decoder) => decoder.push(frame),
+            Self::Chat(decoder) => match replay {
+                Some(turn) if turn.suppress_raw() => decoder.push_with_replay(frame, Some(turn)),
+                _ => decoder.push(frame),
+            },
             Self::Responses(decoder) => decoder.push(frame),
         }
     }
@@ -289,8 +384,36 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 Delivery::Normal(emit),
                 &mut false,
                 &mut rejected,
+                None,
             )
             .await;
+        (result, rejected)
+    }
+
+    /// A private, live agent-turn continuation. The caller must create the
+    /// turn locally and commit only assistant messages actually appended to
+    /// history. Other stream entry points retain non-thinking compatibility.
+    pub async fn stream_attempt_with_reasoning(
+        &self,
+        request: &NormalizedRequest,
+        cancellation: &Cancellation,
+        turn: &mut DeepSeekTurn,
+        emit: EventSink<'_, StreamEvent>,
+    ) -> (Result<()>, bool) {
+        let mut rejected = false;
+        let result = self
+            .run(
+                request,
+                cancellation,
+                Delivery::Normal(emit),
+                &mut false,
+                &mut rejected,
+                Some(turn),
+            )
+            .await;
+        if result.is_err() || cancellation.is_cancelled() {
+            turn.discard();
+        }
         (result, rejected)
     }
 
@@ -308,6 +431,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             Delivery::Private(emit),
             &mut false,
             &mut false,
+            None,
         )
         .await
     }
@@ -319,6 +443,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         mut delivery: Delivery<'_>,
         sink_failed: &mut bool,
         rejected: &mut bool,
+        mut replay: Option<&mut DeepSeekTurn>,
     ) -> Result<()> {
         request.validate()?;
         cancellation.check()?;
@@ -351,21 +476,22 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         )
         .await?;
         let profile = lease.profile();
-        let adapted = ClientAdapters.adapt_with_override(
-            profile,
-            request,
-            lease.model_override(&request.model.model_id),
-        )?;
+        let settings = lease.model_override(&request.model.model_id);
+        let mut adapted = ClientAdapters.adapt_with_override(profile, request, settings)?;
+        if let Some(turn) = replay.as_deref_mut() {
+            turn.prepare(
+                profile,
+                lease.secret().expose(),
+                request,
+                &mut adapted.body,
+                !settings.is_some_and(|metadata| metadata.reasoning == Some(false)),
+            );
+        }
+        // This guard zeroizes any transient provider-private reasoning strings
+        // inserted into the wire JSON on every exit.
+        let wire_body = PrivateRequestBody(adapted.body);
         crate::headers::record_request(profile, lease.secret().expose());
-        let mut url = Url::parse(&profile.base_url)
-            .map_err(|_| AccordError::invalid("Invalid connection URL"))?;
-        let prefix = if url.path().trim_end_matches('/').is_empty() {
-            "/v1"
-        } else {
-            url.path().trim_end_matches('/')
-        };
-        let endpoint = format!("{prefix}/{}", adapted.path);
-        url.set_path(&endpoint);
+        let url = generation_url(&profile.base_url, profile.protocol, &adapted.path)?;
         let credential = Zeroizing::new(if profile.protocol == ApiProtocol::AnthropicMessages {
             lease.secret().expose().to_vec()
         } else {
@@ -388,7 +514,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 .client
                 .post(url.clone())
                 .header("accept", "text/event-stream")
-                .json(&adapted.body);
+                .json(&wire_body.0);
             for (name, value) in &adapted.headers {
                 if name.eq_ignore_ascii_case("authorization")
                     || name.eq_ignore_ascii_case("x-api-key")
@@ -406,7 +532,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 async {
                     builder.send().await.map_err(|error| {
                         if error.is_connect() {
-                            failure("Model connection failed before response")
+                            model_connection_failure(&error)
                         } else {
                             failure("HTTP request failed; automatic replay disabled")
                         }
@@ -420,7 +546,9 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 Ok(response) => response,
                 Err(error)
                     if attempt == 0
-                        && error.message == "Model connection failed before response" =>
+                        && error
+                            .message
+                            .starts_with("Model connection failed before response") =>
                 {
                     attempt += 1;
                     controlled_until(
@@ -505,7 +633,16 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 return Err(invalid_stream());
             };
             for frame in sse.push(&chunk) {
-                for event in decoder.push(&frame?)? {
+                let mut frame = frame?;
+                let decoded = decoder.push_with_replay(&frame, replay.as_deref_mut());
+                // Best-effort wipe of the joined raw SSE frame in the private
+                // replay path, including malformed frames. HTTP/parser buffers
+                // are transient and never persisted; this is not an OS RAM
+                // zeroization guarantee.
+                if replay.as_deref().is_some_and(DeepSeekTurn::suppress_raw) {
+                    frame.data.zeroize();
+                }
+                for event in decoded? {
                     cancellation.check()?;
                     if matches!(
                         event,
@@ -517,12 +654,19 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                         idle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
                     }
                     let done = matches!(event, StreamEvent::Finished(_));
+                    let eligible = matches!(
+                        &event,
+                        StreamEvent::Finished(FinishReason::Stop | FinishReason::ToolUse)
+                    );
                     if let Err(error) = guard.deliver(&mut delivery, lease.secret().expose(), event)
                     {
                         *sink_failed = true;
                         return Err(error);
                     }
                     if done {
+                        if let Some(turn) = replay.as_deref_mut() {
+                            turn.finish(lease.secret().expose(), eligible);
+                        }
                         return Ok(());
                     }
                 }
@@ -532,11 +676,24 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
 }
 
 fn http_error(status: StatusCode) -> AccordError {
+    let detail = match status.as_u16() {
+        400 | 422 => {
+            "provider rejected request; check selected model ID, protocol and supported parameters"
+        }
+        401 => "API key rejected; update the saved provider credential",
+        402 => "provider requires payment or available balance",
+        403 => "provider denied access; check account permissions or network restrictions",
+        404 | 405 => "endpoint or model not found; check base URL, protocol and model ID",
+        429 => "provider rate or quota limit reached",
+        500..=599 => "provider unavailable; retry later",
+        _ => "provider rejected the request",
+    };
     AccordError {
         kind: ErrorKind::Transport,
         message: format!(
-            "Provider HTTP {}; response body and headers withheld",
-            status.as_u16()
+            "Provider HTTP {}: {}; response body and headers withheld",
+            status.as_u16(),
+            detail
         ),
     }
 }
@@ -557,6 +714,7 @@ impl<S: SecretStore + 'static> ModelTransport for HttpModelTransport<S> {
                     Delivery::Normal(emit),
                     &mut sink_failed,
                     &mut false,
+                    None,
                 )
                 .await;
             if let Err(error) = &result

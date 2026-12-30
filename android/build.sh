@@ -18,15 +18,42 @@ mkdir -p "$build"
 tmp="$(mktemp -d "$build/.compile.XXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/gen" "$tmp/classes" "$tmp/dex"
+if [ "${ACCORD_REQUIRE_EMBEDDED_LINUX:-0}" = "1" ]; then
+  [ -s app/src/main/assets/embedded-guest/runtime-manifest.json ] || { echo "Pinned Debian runtime manifest missing" >&2; exit 1; }
+  [ -s app/src/main/assets/qemu-data/edk2-aarch64-code.fd ] || { echo "Embedded QEMU firmware missing" >&2; exit 1; }
+  [ -s app/src/main/assets/embedded-guest/accordcode-linux-aarch64 ] && [ -s app/src/main/assets/embedded-guest/engine.sha256 ] || { echo "Embedded engine asset missing" >&2; exit 1; }
+  (cd app/src/main/assets/embedded-guest && sha256sum -c engine.sha256)
+  # Verify canonical source and immutable manager asset pins, no CLI install.
+  for script in harness.py harness_pty.py; do
+    cmp "../mobile-linux/$script" "app/src/main/assets/embedded-guest/$script"
+  done
+  (cd app/src/main/assets/embedded-guest && sha256sum harness.py harness_pty.py | cmp - harness.sha256)
+  verify_args=()
+  if [ "${ACCORD_REQUIRE_HEADLESS_JACK_SHIM:-0}" = "1" ]; then verify_args+=(--headless-jack-shim); fi
+  python3 native-qemu/verify-payload.py app/src/main "${verify_args[@]}"
+  for abi in arm64-v8a x86_64; do
+    [ -s "app/src/main/jniLibs/$abi/libaccordqemu.so" ] && [ -s "app/src/main/jniLibs/$abi/libaccordqemuimg.so" ] || { echo "Embedded QEMU missing for $abi" >&2; exit 1; }
+  done
+fi
 "$tools/aapt2" compile --dir app/src/main/res -o "$tmp/resources.zip"
 "$tools/aapt2" link --manifest app/src/main/AndroidManifest.xml -I "$platform" \
-  --java "$tmp/gen" -o "$tmp/resources.apk" "$tmp/resources.zip"
+  --java "$tmp/gen" -A app/src/main/assets -o "$tmp/resources.apk" "$tmp/resources.zip"
 mapfile -d '' sources < <(find app/src/main/java "$tmp/gen" -name '*.java' -print0)
 javac -encoding UTF-8 --release 8 -classpath "$platform" -d "$tmp/classes" "${sources[@]}"
 jar cf "$tmp/classes.jar" -C "$tmp/classes" .
 "$tools/d8" --min-api 26 --lib "$platform" --output "$tmp/dex" "$tmp/classes.jar"
 (cd "$tmp/dex" && zip -q -j "$tmp/resources.apk" classes*.dex)
-"$tools/zipalign" -f -p 4 "$tmp/resources.apk" "$tmp/aligned.apk"
+# Host binaries and shared libraries are immutable signed APK entries, extracted by PackageManager.
+if [ -d app/src/main/jniLibs ]; then
+  mkdir -p "$tmp/native/lib"
+  cp -R app/src/main/jniLibs/. "$tmp/native/lib/"
+  (cd "$tmp/native" && zip -q -9 -r "$tmp/resources.apk" lib)
+fi
+if [ -d app/src/main/jniLibs ]; then
+  "$tools/zipalign" -f -P 16 4 "$tmp/resources.apk" "$tmp/aligned.apk"
+else
+  "$tools/zipalign" -f -p 4 "$tmp/resources.apk" "$tmp/aligned.apk"
+fi
 # A generated development key is not a production signing key. Retain it to update local test installs.
 if [ -n "${ACCORD_ANDROID_SIGNING_KEYSTORE:-}" ]; then
   [ -f "$ACCORD_ANDROID_SIGNING_KEYSTORE" ] || { echo "Signing keystore missing" >&2; exit 1; }

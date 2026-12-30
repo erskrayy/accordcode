@@ -60,6 +60,8 @@ dest.chmod(0o755)
         shutil.copytree(ROOT / "assets", self.src / "assets")
         self.env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(self.home / ".local/share"),
                         PATH=str(self.fake) + os.pathsep + os.environ["PATH"])
+        # This private temporary HOME must work even on a pacman-managed host.
+        self.env["ACCORDCODE_ALLOW_PARALLEL_INSTALL"] = "1"
         # Fixture must never inherit an external installer target.
         self.env.pop("ACCORDCODE_UPDATE_MANIFEST", None)
         self.env.pop("ACCORDCODE_BIN", None)

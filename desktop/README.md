@@ -6,7 +6,7 @@ For Arch Linux, install the dependencies listed in [PKGBUILD](PKGBUILD) first,
 including an unlocked Secret Service implementation. For example:
 
 ```sh
-sudo pacman -S --needed base-devel git rust python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator libsecret
+sudo pacman -S --needed base-devel git rust bubblewrap ripgrep python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator libsecret
 ```
 
 Update as your regular user. The desktop and CLI have to be updated together;
@@ -20,9 +20,9 @@ curl -fL --proto '=https' https://raw.githubusercontent.com/erskrayy/accordcode/
 ```
 
 The official source checkout and locked Cargo dependencies are built locally.
-No signed desktop release manifest is available; the installer does not
+A source archive for engine 0.1.5 is attached to release tag 1.0.0. The installer does not
 download an unauthenticated desktop binary. To pin an exact revision pass
-`--ref <40-character commit SHA>`, or for your own committed checkout use
+`--ref <40-character commit SHA>` or `--ref 1.0.0`, or for your own committed checkout use
 `bash scripts/install.sh --source "$PWD"`. Existing launchers are backed up
 on migration. New launches use one generation selected by an atomic
 `current` pointer in `${XDG_DATA_HOME:-$HOME/.local/share}/accordcode-app`.
@@ -39,8 +39,14 @@ For Arch packaging from a local checkout:
 ```sh
 cd desktop
 makepkg -si
-accordcode-desktop --version
+/usr/bin/accordcode-desktop --version
 ```
+
+This package recipe pins the official release's source asset and SHA-256.
+It builds engine 0.1.5 from the release named 1.0.0, not the mutable parent
+checkout. See [AUR package staging and migration](AUR-PUBLISHING.md) for
+the private recipe, publication conditions, dependencies and safe transition
+from the curl installation.
 
 For development, run `desktop/accordcode-desktop.sh --cwd "$PWD"` from
 the repository root. The development launcher rebuilds compiled web assets

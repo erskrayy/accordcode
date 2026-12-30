@@ -526,6 +526,11 @@ pub async fn run(
         .len() as u64)
         .div_ceil(4);
     let mut messages = std::mem::take(&mut run.messages);
+    // Provider-private reasoning receipts exist only on this run's stack.
+    // They never enter SessionEvent, normalized messages, scout/council
+    // results, tool inputs, or another agent invocation.
+    let mut deepseek_turn = accordcode_gateway::DeepSeekTurn::new();
+    let mut compatibility_notice = false;
     let current_image = messages
         .last()
         .filter(|m| m.role == MessageRole::User)
@@ -591,6 +596,7 @@ pub async fn run(
             })?;
         }
         if ratio >= 0.95 {
+            deepseek_turn.discard();
             match compact_messages(
                 transport,
                 &run.model,
@@ -689,10 +695,11 @@ pub async fn run(
         let mut tool_calls: std::collections::BTreeMap<u32, (String, String, String)> =
             std::collections::BTreeMap::new();
         let mut stream_error: Option<AccordError> = None;
+        let mut private_thinking_notice = false;
 
         let stream_result = loop {
             let (result, rejected) = transport
-                .stream_attempt(&request, &cancellation, &mut |event| {
+                .stream_attempt_with_reasoning(&request, &cancellation, &mut deepseek_turn, &mut |event| {
                     match event {
                         StreamEvent::TextDelta { text: delta, .. } => {
                             let now = Instant::now();
@@ -711,18 +718,22 @@ pub async fn run(
                         }
                         StreamEvent::ReasoningDelta { text: delta, .. } => {
                             let now = Instant::now();
-                            if !delta.is_empty() {
-                                observed_first.get_or_insert(now);
+                            observed_first.get_or_insert(now);
+                            if first_token.is_none() { first_token=Some(now); }
+                            last_token=Some(now);
+                            if delta.is_empty() {
+                                // Gateway marker for private DeepSeek reasoning
+                                // activity. Never put raw traces in agent state.
+                                if !private_thinking_notice {
+                                    private_thinking_notice=true;
+                                    events(AgentEvent::Notice {text:"DeepSeek is thinking privately (live-turn reasoning only).".into(),tone:crate::tui_theme::Tone::Warning})?;
+                                }
+                            } else {
+                                reasoning_rate.observe(&delta, now);
+                                output_chars=output_chars.saturating_add(delta.chars().count() as u64);
+                                reasoning.push_str(&delta);
+                                events(AgentEvent::ReasoningDelta(delta))?;
                             }
-                            reasoning_rate.observe(&delta, now);
-                            if first_token.is_none() {
-                                first_token = Some(now);
-                            }
-                            last_token = Some(now);
-                            output_chars =
-                                output_chars.saturating_add(delta.chars().count() as u64);
-                            reasoning.push_str(&delta);
-                            events(AgentEvent::ReasoningDelta(delta))?;
                         }
                         StreamEvent::ToolStart {
                             block_index,
@@ -798,11 +809,18 @@ pub async fn run(
             request.model = run.model.clone();
             context_window = window.max(1000);
         };
+        if deepseek_turn.mode() == accordcode_gateway::DeepSeekReplayMode::Compatibility
+            && !compatibility_notice
+        {
+            compatibility_notice = true;
+            events(AgentEvent::Notice {text:"DeepSeek non-thinking compatibility: prior exact reasoning history is unavailable for this tool turn.".into(),tone:crate::tui_theme::Tone::Warning})?;
+        }
         let cancelled = cancellation.is_cancelled()
             || stream_result
                 .as_ref()
                 .is_err_and(|error| error.kind == ErrorKind::Cancelled);
         if cancelled {
+            deepseek_turn.discard();
             interrupted = true;
         }
         if let Some(error) = stream_error
@@ -897,6 +915,12 @@ pub async fn run(
             })
             .collect();
 
+        // A malformed tool argument is intentionally repaired/rejected by the
+        // generic parser. Do not replay provider-private reasoning against a
+        // normalized assistant tool call that was not valid upstream.
+        if calls.iter().any(|(_, _, _, _, valid)| !valid) {
+            deepseek_turn.discard();
+        }
         let mut assistant_blocks = Vec::new();
         let mut assistant_text = text.clone();
         if cancelled && assistant_text.is_empty() && calls.is_empty() && !reasoning.is_empty() {
@@ -919,6 +943,9 @@ pub async fn run(
                 role: MessageRole::Assistant,
                 content: assistant_blocks,
             };
+            if !cancelled {
+                deepseek_turn.record_assistant(&message);
+            }
             messages.push(message.clone());
             if let Some(session) = &run.session {
                 let _ = session.append(&SessionEvent::AssistantMessage {
@@ -933,6 +960,8 @@ pub async fn run(
                 reasoning: (!reasoning.is_empty()).then_some(reasoning.clone()),
                 interrupted: cancelled,
             })?;
+        } else {
+            deepseek_turn.discard();
         }
         if cancelled {
             if let Some(session) = &run.session {

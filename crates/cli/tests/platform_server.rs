@@ -110,6 +110,12 @@ fn server_health_auth_web_devices_and_limits() {
     assert!(body.contains("AccordCode"), "{body}");
     let (status, _) = request(port, "GET", "/api/v1/models", None, None);
     assert_eq!(status, 401);
+    // Ordinary desktop does not expose the guest harness feature.
+    assert_eq!(request(port, "GET", "/api/v1/harnesses", None, None).0, 401);
+    assert_eq!(
+        request(port, "GET", "/api/v1/harnesses", Some(token), None).0,
+        404
+    );
     let prefs = "/api/v1/desktop/preferences";
     assert_eq!(request(port, "GET", prefs, None, None).0, 401);
     let (status, body) = request(port, "GET", prefs, Some(token), None);
@@ -393,6 +399,32 @@ fn server_health_auth_web_devices_and_limits() {
     let (status, body) = request(port, "GET", "/api/v1/devices/me", Some(device_token), None);
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"approved\""), "{body}");
+    // Even an approved paired device cannot launch or read native harnesses.
+    for (method, route, body) in [
+        ("GET", "/api/v1/harnesses", None),
+        (
+            "POST",
+            "/api/v1/harnesses/install",
+            Some(r#"{"client":"codex","action":"install","confirm":true}"#),
+        ),
+        (
+            "POST",
+            "/api/v1/harnesses/terminal",
+            Some(r#"{"client":"codex","action":"run","rows":24,"cols":80}"#),
+        ),
+        ("GET", "/api/v1/harnesses/terminal/unknown/poll", None),
+        (
+            "POST",
+            "/api/v1/harnesses/terminal/unknown/input",
+            Some(r#"{"type":"cancel"}"#),
+        ),
+    ] {
+        assert_eq!(
+            request(port, method, route, Some(device_token), body).0,
+            403
+        );
+    }
+
     assert_eq!(
         request(
             port,
@@ -439,9 +471,90 @@ fn server_health_auth_web_devices_and_limits() {
         ("messages", r#"{"text":"test","mode":"council"}"#),
         ("messages", r#"{"text":"test","mode":"council-write"}"#),
     ] {
-        let path = format!("/api/v1/sessions/example/{route}");
+        // Existing current-workspace session still enforces admin-only operations.
+        let path = format!("/api/v1/sessions/{id}/{route}");
         let (status, _) = request(port, "POST", &path, Some(device_token), Some(body));
         assert_eq!(status, 403, "{route}");
+        // An absent or foreign session is indistinguishable to a paired device.
+        for unavailable in ["example", "other-project"] {
+            let path = format!("/api/v1/sessions/{unavailable}/{route}");
+            assert_eq!(
+                request(port, "POST", &path, Some(device_token), Some(body)).0,
+                404
+            );
+        }
+    }
+    let add_connection = "/api/v1/desktop/connections";
+    for (method, suffix) in [
+        ("GET", ""),
+        ("PUT", "/fixture"),
+        ("POST", "/fixture/test"),
+        ("POST", "/fixture/activate"),
+    ] {
+        assert_eq!(
+            request(
+                port,
+                method,
+                &format!("{add_connection}{suffix}"),
+                Some(device_token),
+                Some("{}")
+            )
+            .0,
+            403
+        );
+    }
+    let (status, body) = request(port, "GET", add_connection, Some(token), None);
+    assert_eq!(status, 200);
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(list["connections"].is_array());
+    let missing = format!("{add_connection}/does-not-exist");
+    assert_eq!(
+        request(port, "PUT", &missing, Some(token), Some("{}")).0,
+        400
+    );
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            &format!("{missing}/activate"),
+            Some(token),
+            Some("{}")
+        )
+        .0,
+        400
+    );
+    let (status, body) = request(
+        port,
+        "POST",
+        &format!("{missing}/test"),
+        Some(token),
+        Some("{}"),
+    );
+    assert_eq!(status, 200);
+    let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(result["ok"], false);
+    assert!(result["code"].is_string());
+
+    let valid_form = r#"{"name":"fixture","base_url":"https://example.invalid/v1","protocol":"open_ai_chat_completions","model_ids":["model"],"api_key":"fixture-not-a-real-key"}"#;
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            add_connection,
+            Some(device_token),
+            Some(valid_form)
+        )
+        .0,
+        403
+    );
+    for invalid in [
+        "{}",
+        r#"{"name":"fixture","base_url":"https://example.invalid/v1","protocol":"open_ai_chat_completions","model_ids":["model"],"api_key":""}"#,
+        r#"{"name":"fixture","base_url":"https://example.invalid/v1","protocol":"invalid","model_ids":["model"],"api_key":"fixture-not-a-real-key"}"#,
+    ] {
+        let (status, body) = request(port, "POST", add_connection, Some(token), Some(invalid));
+        assert_eq!(status, 400);
+        assert!(!body.contains("fixture-not-a-real-key"));
     }
     let (status, _) = request(port, "GET", "/api/v1/unknown", Some(token), None);
     assert_eq!(status, 404);

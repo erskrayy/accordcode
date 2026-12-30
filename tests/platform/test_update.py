@@ -205,3 +205,6 @@ if __name__ == "__main__":
     # Keep the unified source installer regression in the existing CI entrypoint.
     subprocess.run([sys.executable, str(ROOT / "tests/platform/test_install_desktop.py")], check=True)
     subprocess.run([sys.executable, str(ROOT / "tests/platform/test_desktop_update.py")], check=True)
+    subprocess.run([sys.executable, str(ROOT / "tests/platform/test_aur_recipe.py")], check=True)
+    # This real workspace-isolation test is credential-free and runs in CI.
+    subprocess.run([sys.executable, str(ROOT / "tests/platform/test_device_scope.py")], check=True)

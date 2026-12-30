@@ -1,4 +1,5 @@
-# Local checkout build. Run makepkg from the desktop directory.
+# Maintainer: AccordCode contributors
+# Stable engine version; the official source asset is attached to Android tag 1.0.0.
 pkgname=accordcode-desktop
 pkgver=0.1.5
 pkgrel=1
@@ -6,30 +7,86 @@ pkgdesc='AccordCode CLI, workspace and Council for GTK'
 arch=('x86_64')
 url='https://github.com/erskrayy/accordcode'
 license=('LicenseRef-AccordCode')
-depends=('python-gobject' 'gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'libsecret' 'gcc-libs' 'glibc')
-makedepends=('cargo' 'desktop-file-utils')
-provides=('accordcode')
+depends=('bash' 'bubblewrap' 'ca-certificates' 'coreutils' 'git' 'glib2'
+         'glibc' 'libgcc' 'gtk3' 'libayatana-appindicator' 'libsecret'
+         'org.freedesktop.secrets' 'python' 'python-gobject' 'ripgrep'
+         'util-linux' 'webkit2gtk-4.1')
+makedepends=('rust>=1:1.99.1' 'cmake' 'ninja' 'perl' 'pkgconf' 'desktop-file-utils')
+optdepends=('poppler: PDF reading'
+            'tmux: persistent terminal sessions'
+            'zenity: terminal file picker')
+provides=("accordcode=$pkgver")
 conflicts=('accordcode')
 options=('!debug' '!lto')
+_tag=1.0.0
+_commit=0172ce21591fec17c9f05949bb56173b1500cb86
+source=("$url/releases/download/$_tag/AccordCode-$_tag-source.tar.gz"
+        'aur-update.patch')
+sha256sums=('e20fe4754049ad148f5954871c6fddd3dd0a0127fd7adb05a5fafbe6ddad0f34'
+            '4680e603e192e00f6592a4d4dd7565fad9e78a99086754e0bbba2e240702e336')
+
+prepare() {
+    cd "$srcdir/accordcode-$_tag"
+    # The original immutably pinned release does not contain the AUR integration yet.
+    patch -Np1 -i "$srcdir/aur-update.patch"
+    # Download dependencies exclusively during prepare; never rewrite Cargo.lock.
+    export CARGO_HOME="$srcdir/cargo-home"
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
 
 build() {
-    cd "$startdir/.."
-    # aws-lc requires its own per-file optimization level for jitterentropy.
-    export CFLAGS="${CFLAGS//-O2/}"
-    cargo build --release --locked --bin accordcode --target-dir target
+    cd "$srcdir/accordcode-$_tag"
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    # aws-lc's jitterentropy object must be compiled at its own -O0.
+    # Preserve makepkg hardening flags; remove only standalone optimization flags.
+    local -a flags=() safe=()
+    local flag
+    read -r -a flags <<< "${CFLAGS:-}"
+    for flag in "${flags[@]}"; do
+        case "$flag" in
+            -O|-O[0-9]*|-Og|-Os|-Oz|-Ofast) ;;
+            *) safe+=("$flag") ;;
+        esac
+    done
+    export CFLAGS="${safe[*]}"
+    # Strip absolute build/cache locations out of Rust panic paths. Preserve
+    # existing makepkg Rust flags, including paths containing whitespace.
+    local encoded="${CARGO_ENCODED_RUSTFLAGS:-}" sep=$'\x1f'
+    if [[ ! -v CARGO_ENCODED_RUSTFLAGS && -n "${RUSTFLAGS:-}" ]]; then
+        local -a rustflags=()
+        read -r -a rustflags <<< "$RUSTFLAGS"
+        printf -v encoded '%s' "${rustflags[0]}"
+        for flag in "${rustflags[@]:1}"; do encoded+="$sep$flag"; done
+    fi
+    [[ -z "$encoded" ]] || encoded+="$sep"
+    export CARGO_ENCODED_RUSTFLAGS="${encoded}--remap-path-prefix=$srcdir=/usr/src/accordcode"
+    cargo build --release --frozen --target x86_64-unknown-linux-gnu --bin accordcode
 }
 
 check() {
-    desktop-file-validate "$startdir/accordcode.desktop"
-    /usr/bin/python3 -I "$startdir/desktop.py" --help >/dev/null
-    "$startdir/../target/release/accordcode" --version
+    cd "$srcdir/accordcode-$_tag"
+    desktop-file-validate desktop/accordcode.desktop
+    python -I desktop/desktop.py --help >/dev/null
+    python tests/platform/test_desktop_update.py
+    local binary="$srcdir/target/x86_64-unknown-linux-gnu/release/accordcode"
+    local version
+    version="$("$binary" --version)"
+    [[ "$version" == "accordcode $pkgver" || "$version" == "accordcode $pkgver ("*")" ]]
+    ACCORDCODE_BIN="$binary" python -I desktop/desktop.py --version
 }
 
 package() {
-    cd "$startdir/.."
-    install -Dm755 target/release/accordcode "$pkgdir/usr/lib/accordcode/accordcode"
-    install -Dm755 desktop/desktop.py "$pkgdir/usr/lib/accordcode/desktop/desktop.py"
-    install -m644 desktop/native_clients.py desktop/native_rpc.py desktop/update_check.py "$pkgdir/usr/lib/accordcode/desktop/"
+    cd "$srcdir/accordcode-$_tag"
+    local lib="$pkgdir/usr/lib/accordcode"
+    install -Dm755 "$srcdir/target/x86_64-unknown-linux-gnu/release/accordcode" "$lib/accordcode"
+    install -Dm755 desktop/desktop.py "$lib/desktop/desktop.py"
+    install -m644 desktop/native_clients.py desktop/native_rpc.py desktop/update_check.py "$lib/desktop/"
+    install -Dm644 assets/accordcode-logo.png "$lib/assets/accordcode-logo.png"
+    install -Dm644 assets/accordcode-logo.svg "$lib/assets/accordcode-logo.svg"
+    printf '%s\n' "$_commit" > "$lib/revision"
+    printf '%s\n' "$pkgver" > "$lib/version"
+    printf '%s\n' pacman > "$lib/install-method"
     install -d "$pkgdir/usr/bin"
     ln -s ../lib/accordcode/desktop/desktop.py "$pkgdir/usr/bin/accordcode-desktop"
     ln -s ../lib/accordcode/accordcode "$pkgdir/usr/bin/accordcode"

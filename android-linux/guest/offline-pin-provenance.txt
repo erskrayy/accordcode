@@ -1,0 +1,49 @@
+AccordCode embedded Debian dependency pin provenance
+Image: https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-arm64-20261217-2695.qcow2
+Official checksums: https://cloud.debian.org/images/cloud/trixie/20261217-2695/SHA512SUMS
+Image bytes: 339214336
+Image SHA512: d9edec26f04bb196caa6d49e351be5b2b1e34db01cfb954b4a70da605b4c64e2128b7520c8ca25e226da2c504ca56c35df186c3ee62368aa62b5a615c283135c
+Pristine dpkg status SHA256: 33546382333f8ce5b4f1e545aa72a4093618de4672cbc469209bf9191995df6e
+Dependency request: bubblewrap gnome-keyring libsecret-tools dbus python3 git curl ca-certificates (APT --no-install-recommends, arm64, pristine image dpkg status).
+
+Signed metadata: deb.debian.org_debian-security_dists_trixie-security_InRelease
+SHA256: 5bbc438af8be20713efa039a2a2b12bd256ef19a073b6f2978355cf546213b6a
+Suite: stable-security
+Codename: trixie-security
+Date: Tue, 29 Dec 2026 13:03:14 UTC
+Valid-Until: Tue, 05 Jan 2027 13:03:14 UTC
+ e7b58cea8f5df66e4731e9c24305094e20cd4909a77a085735cac7f4cfff14b6  2326840 main/binary-arm64/Packages
+
+Signed metadata: deb.debian.org_debian_dists_trixie-updates_InRelease
+SHA256: d44655e8ab4d815e3e68b1f06bf68673763b815dc38480149286515d4b8cfd33
+Suite: stable-updates
+Codename: trixie-updates
+Date: Tue, 29 Dec 2026 08:10:14 UTC
+Valid-Until: Tue, 05 Jan 2027 08:10:14 UTC
+ 7f1dd99bbd1a0416d39499892ec12ff38d80637029114d234c38972bba8ae041     2351 main/binary-arm64/Packages
+
+Signed metadata: deb.debian.org_debian_dists_trixie_InRelease
+SHA256: bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870
+Suite: stable
+Codename: trixie
+Date: Sat, 21 Nov 2026 09:15:44 UTC
+ 0acef0390edcc88ec243516960a8530d5938a1fe63ce9859653ff8b68b55ec0b 56177790 main/binary-arm64/Packages
+
+Official Debian archive keyring signature checks:
+gpg:                using RSA key 4CB50190207B4758A3F73A796ED0E7B82643E131
+gpg: Good signature from "Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>" [unknown]
+gpg:                using RSA key B8E5F13176D2A7A75220028078DBA3BC47EF2265
+gpg: Good signature from "Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>" [unknown]
+gpg:                using EDDSA key 41587F7DB8C774BCCF131416762F67A0B2C39DE4
+gpg: Good signature from "Debian Stable Release Key (13/trixie) <debian-release@lists.debian.org>" [unknown]
+gpg:                using RSA key 4CB50190207B4758A3F73A796ED0E7B82643E131
+gpg: Good signature from "Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>" [unknown]
+gpg:                using RSA key B8E5F13176D2A7A75220028078DBA3BC47EF2265
+gpg: Good signature from "Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>" [unknown]
+gpg:                using RSA key B0CAB9266E8C3929798B3EEEBDE6D2B9216EC7A8
+gpg: Good signature from "Debian Security Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>" [unknown]
+gpg:                using RSA key 89C87ACEA5DD6B8E6A7068808E9F831205B4BA95
+gpg: Good signature from "Debian Security Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>" [unknown]
+All package fields matched signed index SHA256 and size.
+Package count: 106; bytes: 47985476.
+runtime-manifest.json SHA256: 4e18ac1b8c6900b3c52a1df6ff20efae6ab90c13e2c7d1403f49ec597117a20c

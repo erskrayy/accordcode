@@ -2,6 +2,7 @@
 """Pure update checker tests; no network or GUI required."""
 import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -27,6 +28,17 @@ class UpdateTest(unittest.TestCase):
             request=opener.return_value.open.call_args.args[0]
             self.assertEqual(request.full_url,update_check.SOURCE)
             self.assertNotIn("Authorization",request.headers)
+    def test_package_manager_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_text, command = update_check.update_instructions(root)
+            self.assertEqual(command, update_check.INSTALL_COMMAND)
+            self.assertIn("CLI and Desktop", source_text)
+            (root / "install-method").write_text("pacman\n")
+            package_text, command = update_check.update_instructions(root)
+            self.assertIsNone(command)
+            self.assertIn("AUR", package_text)
+            self.assertIn("Do not run", package_text)
     def test_redirect(self):
         with self.assertRaises(OSError):
             update_check.NoRedirect().redirect_request(None,None,302,"",{}, "https://evil.invalid/")

@@ -1,19 +1,21 @@
 use std::{
     convert::Infallible,
     fs,
-    io::Write,
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
-use accordcode_domain::{AccordError, ErrorKind, Result};
+use accordcode_domain::{
+    AccordError, ApiProtocol, ConnectionId, ConnectionStore, ErrorKind, Result, SecretValue,
+};
 use hyper::{
     Request, Response, StatusCode,
     body::{Body, Bytes, Frame, Incoming},
@@ -87,9 +89,9 @@ struct DeviceDocument {
 }
 
 struct AppState {
+    harnesses: super::harness::Harnesses,
     platform: Arc<Platform>,
     admin_token_hash: [u8; 32],
-    devices: Mutex<DeviceDocument>,
     devices_path: PathBuf,
     max_body: usize,
     shutdown: watch::Sender<bool>,
@@ -214,26 +216,80 @@ impl AppState {
         ))
     }
 
+    // Every request reloads the workspace registry while holding a per-workspace
+    // file lock, so a second server instance cannot resurrect stale approvals.
+    fn devices(&self, write: bool) -> Result<(fs::File, DeviceDocument)> {
+        let busy = || AccordError::invalid("Device registry is busy. Refresh and retry.");
+        let failure = || AccordError::invalid("Cannot read device registry");
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(self.devices_path.with_extension("lock"))
+            .map_err(|_| failure())?;
+        if !lock.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+            return Err(failure());
+        }
+        if write {
+            lock.try_lock().map_err(|_| busy())?;
+        } else {
+            lock.try_lock_shared().map_err(|_| busy())?;
+        }
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&self.devices_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((lock, DeviceDocument::default()));
+            }
+            Err(_) => return Err(failure()),
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+            return Err(failure());
+        }
+        let mut bytes = Vec::new();
+        file.take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| failure())?;
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(failure());
+        }
+        let document = serde_json::from_slice(&bytes).map_err(|_| failure())?;
+        Ok((lock, document))
+    }
+
+    // Caller must retain the registry lock for the entire read/modify/write.
     fn save_devices(&self, document: &DeviceDocument) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(document)
             .map_err(|_| AccordError::invalid("Cannot serialize device registry"))?;
-        let temporary = self.devices_path.with_extension("json.tmp");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|_| AccordError::invalid("Cannot write device registry"))?;
+        let failure = || AccordError::invalid("Cannot commit device registry");
+        let mut file =
+            tempfile::NamedTempFile::new_in(&self.platform.storage).map_err(|_| failure())?;
         file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&temporary, &self.devices_path))
-            .map_err(|_| AccordError::invalid("Cannot commit device registry"))?;
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|_| failure())?;
+        file.persist(&self.devices_path).map_err(|_| failure())?;
+        fs::File::open(&self.platform.storage)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| failure())?;
         Ok(())
+    }
+
+    fn device_still_approved(&self, id: &str) -> bool {
+        self.devices(false).is_ok_and(|(_lock, document)| {
+            document
+                .devices
+                .iter()
+                .any(|device| device.id == id && device.status == "approved")
+        })
     }
 }
 
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 struct ChannelBody {
     rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
@@ -314,6 +370,33 @@ fn accord_error(error: AccordError) -> Resp {
     error_response(status, &kind, &error.message)
 }
 
+fn harness_error(error: super::harness::HarnessError) -> Resp {
+    use super::harness::HarnessError::*;
+    match error {
+        Unavailable => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Optional harness manager is unavailable in this workspace",
+        ),
+        Invalid => bad_request("Invalid harness request"),
+        Busy => error_response(
+            StatusCode::CONFLICT,
+            "busy",
+            "A harness operation is already active or its input queue is full",
+        ),
+        Missing => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Unknown or closed harness operation",
+        ),
+        Failed => error_response(
+            StatusCode::BAD_GATEWAY,
+            "harness_error",
+            "The guest harness operation failed",
+        ),
+    }
+}
+
 fn bad_request(message: &str) -> Resp {
     error_response(StatusCode::BAD_REQUEST, "invalid_input", message)
 }
@@ -381,7 +464,7 @@ fn authorize(headers: &hyper::HeaderMap, state: &AppState) -> std::result::Resul
     if constant_time_eq(&digest, &state.admin_token_hash) {
         return Ok(Caller::Admin);
     }
-    let document = state.devices.lock().unwrap();
+    let (_lock, document) = state.devices(false).map_err(accord_error)?;
     let token_hex = hex(&digest);
     if let Some(device) = document
         .devices
@@ -416,6 +499,152 @@ impl Caller {
             Caller::PendingDevice(_) => Err(forbidden("Device authorization is pending approval")),
         }
     }
+}
+
+struct NewConnection {
+    name: String,
+    base_url: String,
+    protocol: ApiProtocol,
+    model_ids: Vec<String>,
+    key: Option<SecretValue>,
+}
+
+fn parse_connection(mut value: Value, editing: bool) -> std::result::Result<NewConnection, Resp> {
+    let fields = value
+        .as_object_mut()
+        .ok_or_else(|| bad_request("Expected connection fields"))?;
+    if !(fields.len() == 5 || (editing && fields.len() == 4))
+        || fields.keys().any(|name| {
+            !matches!(
+                name.as_str(),
+                "name" | "base_url" | "protocol" | "model_ids" | "api_key"
+            )
+        })
+    {
+        return Err(bad_request(
+            "Expected name, base_url, protocol, model_ids and api_key",
+        ));
+    }
+    // Take ownership directly, avoiding an additional copy of the secret.
+    let secret = match fields.remove("api_key") {
+        Some(Value::String(key)) if editing && key.is_empty() => None,
+        Some(Value::String(key)) => Some(
+            SecretValue::from_bytes(key.into_bytes())
+                .map_err(|_| bad_request("API key must not be empty"))?,
+        ),
+        None if editing => None,
+        _ => return Err(bad_request("Expected API key string")),
+    };
+    if secret.as_ref().is_some_and(|key| {
+        key.expose().len() > 4096 || key.expose().iter().any(|b| !b.is_ascii_graphic())
+    }) {
+        return Err(bad_request(
+            "Invalid API key format (printable ASCII without spaces)",
+        ));
+    }
+    let string = |key: &str, limit: usize| -> std::result::Result<String, Resp> {
+        let value = fields
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|x| !x.is_empty() && x.len() <= limit && !x.chars().any(char::is_control))
+            .ok_or_else(|| bad_request("Invalid connection name or endpoint"))?;
+        Ok(value.to_owned())
+    };
+    let name = string("name", 120)?;
+    let base_url = string("base_url", 2048)?;
+    let protocol = serde_json::from_value::<ApiProtocol>(
+        fields
+            .remove("protocol")
+            .ok_or_else(|| bad_request("Missing protocol"))?,
+    )
+    .map_err(|_| bad_request("Unsupported connection protocol"))?;
+    let model_ids = fields
+        .get("model_ids")
+        .and_then(Value::as_array)
+        .filter(|models| !models.is_empty() && models.len() <= 32)
+        .ok_or_else(|| bad_request("Provide 1–32 model IDs"))?
+        .iter()
+        .map(|model| {
+            model
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+                .map(str::to_owned)
+                .ok_or_else(|| bad_request("Invalid model ID"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(NewConnection {
+        name,
+        base_url,
+        protocol,
+        model_ids,
+        key: secret,
+    })
+}
+
+fn connection_id(value: &str) -> std::result::Result<ConnectionId, Resp> {
+    ConnectionId::try_from(value.to_owned()).map_err(accord_error)
+}
+
+fn discovery_failure_code(error: &AccordError) -> &'static str {
+    let message = error.message.as_str();
+    if message.starts_with("API key rejected") {
+        "unauthorized"
+    } else if message.starts_with("/models is not supported") {
+        "models_unsupported"
+    } else if message.starts_with("Provider endpoint path") {
+        "invalid_endpoint"
+    } else if message.starts_with("DNS lookup failed") {
+        "dns"
+    } else if message.starts_with("TLS connection failed") {
+        "tls"
+    } else if message.starts_with("Service request timed out") {
+        "timeout"
+    } else if message.starts_with("Service unavailable") {
+        "unreachable"
+    } else if error.kind == ErrorKind::Storage {
+        "secret_unavailable"
+    } else {
+        "provider_error"
+    }
+}
+
+fn edit_connection_profile(
+    old: &accordcode_domain::ConnectionProfile,
+    input: &NewConnection,
+) -> Result<accordcode_domain::ConnectionProfile> {
+    if !matches!(&old.auth, accordcode_domain::Auth::ApiKey(_)) {
+        return Err(AccordError::invalid(
+            "This connection type cannot be edited here",
+        ));
+    }
+    let new_url = url::Url::parse(&input.base_url)
+        .map_err(|_| AccordError::invalid("Invalid endpoint URL"))?;
+    let old_url = url::Url::parse(&old.base_url)
+        .map_err(|_| AccordError::invalid("Existing endpoint is invalid"))?;
+    if new_url.origin() != old_url.origin() {
+        if input.key.is_none() {
+            return Err(AccordError::invalid(
+                "Enter a new API key when changing the provider origin",
+            ));
+        }
+        if !old.headers.is_empty() {
+            return Err(AccordError::invalid(
+                "Create a new connection instead of moving custom headers to a different provider",
+            ));
+        }
+    }
+    let mut edited = old.clone();
+    edited.name = input.name.clone();
+    edited.base_url = input.base_url.clone();
+    edited.protocol = input.protocol;
+    edited.model_ids = input.model_ids.clone();
+    if old.protocol != edited.protocol {
+        edited.client_profile = accordcode_domain::ClientProfile::Default;
+    }
+    accordcode_connections::validate_profile(&edited)?;
+    Ok(edited)
 }
 
 async fn read_json(req: Request<Incoming>, max: usize) -> std::result::Result<Value, Resp> {
@@ -483,6 +712,7 @@ fn sse_response(
     mut shutdown: watch::Receiver<bool>,
     active: Arc<AtomicUsize>,
     drained: Arc<Notify>,
+    device: Option<(Arc<AppState>, String)>,
 ) -> Resp {
     let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(64);
     tokio::spawn(async move {
@@ -501,10 +731,21 @@ fn sse_response(
         // WebKitGTK can hold the last SSE chunk until another frame arrives.
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         tick.tick().await;
+        let still_approved = || {
+            device
+                .as_ref()
+                .is_none_or(|(state, id)| state.device_still_approved(id))
+        };
         loop {
+            if !still_approved() {
+                return;
+            }
             let events = hub.since(last);
             if !events.is_empty() {
                 for event in events {
+                    if !still_approved() {
+                        return;
+                    }
                     if event.id <= last {
                         continue;
                     }
@@ -531,6 +772,9 @@ fn sse_response(
             tokio::select! {
                 _ = shutdown.changed() => {
                     for event in hub.since(last) {
+                        if !still_approved() {
+                            return;
+                        }
                         if event.id <= last {
                             continue;
                         }
@@ -549,6 +793,7 @@ fn sse_response(
                     return;
                 }
                 _ = tick.tick() => {
+                    if !still_approved() { return; }
                     if tx.send(Ok(Frame::data(Bytes::from_static(b": keep-alive\n\n")))).await.is_err() {
                         return;
                     }
@@ -684,7 +929,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             )),
             Caller::PendingDevice(id) => {
                 let status = {
-                    let document = state.devices.lock().unwrap();
+                    let (_lock, document) = state.devices(false).map_err(accord_error)?;
                     document
                         .devices
                         .iter()
@@ -703,7 +948,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 file_access,
             }) => {
                 let status = {
-                    let document = state.devices.lock().unwrap();
+                    let (_lock, document) = state.devices(false).map_err(accord_error)?;
                     document
                         .devices
                         .iter()
@@ -726,6 +971,65 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
     }
 
     let role = caller.role()?;
+    // All session-ID routes (including future endpoints) must pass the same
+    // scope check before they can read data or obtain an event/run handle.
+    if matches!(&role, Role::Device { .. })
+        && let ["api", "v1", "sessions", id, ..] = segments.as_slice()
+    {
+        check_id(id)?;
+        let is_own_session = state
+            .platform
+            .sessions
+            .load(id)
+            .is_ok_and(|(_, session)| Path::new(&session.cwd) == state.platform.cwd);
+        if !is_own_session {
+            return Err(error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Unknown session",
+            ));
+        }
+    }
+    // Original harness actions are available only to the embedded guest's
+    // local administrator. Neither approved nor pending paired devices can use them.
+    if segments.as_slice().starts_with(&["api", "v1", "harnesses"]) {
+        caller.require_admin()?;
+        let h = &state.harnesses;
+        let project = h.available(&state.platform.cwd).map_err(harness_error)?;
+        let value = match segments.as_slice() {
+            ["api", "v1", "harnesses"] if method == hyper::Method::GET => h.status().await,
+            ["api", "v1", "harnesses", "install"] if method == hyper::Method::POST => {
+                h.install(read_json(req, 8192).await?)
+            }
+            ["api", "v1", "harnesses", "jobs", id] if method == hyper::Method::GET => {
+                h.job_status(id)
+            }
+            ["api", "v1", "harnesses", "jobs", id, "cancel"] if method == hyper::Method::POST => {
+                h.job_cancel(id)
+            }
+            ["api", "v1", "harnesses", "terminal"] if method == hyper::Method::POST => {
+                h.start_terminal(&project, read_json(req, 8192).await?)
+                    .await
+            }
+            ["api", "v1", "harnesses", "terminal", id, "poll"] if method == hyper::Method::GET => {
+                h.poll(id)
+            }
+            ["api", "v1", "harnesses", "terminal", id, "input"]
+                if method == hyper::Method::POST =>
+            {
+                h.input(id, read_json(req, 48 * 1024).await?)
+            }
+            _ => {
+                return Err(error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Unknown harness route",
+                ));
+            }
+        }
+        .map_err(harness_error)?;
+        return Ok(json_response(StatusCode::OK, value));
+    }
     match segments.as_slice() {
         ["api", "v1", "desktop", "usage"] if method == hyper::Method::GET => {
             caller.require_admin()?;
@@ -871,6 +1175,152 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 json!({"id":id,"tools":result["tools"]}),
             ))
         }
+        ["api", "v1", "desktop", "connections"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            let store = Arc::clone(&state.platform.store);
+            let output = tokio::task::spawn_blocking(move || {
+                let active = store.selected_connection()?;
+                let list = store.list()?.into_iter().map(|p| json!({
+                    "id": p.id.as_str(), "name": p.name, "base_url": p.base_url, "protocol": p.protocol,
+                    "model_ids": p.model_ids, "active": active.as_ref() == Some(&p.id),
+                    "editable": matches!(p.auth,accordcode_domain::Auth::ApiKey(_))
+                })).collect::<Vec<_>>();
+                Ok::<Value, AccordError>(json!({"connections":list,"active_connection":active.map(|id|id.as_str().to_owned())}))
+            }).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not load connections"))?.map_err(accord_error)?;
+            Ok(json_response(StatusCode::OK, output))
+        }
+        ["api", "v1", "desktop", "connections", id] if method == hyper::Method::PUT => {
+            caller.require_admin()?;
+            let id = connection_id(id)?;
+            let input = parse_connection(read_json(req, 20 * 1024).await?, true)?;
+            let store = Arc::clone(&state.platform.store);
+            let output = tokio::task::spawn_blocking(move || {
+                let old = store.get(&id)?.ok_or_else(|| AccordError::invalid("Unknown connection ID"))?;
+                let edited = edit_connection_profile(&old,&input)?;
+                let saved = store.edit_if_current(&old,&edited,input.key.as_ref())?;
+                let active = store.select_connection(&saved.profile.id).is_ok();
+                Ok::<Value, AccordError>(json!({"id":saved.profile.id.as_str(),"name":saved.profile.name,"active":active,"cleanup_pending":saved.cleanup_pending}))
+            }).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not update connection"))?.map_err(accord_error)?;
+            Ok(json_response(StatusCode::OK, output))
+        }
+        ["api", "v1", "desktop", "connections", id, "activate"]
+            if method == hyper::Method::POST =>
+        {
+            caller.require_admin()?;
+            let id = connection_id(id)?;
+            let store = Arc::clone(&state.platform.store);
+            let active_id = id.as_str().to_owned();
+            tokio::task::spawn_blocking(move || store.select_connection(&id))
+                .await
+                .map_err(|_| {
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage",
+                        "Could not activate connection",
+                    )
+                })?
+                .map_err(accord_error)?;
+            Ok(json_response(
+                StatusCode::OK,
+                json!({"id":active_id,"active":true}),
+            ))
+        }
+        ["api", "v1", "desktop", "connections", id, "test"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let id = connection_id(id)?;
+            let store = Arc::clone(&state.platform.store);
+            let lease = tokio::task::spawn_blocking(move || store.acquire(&id))
+                .await
+                .map_err(|_| {
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage",
+                        "Could not read connection credential",
+                    )
+                })?;
+            let lease = match lease {
+                Ok(lease) => lease,
+                Err(error) => {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        json!({"ok":false,"code":discovery_failure_code(&error)}),
+                    ));
+                }
+            };
+            let expected = lease.profile().model_ids.clone();
+            let output = match accordcode_gateway::check_connection_detailed(&lease).await {
+                Ok(result) => {
+                    let key = std::str::from_utf8(lease.secret().expose()).ok();
+                    let models = result
+                        .models
+                        .into_iter()
+                        .map(|m| m.id)
+                        .filter(|id| {
+                            !id.is_empty()
+                                && id.len() <= 256
+                                && !id.chars().any(char::is_control)
+                                && !key
+                                    .is_some_and(|secret| !secret.is_empty() && id.contains(secret))
+                        })
+                        .take(512)
+                        .collect::<Vec<_>>();
+                    let missing = expected
+                        .iter()
+                        .filter(|id| !models.contains(id))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    // A successful GET model discovery is not a promise that
+                    // generation is supported or that the account has balance.
+                    json!({"ok":missing.is_empty(),"code":if missing.is_empty(){"ok"}else{"missing_model"},"models":models,"missing_models":missing})
+                }
+                Err(error) => {
+                    let mut result = json!({"ok":false,"code":discovery_failure_code(&error)});
+                    if let Some(status) = error
+                        .message
+                        .strip_prefix("Service returned HTTP ")
+                        .and_then(|s| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .filter(|n| (100..=599).contains(n))
+                    {
+                        result["status"] = json!(status);
+                    }
+                    result
+                }
+            };
+            Ok(json_response(StatusCode::OK, output))
+        }
+        ["api", "v1", "desktop", "connections"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let input = parse_connection(read_json(req, 20 * 1024).await?, false)?;
+            let store = Arc::clone(&state.platform.store);
+            let output = tokio::task::spawn_blocking(move || {
+                let saved = store.create(
+                    input.name,
+                    input.base_url,
+                    input.protocol,
+                    input.model_ids,
+                    input
+                        .key
+                        .as_ref()
+                        .ok_or_else(|| AccordError::invalid("API key must not be empty"))?,
+                )?;
+                let selected = store.select_connection(&saved.profile.id).is_ok();
+                Ok::<Value, AccordError>(json!({
+                    "id": saved.profile.id.as_str(), "name": saved.profile.name,
+                    "active": selected, "cleanup_pending": saved.cleanup_pending
+                }))
+            })
+            .await
+            .map_err(|_| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage",
+                    "Could not save connection",
+                )
+            })?
+            .map_err(accord_error)?;
+            Ok(json_response(StatusCode::CREATED, output))
+        }
         ["api", "v1", "models"] if method == hyper::Method::GET => state
             .platform
             .connections_snapshot()
@@ -885,8 +1335,13 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             };
             state
                 .platform
-                .list_sessions(archived, current)
-                .map(|sessions| {
+                .list_sessions(archived, current || matches!(&role, Role::Device { .. }))
+                .map(|mut sessions| {
+                    // Device scope is the canonical path recorded when the
+                    // session was created, not a mutable historical alias.
+                    if matches!(&role, Role::Device { .. }) {
+                        sessions.retain(|meta| Path::new(&meta.cwd) == state.platform.cwd);
+                    }
                     json_response(
                         StatusCode::OK,
                         json!({"sessions": sessions, "archived": archived}),
@@ -1079,6 +1534,10 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 state.shutdown.subscribe(),
                 Arc::clone(&state.active_requests),
                 Arc::clone(&state.drained),
+                match &role {
+                    Role::Device { id, .. } => Some((Arc::clone(&state), id.clone())),
+                    Role::Admin => None,
+                },
             ))
         }
         ["api", "v1", "sessions", id, "permissions", request_id]
@@ -1234,7 +1693,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         }
         ["api", "v1", "devices"] if method == hyper::Method::GET => {
             caller.require_admin()?;
-            let document = state.devices.lock().unwrap();
+            let (_lock, document) = state.devices(false).map_err(accord_error)?;
             let devices: Vec<_> = document
                 .devices
                 .iter()
@@ -1255,7 +1714,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             caller.require_admin()?;
             let code = random_hex()[..8].to_owned();
             let expires_at = unix_seconds() + PAIRING_TTL_SECONDS;
-            let mut document = state.devices.lock().unwrap();
+            let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
             let now = unix_seconds();
             document
                 .pairings
@@ -1278,7 +1737,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .get("allow_files")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut document = state.devices.lock().unwrap();
+            let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
             let device = document
                 .devices
                 .iter_mut()
@@ -1299,7 +1758,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         }
         ["api", "v1", "devices", id] if method == hyper::Method::DELETE => {
             caller.require_admin()?;
-            let mut document = state.devices.lock().unwrap();
+            let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
             let before = document.devices.len();
             document.devices.retain(|device| device.id != *id);
             if document.devices.len() == before {
@@ -1341,7 +1800,7 @@ fn handle_pair(body: Value, state: &Arc<AppState>) -> std::result::Result<Resp, 
         .filter(|code| !code.is_empty())
         .ok_or_else(|| bad_request("Expected pairing code"))?;
     let code_hash = hash_token_hex(code);
-    let mut document = state.devices.lock().unwrap();
+    let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
     let now = unix_seconds();
     let pairing = document
         .pairings
@@ -1590,6 +2049,10 @@ fn openapi_spec() -> Value {
             },
             "/desktop/mcp/test":{"post":{"summary":"Explicitly launch an installed MCP stdio server and list tools (admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
             "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
+            "/desktop/connections": {"get":{"summary":"List editable connection metadata (administrator only; no secrets)","responses":{"200":{"description":"OK"}}},"post": {"summary": "Create API connection in secure local vault (administrator only; never returns credentials)", "responses": {"201": {"description":"Created"}, "400": {"description":"Invalid request"}, "403":{"description":"Administrator required"}}}},
+            "/desktop/connections/{id}": {"put":{"summary":"Edit connection metadata and optionally replace API key (administrator only)","responses":{"200":{"description":"Updated"}}}},
+            "/desktop/connections/{id}/activate": {"post":{"summary":"Activate saved connection (administrator only)","responses":{"200":{"description":"OK"}}}},
+            "/desktop/connections/{id}/test": {"post":{"summary":"Read-only provider model discovery (no inference; administrator only)","responses":{"200":{"description":"Sanitized verification result"}}}},
             "/sessions": {
                 "get": {
                     "summary": "List sessions",
@@ -1766,16 +2229,21 @@ pub async fn run(options: ServerOptions) -> Result<()> {
     }
     let platform =
         Arc::new(Platform::open(options.storage.clone(), options.cwd, options.access).await?);
-    let devices_path = platform.storage.join("devices.json");
-    let document: DeviceDocument = fs::read(&devices_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    // The path is canonicalized by Platform::open. Never import the legacy
+    // global devices.json because its tokens/codes have no workspace consent.
+    let workspace = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        platform.cwd.as_os_str().as_encoded_bytes(),
+    );
+    let devices_path = platform.storage.join(format!(
+        "devices-workspace-{}.json",
+        hex(workspace.as_ref())
+    ));
     let (shutdown, _) = watch::channel(false);
     let state = Arc::new(AppState {
+        harnesses: super::harness::Harnesses::new(options.host.is_loopback()),
         platform,
         admin_token_hash: hash_token(&token),
-        devices: Mutex::new(document),
         devices_path,
         max_body: MAX_BODY_BYTES,
         shutdown,
@@ -1825,6 +2293,7 @@ pub async fn run(options: ServerOptions) -> Result<()> {
             }
         }
     }
+    state.harnesses.shutdown().await;
     state.platform.shutdown().await;
     let _ = state.shutdown.send(true);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1979,4 +2448,94 @@ pub async fn command(args: &[String]) -> Result<()> {
         Err(error) => return Err(error),
     };
     run(options).await
+}
+
+#[cfg(test)]
+mod connection_edit_tests {
+    use super::*;
+    use accordcode_domain::{Auth, ClientProfile, ConnectionProfile, SecretRef};
+    use std::collections::BTreeMap;
+
+    fn example_profile() -> ConnectionProfile {
+        ConnectionProfile {
+            id: "fixture".to_owned().try_into().unwrap(),
+            name: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com".into(),
+            protocol: ApiProtocol::OpenAiChatCompletions,
+            client_profile: ClientProfile::Default,
+            auth: Auth::ApiKey(SecretRef::try_from("fixture".to_owned()).unwrap()),
+            model_ids: vec!["deepseek-flash".into()],
+            headers: BTreeMap::new(),
+            model_cache: None,
+        }
+    }
+    fn form(url: &str, key: Option<&str>) -> Value {
+        let mut value = json!({"name":"DeepSeek updated","base_url":url,"protocol":"open_ai_chat_completions","model_ids":["deepseek-flash"]});
+        if let Some(key) = key {
+            value["api_key"] = json!(key);
+        }
+        value
+    }
+    #[test]
+    fn edit_form_key_origin_and_validation() {
+        let old = example_profile();
+        let input = parse_connection(form("https://api.deepseek.com/v1", None), true)
+            .ok()
+            .unwrap();
+        let edited = edit_connection_profile(&old, &input).unwrap();
+        assert_eq!(edited.id, old.id);
+        assert_eq!(edited.auth, old.auth);
+        assert_eq!(edited.base_url, "https://api.deepseek.com/v1");
+        let input = parse_connection(form("https://api.deepseek.com/v1", Some("")), true)
+            .ok()
+            .unwrap();
+        assert!(input.key.is_none());
+        assert!(parse_connection(form("https://api.deepseek.com", None), false).is_err());
+        assert!(parse_connection(form("https://api.deepseek.com", Some("bad key")), true).is_err());
+        let moved = parse_connection(form("https://other.invalid/v1", None), true)
+            .ok()
+            .unwrap();
+        assert!(edit_connection_profile(&old, &moved).is_err());
+        let moved = parse_connection(
+            form("https://other.invalid/v1", Some("dummy-test-only-key")),
+            true,
+        )
+        .ok()
+        .unwrap();
+        assert!(edit_connection_profile(&old, &moved).is_ok());
+        let mut custom = old.clone();
+        custom
+            .headers
+            .insert("x-custom".into(), "dummy-private".into());
+        assert!(edit_connection_profile(&custom, &moved).is_err());
+        assert!(connection_id("../secret").is_err());
+        assert!(connection_id("test_123").is_ok());
+    }
+    #[test]
+    fn discovery_diagnostics_do_not_forward_untrusted_message() {
+        for (message, code) in [
+            ("API key rejected (ключ отклонён)", "unauthorized"),
+            ("/models is not supported here", "models_unsupported"),
+            (
+                "Provider endpoint path does not match the selected API protocol",
+                "invalid_endpoint",
+            ),
+            ("DNS lookup failed for provider", "dns"),
+            ("TLS connection failed during model discovery", "tls"),
+            (
+                "Service request timed out during model discovery",
+                "timeout",
+            ),
+            ("Service unavailable during model discovery", "unreachable"),
+            ("arbitrary provider secret text", "provider_error"),
+        ] {
+            assert_eq!(
+                discovery_failure_code(&AccordError {
+                    kind: ErrorKind::Transport,
+                    message: message.to_owned()
+                }),
+                code
+            );
+        }
+    }
 }

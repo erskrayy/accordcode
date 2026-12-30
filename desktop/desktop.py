@@ -25,7 +25,7 @@ from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, GLib, GLibUnix
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_clients import ClientWindow
 from native_rpc import read_bootstrap, stop_process
-from update_check import check as check_source_update, INSTALL_COMMAND
+from update_check import check as check_source_update, update_instructions
 
 HOST_DIR = Path(__file__).resolve().parent
 PACKAGED_BIN = HOST_DIR.parent / "accordcode"
@@ -357,12 +357,13 @@ class Desktop:
             dialog = Gtk.MessageDialog(transient_for=window, modal=True,
                 text="Update available" if available else "AccordCode is up to date",
                 message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE)
+            instructions, command = update_instructions(HOST_DIR.parent)
             dialog.format_secondary_text(f"Installed: {current}\nLatest source: {latest}" +
-                ("\n\nUse the official installation command to update both CLI and Desktop." if available else ""))
-            if available:
+                (f"\n\n{instructions}" if available else ""))
+            if available and command:
                 dialog.add_button("Copy update command", Gtk.ResponseType.APPLY)
-            if dialog.run() == Gtk.ResponseType.APPLY:
-                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(INSTALL_COMMAND, -1)
+            if dialog.run() == Gtk.ResponseType.APPLY and command:
+                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(command, -1)
             dialog.destroy()
             return False
 

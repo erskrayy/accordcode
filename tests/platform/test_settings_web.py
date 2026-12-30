@@ -72,6 +72,7 @@ def main():
             subprocess.run(["node", str(ROOT / "tests/platform/web_cdp.mjs"), base,
                             token, str(port), "--settings-only", str(plugin), str(work)], check=True, timeout=60)
             assert api(base, token, "GET", "/desktop/workspace")["trusted"] is True
+            assert api(base, token, "GET", "/devices")["devices"] == []
             servers = api(base, token, "GET", "/desktop/mcp")["servers"]
             assert servers == [{"id": "desktop-fixture", "command": "/bin/true",
                                 "args": [], "enabled": False}], servers

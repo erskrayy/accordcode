@@ -35,12 +35,8 @@ fn model_endpoints(profile: &accordcode_domain::ConnectionProfile) -> Result<Vec
         .map_err(|_| AccordError::invalid("Invalid connection URL"))?;
     let mut candidates = Vec::new();
     let mut first = base.clone();
-    let path = if first.path().is_empty() {
-        "/models".to_owned()
-    } else {
-        format!("{}/models", first.path().trim_end_matches('/'))
-    };
-    first.set_path(&path);
+    let (prefix, _) = crate::transport::provider_base_path(&base, profile.protocol)?;
+    first.set_path(&format!("{prefix}/models"));
     first.set_query(None);
     first.set_fragment(None);
     candidates.push(first);
@@ -148,8 +144,16 @@ pub async fn fetch_catalog_with_key(
         }
         let response = match request.send().await {
             Ok(response) => response,
-            Err(_) => {
-                last_error = Some("Service unavailable or timed out".to_owned());
+            Err(error) => {
+                last_error = Some(
+                    match crate::transport::network_failure_detail(&error) {
+                        "dns" => "DNS lookup failed for provider",
+                        "tls" => "TLS connection failed during model discovery",
+                        "timeout" => "Service request timed out during model discovery",
+                        _ => "Service unavailable during model discovery",
+                    }
+                    .to_owned(),
+                );
                 continue;
             }
         };

@@ -774,3 +774,5 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
 .council-result > .council-answer.bubble p:last-child { margin-bottom:0; }
 @media(max-width:700px) { .council-run .council-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @container(max-width:420px) { .council-run .council-grid { grid-template-columns:minmax(0,1fr); } }
+
+.settings-card .pairing-code { display:block; font-size:24px; letter-spacing:.18em; font-weight:600; color:var(--text); padding:8px 0; user-select:all; overflow-wrap:anywhere; }
