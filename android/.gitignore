@@ -1,0 +1,8 @@
+/build/
+*.keystore
+*.jks
+/app/src/main/jniLibs/
+/app/src/main/assets/qemu-data/
+/app/src/main/assets/third-party-licenses/
+/app/src/main/assets/embedded-guest/accordcode-linux-aarch64
+/app/src/main/assets/embedded-guest/engine.sha256

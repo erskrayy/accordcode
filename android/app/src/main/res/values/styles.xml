@@ -1,0 +1,36 @@
+<resources>
+    <style name="AccordTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#14171D</item>
+        <item name="android:navigationBarColor">#14171D</item>
+        <item name="android:windowBackground">#14171D</item>
+        <item name="android:colorAccent">#AEC6FF</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:alertDialogTheme">@style/AccordDialogDark</item>
+        <item name="android:colorControlNormal">#C2C6D1</item>
+    </style>
+    <style name="AccordLightTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#F9F9FF</item>
+        <item name="android:navigationBarColor">#F9F9FF</item>
+        <item name="android:windowBackground">#F9F9FF</item>
+        <item name="android:colorAccent">#3C5DAD</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:alertDialogTheme">@style/AccordDialogLight</item>
+        <item name="android:colorControlNormal">#444754</item>
+    </style>
+    <style name="AccordDialogDark" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_dark</item>
+        <item name="android:colorAccent">#AEC6FF</item>
+        <item name="android:colorBackgroundFloating">#272A32</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+    <style name="AccordDialogLight" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_light</item>
+        <item name="android:colorAccent">#3C5DAD</item>
+        <item name="android:colorBackgroundFloating">#E9EAF2</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

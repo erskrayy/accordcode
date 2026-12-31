@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AccordCode
+Comment=Local coding agent
+Exec=/usr/bin/accordcode-desktop
+Icon=accordcode
+Terminal=false
+Categories=Development;
+StartupWMClass=accordcode

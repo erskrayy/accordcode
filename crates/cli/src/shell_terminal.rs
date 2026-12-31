@@ -1,0 +1,1057 @@
+//! Shell execution and persistent PTY jobs. util-linux's script(1) creates a
+//! real controlling terminal inside the original Bubblewrap PID namespace;
+//! this avoids unsafe fork/setsid hooks in the multithreaded agent.
+use crate::{
+    shell_env,
+    tools::{ToolAccess, ToolOutcome, ToolRuntime, safe_workspace},
+};
+use accordcode_domain::Cancellation;
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::{Pid, getuid},
+};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    fs,
+    io::Write,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
+
+const CONTEXT_BYTES: usize = 28_000;
+const LOG_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SESSIONS: usize = 16;
+const MAX_SCOPE_SESSIONS: usize = 4;
+const PTY_AGENT: &str = "/tmp/accordcode-ssh-agent.sock";
+type Sender = mpsc::UnboundedSender<(&'static str, String)>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Scope {
+    session: String,
+    root: PathBuf,
+    policy: String,
+}
+impl Scope {
+    pub(crate) fn new(session: &str, root: &Path, access: &ToolAccess) -> Self {
+        Self {
+            session: session.into(),
+            root: root.into(),
+            policy: serde_json::to_string(access).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    prefix: Vec<u8>,
+    tail: Vec<u8>,
+    total: u64,
+    streamed: usize,
+    file: Option<tempfile::NamedTempFile>,
+    persisted: Option<PathBuf>,
+    log_failed: bool,
+}
+impl Capture {
+    fn append(&mut self, stream: &'static str, bytes: &[u8], tx: Option<&Sender>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.file.is_none() && self.persisted.is_none() && !self.log_failed {
+            match tempfile::Builder::new()
+                .prefix("accordcode-output-")
+                .tempfile_in("/tmp")
+            {
+                Ok(file) => self.file = Some(file),
+                Err(_) => self.log_failed = true,
+            }
+        }
+        if self.total < LOG_BYTES
+            && let Some(file) = self.file.as_mut()
+        {
+            let take = (LOG_BYTES - self.total).min(bytes.len() as u64) as usize;
+            if file.write_all(&bytes[..take]).is_err() {
+                self.log_failed = true;
+            }
+        }
+        self.total = self.total.saturating_add(bytes.len() as u64);
+        let n = bytes
+            .len()
+            .min(CONTEXT_BYTES.saturating_sub(self.prefix.len()));
+        self.prefix.extend_from_slice(&bytes[..n]);
+        if bytes.len() >= CONTEXT_BYTES {
+            self.tail = bytes[bytes.len() - CONTEXT_BYTES..].to_vec();
+        } else {
+            let excess = self
+                .tail
+                .len()
+                .saturating_add(bytes.len())
+                .saturating_sub(CONTEXT_BYTES);
+            self.tail.drain(..excess);
+            self.tail.extend_from_slice(bytes);
+        }
+        if let Some(tx) = tx {
+            let n = bytes.len().min(CONTEXT_BYTES.saturating_sub(self.streamed));
+            if n > 0 {
+                self.streamed += n;
+                let _ = tx.send((stream, String::from_utf8_lossy(&bytes[..n]).into_owned()));
+            }
+        }
+    }
+    fn finish(&mut self) {
+        if let Some(mut file) = self.file.take()
+            && self.total > CONTEXT_BYTES as u64
+        {
+            if file.flush().is_err() {
+                self.log_failed = true;
+            }
+            match file.keep() {
+                Ok((_file, path)) => self.persisted = Some(path),
+                Err(_) => self.log_failed = true,
+            }
+        }
+    }
+    fn view(&self, tail: bool) -> String {
+        let bytes = if tail { &self.tail } else { &self.prefix };
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        // A lossy conversion can expand invalid UTF-8; cap model-visible chars.
+        if text.chars().count() > CONTEXT_BYTES {
+            text = text.chars().take(CONTEXT_BYTES).collect();
+        }
+        if self.total > bytes.len() as u64 {
+            text.push_str(&format!(
+                "\n… output truncated; {} bytes produced",
+                self.total
+            ));
+            if let Some(path) = self
+                .persisted
+                .as_deref()
+                .or_else(|| self.file.as_ref().map(|f| f.path()))
+            {
+                text.push_str(&format!("; private log: {}", path.display()));
+            }
+            if self.total > LOG_BYTES {
+                text.push_str(" (log capped at 64 MiB)");
+            }
+            if self.log_failed {
+                text.push_str(" (log incomplete)");
+            }
+            text.push('\n');
+        }
+        text
+    }
+}
+fn preflight(root: &Path, access: &ToolAccess) -> Result<(), String> {
+    if access.read_only() {
+        return Err("Shell disabled in read-only mode".into());
+    }
+    for dir in std::iter::once(root).chain(access.extra_dirs.iter().map(PathBuf::as_path)) {
+        if !safe_workspace(dir) || dir.canonicalize().as_deref().ok() != Some(dir) {
+            return Err("bash requires an unchanged non-system workspace".into());
+        }
+    }
+    if !Path::new("/usr/bin/bwrap").is_file() {
+        return Err("Install Bubblewrap (bwrap) to run shell tools safely".into());
+    }
+    Ok(())
+}
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Add existing absolute PATH directories that are intentionally user binary
+/// directories, never bind the whole home, .config, .ssh, /run or /tmp.
+fn bind_user_bins(cmd: &mut tokio::process::Command, snap: &shell_env::Snapshot) {
+    let Some(home) = snap.home().and_then(|p| p.canonicalize().ok()) else {
+        return;
+    };
+    for part in std::env::split_paths(&snap.path()) {
+        if !part.starts_with(&home) || part == home {
+            continue;
+        }
+        let Some(actual) = part.canonicalize().ok() else {
+            continue;
+        };
+        if !actual.starts_with(&home) || actual == home || !actual.is_dir() {
+            continue;
+        }
+        let restricted = [
+            ".ssh",
+            ".gnupg",
+            ".config",
+            ".cache",
+            ".local/share/keyrings",
+        ];
+        if restricted
+            .iter()
+            .any(|r| part.starts_with(home.join(r)) || actual.starts_with(home.join(r)))
+        {
+            continue;
+        }
+        // Ordinary user- or toolchain-specific bin dirs only, not arbitrary
+        // sensitive directories accidentally inserted into PATH.
+        if part.file_name() != Some(OsStr::new("bin"))
+            && part.file_name() != Some(OsStr::new("shims"))
+        {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&actual) else {
+            continue;
+        };
+        if meta.uid() != getuid().as_raw() {
+            continue;
+        }
+        cmd.arg("--ro-bind").arg(&actual).arg(&part);
+        // Toolchain executables sometimes symlink into their installation.
+        if actual != part {
+            cmd.arg("--ro-bind").arg(&actual).arg(&actual);
+        }
+    }
+}
+fn bind_toolchain_runtime(cmd: &mut tokio::process::Command, snap: &shell_env::Snapshot) {
+    let Some(home) = snap.home().and_then(|home| home.canonicalize().ok()) else {
+        return;
+    };
+    if !fs::metadata(&home).is_ok_and(|m| m.uid() == getuid().as_raw()) {
+        return;
+    }
+    for name in [
+        ".rustup/toolchains",
+        ".rustup/settings.toml",
+        ".nvm/versions/node",
+        ".pyenv/versions",
+        ".pyenv/shims",
+        ".pyenv/bin",
+        ".pyenv/libexec",
+        ".pyenv/version",
+        ".npm-global/lib/node_modules",
+        ".npm-packages/lib/node_modules",
+        ".local/lib/node_modules",
+        ".local/share/pnpm/store",
+        ".local/share/pnpm/global",
+        ".local/share/uv/python",
+        ".local/share/uv/tools",
+        ".sdkman/candidates",
+        ".local/share/mise/installs",
+        ".asdf/installs",
+    ] {
+        let path = home.join(name);
+        let Ok(actual) = path.canonicalize() else {
+            continue;
+        };
+        // A known manager path must not be a symlink to an arbitrary private
+        // directory (or another user's files).
+        if actual != path || !actual.starts_with(&home) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&actual) else {
+            continue;
+        };
+        if meta.uid() != getuid().as_raw() || !(meta.is_file() || meta.is_dir()) {
+            continue;
+        }
+        cmd.arg("--ro-bind").arg(&actual).arg(&path);
+    }
+    for (key, dir) in [
+        ("RUSTUP_HOME", ".rustup"),
+        ("PYENV_ROOT", ".pyenv"),
+        ("ASDF_DATA_DIR", ".asdf"),
+    ] {
+        let path = home.join(dir);
+        if path.canonicalize().as_deref().ok() == Some(&path)
+            && fs::metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == getuid().as_raw())
+        {
+            cmd.env(key, &path);
+        }
+    }
+}
+
+fn bind_ssh_config(cmd: &mut tokio::process::Command, snap: &shell_env::Snapshot) {
+    let Some(home) = snap.home() else { return };
+    for name in ["config", "known_hosts", "known_hosts2"] {
+        let path = home.join(".ssh").join(name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file()
+            && meta.uid() == getuid().as_raw()
+            && path.canonicalize().as_deref().ok() == Some(&path)
+        {
+            cmd.arg("--ro-bind").arg(&path).arg(&path);
+        }
+    }
+}
+async fn build_shell(
+    root: &Path,
+    access: &ToolAccess,
+    command: &str,
+    tty: bool,
+    interactive: bool,
+) -> Result<tokio::process::Command, String> {
+    preflight(root, access)?;
+    let shell = if !access.no_network
+        && (access.sandbox.is_none() || access.host_environment || access.desktop_environment)
+    {
+        Some(
+            tokio::task::spawn_blocking(shell_env::snapshot)
+                .await
+                .map_err(|_| "Cannot resolve login shell environment")?,
+        )
+    } else {
+        None
+    };
+    build_shell_from_snapshot(root, access, command, tty, interactive, shell)
+}
+
+fn build_shell_from_snapshot(
+    root: &Path,
+    access: &ToolAccess,
+    command: &str,
+    tty: bool,
+    interactive: bool,
+    shell: Option<&shell_env::Snapshot>,
+) -> Result<tokio::process::Command, String> {
+    preflight(root, access)?;
+    let shell = if access.no_network { None } else { shell };
+    let mut cmd = tokio::process::Command::new("/usr/bin/bwrap");
+    cmd.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", "/tmp")
+        .env("LANG", "C.UTF-8");
+    if access.sandbox.is_some() || access.no_network {
+        for path in [
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/etc/ld.so.cache",
+            "/etc/terminfo",
+            "/etc/passwd",
+            "/etc/group",
+        ] {
+            // /etc/passwd and /etc/group are normally absent in strict sandbox;
+            // add them only for native desktop host-env mode.
+            if matches!(path, "/etc/passwd" | "/etc/group")
+                && (!access.host_environment || access.no_network)
+            {
+                continue;
+            }
+            cmd.args(["--ro-bind-try", path, path]);
+        }
+        if !access.no_network {
+            for path in [
+                "/etc/hosts",
+                "/etc/resolv.conf",
+                "/etc/nsswitch.conf",
+                "/etc/ssl/certs",
+                "/etc/ssh/ssh_config",
+            ] {
+                cmd.args(["--ro-bind-try", path, path]);
+            }
+        }
+    } else {
+        cmd.args(["--ro-bind", "/", "/"]);
+    }
+    cmd.args(["--tmpfs", "/tmp", "--tmpfs", "/run"]);
+    if let Some(snap) = shell {
+        let full = access.sandbox.is_none() || access.host_environment;
+        for (key, val) in snap.vars() {
+            let name = key.to_str().unwrap_or("");
+            if name == "SSH_AUTH_SOCK" || name == "XDG_RUNTIME_DIR" || name == "GPG_TTY" {
+                continue;
+            }
+            if full
+                || matches!(
+                    name,
+                    "PATH" | "LANG" | "LANGUAGE" | "USER" | "LOGNAME" | "TERM" | "COLORTERM"
+                )
+                || name.starts_with("LC_")
+            {
+                cmd.env(key, val);
+            }
+        }
+        if access.sandbox.is_some() {
+            bind_toolchain_runtime(&mut cmd, snap);
+            bind_user_bins(&mut cmd, snap);
+            if access.host_environment {
+                bind_ssh_config(&mut cmd, snap);
+            }
+        }
+        if full
+            && !access.no_network
+            && let Some(socket) = snap.ssh_socket()
+        {
+            cmd.arg("--ro-bind")
+                .arg(&socket)
+                .arg(PTY_AGENT)
+                .env("SSH_AUTH_SOCK", PTY_AGENT);
+        }
+    }
+    for dir in std::iter::once(root).chain(access.extra_dirs.iter().map(PathBuf::as_path)) {
+        cmd.arg("--bind").arg(dir).arg(dir);
+    }
+    cmd.arg("--unshare-all");
+    if !access.no_network {
+        cmd.arg("--share-net");
+    }
+    cmd.arg("--chdir").arg(root).args([
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--",
+    ]);
+    if tty {
+        if !Path::new("/usr/bin/script").is_file() {
+            return Err("Install util-linux (script) for PTY tools; tty:false runs a noninteractive pipe command".into());
+        }
+        // script executes through $SHELL; pin that wrapper to bash so a user's
+        // fish choice cannot reinterpret POSIX quoting. The interactive shell
+        // itself is the user's login shell when the host home is available.
+        let child_shell = shell
+            .map(|s| s.shell())
+            .unwrap_or_else(|| PathBuf::from("/bin/bash"));
+        let child_shell = child_shell.to_str().unwrap_or("/bin/bash");
+        let body = if interactive && command.trim().is_empty() {
+            if access.sandbox.is_none() && !access.no_network {
+                format!(
+                    "exec /usr/bin/env SHELL={} {} -l -i",
+                    quote(child_shell),
+                    quote(child_shell)
+                )
+            } else {
+                "exec /bin/bash --noprofile --norc -i".into()
+            }
+        } else {
+            format!(
+                "exec /usr/bin/env SHELL={} /bin/bash --noprofile --norc -c {}",
+                quote(child_shell),
+                quote(command)
+            )
+        };
+        let wrapped = format!("stty rows 30 cols 120 2>/dev/null || :; {body}");
+        cmd.env("SHELL", "/bin/bash")
+            .env("TERM", "xterm-256color")
+            .args([
+                "/usr/bin/script",
+                "--quiet",
+                "--flush",
+                "--return",
+                "--echo",
+                "never",
+                "--command",
+                &wrapped,
+                "/dev/null",
+            ]);
+    } else {
+        cmd.args(["/bin/bash", "--noprofile", "--norc", "-c", command]);
+    }
+    cmd.current_dir(root)
+        .stdin(if interactive {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    Ok(cmd)
+}
+
+struct Group(Option<u32>);
+impl Group {
+    fn kill(&self) {
+        if let Some(pid) = self.0 {
+            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+        }
+    }
+}
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+pub(crate) async fn wait_cancel(token: &Cancellation) {
+    while !token.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn shell_run(
+    root: &Path,
+    access: &ToolAccess,
+    args: &Value,
+    token: &Cancellation,
+    tx: Option<Sender>,
+    capture: Arc<Mutex<Capture>>,
+    mut input: Option<mpsc::Receiver<String>>,
+) -> ToolOutcome {
+    if token.is_cancelled() {
+        return ToolOutcome::error("Command cancelled before launch");
+    }
+    let interactive = input.is_some();
+    let command = args["command"].as_str().unwrap_or("");
+    let tty = args["tty"].as_bool().unwrap_or(true);
+    if interactive && !tty {
+        return ToolOutcome::error("Interactive sessions require tty=true");
+    }
+    if command.trim().is_empty() && !interactive {
+        return ToolOutcome::error("bash requires command");
+    }
+    let timeout_ms = args["timeout_ms"]
+        .as_u64()
+        .unwrap_or(if interactive { 1_800_000 } else { 30_000 })
+        .clamp(100, if interactive { 1_800_000 } else { 600_000 });
+    let mut command = tokio::select! {
+        _ = wait_cancel(token) => return ToolOutcome::error("Command cancelled before launch"),
+        result = build_shell(root, access, command, tty, interactive) => match result {
+            Ok(cmd) => cmd,
+            Err(e) => return ToolOutcome::error(e),
+        }
+    };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return ToolOutcome::error(format!("bash spawn failed: {e}")),
+    };
+    let mut group = Group(child.id());
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut stdin = child.stdin.take();
+    let mut a = [0u8; 8192];
+    let mut b = [0u8; 8192];
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut status = None;
+    let mut cancelled = false;
+    let mut timeout = false;
+    let mut write_error = false;
+    let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(deadline);
+    loop {
+        if !stdout_open && !stderr_open && status.is_some() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = wait_cancel(token) => { cancelled = true; break; }
+            _ = &mut deadline => { timeout = true; break; }
+            result = child.wait(), if status.is_none() => status = Some(result.ok().and_then(|s| s.code()).unwrap_or(-1)),
+            result = stdout.read(&mut a), if stdout_open => match result {
+                Ok(0) | Err(_) => stdout_open = false,
+                Ok(n) => capture.lock().unwrap().append(if tty { "terminal" } else { "stdout" }, &a[..n], tx.as_ref()),
+            },
+            result = stderr.read(&mut b), if stderr_open => match result {
+                Ok(0) | Err(_) => stderr_open = false,
+                Ok(n) => capture.lock().unwrap().append("stderr", &b[..n], tx.as_ref()),
+            },
+            text = async { input.as_mut().expect("input enabled").recv().await }, if input.is_some() && stdin.is_some() => {
+                if let Some(text) = text {
+                    // A full PTY input queue must not prevent Esc or deadline.
+                    let writer = stdin.as_mut().expect("piped stdin");
+                    if !matches!(tokio::time::timeout(Duration::from_millis(250), writer.write_all(text.as_bytes())).await, Ok(Ok(()))) {
+                        write_error = true;
+                        break;
+                    }
+                } else { stdin = None; input = None; }
+            }
+        }
+    }
+    if cancelled || timeout || write_error {
+        group.kill();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    group.0 = None;
+    let mut capture = capture.lock().unwrap();
+    capture.finish();
+    let mut text = capture.view(false);
+    if cancelled {
+        text.push_str("\n[command cancelled and process group killed]\n");
+    }
+    if timeout {
+        text.push_str(&format!(
+            "\n[timed out after {timeout_ms} ms; process group killed]\n"
+        ));
+    }
+    if write_error {
+        text.push_str("\n[terminal input blocked; process group killed]\n");
+    }
+    if cancelled || timeout || write_error {
+        return ToolOutcome::error(text);
+    }
+    let code = status.unwrap_or(-1);
+    text.push_str(&format!("\n[exit code {code}]\n"));
+    if code == 0 {
+        ToolOutcome::ok(text)
+    } else {
+        ToolOutcome::error(text)
+    }
+}
+
+pub(crate) async fn run_shell(
+    root: &Path,
+    access: &ToolAccess,
+    args: &Value,
+    token: &Cancellation,
+    output: Option<Sender>,
+) -> ToolOutcome {
+    shell_run(
+        root,
+        access,
+        args,
+        token,
+        output,
+        Arc::new(Mutex::new(Capture::default())),
+        None,
+    )
+    .await
+}
+
+struct Session {
+    scope: Scope,
+    cancel: Cancellation,
+    input: mpsc::Sender<String>,
+    capture: Arc<Mutex<Capture>>,
+    result: Mutex<Option<(String, bool)>>,
+    started: std::time::Instant,
+}
+static NEXT: AtomicU64 = AtomicU64::new(1_000_001);
+static SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Session>>>> = OnceLock::new();
+fn sessions() -> &'static Mutex<HashMap<u64, Arc<Session>>> {
+    SESSIONS.get_or_init(Default::default)
+}
+
+pub(crate) fn cancel_session(session: &str) -> bool {
+    let mut jobs = sessions().lock().unwrap();
+    let before = jobs.len();
+    jobs.retain(|_, job| {
+        if job.scope.session == session {
+            job.cancel.cancel();
+            false
+        } else {
+            true
+        }
+    });
+    jobs.len() != before
+}
+
+pub(crate) async fn start(
+    runtime: &ToolRuntime,
+    scope: &Scope,
+    args: &Value,
+    parent: &Cancellation,
+) -> ToolOutcome {
+    if parent.is_cancelled() {
+        return ToolOutcome::error("Turn cancelled");
+    }
+    if args["tty"] == false {
+        return ToolOutcome::error("Interactive sessions require tty=true");
+    }
+    if let Err(e) = preflight(&runtime.root, &runtime.access) {
+        return ToolOutcome::error(e);
+    }
+    let mut jobs = sessions().lock().unwrap();
+    jobs.retain(|_, job| {
+        // Finished sessions may be collected for up to 30 minutes; bounded
+        // global state prevents a model from creating unbounded tasks.
+        if job.started.elapsed() > Duration::from_secs(1860) {
+            job.cancel.cancel();
+            false
+        } else {
+            true
+        }
+    });
+    if jobs.len() >= MAX_SESSIONS
+        || jobs.values().filter(|job| job.scope == *scope).count() >= MAX_SCOPE_SESSIONS
+    {
+        return ToolOutcome::error(
+            "Terminal session limit reached; collect or cancel a previous session.",
+        );
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel(8);
+    let job = Arc::new(Session {
+        scope: scope.clone(),
+        cancel: Cancellation::default(),
+        input: tx,
+        capture: Arc::new(Mutex::new(Capture::default())),
+        result: Mutex::new(None),
+        started: std::time::Instant::now(),
+    });
+    jobs.insert(id, job.clone());
+    drop(jobs);
+    let root = runtime.root.clone();
+    let access = runtime.access.clone();
+    let args = args.clone();
+    tokio::spawn(async move {
+        let token = job.cancel.clone();
+        let capture = job.capture.clone();
+        let result = shell_run(&root, &access, &args, &token, None, capture, Some(rx)).await;
+        *job.result.lock().unwrap() = Some((result.output, result.is_error));
+    });
+    ToolOutcome::ok(format!(
+        "Started interactive bash job_id={id}. Use read/status, write with text, wait, or cancel. Session remains live across turns (30-minute ceiling). Never put credentials in tool inputs."
+    ))
+}
+
+pub(crate) async fn action(
+    runtime: &ToolRuntime,
+    scope: &Scope,
+    id: u64,
+    args: &Value,
+    token: &Cancellation,
+) -> ToolOutcome {
+    let job = {
+        let jobs = sessions().lock().unwrap();
+        let Some(job) = jobs.get(&id).filter(|job| &job.scope == scope) else {
+            return ToolOutcome::error("Unknown or unavailable terminal session");
+        };
+        job.clone()
+    };
+    match args["action"].as_str().unwrap_or("") {
+        "status" => ToolOutcome::ok(if job.result.lock().unwrap().is_some() {
+            "finished; use wait to collect output"
+        } else {
+            "running"
+        }),
+        "read" => ToolOutcome::ok(format!(
+            "{}\n[{}]",
+            job.capture.lock().unwrap().view(true),
+            if job.result.lock().unwrap().is_some() {
+                "finished"
+            } else {
+                "running"
+            }
+        )),
+        "write" => {
+            let Some(text) = args["text"]
+                .as_str()
+                .filter(|t| !t.is_empty() && t.len() <= 8192)
+            else {
+                return ToolOutcome::error("write requires 1–8192 bytes of terminal text");
+            };
+            if job.result.lock().unwrap().is_some() {
+                return ToolOutcome::error("Session has ended; collect with wait");
+            }
+            match job.input.try_send(text.to_owned()) {
+                Ok(()) => {
+                    ToolOutcome::ok("Terminal input queued; use read or wait for actual output.")
+                }
+                Err(_) => ToolOutcome::error("Terminal input queue unavailable or full"),
+            }
+        }
+        "cancel" | "wait" => {
+            if args["action"] == "cancel" {
+                job.cancel.cancel();
+            }
+            let mut streamed = 0usize;
+            loop {
+                if let Some(tx) = &runtime.output {
+                    let capture = job.capture.lock().unwrap();
+                    if capture.prefix.len() > streamed {
+                        let _ = tx.send((
+                            "terminal",
+                            String::from_utf8_lossy(&capture.prefix[streamed..]).into_owned(),
+                        ));
+                        streamed = capture.prefix.len();
+                    }
+                }
+                if let Some((text, failed)) = job.result.lock().unwrap().as_ref().cloned() {
+                    sessions().lock().unwrap().remove(&id);
+                    return if failed {
+                        ToolOutcome::error(text)
+                    } else {
+                        ToolOutcome::ok(text)
+                    };
+                }
+                if token.is_cancelled() {
+                    job.cancel.cancel();
+                    return ToolOutcome::error("Terminal wait cancelled; process group stopping");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        _ => ToolOutcome::error("Unknown interactive terminal action"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[tokio::test]
+    async fn real_pty_and_non_pty_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let access = ToolAccess::default();
+        let token = Cancellation::default();
+        let tty = run_shell(
+            dir.path(),
+            &access,
+            &json!({"command":"test -t 0 && test -t 1 && printf 'pty-ok\n'"}),
+            &token,
+            None,
+        )
+        .await;
+        assert!(
+            !tty.is_error && tty.output.contains("pty-ok"),
+            "{}",
+            tty.output
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pipe = run_shell(
+            dir.path(),
+            &access,
+            &json!({"command":"test ! -t 0 && printf 'out'; printf 'err' >&2","tty":false}),
+            &token,
+            Some(tx),
+        )
+        .await;
+        assert!(
+            !pipe.is_error && pipe.output.contains("out") && pipe.output.contains("err"),
+            "{}",
+            pipe.output
+        );
+        let mut streams = Vec::new();
+        while let Ok((stream, _)) = rx.try_recv() {
+            streams.push(stream);
+        }
+        assert!(streams.contains(&"stdout") && streams.contains(&"stderr"));
+    }
+    #[tokio::test]
+    async fn interactive_read_write_wait_cross_turn_scope_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = ToolRuntime {
+            root: dir.path().to_path_buf(),
+            output: None,
+            access: ToolAccess::default(),
+            jobs: Default::default(),
+            todos: Default::default(),
+            read_only: false,
+        };
+        let scope = Scope::new("pty-test-session", &rt.root, &rt.access);
+        let first_turn = Cancellation::default();
+        let opened = start(&rt, &scope, &json!({"command":r#"test -t 0 || exit 4; printf 'ready\n'; read -r line; printf 'input:%s\n' "$line""#,"interactive":true,"timeout_ms":10000}), &first_turn).await;
+        assert!(!opened.is_error, "{}", opened.output);
+        let id = opened
+            .output
+            .split("job_id=")
+            .nth(1)
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        first_turn.cancel(); // completed TUI Pending is dropped after a normal turn
+        let second_turn = Cancellation::default();
+        let other = Scope::new("other-session", &rt.root, &rt.access);
+        assert!(
+            action(
+                &rt,
+                &other,
+                id,
+                &json!({"action":"write","text":"bad\n"}),
+                &second_turn
+            )
+            .await
+            .is_error
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let observed =
+                    action(&rt, &scope, id, &json!({"action":"read"}), &second_turn).await;
+                if observed.output.contains("ready") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !action(
+                &rt,
+                &scope,
+                id,
+                &json!({"action":"write","text":"hello\n"}),
+                &second_turn
+            )
+            .await
+            .is_error
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            action(&rt, &scope, id, &json!({"action":"wait"}), &second_turn),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !result.is_error && result.output.contains("input:hello"),
+            "{}",
+            result.output
+        );
+        let opened = start(
+            &rt,
+            &scope,
+            &json!({"command":"sleep 10; touch escaped","interactive":true,"timeout_ms":20000}),
+            &second_turn,
+        )
+        .await;
+        let id = opened
+            .output
+            .split("job_id=")
+            .nth(1)
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(3),
+            action(&rt, &scope, id, &json!({"action":"cancel"}), &second_turn),
+        )
+        .await
+        .unwrap();
+        assert!(
+            stopped.is_error && stopped.output.contains("cancelled"),
+            "{}",
+            stopped.output
+        );
+        assert!(!dir.path().join("escaped").exists());
+    }
+    #[tokio::test]
+    async fn ssh_agent_fixture_only_reaches_authorized_shell() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let socket = home.path().join("agent.sock");
+        let mut agent = tokio::process::Command::new("/usr/bin/ssh-agent")
+            .arg("-D")
+            .arg("-a")
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("openssh ssh-agent");
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            if agent.try_wait().unwrap().is_some() {
+                let mut error = String::new();
+                if let Some(mut stderr) = agent.stderr.take() {
+                    let _ = stderr.read_to_string(&mut error).await;
+                }
+                if error.contains("Operation not permitted") || error.contains("Permission denied")
+                {
+                    eprintln!("SKIP: test executor denied Unix socket bind: {error}");
+                    return;
+                }
+                panic!("ssh-agent fixture failed: {error}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(socket.exists(), "fixture SSH socket was not created");
+        let key = home.path().join("fixture-key");
+        let generated = tokio::process::Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .output()
+            .await
+            .unwrap();
+        assert!(generated.status.success(), "fixture key generation failed");
+        let added = tokio::process::Command::new("/usr/bin/ssh-add")
+            .arg(&key)
+            .env("SSH_AUTH_SOCK", &socket)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            added.status.success(),
+            "fixture ssh-add failed: {}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        let snap = shell_env::Snapshot::fixture(home.path(), &socket);
+        let mut access = ToolAccess {
+            sandbox: Some(crate::tools::Sandbox::WorkspaceWrite),
+            desktop_environment: true,
+            host_environment: true,
+            ..ToolAccess::default()
+        };
+        let mut cmd = build_shell_from_snapshot(
+            project.path(),
+            &access,
+            "ssh-add -l",
+            false,
+            false,
+            Some(&snap),
+        )
+        .unwrap();
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ED25519"),
+            "{} / {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        access.host_environment = false;
+        for no_network in [false, true] {
+            access.no_network = no_network;
+            if no_network {
+                access.host_environment = true;
+            }
+            let mut cmd = build_shell_from_snapshot(
+                project.path(),
+                &access,
+                r#"test -z "${SSH_AUTH_SOCK:-}" && test ! -S /tmp/accordcode-ssh-agent.sock"#,
+                false,
+                false,
+                Some(&snap),
+            )
+            .unwrap();
+            assert!(
+                cmd.output().await.unwrap().status.success(),
+                "restricted socket must be hidden"
+            );
+        }
+        let _ = agent.kill().await;
+    }
+    #[test]
+    fn quote_preserves_apostrophes() {
+        assert_eq!(quote("a'b"), "'a'\\''b'");
+    }
+    #[test]
+    fn full_output_log_is_private_and_context_is_capped() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut capture = Capture::default();
+        let bytes = vec![b'x'; 35_000];
+        capture.append("stdout", &bytes, None);
+        capture.finish();
+        assert!(capture.view(false).chars().count() < 30_000);
+        let path = capture.persisted.take().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(path).unwrap();
+    }
+}

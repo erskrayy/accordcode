@@ -1,0 +1,78 @@
+#cloud-config
+hostname: accordcode
+manage_etc_hosts: true
+disable_root: true
+ssh_pwauth: false
+ssh_deletekeys: true
+ssh_genkeytypes: []
+users:
+  - name: accord
+    homedir: /home/accord
+    shell: /bin/bash
+    lock_passwd: true
+    groups: []
+    sudo: []
+# bootcmd runs on each boot, including retries with the same instance-id.
+# Queue a local provisioning job after cloud-init user creation, without
+# waiting for cloud-final/network-online (offline packages do not use either).
+bootcmd:
+  - |
+    set -eu
+    # Always let the seed script compare its target engine hash to the
+    # installed marker. A successful guest skips provisioning when they match;
+    # a signed app update can migrate the same disk and instance-id otherwise.
+    umask 077
+    # A fixed serial marker remains useful when virtio/udev is not ready yet.
+    timeout 2 sh -c '[ -c /dev/ttyAMA0 ] && printf "%s\n" "ACCORD_BOOT: bootcmd" > /dev/ttyAMA0' 2>/dev/null || true
+    timeout 2 sh -c '[ -c /dev/virtio-ports/accordcode.bootstrap ] && printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"progress","phase":"boot"}' || true
+    cat > /run/accordcode-provision-launcher <<'ACCORD_LAUNCHER'
+    #!/bin/bash
+    set -euo pipefail
+    umask 077
+    report_failure() {
+      timeout 3 sh -c '[ -c /dev/virtio-ports/accordcode.bootstrap ] && printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"failed","phase":"mount-seed","code":"seed"}' || true
+    }
+    cleanup() {
+      code=$?
+      if [ "$code" -ne 0 ]; then report_failure; fi
+      umount /run/accord-seed 2>/dev/null || true
+    }
+    trap cleanup EXIT
+    # Device name is the actual QEMU virtio-serial contract, not the guest
+    # agent or an arbitrary /dev/vportNN. Wait for udev before emitting JSON.
+    for i in $(seq 1 60); do
+      [ ! -c /dev/virtio-ports/accordcode.bootstrap ] || break
+      sleep 1
+    done
+    if [ ! -c /dev/virtio-ports/accordcode.bootstrap ]; then
+      timeout 2 sh -c '[ -c /dev/ttyAMA0 ] && printf "%s\n" "ACCORD_BOOT: port-missing" > /dev/ttyAMA0' 2>/dev/null || true
+      exit 1
+    fi
+    timeout 2 sh -c '[ -c /dev/ttyAMA0 ] && printf "%s\n" "ACCORD_BOOT: port-ready" > /dev/ttyAMA0' 2>/dev/null || true
+    timeout 2 sh -c '[ -c /dev/virtio-ports/accordcode.bootstrap ] && printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ '{"version":1,"status":"progress","phase":"mount-seed"}' || true
+    mkdir -p /run/accord-seed
+    # The verified read-only seed device may appear after the bootstrap port.
+    for i in $(seq 1 60); do
+      [ ! -b /dev/disk/by-label/CIDATA ] || break
+      sleep 1
+    done
+    mount -o ro,nodev,nosuid,noexec -L CIDATA /run/accord-seed
+    /bin/bash /run/accord-seed/provision.sh
+    ACCORD_LAUNCHER
+    chmod 0700 /run/accordcode-provision-launcher
+    cat > /run/systemd/system/accordcode-provision.service <<'ACCORD_UNIT'
+    [Unit]
+    Description=AccordCode guest provisioning (retry until complete)
+    # users-groups is a cloud-init init-stage module. Both names support
+    # Debian cloud-init unit naming; no dependency pulls in network/cloud-final.
+    After=local-fs.target systemd-udevd.service cloud-init.service cloud-init-network.service
+
+    [Service]
+    Type=oneshot
+    ExecStart=/bin/bash /run/accordcode-provision-launcher
+    TimeoutStartSec=15min
+    TimeoutStopSec=20s
+    KillMode=control-group
+    ACCORD_UNIT
+    systemctl daemon-reload
+    systemctl start --no-block accordcode-provision.service

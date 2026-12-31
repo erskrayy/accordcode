@@ -1,0 +1,78 @@
+name: Release build (artifacts only)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          BIN="target/${{ matrix.target }}/release/accordcode"
+          if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+          cp "$BIN" "dist/accordcode-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: accordcode-${{ matrix.target }}
+          path: dist/*
+
+  manifest:
+    name: Manifest and checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate manifest
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, tomllib
+          artifacts = pathlib.Path("artifacts")
+          version = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          manifest = {"release_epoch": 1, "version": version, "notes": "", "targets": {}}
+          for path in sorted(artifacts.iterdir()):
+              parts = path.name.rsplit("-", 3)
+              # artifact names are accordcode-<ref>-<target>; resolve target from known triples
+              for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]:
+                  if path.name.endswith(target):
+                      data = path.read_bytes()
+                      manifest["targets"][target] = {
+                          "url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{os.environ['GITHUB_REF_NAME']}/{path.name}",
+                          "sha256": hashlib.sha256(data).hexdigest(),
+                          "size": len(data),
+                      }
+          out = pathlib.Path("manifest.json")
+          out.write_text(json.dumps(manifest, indent=2) + "\n")
+          print(out.read_text())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest
+          path: manifest.json

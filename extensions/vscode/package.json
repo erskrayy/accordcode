@@ -1,0 +1,31 @@
+{
+  "name": "accordcode-vscode",
+  "displayName": "AccordCode (local)",
+  "description": "Minimal local VS Code chat client for AccordCode over ACP (not published).",
+  "version": "0.0.1",
+  "publisher": "accordcode-local",
+  "private": true,
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onCommand:accordcode.openChat"],
+  "contributes": {
+    "commands": [
+      { "command": "accordcode.openChat", "title": "AccordCode: Open Chat (ACP)" }
+    ],
+    "configuration": {
+      "title": "AccordCode",
+      "properties": {
+        "accordcode.path": {
+          "type": "string",
+          "default": "accordcode",
+          "description": "Path to the accordcode executable."
+        },
+        "accordcode.storage": {
+          "type": "string",
+          "default": "",
+          "description": "Optional storage directory (defaults to ACCORDCODE_STORAGE/XDG)."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,43 @@
+#compdef accordcode
+
+case "$words[2]" in
+    tasks)
+        if (( CURRENT == 3 )); then
+            compadd -- list logs attach queue stop resume clean --help --storage
+        elif [[ $words[CURRENT-1] == --storage ]]; then
+            _directories
+        elif [[ $PREFIX == -* ]]; then
+            compadd -- --storage
+        fi
+        return ;;
+    connections|claude)
+        if (( CURRENT == 3 )); then
+            _directories
+        elif (( CURRENT == 4 )) && [[ "$words[2]" == connections ]]; then
+            compadd list add edit rekey delete activate model check test retry-cleanup backup restore
+        elif (( CURRENT == 5 )) && [[ "$words[4]" == backup || "$words[4]" == restore ]]; then
+            _files
+        fi
+        return ;;
+esac
+_arguments \
+    '1:command:(agent resume tasks connections claude)' \
+    '--bg[Run a detached task]' \
+    '--worktree[Create Git worktree]:name:' '--tmux[Start worktree in tmux]' \
+    '--help[Show help]' '--version[Show version]' \
+    '--plain[Use plain terminal]' '--plan[Read-only planning]' \
+    '--print[Print answer]:prompt:' '--continue[Resume latest session]' '--resume[Resume session]::session ID:' \
+    '--cwd[Working directory]:directory:_directories' '--storage[Data directory]:directory:_directories' \
+    '--model[Select model]:model:' '--fallback-model[Backup model for print]:model:' '--budget[Set budget]:budget:' \
+    '--session-id[Set session ID]:ID:' '--name[Name session]:title:' \
+    '--no-session-persistence[Do not persist session]' \
+    '--permission-mode[Initial permission mode]:mode:(auto plan write)' \
+    '--sandbox[Limit tool access]:sandbox:(read-only workspace-write)' \
+    '--no-network[Isolate shell networking and disable web tools]' \
+    '*--add-dir[Add a workspace directory]:directory:_directories' \
+    '--allowed-tools[Allow model tools]:tools:(none lsp scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch)' \
+    '--disallowed-tools[Deny model tools]:tools:(none lsp scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch)' \
+    '--tools[Restrict model tools]:tools:(none lsp scout read_file edit_file apply_patch write_file delete_file move_file glob grep bash todo_write web_search web_fetch)' \
+    '--json-schema[Validate final JSON answer]:schema:' \
+    '--output-format[Answer format]:format:(text json stream-json)' \
+    '--input-format[Prompt format]:format:(text stream-json)'

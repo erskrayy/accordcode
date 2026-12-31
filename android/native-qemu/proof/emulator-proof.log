@@ -1,0 +1,37 @@
+ABI=[x86_64] uid=10148 SDK=34
+RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemu.so, --version]
+executable=true writable=false
+QEMU emulator version 11.1.4
+Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+exit=0
+RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemuimg.so, --version]
+executable=true writable=false
+qemu-img version 11.1.4
+Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+exit=0
+RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemuimg.so, create, -f, qcow2, test.qcow2, 64M]
+executable=true writable=false
+Formatting 'test.qcow2', fmt=qcow2 cluster_size=65536 extended_l2=off compression_type=zlib size=67108864 lazy_refcounts=off refcount_bits=16
+exit=0
+RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemu.so, -accel, tcg,split-wx=on, -machine, virt, -cpu, cortex-a57, -smp, 1, -m, 128, -display, none, -nodefaults, -serial, stdio, -monitor, none, -kernel, /data/user/0/qemu.test/files/arm-test.elf]
+executable=true writable=false
+ACCORD ARM64 TCG EXECUTION PASS
+--------- beginning of main
+12-29 15:24:46.049  2626  2649 I QEMUPROOF: ABI=[x86_64] uid=10148 SDK=34
+12-29 15:24:46.129  2626  2649 I QEMUPROOF: RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemu.so, --version]
+12-29 15:24:46.143  2626  2649 I QEMUPROOF: executable=true writable=false
+12-29 15:24:52.530  2626  2653 I QEMUPROOF: QEMU emulator version 11.1.4
+12-29 15:24:52.543  2626  2653 I QEMUPROOF: Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+12-29 15:24:52.806  2626  2649 I QEMUPROOF: exit=0
+12-29 15:24:52.923  2626  2649 I QEMUPROOF: RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemuimg.so, --version]
+12-29 15:24:52.951  2626  2649 I QEMUPROOF: executable=true writable=false
+12-29 15:24:53.913  2626  2682 I QEMUPROOF: qemu-img version 11.1.4
+12-29 15:24:53.915  2626  2682 I QEMUPROOF: Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+12-29 15:24:54.002  2626  2649 I QEMUPROOF: exit=0
+12-29 15:24:54.042  2626  2649 I QEMUPROOF: RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemuimg.so, create, -f, qcow2, test.qcow2, 64M]
+12-29 15:24:54.051  2626  2649 I QEMUPROOF: executable=true writable=false
+12-29 15:24:54.865  2626  2691 I QEMUPROOF: Formatting 'test.qcow2', fmt=qcow2 cluster_size=65536 extended_l2=off compression_type=zlib size=67108864 lazy_refcounts=off refcount_bits=16
+12-29 15:24:55.427  2626  2649 I QEMUPROOF: exit=0
+12-29 15:24:55.496  2626  2649 I QEMUPROOF: RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemu.so, -accel, tcg,split-wx=on, -machine, virt, -cpu, cortex-a57, -smp, 1, -m, 128, -display, none, -nodefaults, -serial, stdio, -monitor, none, -kernel, /data/user/0/qemu.test/files/arm-test.elf]
+12-29 15:24:55.499  2626  2649 I QEMUPROOF: executable=true writable=false
+12-29 15:24:59.455  2626  2701 I QEMUPROOF: ACCORD ARM64 TCG EXECUTION PASS

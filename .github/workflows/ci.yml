@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Plugin syntax
+        run: node --check plugin/hooks/register.js
+      - name: Install ripgrep for project search tests
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: Tests
+        run: cargo test --workspace --locked --quiet
+      - name: Diff check
+        run: git diff --check
+
+  platform-matrix:
+    name: Platform build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Full workspace currently requires Unix file permissions and Linux sandboxing.
+        os: [ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --workspace
+      - name: Install ripgrep for project search tests
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: Test
+        run: cargo test --workspace --locked --quiet
+
+  platform-interfaces:
+    name: Web, SDK and installer checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build debug binary
+        run: cargo build --locked -p accordcode
+      - name: JavaScript syntax checks
+        run: |
+          node --check web/app.js
+          node --check web/language.js
+          node --check web/settings.js
+          node web/app.test.cjs
+          node --check extensions/vscode/extension.js
+      - name: PowerShell syntax check
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            "$PWD/scripts/install.ps1", [ref]$null, [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) { $errors | Out-String | Write-Error; exit 1 }
+      - name: Installer/update mock release tests
+        run: python3 tests/platform/test_update.py
+      - name: Shell syntax checks
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/build-release.sh
+          bash -n desktop/accordcode-desktop.sh
+      # SDK/ACP/remote/Web end-to-end tests require an unlocked Secret Service
+      # keyring (gnome-keyring + dbus) and optionally Chromium. Run them with:
+      #   dbus-run-session -- bash -c 'echo -n test | gnome-keyring-daemon --unlock --components=secrets; \
+      #     ACCORDCODE_BIN=$PWD/target/debug/accordcode node --test sdk/typescript/tests/sdk.test.ts; \
+      #     ACCORDCODE_BIN=$PWD/target/debug/accordcode python3 -m unittest -v sdk/python/tests/test_sdk.py; \
+      #     ACCORDCODE_BIN=$PWD/target/debug/accordcode python3 tests/platform/test_acp.py; \
+      #     ACCORDCODE_BIN=$PWD/target/debug/accordcode python3 tests/platform/test_remote.py; \
+      #     ACCORDCODE_BIN=$PWD/target/debug/accordcode python3 tests/platform/test_web.py'

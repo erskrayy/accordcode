@@ -1,0 +1,9 @@
+{
+  "participants": [
+    {"connection_id": "first", "model_id": "same-model"},
+    {"connection_id": "second", "model_id": "same-model"}
+  ],
+  "leader": {"connection_id": "second", "model_id": "same-model"},
+  "rounds": 1,
+  "limits": {"max_output_tokens_per_call": 64, "max_total_tokens": 512, "timeout_ms": 1000}
+}

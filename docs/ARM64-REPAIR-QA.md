@@ -1,0 +1,22 @@
+# Проверка Repair: существующая Debian ARM64 на том же диске
+
+## Запуск на Linux
+
+Требуются Python 3.8+, JDK с javac/java, qemu-system-aarch64 и qemu-img (проверено на QEMU 10.0.13), AAVMF для ARM64 и образ Debian из android-linux/guest/runtime-manifest.json. Из корня изменённого репозитория:
+
+```sh
+python3 tests/platform/arm64_repair_smoke.py --repo . \
+  --image "$DEBIAN_QCOW2" --firmware "$AAVMF_CODE_FD"
+```
+
+При установке QEMU вне PATH добавьте --qemu-system, --qemu-img и --qemu-data. Если исходный git-коммит 2f97c99792d6e92880daa39552f9c4dc77b1bc52 отсутствует в клоне, передайте его android-linux/guest/user-data через --original-user-data. Скрипт не скачивает ничего и проверяет размер и SHA-512 образа согласно манифесту. --keep сохраняет временный каталог диагностики.
+
+## Что именно проверено
+
+Оригинальный CIDATA writer создаёт две seed с **одинаковым instance-id**. Первый старт использует старый user-data, второй — новый. Меняется только seed, qcow2-оверлей остаётся прежним, базовый образ не меняется. Для отличия версий bootcmd добавлена одна строка диагностической метки. Вместо production provision.sh используется тестовый worker, который на первом старте создаёт файл в гостевой домашней директории, а на втором проверяет его содержимое, прежний instance-id и тип именованного устройства. Каждый старт завершается штатным poweroff.
+
+Параметры: virt,gic-version=2; tcg,thread=multi,split-wx=on; cortex-a72; 2 vCPU; RAM 1024 MiB; -bios AAVMF; virtio-blk для root и read-only CIDATA; virtio-net с restrict=on; virtio-serial c портом accordcode.bootstrap, chardev file (здесь только guest→host); PL011 -serial stdio. Полный argv в скрипте. Нет прямого -kernel или -append.
+
+Результат двух загрузок: 42,1 с и 32,8 с; обе завершились с кодом 0. Первая выполнила старый bootcmd, вторая — новый, дошла до mount-seed, файл сохранился, instance-id совпал. Время измерено до завершения QEMU, а не скорость Android.
+
+**Не проверяет:** запуск Android APK на HyperOS, реальные Bionic/QEMU-библиотеки, host Repair bootstrap UI, упаковку/установку рабочего AccordCode engine, выдачу credentials и аутентифицированный health-check, аварийное отключение телефона. Вывод не является доказательством конкретной причины зависания на реальном устройстве.

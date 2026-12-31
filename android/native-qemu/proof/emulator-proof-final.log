@@ -1,0 +1,24 @@
+ABI=[x86_64] uid=10148 SDK=34
+RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemu.so, --version]
+executable=true writable=false
+QEMU emulator version 11.1.4
+Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+exit=0
+RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemuimg.so, --version]
+executable=true writable=false
+qemu-img version 11.1.4
+Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+exit=0
+RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemuimg.so, create, -f, qcow2, test.qcow2, 64M]
+executable=true writable=false
+Formatting 'test.qcow2', fmt=qcow2 cluster_size=65536 extended_l2=off compression_type=zlib size=67108864 lazy_refcounts=off refcount_bits=16
+exit=0
+RUN [/data/app/~~GzZE0yykWIZ4hBFNpTuWIg==/qemu.test-cHzvOdeUt2wigUn0FsumHA==/lib/x86_64/libaccordqemu.so, -accel, tcg,split-wx=on, -machine, virt, -cpu, cortex-a57, -smp, 1, -m, 128, -display, none, -nodefaults, -serial, stdio, -monitor, none, -kernel, /data/user/0/qemu.test/files/arm-test.elf]
+executable=true writable=false
+ACCORD ARM64 TCG EXECUTION PASS
+timeout, ending test process
+exit=-1
+DONE
+u0_a148       2626   350   15604064 144988 0                   0 S qemu.test
+Filesystem       Size Used Avail Use% Mounted on
+/dev/block/dm-43 5.8G 376M  5.2G   7% /data/user/0

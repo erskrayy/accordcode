@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="AccordCode">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1A1817"/>
+      <stop offset="1" stop-color="#0E0D0C"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#bg)" stroke="#2E2A27" stroke-width="2"/>
+  <path d="M128 128 L123.6 104.4 Q119.0 81.9 128.0 34.0 Q137.0 81.9 132.4 104.4 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L138.3 106.3 Q141.5 99.0 165.6 76.2 Q151.4 106.2 145.4 111.5 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L149.1 116.5 Q169.1 105.2 217.4 99.0 Q174.7 122.3 151.8 124.9 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L151.8 131.1 Q159.8 131.9 188.9 147.8 Q156.0 143.5 149.1 139.5 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L145.4 144.5 Q162.4 160.0 183.3 204.0 Q147.8 170.6 138.3 149.7 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L132.4 151.6 Q134.1 159.4 128.0 192.0 Q121.9 159.4 123.6 151.6 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L117.7 149.7 Q108.2 170.6 72.7 204.0 Q93.6 160.0 110.6 144.5 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L106.9 139.5 Q100.0 143.5 67.1 147.8 Q96.2 131.9 104.2 131.1 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L104.2 124.9 Q81.3 122.3 38.6 99.0 Q86.9 105.2 106.9 116.5 Z" fill="#FF6B4A"/>
+  <path d="M128 128 L110.6 111.5 Q104.6 106.2 90.4 76.2 Q114.5 99.0 117.7 106.3 Z" fill="#FF6B4A"/>
+  <circle cx="128" cy="128" r="15" fill="#11100F"/>
+  <circle cx="128" cy="128" r="7.5" fill="#FF6B4A"/>
+</svg>

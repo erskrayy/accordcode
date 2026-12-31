@@ -1,0 +1,1072 @@
+diff --git b/web/app.js a/web/app.js
+index 263c951..2b0a565 100644
+--- b/web/app.js
++++ a/web/app.js
+@@ -375,3 +375,3 @@
+     el.sendBtn.disabled = state.pending || state.streaming || !!state.currentSession?.archived
+-      || !!state.disconnected || !!state.currentSession?.council || !text || !fitsPrompt(text);
++      || !!state.disconnected || (!!state.currentSession?.council && !state.admin) || !text || !fitsPrompt(text);
+   }
+@@ -381,4 +381,3 @@
+     const locked = state.pending || state.streaming;
+-    const readOnly = !!task?.archived || !!state.disconnected || !!task?.council;
+-    el.promptInput.readOnly = readOnly || state.pending;
++    const readOnly = !!task?.archived || !!state.disconnected || (!!task?.council && !state.admin);
+     el.newChat.disabled = locked;
+@@ -408,2 +407,3 @@
+     state.streaming = busy;
++    $("council").hidden = !busy || !el.modeSelect.value.startsWith("council");
+     updateControls();
+@@ -514,2 +514,267 @@
+
++  const councilRoles = [
++    ["planner", "Planner", "Plan the work"],
++    ["critic", "Critic", "Challenge the plan"],
++    ["implementer", "Implementer", "Apply approved changes"],
++    ["reviewer", "Reviewer", "Check the implementation"],
++  ];
++  const councilRole = role => role === "fixer" ? "implementer" : role;
++  function councilGrid(key, mode, history = false) {
++    let grid = el.messages.querySelector(`[data-run="${CSS.escape(key)}"]`);
++    if (grid) return grid;
++    grid = document.createElement("section");
++    grid.className = "message council-run";
++    grid.dataset.run = key;
++    grid.dataset.mode = mode || "";
++    const header = document.createElement("header");
++    header.className = "council-run-title";
++    const name = document.createElement("strong");
++    name.textContent = t("Council");
++    const status = document.createElement("span");
++    status.className = "council-run-status";
++    status.textContent = history ? t("Saved run") : t("Waiting");
++    const report = document.createElement("details");
++    report.className = "council-report";
++    report.hidden = true;
++    const reportTitle = document.createElement("summary");
++    reportTitle.textContent = t("Council report");
++    const reportText = document.createElement("pre");
++    report.append(reportTitle, reportText);
++    header.append(name, status, report);
++    grid.append(header);
++    const cards = document.createElement("section");
++    cards.className = "agents council-grid";
++    for (const [role,title,description] of councilRoles) {
++      const panel = document.createElement("article");
++      panel.className = "council-agent";
++      panel.dataset.role = role;
++      const head = document.createElement("header");
++      head.className = "council-agent-head";
++      const strong = document.createElement("strong"); strong.textContent = t(title);
++      const badge = document.createElement("span");
++      badge.className = "council-agent-status";
++      head.append(strong,badge);
++      const model = document.createElement("p");
++      model.className = "council-model";
++      model.textContent = t(description);
++      const metrics = document.createElement("p");
++      metrics.className = "council-metrics";
++      const phases = document.createElement("section");
++      phases.className = "council-phases";
++      panel.append(head,model,metrics,phases);
++      setCouncilStatus(panel, history || (mode === "council" && ["implementer","reviewer"].includes(role)) ? "skipped" : "waiting");
++      cards.append(panel);
++    }
++    grid.append(cards);
++    el.messages.append(grid);
++    return grid;
++  }
++  function setCouncilStatus(panel, status) {
++    panel.dataset.status = status;
++    panel.toggleAttribute("data-live", status === "running");
++    panel.querySelector(".council-agent-status").textContent = t(({running:"Running…", completed:"Completed", cancelled:"Cancelled", failed:"Failed", skipped:"Not run", waiting:"Waiting", unknown:"Status unavailable"})[status] || status);
++  }
++  function councilMetrics(metric) {
++    if (!metric) return "";
++    const fields = [];
++    const timing = responseStatsText(metric);
++    if (timing) fields.push(timing);
++    if (Number.isFinite(metric.input_tokens) && Number.isFinite(metric.output_tokens)) fields.push((metric.estimated?"≈":"")+formatTokens(metric.input_tokens)+" "+t("in")+" / "+formatTokens(metric.output_tokens)+" "+t("out"));
++    if (Number.isFinite(metric.cost_usd)) fields.push(formatUsd(metric.cost_usd));
++    return fields.join(" · ");
++  }
++
++  // Planner answers use a documented JSON contract. Decode a complete object
++  // even if the model wrapped it in fences or prose. Text is rendered as text,
++  // not as a second copy or executable markup.
++  function councilPlan(text) {
++    const source = String(text || "");
++    const keys = ["steps", "files_to_touch", "risks"];
++    // Bounded attempts/size avoid pathological brace-heavy model responses.
++    const scan = source.slice(0, 100000);
++    let attempts = 0;
++    for (let start = scan.indexOf("{"); start >= 0 && attempts++ < 128; start = scan.indexOf("{", start+1)) {
++      let depth=0, quote=false, escaped=false;
++      for (let end=start; end<scan.length; end++) {
++        const c=scan[end];
++        if (quote) {
++          if (escaped) escaped=false;
++          else if (c==="\\") escaped=true;
++          else if (c==='"') quote=false;
++        } else if (c==='"') quote=true;
++        else if (c==="{") depth++;
++        else if (c==="}" && --depth===0) {
++          try {
++            const plan=JSON.parse(scan.slice(start,end+1));
++            if (keys.some(key=>Array.isArray(plan[key])) && keys.every(key=>plan[key]===undefined || (Array.isArray(plan[key]) && plan[key].every(x=>typeof x==="string")))) return plan;
++          } catch {}
++          break;
++        }
++      }
++    }
++    return null;
++  }
++  function renderCouncilAnswer(phase, text) {
++    const answer=phase._answer;
++    const plan=phase.closest(".council-agent")?.dataset.role==="planner" ? councilPlan(text) : null;
++    answer.replaceChildren();
++    if (!plan) { answer.innerHTML=renderMarkdown(text); return; }
++    for (const [key,label] of [["steps","Steps"],["files_to_touch","Files to touch"],["risks","Risks"]]) {
++      if (!plan[key]?.length) continue;
++      const heading=document.createElement("h4"); heading.textContent=t(label);
++      const list=document.createElement(key==="steps"?"ol":"ul");
++      for (const item of plan[key]) {
++        const row=document.createElement("li");
++        if (key==="files_to_touch") {
++          const path=document.createElement("code"); path.textContent=item; row.append(path);
++        } else row.textContent=item;
++        list.append(row);
++      }
++      answer.append(heading,list);
++    }
++  }
++  function councilPhase(grid, data, starting = false) {
++    const panel = [...grid.querySelectorAll("[data-role]")].find(p => p.dataset.role === councilRole(data.role));
++    if (!panel) return null;
++    const key = data.phase + "/" + data.role;
++    let phase = [...panel.querySelectorAll("[data-agent]")].find(p=>p.dataset.agent===key);
++    if (!phase) {
++      phase=document.createElement("details");
++      phase.className="council-phase";
++      phase.dataset.agent=key;
++      const heading=document.createElement("summary");
++      const answer=document.createElement("div");
++      answer.className="council-answer bubble";
++      phase._answer=answer;
++      const thinking=document.createElement("details");
++      thinking.className="thinking council-thinking";
++      const title=document.createElement("summary");title.textContent=t("Thinking");
++      const raw=document.createElement("pre");
++      thinking.append(title,raw);
++      thinking.hidden=true;
++      const toolBox=document.createElement("section");toolBox.className="council-tools";
++      phase.append(heading,answer,thinking,toolBox);
++      panel.querySelector(".council-phases").append(phase);
++    }
++    const title=t(({planner:"Planner",critic:"Critic",implementer:"Implementer",reviewer:"Reviewer",revision:"Revision",fix:"Fix"})[data.phase] || data.phase);
++    if (starting) {
++      for (const previous of grid.querySelectorAll(".council-phase[data-active]")) {
++        previous.removeAttribute("data-active");
++        const former=previous.closest(".council-agent");
++        if (former!==panel&&former.dataset.status==="running") setCouncilStatus(former,"unknown");
++      }
++      // Revision/fix belongs to the same card; keep earlier work accessible
++      // but folded. A replayed start resets only its own phase.
++      panel.querySelectorAll(".council-phase").forEach(p=>p.open=false);
++      const formerResult=grid.querySelector(".council-result");
++      if (formerResult) {
++        for (const old of grid.querySelectorAll(".council-phase")) {
++          if (old._answer && !old.contains(old._answer)) old.insertBefore(old._answer, old.querySelector(".council-thinking"));
++        }
++        formerResult.remove();
++      }
++      phase._answer.replaceChildren();
++      phase.querySelector(".council-thinking pre").textContent="";
++      phase.querySelector(".council-thinking").hidden=true;
++      phase.querySelector(".council-thinking").open=false;
++      phase.querySelector(".council-tools").replaceChildren();
++      phase._text="";
++      phase._reasoning="";
++      phase._metric=null;
++      phase._elapsed=null;
++      phase._status="running";
++      panel.querySelector(".council-metrics").textContent="";
++      setCouncilStatus(panel,"running");
++      phase.setAttribute("data-active","");
++      grid.querySelector(".council-run-status").textContent=title+" · "+t("Running…");
++    } else {
++      phase.removeAttribute("data-active");
++      phase._status=data.status||"completed";
++      // An old replayed phase must not clear the role's real current phase.
++      const active = panel.querySelector("[data-active]");
++      if (!active) setCouncilStatus(panel,phase._status);
++      phase._text=data.text ?? phase._text ?? "";
++      phase._reasoning=data.reasoning ?? phase._reasoning ?? "";
++      phase._metric=data.metrics || phase._metric || null;
++      renderCouncilAnswer(phase, phase._text);
++      phase.querySelector(".council-thinking pre").textContent=phase._reasoning;
++      phase.querySelector(".council-thinking").hidden=!phase._reasoning;
++      decorateThinking(phase.querySelector(".council-thinking"), phase._metric);
++      if (!active) {
++        panel.querySelector(".council-metrics").textContent=[Number.isFinite(data.elapsed_ms)?t("Elapsed")+ " "+(data.elapsed_ms/1000).toFixed(1)+"s":"",councilMetrics(phase._metric)].filter(Boolean).join(" · ");
++        panel.querySelector(".council-metrics").title=t("Timing and rate from the latest reported model response; elapsed from the phase when available.");
++      }
++      if (!grid.querySelector("[data-active]") && !grid.dataset.run.startsWith("saved-")) grid.querySelector(".council-run-status").textContent=title+" · "+panel.querySelector(".council-agent-status").textContent;
++      if (Array.isArray(data.tools) && !phase.querySelector(".council-tools").children.length) {
++        for (const tool of data.tools) {
++          const details=document.createElement("details");details.className="council-saved-tool";
++          const title=document.createElement("summary");title.textContent=(tool.is_error?"! ":"")+tool.name;
++          const result=document.createElement("pre");result.textContent=tool.output || tool.description || "";
++          details.append(title,result);phase.querySelector(".council-tools").append(details);
++        }
++      }
++    }
++    phase.querySelector("summary").textContent=title;
++    if (data.model || data.metrics?.model) panel.querySelector(".council-model").textContent=data.model || data.metrics.model;
++    return phase;
++  }
++  function activeCouncilPhase(promptId) {
++    return el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"] [data-active]`);
++  }
++  function councilDelta(phase, kind, delta, liveRate = null) {
++    if (kind==="reasoning_delta") {
++      phase._reasoning=(phase._reasoning||"")+delta;
++      const thinking=phase.querySelector(".council-thinking");
++      thinking.hidden=false;
++      thinking.querySelector("pre").textContent=phase._reasoning;
++      decorateThinking(thinking, null, liveRate);
++    } else {
++      phase._text=(phase._text||"")+delta;
++      phase._answer.textContent=phase._text;
++    }
++  }
++  function councilResult(grid) {
++    const latest=role=>[...grid.querySelectorAll(`[data-role="${role}"] .council-phase`)].filter(phase=>phase._text?.trim()).at(-1);
++    const implementer=latest("implementer"), planner=latest("planner");
++    const primary=implementer||planner;
++    if (!primary) return;
++    // Move, rather than copy, the chosen response out of its role details.
++    // Reviewer and critic outputs stay in their own cards exactly once.
++    let result=grid.querySelector(".council-result");
++    if (!result) {
++      result=document.createElement("section"); result.className="council-result";
++      const heading=document.createElement("h3");
++      result.append(heading);
++      grid.append(result);
++    }
++    const oldAnswer=result.querySelector(".council-answer");
++    if (oldAnswer && oldAnswer!==primary._answer) {
++      const owner=[...grid.querySelectorAll(".council-phase")].find(phase=>phase._answer===oldAnswer);
++      if (owner) owner.insertBefore(oldAnswer,owner.querySelector(".council-thinking"));
++      else oldAnswer.remove();
++    }
++    primary.open=false;
++    primary.classList.add("council-final-phase");
++    result.querySelector("h3").textContent=t(primary._status!=="completed"?"Partial output":implementer?"Implementation result":"Planning result");
++    result.append(primary._answer);
++  }
++  function finishCouncil(grid, data) {
++    const label=grid.querySelector(".council-run-status");
++    label.textContent=t(data.interrupted?"Cancelled":data.ok?"Completed":"Stopped");
++    for (const panel of grid.querySelectorAll(".council-agent")) {
++      if (panel.dataset.status==="waiting") setCouncilStatus(panel,"skipped");
++      if (panel.dataset.status==="running") setCouncilStatus(panel,data.interrupted?"cancelled":"failed");
++    }
++    grid.querySelectorAll("[data-active]").forEach(e=>{
++      e.removeAttribute("data-active");
++      e._status=data.interrupted?"cancelled":"failed";
++      if (e._text) renderCouncilAnswer(e,e._text);
++    });
++    councilResult(grid);
++    if (data.text) {
++      const report=grid.querySelector(".council-report");
++      report.querySelector("pre").textContent=data.text;
++      report.hidden=false;
++    }
++  }
+   // Each ordinary user turn owns one reasoning block, an ordered action list,
+@@ -601,14 +866,15 @@
+       if (message.role==="council") {
+-        const entry = appendMessage(message);
+-        for (const tool of message.tools || []) {
+-          appendMessage({role:"tool", name:tool.name, content:tool.output || tool.description}, entry);
+-        }
++        // Hydrate completed phases even if an old event fell outside the replay
++        // window. A replayed PhaseStart resets only that phase and its tools.
++        const active=running?.mode?.startsWith("council") && message.turn===turn;
++        const grid=councilGrid(active?running.prompt_id:"saved-"+message.turn,active?running.mode:null,!active);
++        councilPhase(grid,{role:message.council_role,phase:message.phase,status:message.status,text:message.content,reasoning:message.reasoning,metrics:message.metrics,tools:message.tools});
+       } else if (message.role==="assistant" && !councilTurns.has(message.turn)) {
+-        const view=turnView(running&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
++        const view=turnView(running&&!running.mode?.startsWith("council")&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
+         savedAssistant(view,message);
+       } else if(message.role==="tool"&&!councilTurns.has(message.turn)) {
+-        const view=turnView(running&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
++        const view=turnView(running&&!running.mode?.startsWith("council")&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
+         savedTool(view,message);
+       } else if (["notice","error"].includes(message.role)&&!councilTurns.has(message.turn)) {
+-        const view=turnView(running&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
++        const view=turnView(running&&!running.mode?.startsWith("council")&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
+         appendMessage(message,view.actions);
+@@ -619,2 +885,4 @@
+     turnViews.forEach(view=>renderTurn(view));
++    el.messages.querySelectorAll(".council-run").forEach(grid=>{if(grid.dataset.run!==running?.prompt_id)councilResult(grid);});
++    if (running?.mode?.startsWith("council")) councilGrid(running.prompt_id,running.mode);
+     scrollToBottom();
+@@ -805,3 +1069,3 @@
+     if (tool.diff) body.insertAdjacentHTML("beforeend", renderDiff(tool.diff));
+-    if (tool.permission && state.canWrite && !card._permissionDialog?.isConnected) {
++    if (tool.permission && state.canWrite && (!tool.permission.council || state.admin) && !card._permissionDialog?.isConnected) {
+       const permissionSession = state.currentSession?.id;
+@@ -946,5 +1210,6 @@
+     renderSessions();
+-    el.modeSelect.value = detail.running?.mode || preferredWorkMode();
+-    if (!el.modeSelect.value) el.modeSelect.value = preferredWorkMode();
+-    syncModes();
++    const mode = keepComposer || id === oldId ? el.modeSelect.value : state.drafts.get(id)?.mode;
++    el.modeSelect.value = detail.running?.mode || (mode?.startsWith("council") || state.currentSession.council ? preferredWorkMode(true) : preferredWorkMode(false));
++    if (!el.modeSelect.value) el.modeSelect.value = preferredWorkMode(false);
++    showCouncil();
+     if (detail.running) {
+@@ -1051,2 +1316,3 @@
+     let finished = false;
++    const tools = new Map();
+     const controller = new AbortController();
+@@ -1084,3 +1350,3 @@
+             if (id > 0) lastId = id;
+-            handleEvent(sessionId, promptId, name, data, () => { finished = true; });
++            handleEvent(sessionId, promptId, name, data, tools, () => { finished = true; });
+           });
+@@ -1099,3 +1365,3 @@
+
+-  function handleEvent(sessionId, promptId, name, data, markFinished) {
++  function handleEvent(sessionId, promptId, name, data, tools, markFinished) {
+     const type = data.type || name;
+@@ -1104,7 +1370,10 @@
+     }
+-    const view=turnView(promptId);
+-    const target=view.actions;
+-    const callMap=view.calls;
++    const currentPhase=activeCouncilPhase(promptId);
++    const council=!!el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"]`)||el.modeSelect.value.startsWith("council");
++    const view=council?null:turnView(promptId);
++    const target=currentPhase?.querySelector(".council-tools") || view?.actions || el.messages;
++    const callMap=view?.calls || tools;
++    const activeKey=(currentPhase?.dataset.agent||"")+":";
+     const keyFor=id=>{
+-      if(Number.isSafeInteger(data.response_index))return data.response_index+":"+id;
++      if(Number.isSafeInteger(data.response_index))return (view?"":activeKey)+data.response_index+":"+id;
+       // Compatibility with earlier API events: match only the unique active
+@@ -1115,5 +1384,10 @@
+       if(candidates.length===1)return candidates[0][0];
+-      return Math.max(0,view.next-1)+":"+id;
++      return (view?Math.max(0,view.next-1)+":":activeKey)+id;
+     };
+-    if (type === "diff") {
++    if (type === "council_start" || type === "council_done") {
++      const grid=councilGrid(promptId,el.modeSelect.value);
++      const phase=councilPhase(grid,data,type==="council_start");
++      $("progress").textContent=t(({planner:"Planner",critic:"Critic",implementer:"Implementer",reviewer:"Reviewer",fixer:"Fix"})[data.role] || data.role) + " · " + t(type==="council_start"?"Running…":(data.status==="completed"?"Completed":data.status||"Completed"));
++      scrollToBottom();
++    } else if (type === "diff") {
+       appendMessage({role: "tool", name: "Changes", diff: data.text});
+@@ -1122,2 +1396,3 @@
+     } else if (type === "text_delta" || type === "reasoning_delta") {
++      if (currentPhase) { councilDelta(currentPhase,type,data.text||"",data.reasoning_chars_per_second); return; }
+       if(!view)return;
+@@ -1143,3 +1418,8 @@
+       if (data.metrics?.role === "scout") return;
+-      if (view) {
++      if (currentPhase) {
++        currentPhase._metric=data.metrics;
++        currentPhase.closest(".council-agent").querySelector(".council-metrics").textContent=councilMetrics(data.metrics);
++        decorateThinking(currentPhase.querySelector(".council-thinking"),data.metrics);
++      }
++      else if(view) {
+         const part=responsePart(view,data.response_index);part.metrics=data.metrics;
+@@ -1181,3 +1453,3 @@
+         if(state.currentSession?.id!==sessionId||state.currentPrompt!==promptId||!state.streaming||["done","error","cancelled"].includes(attach.status)||attach.resolvedRequests?.has(data.request_id))return;
+-        attach.permission={...data};attach.status="pending";upsertToolCard(attach,target);
++        attach.permission={...data,council};attach.status="pending";upsertToolCard(attach,target);
+       };
+@@ -1209,2 +1481,4 @@
+     } else if (type === "finished") {
++      const grid=el.messages.querySelector(`[data-run="${CSS.escape(promptId)}"]`);
++      if (grid) { finishCouncil(grid,data); $("progress").textContent=t(data.interrupted?"Cancelled":data.ok?"Completed":"Stopped"); }
+       const failure=state.promptFailure;
+@@ -1274,3 +1532,3 @@
+     const text = el.promptInput.value.trim();
+-    if (!text || state.streaming || state.disconnected || state.currentSession?.archived || state.currentSession?.council) return;
++    if (!text || state.streaming || state.disconnected || state.currentSession?.archived || (state.currentSession?.council&&!state.admin)) return;
+     if (!fitsPrompt(text)) throw Error(t('The entire prompt must fit in 32 KiB.'));
+@@ -1312,2 +1570,4 @@
+       scrollToBottom();
++      state.currentSession.council ||= mode.startsWith('council');
++      if (mode.startsWith("council")) councilGrid(started.prompt_id, mode);
+       syncModes();
+@@ -1351,3 +1611,3 @@
+     window.setLanguage(prefs.language);
+-    if (!state.currentMessages.length && !state.streaming) el.modeSelect.value = preferredWorkMode();
++    if (!state.currentMessages.length && !state.streaming) el.modeSelect.value = preferredWorkMode(el.modeSelect.value.startsWith("council"));
+     if (!state.currentMessages.length) el.sessionTitle.textContent = state.detail?.session?.first_message || t('New task');
+@@ -1361,3 +1621,3 @@
+     }
+-    if (!state.streaming) syncModes();
++    if (!state.streaming) showCouncil();
+     updateStats(state.detail);
+@@ -1552,3 +1812,3 @@
+         await loadWorkspace().catch(()=>{});
+-        if (!state.streaming) el.modeSelect.value = preferredWorkMode();
++        if (!state.streaming) el.modeSelect.value = preferredWorkMode(false);
+       } else {
+@@ -1559,3 +1819,3 @@
+       }
+-      syncModes();
++      showCouncil();
+       await loadModels();
+@@ -1643,2 +1903,3 @@
+       ["/plan", "Plan · read only", () => setMode("plan"), modeAvailable("plan")],
++      ["/council", state.canWrite ? "Council · confirm edits" : "Council · review", () => setMode(preferredWorkMode(true)), modeAvailable(preferredWorkMode(true))],
+       ["/model", "Model", () => focusPicker(el.modelSelect), !el.modelSelect.disabled],
+@@ -1749,15 +2010,28 @@
+
+-  function preferredWorkMode() { return state.canWrite ? "write" : "plan"; }
++  function preferredWorkMode(council) { return council ? (state.canWrite ? "council-write" : "council") : (state.canWrite ? "write" : "plan"); }
+
+   function syncModes() {
++    const allowed = state.admin && (!state.currentMessages.length || state.currentSession?.council);
+     for (const option of el.modeSelect.options) {
+-      option.disabled=!!state.currentSession?.council || (option.value==='write'&&!state.canWrite);
++      if (option.value.startsWith('council')) option.disabled = !allowed || (option.value==="council-write"&&!state.canWrite);
++      else option.disabled=!!state.currentSession?.council || (option.value==='write'&&!state.canWrite);
+       // Keep read-only modes for an enforced read-only workspace or a running
+       // historical plan, never advertise them as selectable normal work modes.
+-      option.hidden = state.canWrite && option.value === "plan";
++      option.hidden = state.canWrite && ["plan","council"].includes(option.value);
+     }
+-    if (!state.streaming && !state.detail?.running) el.modeSelect.value = preferredWorkMode();
++    if (el.modeSelect.selectedOptions[0]?.disabled || (!state.streaming && !state.detail?.running && el.modeSelect.selectedOptions[0]?.hidden)) el.modeSelect.value = preferredWorkMode(!!state.currentSession?.council || el.modeSelect.value.startsWith("council"));
++    const council = el.modeSelect.value.startsWith('council');
++    $('council').hidden = !council || !state.streaming;
++    $('council-intro').hidden = !council || !!state.currentMessages.length;
++    $('review').hidden = council || !allowed;
++    el.appShell.classList.toggle('reviewing', council);
++    $('council-hint').textContent = t(el.modeSelect.value === 'council-write' ? 'The Council plans, critiques, implements with tool approvals, and reviews the result.' : 'The Planner and Critic work without editing files. Implementer and Reviewer are skipped.');
+   }
+
+-  el.modeSelect.onchange = syncModes;
++  function showCouncil() {
++    syncModes();
++    $("progress").textContent = t(el.modeSelect.value==="council-write"?"Plan → implement → review":"Planner & critic");
++  }
++
++  el.modeSelect.onchange = showCouncil;
+   async function editTask(fields) {
+@@ -1889,5 +2163,6 @@
+     el.modeSelect.value = mode;
+-    syncModes();
++    showCouncil();
+     el.promptInput.focus();
+   }
++  $("review").onclick = () => setMode(preferredWorkMode(true));
+   $("instructions").onclick = () => {
+diff --git b/web/app.test.cjs a/web/app.test.cjs
+index 86ff471..e83a65d 100644
+--- b/web/app.test.cjs
++++ a/web/app.test.cjs
+@@ -1,4 +1,4 @@
++require("node:child_process").execFileSync(process.execPath, ["--check", require("node:path").join(__dirname, "../tests/platform/council_ui_cdp.mjs")]);
+ const assert = require("node:assert/strict");
+ const html = require("node:fs").readFileSync(__dirname + "/index.html", "utf8");
+-assert.doesNotMatch(html, /council/i);
+ const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(([,id]) => [id, { addEventListener() {} }]));
+diff --git b/web/index.html a/web/index.html
+index 923ba12..bc67260 100644
+--- b/web/index.html
++++ a/web/index.html
+@@ -106,2 +106,5 @@
+         </div>
++      <div id="council" hidden>
++        <strong>Council</strong><span id="progress" role="status">Planner &amp; critic</span>
++      </div>
+       <section id="messages" class="messages" aria-live="polite"></section>
+@@ -141,3 +144,8 @@
+           <h1 data-ui>New task</h1></div>
++        <div id="council-intro" hidden>
++          <div class="council-role-intro" aria-hidden="true"><i>P</i><i>C</i><i>I</i><i>R</i></div>
++          <h2>Council</h2><p id="council-hint"></p>
++        </div>
+         <div class="suggestions">
++          <button id="review"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v8H8l-4 4v-4H3zM7 8h6"/></svg> Start Council</button>
+           <button id="instructions"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 3h8l4 4v10H4zM12 3v4h4M7 11h6m-6 3h4"/></svg> Add instructions</button>
+@@ -175,2 +183,4 @@
+             <option value="write" selected>Confirm edits</option>
++            <option value="council">Council · review</option>
++            <option value="council-write">Council · confirm edits</option>
+           </select>
+diff --git b/web/language.js a/web/language.js
+index 829d522..d630f02 100644
+--- b/web/language.js
++++ a/web/language.js
+@@ -30,2 +30,6 @@
+     "Manage API connections in the terminal with /connections.": "Для настройки API в терминале используйте /connections.",
++    "Start Council in a new task. Continue a previous review from its saved history.": "Запустите совет в новой задаче. Чтобы продолжить проверку, откройте её в истории.",
++    "Review a plan and confirm edits before applying them.": "Проверьте план и подтвердите правки перед их применением.",
++    "The planner and critic review your task without editing files.": "Планировщик и критик разберут задачу без изменения файлов.",
++    "Continue the previous Council task from the last recorded result.": "Продолжи задачу совета с последнего сохранённого результата.",
+     "Context": "Контекст", "Input": "Вход", "Output": "Выход", "Cached input": "Из кэша", "Limit": "Лимит",
+@@ -37,2 +41,4 @@
+     "Plan · read only": "План · только чтение", "Confirm edits": "Подтверждать правки",
++    "Council · review": "Совет · проверка", "Council · confirm edits": "Совет · подтверждать правки",
++    "Planner & critic": "Планировщик и критик", "Start Council review": "Запустить проверку советом", "Start Council": "Запустить Council",
+     "Continue in context": "Продолжить с контекстом", "Add instructions": "Добавить инструкции",
+@@ -192,2 +198,11 @@
+     "Inspect this plugin source? Remote sources may be downloaded for inspection.": "Проверить источник плагина? Удалённые источники могут быть загружены для просмотра.",
++    "Planner": "Планировщик",
++    "Critic": "Критик",
++    "Implementer": "Исполнитель",
++    "Reviewer": "Ревьюер",
++    "Plan the work": "Составляет план",
++    "Challenge the plan": "Проверяет план",
++    "Apply approved changes": "Вносит одобренные правки",
++    "Check the implementation": "Проверяет реализацию",
++    "Saved run": "Сохранённый запуск",
+     "Waiting": "Ожидает",
+@@ -202,2 +217,3 @@
+     "Observed": "Наблюдалось",
++    "Council report": "Отчёт совета",
+     "Status unavailable": "Статус неизвестен",
+@@ -208,2 +224,5 @@
+     "Read-only planning": "Планирование без записи",
++    "Plan → implement → review": "План → выполнение → проверка",
++    "The Council plans, critiques, implements with tool approvals, and reviews the result.": "Совет составляет план, проверяет его, выполняет с подтверждением инструментов и проверяет результат.",
++    "The Planner and Critic work without editing files. Implementer and Reviewer are skipped.": "Планировщик и критик работают без изменения файлов. Исполнитель и ревьюер пропускаются.",
+     "Elapsed": "Время",
+diff --git b/web/settings.js a/web/settings.js
+index 8bba674..f4ca486 100644
+--- b/web/settings.js
++++ a/web/settings.js
+@@ -460,2 +460,3 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {})
+       row("Stop", "Esc");
++      body.append(node("p", t("Start Council in a new task. Continue a previous review from its saved history.")));
+     }
+diff --git b/web/styles.css a/web/styles.css
+index 61a7b07..014113c 100644
+--- b/web/styles.css
++++ a/web/styles.css
+@@ -85,6 +85,9 @@ button { cursor: pointer; }
+ .permission-box:not([open]) { display: none; }
+-dialog { background: var(--panel); border: 1px solid var(--outline); border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
++#council { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; background: var(--panel-2); padding: 10px 16px; font-size: 13px; }
++.agents { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(260px,100%),1fr)); gap: 12px; }
++.agents article, dialog { background: var(--panel); border: 1px solid var(--outline); border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
+ dialog { color: inherit; max-width: min(92vw, 640px); }
+ dialog::backdrop { background: #0009; }
+-.tool-card pre { max-height: 260px; overflow: auto; white-space: pre-wrap; }
++.agents strong { color: var(--accent); }
++.agents .plain, .tool-card pre { max-height: 260px; overflow: auto; white-space: pre-wrap; }
+ summary { cursor: pointer; }
+@@ -143,3 +146,3 @@ details[open] > .project::before { transform: rotate(135deg); }
+ .messages { flex: 1; overflow-y: auto; padding: 26px 8% 12px; }
+-.message { margin: 0 auto 26px; max-width: 780px; }
++.message, .agents { margin: 0 auto 26px; max-width: 780px; }
+ .message.user { display: flex; justify-content: flex-end; }
+@@ -153,3 +156,3 @@ details[open] > .project::before { transform: rotate(135deg); }
+ .task-intro { flex: 1 0 auto; display: grid; place-items: center; padding: 24px 16px; text-align: center; }
+-.intro-body h1 { font: 500 25px/32px var(--font); margin: 0 0 12px; }
++.intro-body h1, #council-intro h2 { font: 500 25px/32px var(--font); margin: 0 0 12px; }
+ .suggestions { display: flex; gap: 6px 12px; justify-content: center; flex-wrap: wrap; font-size: 12px; }
+@@ -229,2 +232,6 @@ kbd { color: var(--muted); margin-left: auto; font: 12px var(--mono); }
+
++.reviewing .intro-identity { display: none; }
++#council-intro { text-align: center; margin-bottom: 18px; }
++#council-intro h2 { margin-bottom: 8px; }
++#council-hint { color: var(--muted); margin: 0 auto; max-width: 44ch; }
+ .orbits { display: flex; justify-content: center; }
+@@ -232,2 +239,4 @@ kbd { color: var(--muted); margin-left: auto; font: 12px var(--mono); }
+ .orbits i:nth-child(2) { background: var(--selected); color: var(--selected-text); }
++#council { overflow: auto; max-height: 36dvh; flex-shrink: 0; overflow-wrap: anywhere; }
++.agents article[data-live] { background: var(--panel-2); }
+ #feedback { overflow-wrap: anywhere; max-height: 16dvh; overflow: auto; }
+@@ -335,4 +344,7 @@ kbd { color: var(--muted); margin-left: auto; font: 12px var(--mono); }
+   #save-status:not(:empty) { width: 100%; }
++  #council { gap: 6px; }
+ }
+ @media(max-height:620px) {
++  #council-intro .orbits { display: none; }
++  #council-intro { margin-bottom: 12px; }
+ }
+@@ -392,3 +404,3 @@ body:not(.desktop) #environment .native { display: none; }
+ :root[data-transcript-width=wide] { --transcript-width: 1060px; --compose-width: 1080px; }
+-.message { max-width: var(--transcript-width); }
++.message, .agents { max-width: var(--transcript-width); }
+ .compose-area { max-width: var(--compose-width); }
+@@ -451,2 +463,3 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
+ @keyframes mascot-blink { 0%,94%,98%,100% { opacity: 0; } 96% { opacity: 1; } }
++.reviewing .work-mascot, .active-chat .work-mascot { display: none; }
+ @media(max-height:530px) { .work-mascot { width: 65px; height: 45px; margin-block-end: 6px; } }
+@@ -473,6 +486,50 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
+ @supports (top: anchor(bottom)) { #mode-top-menu { position-anchor: --mode-trigger; top: anchor(bottom); right: anchor(right); } }
+-
++/* Council uses one compact board per run. Tool approvals stay in the actual
++   permission dialog; transcripts expand inside the corresponding phase. */
++#council { gap: 8px 14px; border-bottom: 1px solid var(--divider); background: var(--panel); }
++#council #progress { color: var(--muted); overflow-wrap: anywhere; flex: 1 1 160px; }
++.council-mode-label { color: var(--mode); font-size: 12px; border: 1px solid var(--outline); padding: 4px 7px; border-radius: 5px; background:var(--selected); }
++.council-role-intro { display:grid; grid-template-columns:repeat(2,36px); gap:6px; width:max-content; margin:0 auto 20px; }
++.council-role-intro i { font-style:normal; display:grid; place-items:center; height:36px; border:1px solid var(--outline); border-radius:7px; color:var(--accent); background:var(--panel); font-size:13px; }
++.council-run { min-width:0; container-type:inline-size; }
++.council-run-title { display:flex; justify-content:space-between; align-items:center; gap:10px; margin:0 0 10px; }
++.council-run-status { color:var(--muted); font-size:12px; }
++.council-run .council-grid { margin:0; max-width:none; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; align-items:stretch; }
++.council-grid .council-agent { min-width:0; padding:13px; border-radius:8px; border:1px solid var(--outline); background:var(--panel-2); overflow:hidden; }
++.council-agent-head { display:flex; justify-content:space-between; align-items:center; gap:7px; }
++.council-agent-head strong { color:var(--text); font-size:14px; }
++.council-agent-status { color:var(--muted); font-size:11px; white-space:nowrap; border:1px solid var(--outline); border-radius:5px; padding:3px 6px; background:var(--bg); }
++.council-agent[data-status=running] { background: var(--surface-high); }
++.council-agent[data-status=running] .council-agent-status { color:var(--accent); }
++.council-agent[data-status=completed] .council-agent-status { color:var(--ok); }
++.council-agent[data-status=cancelled] .council-agent-status,.council-agent[data-status=failed] .council-agent-status { color:var(--danger); }
++.council-agent[data-status=skipped] .council-agent-head strong { color:var(--muted); }
++.council-model,.council-metrics { margin:7px 0 0; color:var(--muted); font-size:11px; overflow-wrap:anywhere; }
++.council-metrics:empty { display:none; }
++.council-phase { margin-top:9px; border-top:1px solid var(--divider); padding-top:8px; min-width:0; }
++.council-phase summary,.council-report summary { font-size:12px;color:var(--muted); }
++.council-answer.bubble { background:var(--bg); border:none; padding:8px; font-size:13px; max-height:340px; overflow:auto; white-space:pre-wrap; margin-top:8px; }
++.council-answer.bubble:empty { display:none; }
++.council-thinking pre,.council-saved-tool pre,.council-report pre { max-height:280px;overflow:auto;white-space:pre-wrap;font-family:var(--mono);font-size:12px;overflow-wrap:anywhere; }
++.council-tools .message { margin:8px 0 0; max-width:none; }
++.council-tools .bubble { padding:5px; }
++.council-tools .role { display:none; }
++.council-report { border:1px solid var(--outline); border-radius:8px; padding:12px; margin-top:10px; background:var(--panel); }
++@media(max-width:700px) {.council-run .council-grid {grid-template-columns:minmax(0,1fr);} }
++
++.council-result { margin-top:12px; min-width:0; }
++.council-result > summary { padding:8px 0; font-weight:600; }
++.council-result > .bubble { background:var(--panel); margin-bottom:10px; }
++.council-result > strong { display:block; margin:12px 0 6px; font-size:13px; }
+
+ /* CLI quartet role colors, restrained on the neutral Material surfaces. */
++.council-agent[data-role=planner] { --role-color: #34d399; }
++.council-agent[data-role=critic] { --role-color: #38bdf8; }
++.council-agent[data-role=implementer] { --role-color: #a78bfa; }
++.council-agent[data-role=reviewer] { --role-color: #fbbf24; }
++.council-agent-head strong::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 2px; background: var(--role-color, var(--muted)); margin-right: 7px; vertical-align: 2px; }
++.council-agent[data-status=skipped] .council-agent-head strong::before { opacity: .45; }
++.council-agent[data-status=running] .council-agent-head strong { color: var(--role-color, var(--accent)); }
+
++@container (max-width:420px) {.council-run .council-grid {grid-template-columns:minmax(0,1fr);} }
+
+@@ -489,2 +546,6 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
+ }
++.council-phase > summary, .council-report > summary, .council-result > summary { list-style: none; }
++.council-phase > summary::-webkit-details-marker, .council-report > summary::-webkit-details-marker, .council-result > summary::-webkit-details-marker { display:none; }
++.council-phase > summary::before, .council-report > summary::before, .council-result > summary::before { content:''; display:inline-block; width:6px; height:6px; margin:0 10px 1px 2px; border:solid currentColor; border-width:1px 1px 0 0; transform:rotate(45deg); }
++.council-phase[open] > summary::before, .council-report[open] > summary::before, .council-result[open] > summary::before { transform:rotate(135deg); }
+
+@@ -532,12 +593,27 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
+ .messages { padding-top:20px; }
+-.message { margin-bottom:20px; }
++.message, .agents { margin-bottom:20px; }
+ .message.user .bubble { border-radius:9px 9px 3px 9px; padding:10px 13px; }
+ .message.assistant .bubble { font: var(--size)/1.65 var(--font); }
++.council-grid .council-agent { padding:10px 12px; border-radius:6px; }
++.council-run .council-grid { gap:8px; }
++.council-agent-head strong { font-weight:600; }
++.council-agent-status { background:transparent; padding:1px 3px; }
++.council-report { border-radius:6px; padding:10px 12px; }
++.council-result > .bubble { border-radius:6px; }
+ .app-shell:not(.active-chat) .task-intro { flex:0 0 auto; margin-top:auto; padding:10px 16px; }
+ .app-shell:not(.active-chat) .compose-area { margin-bottom:auto; }
+-.app-shell:not(.active-chat) .intro-body { display:flex; flex-direction:column; align-items:center; gap:4px; }
++.app-shell:not(.active-chat):not(.reviewing) .intro-body { display:flex; flex-direction:column; align-items:center; gap:4px; }
+ .intro-identity { display:flex; align-items:center; gap:10px; justify-content:center; }
+-.app-shell:not(.active-chat) .work-mascot { width:56px; height:39px; margin:0; }
+-.app-shell:not(.active-chat) .intro-body h1 { margin:0; font-size:18px; font-weight:550; line-height:1.4; text-align:left; }
+-.app-shell:not(.active-chat) .suggestions { margin-top:4px; }
++.app-shell:not(.active-chat):not(.reviewing) .work-mascot { width:56px; height:39px; margin:0; }
++.app-shell:not(.active-chat):not(.reviewing) .intro-body h1 { margin:0; font-size:18px; font-weight:550; line-height:1.4; text-align:left; }
++.app-shell:not(.active-chat):not(.reviewing) .suggestions { margin-top:4px; }
++#council-intro { margin-bottom:6px; }
++#council-intro h2 { font-size:18px; line-height:1.35; margin-bottom:6px; }
++#council-intro p { max-width:440px; font-size:13px; line-height:1.45; margin:0; }
++.council-role-intro { grid-template-columns:repeat(4,24px); gap:4px; margin-bottom:8px; }
++.council-role-intro i { height:24px; border-radius:4px; }
++.council-role-intro i:nth-child(1) { color:#34d399; }
++.council-role-intro i:nth-child(2) { color:#38bdf8; }
++.council-role-intro i:nth-child(3) { color:#a78bfa; }
++.council-role-intro i:nth-child(4) { color:#fbbf24; }
+ .composer { border-radius:8px; }
+@@ -576,3 +652,4 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
+ :root[data-season=winter] .app-shell:not(.active-chat) .task-intro,
+-:root[data-season=winter] .app-shell:not(.active-chat) .compose-area { position:relative; z-index:1; }
++:root[data-season=winter] .app-shell:not(.active-chat) .compose-area,
++:root[data-season=winter] .app-shell:not(.active-chat) #council { position:relative; z-index:1; }
+ .winter-weather i { display:block; position:absolute; left:var(--x); top:var(--y); width:var(--flake); height:var(--flake); background:#b9cde1; opacity:.33; will-change:transform; animation:winter-drift var(--drift) linear var(--delay) infinite; }
+@@ -581,3 +658,3 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
+ @keyframes winter-drift { 0% { transform:translate3d(-4px,-18px,0); } 50% { transform:translate3d(7px,15px,0); } 100% { transform:translate3d(-4px,-18px,0); } }
+-:root[data-season=winter] .app-shell:not(.active-chat) .work-mascot { width:86px; height:66px; }
++:root[data-season=winter] .app-shell:not(.active-chat):not(.reviewing) .work-mascot { width:86px; height:66px; }
+ :root[data-reduced-motion=true] .winter-weather i { animation:none; will-change:auto; }
+@@ -665,2 +742,36 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
+
++/* Compact Council board: only the actual live role receives a colored outline. */
++#council { min-height:34px; padding:5px 12px; gap:8px; font-size:12px; flex-wrap:nowrap; }
++#council strong { font-weight:600; }
++#council #progress { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
++.council-run-title { position:relative; margin-bottom:7px; gap:8px; min-height:26px; flex-wrap:wrap; }
++.council-run-title > strong { font-size:14px; }
++.council-run-status { margin-left:auto; white-space:nowrap; }
++.council-run-title .council-report { font-size:11px; margin:0; padding:0; border:0; background:transparent; }
++.council-run-title .council-report > summary { cursor:pointer; color:var(--muted); }
++.council-run-title .council-report[open] { flex:1 1 100%; }
++.council-run-title .council-report pre { background:var(--panel-2); border:1px solid var(--divider); border-radius:5px; padding:10px; margin:8px 0 0; }
++.council-grid .council-agent { padding:9px 11px; background:var(--panel); min-height:78px; border:1px solid var(--divider); border-radius:7px; box-shadow:none; }
++.council-grid .council-agent[data-status=running] { border-color:var(--role-color,var(--accent)); box-shadow:0 0 0 1px var(--role-color,var(--accent)); background:var(--panel-2); }
++.council-agent[data-status=running] .council-agent-status { color:var(--role-color,var(--accent)); border-color:var(--role-color,var(--accent)); }
++.council-agent[data-status=completed] .council-agent-status { border-color:transparent; color:var(--muted); }
++.council-agent[data-status=completed] .council-agent-status::before { content:"✓ "; color:var(--ok); }
++.council-model { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin:5px 0 0; }
++.council-metrics { margin:4px 0 0; line-height:1.4; }
++.council-phase { margin-top:6px; padding-top:5px; }
++.council-phase summary { font-size:11px; }
++.council-phase[data-active] > summary { color:var(--role-color,var(--accent)); }
++.council-phase .council-answer.bubble { font-size:13px; max-height:300px; }
++.council-final-phase:not(:has(.council-thinking:not([hidden]))):not(:has(.council-tools > *)) { display:none; }
++.council-answer h4 { font-size:13px; margin:12px 0 4px; }
++.council-answer h4:first-child { margin-top:0; }
++.council-answer ol,.council-answer ul { padding-left:22px; margin:5px 0 10px; }
++.council-answer li { margin:4px 0; overflow-wrap:anywhere; }
++.council-result { margin:11px 0 0; }
++.council-result > h3 { font-size:14px; font-weight:600; margin:0 0 7px; }
++.council-result > .council-answer.bubble { white-space:normal; font-size:14px; max-height:none; overflow:visible; margin:0; padding:10px 13px; background:var(--panel); border:1px solid var(--divider); }
++.council-result > .council-answer.bubble p:first-child { margin-top:0; }
++.council-result > .council-answer.bubble p:last-child { margin-bottom:0; }
++@media(max-width:700px) { .council-run .council-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
++@container(max-width:420px) { .council-run .council-grid { grid-template-columns:minmax(0,1fr); } }
+
+diff --git b/tests/platform/council_ui_cdp.mjs a/tests/platform/council_ui_cdp.mjs
+new file mode 100644
+index 0000000..35f9f17
+--- /dev/null
++++ a/tests/platform/council_ui_cdp.mjs
+@@ -0,0 +1,116 @@
++// Council browser fixture uses the real bundled UI and authenticated session
++// endpoint. Agent events and permission responses are synthetic (no provider keys).
++export async function councilUiSmoke(cdp,waitFor) {
++  const wait=(label,expression)=>waitFor(cdp,label,expression);
++  await cdp.evaluate(`window.originalFetch=window.fetch.bind(window);
++    window.fixture={id:'council-fixture',approval:0,completed:false,seq:0};
++    const fx=window.fixture;
++    const emit=(type,body={})=>fx.stream.enqueue(new TextEncoder().encode('id: '+(++fx.seq)+'\\nevent: '+type+'\\ndata: '+JSON.stringify({type,prompt_id:fx.id,...body})+'\\n\\n'));
++    window.fetch=async (path,options={})=>{
++      if(String(path).endsWith('/messages') && options.method==='POST'){
++        fx.sent=JSON.parse(options.body);if(fx.completed){fx.id='council-fixture-plan';fx.seq=0;}fx.session=String(path).split('/')[4];return Response.json({prompt_id:fx.id});
++      }
++      if(String(path).includes('/events?') && fx.sent){
++        const body=new ReadableStream({start(controller){fx.stream=controller;
++          emit('council_start',{role:'planner',phase:'planner',model:'mock-model',read_only:true});
++          emit('reasoning_delta',{text:'fixture long thinking '.repeat(400)});
++          emit('text_delta',{text:'Initial plan'});
++          emit('council_done',{role:'planner',phase:'planner',status:'completed',text:'Model plan '+String.fromCharCode(96).repeat(3)+'json '+JSON.stringify({steps:['Plan final','Check repository {literal}'],files_to_touch:['fixture.txt'],risks:['<script>Review change</script>']})+String.fromCharCode(96).repeat(3),reasoning:'fixture reasoning',elapsed_ms:2100,metrics:{model:'mock-model',observed_ttft_ms:450,text_tokens_per_second:41.3,input_tokens:300,output_tokens:90}});
++          emit('council_start',{role:'critic',phase:'critic',model:'mock-model',read_only:true});
++          emit('council_done',{role:'critic',phase:'critic',status:'completed',text:'REVISE: check scope'});
++          emit('council_start',{role:'planner',phase:'revision',model:'mock-model',read_only:true});
++          fx.releaseRevision=()=>{
++          emit('council_done',{role:'planner',phase:'revision',status:'completed',text:JSON.stringify({steps:['Plan final revised'],files_to_touch:['fixture.txt'],risks:['Confirm with user']}),metrics:{model:'mock-model',observed_ttft_ms:450,text_tokens_per_second:41.3,input_tokens:300,output_tokens:90}});
++          if(fx.sent.mode==='council') {emit('finished',{ok:true,interrupted:false,text:'Plan mode: stopped after planning; no files were changed.'});fx.stream.close();return;}
++          emit('council_start',{role:'implementer',phase:'implementer',model:'mock-model',read_only:false});
++          emit('tool_start',{id:'tool1',name:'write_file',input:{path:'fixture.txt'}});
++          emit('permission_request',{request_id:'fixture-perm',tool:'write_file',description:'Write fixture.txt only?'});
++          };
++        }});
++        return new Response(body,{headers:{'Content-Type':'text/event-stream'}});
++      }
++      if(String(path).includes('/permissions/fixture-perm') && options.method==='POST'){
++        fx.approval++;fx.decision=JSON.parse(options.body).decision;
++        setTimeout(()=>{
++          emit('tool_result',{id:'tool1',name:'write_file',output:'fixture only',is_error:false});
++          emit('text_delta',{text:'Implementation summary'});
++          emit('council_done',{role:'implementer',phase:'implementer',status:'completed',text:'Implemented fixture safely.'});
++          emit('diff',{text:'+fixture'});
++          emit('council_start',{role:'reviewer',phase:'reviewer',model:'mock-model',read_only:true});
++          emit('council_done',{role:'reviewer',phase:'reviewer',status:'completed',text:'APPROVE'});
++          fx.completed=true;
++          emit('finished',{ok:true,interrupted:false,text:'Council report · fixture'});
++          fx.stream.close();
++        },100);
++        return Response.json({ok:true});
++      }
++      const response=await window.originalFetch(path,options);
++      if(fx.readOnly && String(path).endsWith('/desktop/workspace')) {const info=await response.json();info.sandbox='read-only';return Response.json(info);}
++      if(fx.completed && String(path).endsWith('/sessions/'+fx.session) && (!options.method||options.method==='GET')){
++        const detail=await response.json();
++        detail.session.has_council=true;
++        detail.context={used_tokens:50000,limit_tokens:200000,input_tokens:50000,output_tokens:1200,cached_input_tokens:10000,message_count:5,tool_count:1};
++        detail.messages=[{role:'user',turn:1,content:'Council fixture'},{role:'council',turn:1,council_role:'planner',phase:'planner',status:'completed',content:'Saved plan',reasoning:'Saved reasoning',metrics:{model:'mock-model',ttft_ms:100,tps:44,input_tokens:22,output_tokens:9}},{role:'council',turn:1,council_role:'critic',phase:'critic',status:'completed',content:'APPROVE'},{role:'council',turn:1,council_role:'implementer',phase:'implementer',status:'completed',content:'Saved implementation'},{role:'council',turn:1,council_role:'reviewer',phase:'reviewer',status:'completed',content:'APPROVE'}];return Response.json(detail);
++      }
++      return response;
++    };`);
++  await cdp.evaluate("document.querySelector('#new-chat').click()");
++  await wait("new Council task","!document.querySelector('#model-select').disabled && document.querySelector('.session-item.active')?.textContent.includes('New task')");
++  await cdp.evaluate(`document.querySelector('#mode-select').value='council-write';document.querySelector('#mode-select').dispatchEvent(new Event('change'));document.querySelector('#prompt-input').value='Council fixture';document.querySelector('#prompt-input').dispatchEvent(new Event('input'));document.querySelector('#composer').requestSubmit()`);
++  await wait("revision is the only active role", "document.querySelectorAll('.council-agent[data-live]').length===1 && document.querySelector('[data-role=planner] [data-active]').dataset.agent==='revision/planner' && !document.querySelector('[data-role=planner] .council-phase').open && document.querySelector('[data-role=critic]').dataset.status==='completed'");
++  const activeBorder=await cdp.evaluate(`(()=>{const a=document.querySelector('[data-role=planner]'),b=document.querySelector('[data-role=critic]');return getComputedStyle(a).borderColor!==getComputedStyle(b).borderColor && getComputedStyle(b).boxShadow==='none';})()`);
++  if (!activeBorder) throw Error("Only actual active role should have a colored outline");
++  if (process.env.COUNCIL_ACTIVE_SCREENSHOT) {
++    const {data}=await cdp.send("Page.captureScreenshot",{format:"png"});
++    const {writeFileSync}=await import("node:fs");
++    writeFileSync(process.env.COUNCIL_ACTIVE_SCREENSHOT,Buffer.from(data,"base64"));
++  }
++  await cdp.evaluate("window.fixture.releaseRevision()");
++  await wait("Council tool permission","document.querySelector('.permission-box[open]') && document.querySelectorAll('.council-grid > article').length===4");
++  await wait("winter effects hidden during work", "getComputedStyle(document.querySelector('.winter-weather')).display==='none'");
++  await wait("planner metrics and hidden reasoning","document.querySelector('[data-role=planner] .council-metrics').textContent.includes('41.3 output tok/s') && !document.querySelector('[data-role=planner] .council-phase').open && !document.querySelector('#messages > .message.assistant')");
++  await wait("only implementer highlighted and previous phases folded","document.querySelectorAll('.council-agent[data-live]').length===1 && document.querySelector('[data-role=implementer]').hasAttribute('data-live') && document.querySelectorAll('[data-role=planner] .council-phase').length===2 && [...document.querySelectorAll('[data-role=planner] .council-phase')].every(phase=>!phase.open)");
++  await wait("structured plan, not raw JSON", "document.querySelector('[data-role=planner] .council-answer ol li')?.textContent==='Plan final' && document.querySelector('[data-role=planner] .council-answer').textContent.includes('<script>Review change</script>') && !document.querySelector('[data-role=planner] .council-answer script') && !document.querySelector('.council-preview')");
++  await wait("permission actually visible", `(()=>{const b=document.querySelector(".permission-box [data-decision=allow]");const r=b.getBoundingClientRect();return r.width>0 && r.height>0 && b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})()`);
++  await cdp.evaluate("document.querySelector('.permission-box [data-decision=allow]').click()");
++  await wait("Council result","document.querySelector('.council-result')?.textContent.includes('Implemented fixture safely') && document.querySelector('.council-report').textContent.includes('Council report · fixture') && document.querySelector('.council-run-status').textContent==='Completed' && document.querySelector('.council-run-title .council-report') && !document.querySelector('.council-report').open && !document.querySelector('.council-agent[data-live]') && document.querySelectorAll('.council-answer').length===5 && [...document.querySelectorAll('.council-answer')].filter(a=>a.textContent.includes('Implemented fixture safely.')).length===1");
++  if (!(await cdp.evaluate("window.fixture.approval===1 && window.fixture.decision==='allow' && document.querySelectorAll('.council-agent[data-status=completed]').length===4"))) throw Error("Council approvals or completed role count incorrect");
++  await wait("Council mode remains Council","document.querySelector('#mode-select [value=write]').disabled && document.querySelector('#mode-select [value=council]').hidden && !document.querySelector('#mode-select [value=council-write]').disabled");
++  const dims=await cdp.evaluate(`(()=>{const grid=document.querySelector('.council-grid');return {cols:getComputedStyle(grid).gridTemplateColumns.split(' ').length,width:grid.scrollWidth,client:grid.clientWidth};})()`);
++  if(dims.cols!==2||dims.width>dims.client+2) throw Error("Desktop grid: "+JSON.stringify(dims));
++  if (process.env.COUNCIL_SCREENSHOT) {
++    await cdp.evaluate("document.querySelector('#messages').scrollTop=0");
++    const {data}=await cdp.send("Page.captureScreenshot",{format:"png"});
++    const {writeFileSync}=await import("node:fs");
++    writeFileSync(process.env.COUNCIL_SCREENSHOT,Buffer.from(data,"base64"));
++  }
++  await cdp.evaluate("document.querySelector('.session-item.active').click()");
++  await wait("saved Council history reconstructed","document.querySelector('[data-run=saved-1] .council-result')?.textContent.includes('Saved implementation') && document.querySelector('[data-run=saved-1] [data-role=planner] .council-thinking pre').textContent==='Saved reasoning'");
++  await cdp.evaluate("document.querySelector('#context-open').click()");
++  await wait("context uses reported usage", "document.querySelector('#context-panel [role=meter]')?.getAttribute('aria-valuenow')==='25' && document.querySelector('#context-open').textContent==='25%'");
++  if (process.env.CONTEXT_SCREENSHOT) {
++    await new Promise(resolve=>setTimeout(resolve,250));
++    const {data}=await cdp.send("Page.captureScreenshot",{format:"png"});
++    const {writeFileSync}=await import("node:fs");
++    writeFileSync(process.env.CONTEXT_SCREENSHOT,Buffer.from(data,"base64"));
++  }
++  await cdp.evaluate("document.querySelector('#context-open').click()");
++  await cdp.evaluate("window.fixture.readOnly=true;window.dispatchEvent(new Event('focus'))");
++  await wait("enforced read-only workspace", "!document.querySelector('#mode-select [value=council]').hidden && document.querySelector('#mode-select [value=council-write]').disabled && document.querySelector('#mode-select').value==='council'");
++  await cdp.evaluate(`document.querySelector('#mode-select').value='council';document.querySelector('#mode-select').dispatchEvent(new Event('change'));document.querySelector('#prompt-input').value='Plan only';document.querySelector('#prompt-input').dispatchEvent(new Event('input'));document.querySelector('#composer').requestSubmit()`);
++  await wait("read-only revision active", "document.querySelector('[data-run=council-fixture-plan] [data-active]')?.dataset.agent==='revision/planner'");
++  await cdp.evaluate("window.fixture.releaseRevision()");
++  await wait("read-only run result","document.querySelector('[data-run=council-fixture-plan] .council-result')?.textContent.includes('Plan final revised') && document.querySelector('[data-run=council-fixture-plan] .council-result ol li')?.textContent==='Plan final revised' && document.querySelectorAll('[data-run=council-fixture-plan] .council-agent[data-status=skipped]').length===2");
++  if (!(await cdp.evaluate("window.fixture.approval===1 && !document.querySelector('[data-run=council-fixture-plan] .permission-box')"))) throw Error("Plan-only must not run implementer or request permission");
++  // Jump between the saved user prompt and the new read-only request; the
++  // user's unsent draft and the Council mode must remain unchanged.
++  await cdp.evaluate("const container=document.querySelector('#messages');container.scrollTop=container.scrollHeight;true");
++  await wait("prompt navigation visible", "!document.querySelector('#prompt-nav').hidden && document.querySelector('#prompt-position').textContent==='2 / 2'");
++  await cdp.evaluate("document.querySelector('#prompt-input').value='Keep draft';document.querySelector('#prompt-input').dispatchEvent(new Event('input'));document.querySelectorAll('.prompt-tick')[0].click()");
++  await wait("previous prompt and draft retained", "document.querySelector('#prompt-position').textContent==='1 / 2' && document.querySelectorAll('.prompt-tick')[0].getAttribute('aria-current')==='true' && document.querySelector('#prompt-input').value==='Keep draft'");
++  await cdp.evaluate("document.querySelectorAll('.prompt-tick')[1].click()");
++  await wait("next prompt and mode retained", "document.querySelector('#prompt-position').textContent==='2 / 2' && document.querySelectorAll('.prompt-tick')[1].getAttribute('aria-current')==='true' && document.querySelector('#mode-select').value==='council' && document.querySelector('#prompt-input').value==='Keep draft'");
++  await cdp.send("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});
++  await wait("responsive Council grid","getComputedStyle(document.querySelector('.council-grid')).gridTemplateColumns.split(' ').length===1");
++  console.log("COUNCIL_UI_CDP_OK");
++}
+diff --git b/tests/platform/native.py a/tests/platform/native.py
+index 126a1c8..235b699 100644
+--- b/tests/platform/native.py
++++ a/tests/platform/native.py
+@@ -46,6 +46,7 @@ try:
+     expect(f"""document.querySelector('.session-item.active')?.dataset.id !== '{previous}'
+-              && !!document.querySelector('.session-item.active') && !document.querySelector('#review')""")
+-    evaluate("""document.querySelector('#prompt-input').value = 'Resume this task';
++              && !!document.querySelector('.session-item.active') && !!document.querySelector('#review').offsetWidth""")
++    evaluate("""document.querySelector('#review').click();
++                document.querySelector('#prompt-input').value = 'Review this change';
+                 document.querySelector('#composer').requestSubmit(); true""")
+-    expect("document.body.innerText.includes('Mock reply: Resume this task') && document.querySelector('#stop-btn').hidden")
++    expect("document.querySelectorAll('.council-grid > .council-agent').length === 4 && document.querySelectorAll('.council-agent[data-status=completed]').length === 4 && !!document.querySelector('.council-report') && document.querySelector('#stop-btn').hidden")
+     assert evaluate("document.querySelector('.limits') === null") == "true"
+@@ -75,3 +76,3 @@ try:
+     expect(f"document.querySelector('.session-item.active')?.dataset.id === '{session_id}' && !location.hash")
+-    expect("document.querySelector('#mode-select').value === 'write' && document.body.innerText.includes('Mock reply: Resume this task')")
++    expect("document.querySelector('#mode-select').value === 'council-write' && document.querySelectorAll('.council-grid > .council-agent').length === 4 && !!document.querySelector('.council-result')")
+     view = window.get_child()
+@@ -86,4 +87,4 @@ try:
+     assert window.get_visible()
+-    expect("document.body.innerText.includes('Mock reply: Resume this task')")
+-    print("Native WebKit chat, resume, settings and window lifecycle passed")
++    expect("document.querySelectorAll('.council-grid > .council-agent').length === 4 && !!document.querySelector('.council-result')")
++    print("Native WebKit chat, Council, settings and window lifecycle passed")
+ finally:
+diff --git b/tests/platform/test_council_ui.py a/tests/platform/test_council_ui.py
+new file mode 100644
+index 0000000..1063e78
+--- /dev/null
++++ a/tests/platform/test_council_ui.py
+@@ -0,0 +1,80 @@
++#!/usr/bin/env python3
++"""Test the bundled Council UI and auth/session API without provider credentials.
++
++Browser intercepts only the run stream/message/permission/test transcript fixture.
++Use test_web.py --desktop-api for an actual engine and SSE integration run.
++"""
++import json
++import os
++import socket
++import subprocess
++import tempfile
++from pathlib import Path
++
++from test_web import ROOT, BIN, CHROME, api
++
++
++def main():
++    if not CHROME:
++        print("SKIP: no Chromium browser")
++        return
++    with tempfile.TemporaryDirectory(prefix="accordcode-council-") as name:
++        temp = Path(name)
++        storage, work, home = (temp / directory for directory in ("storage", "work", "home"))
++        for directory in (storage, work, home):
++            directory.mkdir(mode=0o700)
++        token = "council-fixture-test-token"
++        connections = {
++            "version": 1,
++            "connections": [{
++                "id": "mock", "name": "Mock",
++                "base_url": "http://127.0.0.1:9/v1",
++                "protocol": "open_ai_chat_completions",
++                "auth": {"type": "api_key", "data": "unused-fixture"},
++                "model_ids": ["mock-model"],
++            }],
++            "pending_cleanup": [], "selected_connection": "mock",
++        }
++        path = storage / "connections.json"
++        path.write_text(json.dumps(connections))
++        path.chmod(0o600)
++        server = subprocess.Popen(
++            [BIN, "serve", "--storage", str(storage), "--cwd", str(work),
++             "--port", "0", "--token", token],
++            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
++            env=dict(os.environ, HOME=str(home)),
++        )
++        browser = None
++        try:
++            while True:
++                line = server.stdout.readline()
++                if not line:
++                    raise RuntimeError(server.stderr.read())
++                if line.startswith("ACCORDCODE_SERVER_URL="):
++                    base = line.strip().split("=", 1)[1]
++                    break
++            api(base, token, "POST", "/sessions", {"name": "Council fixture"})
++            with socket.socket() as sock:
++                sock.bind(("127.0.0.1", 0))
++                port = sock.getsockname()[1]
++            browser = subprocess.Popen(
++                [CHROME, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
++                 "--window-size=1260,900", f"--user-data-dir={temp / 'chrome'}",
++                 f"--remote-debugging-port={port}", "about:blank"],
++                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++            )
++            subprocess.run(["node", str(ROOT / "tests/platform/web_cdp.mjs"), base,
++                            token, str(port), "--council-only", "", str(work)], check=True, timeout=60)
++        finally:
++            for process in (browser, server):
++                if process:
++                    process.terminate()
++                    try:
++                        process.wait(timeout=5)
++                    except subprocess.TimeoutExpired:
++                        process.kill()
++                        process.wait()
++
++
++if __name__ == "__main__":
++    main()
+diff --git b/tests/platform/test_native_ui.py a/tests/platform/test_native_ui.py
+index 66069f8..f031a06 100644
+--- b/tests/platform/test_native_ui.py
++++ a/tests/platform/test_native_ui.py
+@@ -108,6 +108,8 @@ def main():
+             evaluate("document.querySelector('#project-open').click(); const input=document.querySelector('#prompt-input'); input.focus(); input.value='/'; input.dispatchEvent(new Event('input')); true")
+-            expect("!document.querySelector('#slash-menu').hidden && document.querySelector('#slash-menu').textContent.includes('/permissions') && !document.querySelector('#slash-menu').textContent.includes('/council')")
++            expect("!document.querySelector('#slash-menu').hidden && document.querySelector('#slash-menu').textContent.includes('/council')")
+             capture("native-slash.png")
+-            expect("document.querySelector('#mode-select').value === 'write' && !document.querySelector('#review, [value=council], [value=council-write]')")
+-            print("NATIVE_UI_OK: profile, 10+ settings pages, workspace menu, slash commands, Confirm edits")
++            evaluate("[...document.querySelectorAll('#slash-menu button')].find(b=>b.textContent.includes('/council')).click(); true")
++            expect("document.querySelector('#mode-select').value === 'council-write' && document.querySelector('#council').hidden")
++            capture("native-council.png")
++            print("NATIVE_UI_OK: profile, 10+ settings pages, workspace menu, slash commands, Council mode")
+         finally:
+diff --git b/tests/platform/test_web.py a/tests/platform/test_web.py
+index b1854ee..40ca385 100644
+--- b/tests/platform/test_web.py
++++ a/tests/platform/test_web.py
+@@ -170,6 +170,26 @@ def desktop_api(base, token, session, work):
+         except urllib.error.HTTPError as exc:
+-            assert exc.code == 400, exc.code
++            assert exc.code == 400 and b"Start Council in a new session" in exc.read()
+         else:
+             raise AssertionError("Council started inside an ordinary session")
+-    print("Session fork and disabled mode rejection passed")
++    council = api(base, token, "POST", "/sessions", {})["id"]
++    path = f"/sessions/{council}"
++    cursor = 0
++    api(base, token, "POST", path + "/messages", {"text": "SLOW review", "mode": "council"})
++    stopped = False
++    for event in stream():
++        if event["type"] == "council_start" and not stopped:
++            stopped = api(base, token, "POST", path + "/cancel", {})["cancelled"]
++        if event["type"] == "finished":
++            assert stopped and event["interrupted"], event
++            break
++    events = prompt("Continue the design review", "council")
++    roles = {e["role"] for e in events if e["type"] == "council_done" and e["text"]}
++    assert len(roles) >= 2, roles
++    assert "Council report" in events[-1].get("text", "")
++    completed = [e for e in events if e["type"] == "council_done"]
++    assert all(isinstance(e["elapsed_ms"], int) and e["elapsed_ms"] >= 0 for e in completed)
++    transcript = api(base, token, "GET", path)["messages"]
++    saved = [m for m in transcript if m["role"] == "council"]
++    assert saved and all("metrics" in m and "reasoning" in m and "tools" in m for m in saved)
++    print("Session fork, Council stop, multi-agent continuation, report and history passed")
+
+diff --git b/tests/platform/web_cdp.mjs a/tests/platform/web_cdp.mjs
+index be64e54..f805a1a 100644
+--- b/tests/platform/web_cdp.mjs
++++ a/tests/platform/web_cdp.mjs
+@@ -82,3 +82,3 @@ await cdp.send("Page.enable");
+ await cdp.send("Runtime.enable");
+-const desktop = ["--settings-only","--transcript-only"].includes(process.argv[5]) && process.argv[7];
++const desktop = ["--settings-only","--council-only","--transcript-only"].includes(process.argv[5]) && process.argv[7];
+ await cdp.send("Page.navigate", { url: `${baseUrl}/#token=${token}${desktop ? "&desktop=1&workspace="+encodeURIComponent(process.argv[7]) : ""}` });
+@@ -103,2 +103,8 @@ if (process.argv[5] === "--settings-only") {
+
++if (process.argv[5] === "--council-only") {
++  const {councilUiSmoke} = await import("./council_ui_cdp.mjs");
++  await councilUiSmoke(cdp, waitFor);
++  ws.close();
++  process.exit(0);
++}
+
+@@ -119,6 +125,10 @@ assert(sessionId && sessionId.startsWith("ses-"), "new session id expected");
+
+-// Check prompt validation and the default mode before the first turn.
++// Neither client validation nor a rejected Council budget should commit a turn.
+ await cdp.evaluate(`document.querySelector('#prompt-input').value = 'я'.repeat(16385); document.querySelector('#composer').requestSubmit()`);
+ await waitFor(cdp, 'oversized UTF-8 draft', `document.querySelector('#feedback').textContent.includes('32 KiB') && document.querySelector('#prompt-input').value.length === 16385 && !document.querySelector('.message.user')`);
+-await waitFor(cdp, 'single agent defaults', "document.querySelector('#mode-select').value === 'write' && !document.querySelector('#review, #budget, [value=council], [value=council-write]')");
++await cdp.evaluate(`document.querySelector('#review').click()`);
++await waitFor(cdp, 'obsolete Council controls removed', "!document.querySelector('#budget') && !document.querySelector('#resume') && !document.querySelector('.limits')");
++const invalidBudget=await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/messages`,{method:"POST",headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},body:JSON.stringify({text:"Check this",mode:"council",budget:"-1"})});
++assert(invalidBudget.status===400,"API must still reject invalid Council budgets");
++await cdp.evaluate(`document.querySelector('#mode-select').value='write'; document.querySelector('#mode-select').dispatchEvent(new Event('change'))`);
+
+@@ -133,3 +143,3 @@ await waitFor(cdp, "generation finished", "document.getElementById('stop-btn').h
+ await waitFor(cdp, "usage updated without an invented price", "document.getElementById('cost-stat').textContent === 'Cost: — (10 in / 5 out)'");
+-
++await waitFor(cdp, "Council restricted to new or Council tasks", `document.querySelector('#mode-select [value=council]').disabled`);
+ await cdp.evaluate("document.querySelector('#context-open').click()");
+@@ -246,3 +256,3 @@ await cdp.send('Page.navigate', {url: 'about:blank'});
+ await cdp.send('Page.navigate', {url: `${baseUrl}/#token=${device.token}`});
+-await waitFor(cdp, 'device session', `document.querySelector('#app-shell')?.hidden === false && document.querySelector('#profile').hidden && document.querySelector('#fork').hidden && document.querySelector('#mode-select').value === 'plan' && !document.querySelector('[value=council]') && document.querySelector('[value=write]').disabled`);
++await waitFor(cdp, 'device session', `document.querySelector('#app-shell')?.hidden === false && document.querySelector('#profile').hidden && document.querySelector('#fork').hidden && document.querySelector('#mode-select').value === 'plan' && document.querySelector('[value=council]').disabled && document.querySelector('[value=write]').disabled`);
+ await cdp.evaluate(`document.querySelector('#prompt-input').value='Device chat'; document.querySelector('#composer').requestSubmit()`);

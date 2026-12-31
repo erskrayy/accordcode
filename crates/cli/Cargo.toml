@@ -1,0 +1,39 @@
+[package]
+name = "accordcode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE"
+
+[dependencies]
+accordcode-domain.workspace = true
+accordcode-providers.workspace = true
+accordcode-connections.workspace = true
+accordcode-claude-bridge.workspace = true
+accordcode-gateway.workspace = true
+base64.workspace = true
+flate2.workspace = true
+aws-lc-rs.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+nix = { workspace = true, features = ["user"] }
+reqwest.workspace = true
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+serde.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+url.workspace = true
+serde_json.workspace = true
+jsonschema = { version = "=0.33.0", default-features = false }
+ignore = "=0.4.35"
+html5ever = "=0.39.0"
+tokio.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+council = ["accordcode-claude-bridge/council"]

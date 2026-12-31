@@ -1,0 +1,15 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Привет 🌍"},"finish_reason":null}],"usage":null}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_","type":"function","function":{"name":"wea","arguments":""}},{"index":1,"id":"call_b","type":"function","function":{"name":"clock","arguments":"{}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"ther","arguments":"{\"city\":\"Мо"}}]},"finish_reason":null}],"usage":null}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"сква\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}
+
+data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7}}
+
+data: [DONE]
+
+
