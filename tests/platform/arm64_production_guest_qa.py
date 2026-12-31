@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Host-only, no-KVM production Debian ARM64 bootstrap QA.
+Real pinned Debian qcow2, exact Java seed + VM argument builders and production
+provision/bootstrap/engine. The only transport substitutions are host-side
+FIFO for the unavailable AF_UNIX chardev and loopback QMP; NAT restrict=on.
+Fixture credentials are generated in memory and never written to logs.
+"""
+import argparse,hashlib,json,os,pathlib,secrets,select,socket,subprocess,tempfile,time,urllib.request,urllib.error
+P=pathlib.Path
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--repo",type=P,default=P(__file__).resolve().parents[2])
+parser.add_argument("--image",type=P,required=True)
+parser.add_argument("--packages",type=P,required=True,help="Directory of exact pinned Debian .deb files")
+parser.add_argument("--engine",type=P,required=True,help="Fresh AArch64 accordcode engine from matching source")
+parser.add_argument("--qemu",default="qemu-system-aarch64")
+parser.add_argument("--qemu-img",default="qemu-img")
+parser.add_argument("--firmware",type=P,required=True)
+parser.add_argument("--qemu-data",type=P,required=True)
+parser.add_argument("--output-dir",type=P,required=True,help="Creates a fresh fixture directory below this path")
+parser.add_argument("--java",default="java")
+parser.add_argument("--javac",default="javac")
+args=parser.parse_args()
+repo=args.repo.resolve(strict=True); engine=args.engine.resolve(strict=True)
+packages=args.packages.resolve(strict=True); image=args.image.resolve(strict=True)
+fw=args.firmware.resolve(strict=True); data=args.qemu_data.resolve(strict=True)
+args.output_dir.mkdir(parents=True,exist_ok=True)
+work=P(tempfile.mkdtemp(prefix="accord-production-",dir=args.output_dir.resolve()))
+os.chmod(work,0o700)
+print("Fixture:",work,flush=True)
+java=args.java; javac=args.javac; qemu=args.qemu; qi=args.qemu_img
+env=dict(os.environ)
+def run(argv): subprocess.run(list(map(str,argv)),env=env,check=True)
+manifest=json.loads((repo/"android-linux/guest/runtime-manifest.json").read_text())
+assert image.stat().st_size==manifest["image"]["size"]
+assert hashlib.file_digest(image.open("rb"),"sha512").hexdigest()==manifest["image"]["sha512"]
+for p in manifest["packages"]:
+    f=packages/p["filename"]
+    assert f.stat().st_size==p["size"] and hashlib.file_digest(f.open("rb"),"sha256").hexdigest()==p["sha256"]
+assets=repo/"android/app/src/main/assets/embedded-guest"
+meta=work/"meta-data"
+meta.write_text("instance-id: accordcode-production-fixture-1\nlocal-hostname: accordcode\n")
+digest=hashlib.file_digest(engine.open("rb"),"sha256").hexdigest()
+engine_hash=work/"engine.sha256"; engine_hash.write_text(digest+"  accordcode-linux-aarch64\n")
+sources=repo/"android/app/src/main/java/su/accordcode/work"
+helper=work/"ProductionSeed.java"
+helper.write_text("""package su.accordcode.work;
+import java.io.*;
+import java.util.*;
+public class ProductionSeed {
+ public static void main(String[] a)throws Exception {
+   if(a[0].equals("seed")){
+     File assets=new File(a[1]), tar=new File(a[2]), pkgs=new File(a[3]);
+     LinkedHashMap<String,File> packages=new LinkedHashMap<>();
+     for(int i=9;i<a.length;i++) packages.put(a[i],new File(pkgs,a[i]));
+     PackageTar.create(tar,packages,(x,y)->{});
+     LinkedHashMap<String,File> inputs=new LinkedHashMap<>();
+     for(String n:new String[]{"user-data","provision.sh","accordcode-embedded.service","bootstrap.py","harness.py","harness_pty.py","harness.sha256"})
+       inputs.put(n,new File(assets,n));
+     HarnessSeed.verify(inputs);
+     inputs.put("meta-data",new File(a[4]));
+     inputs.put("engine.sha256",new File(a[5]));
+     inputs.put("accordcode-linux-aarch64",new File(a[6]));
+     inputs.put("debian-packages.json",new File(a[7]));
+     inputs.put("debian-packages.tar",tar);
+     Cidata.create(new File(a[8]),inputs);
+   }else{
+     for(String v:VmBootConfig.args(new File(a[1]),new File(a[2]),new File(a[3]),new File(a[4]),new File(a[5]),2048,false)){
+       System.out.print(v);System.out.print((char)0);
+     }
+   }
+ }
+}
+""")
+classes=work/"classes"; classes.mkdir(exist_ok=True)
+run([javac,"-d",classes,*[sources/n for n in ("RuntimeFiles.java","Cidata.java","PackageTar.java","VmBootConfig.java","HarnessSeed.java")],helper])
+seed=work/"seed.img"; disk=work/"disk.qcow2"
+if disk.exists(): raise SystemExit("Fixture disk already exists; refuse overwriting it")
+run([java,"-cp",classes,"su.accordcode.work.ProductionSeed","seed",assets,work/"debian-packages.tar",packages,meta,engine_hash,engine,assets/"runtime-manifest.json",seed,*[p["filename"] for p in manifest["packages"]]])
+run([qi,"create","-f","qcow2","-F","qcow2","-b",image,disk])
+run([qi,"resize",disk,"8G"])
+print("Pinned image and 106 packages; full Java seed generated. AArch64 engine SHA256:",digest,flush=True)
+def choose_port():
+ with socket.socket() as s:
+  s.bind(("127.0.0.1",0));return s.getsockname()[1]
+token=secrets.token_hex(32); keyring=secrets.token_hex(32)
+session_req=json.dumps({"version":1,"token":token,"keyring":keyring,"project":"qa-production"},separators=(",",":")).encode()+b"\n"
+session_id=None
+connection_id=None
+def boot(number):
+ global session_id, connection_id
+ folder=work/f"boot-{number}";folder.mkdir()
+ fifo=folder/"bootstrap";rx=tx=None;vm=None
+ hp,qp=choose_port(),choose_port()
+ raw=subprocess.check_output([java,"-cp",str(classes),"su.accordcode.work.ProductionSeed","args",str(data),str(disk),str(seed),str(folder/"unused.sock"),str(folder/"unused-qmp.sock")],env=env)
+ argv=raw.rstrip(b"\0").decode().split("\0")
+ def option(flag,v): argv[argv.index(flag)+1]=v
+ option("-bios",str(fw))
+ # Keep original slirp guest address and host forwarding, deny external traffic.
+ option("-netdev",f"user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:{hp}-:8788")
+ option("-qmp",f"tcp:127.0.0.1:{qp},server=on,wait=off")
+ for suff in (".in",".out"):os.mkfifo(str(fifo)+suff,0o600)
+ rx=os.open(str(fifo)+".out",os.O_RDWR|os.O_NONBLOCK)
+ tx=os.open(str(fifo)+".in",os.O_RDWR|os.O_NONBLOCK)
+ option("-chardev",f"pipe,id=bootstrap,path={fifo}")
+ (folder/"qemu-args.json").write_text(json.dumps(argv,indent=2))
+ def api(method,path,data=None,auth=True):
+    req=urllib.request.Request(f"http://127.0.0.1:{hp}/api/v1"+path,data=None if data is None else json.dumps(data).encode(),method=method,
+    headers={"Content-Type":"application/json",**({"Authorization":"Bearer "+token} if auth else {})})
+    with urllib.request.urlopen(req,timeout=10) as res:return json.load(res)
+ sent=done=False;started=time.monotonic(); buf=b""; phase=None
+ try:
+  with (folder/"console.log").open("wb") as console:
+   vm=subprocess.Popen([qemu,*argv],env=env,stdout=console,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
+   with (folder/"guest-status.log").open("w") as log:
+    while time.monotonic()-started<900:
+     if vm.poll() is not None:raise RuntimeError(f"VM exited {vm.returncode}")
+     if select.select([rx],[],[],1)[0]:
+      buf+=os.read(rx,65536)
+      while b"\n" in buf:
+       line,buf=buf.split(b"\n",1)
+       try:m=json.loads(line)
+       except ValueError:continue
+       st=m.get("status");phase=m.get("phase")
+       if st not in ("progress","ready","accepted","running","failed"):continue
+       safe={k:v for k,v in m.items() if k in ("version","status","phase","code","done","total","engine_sha256","bootstrap_sha256")}
+       text=f"boot{number} {time.monotonic()-started:.1f}s {json.dumps(safe)}"
+       print(text,flush=True);log.write(text+"\n");log.flush()
+       if st=="ready" and not sent:os.write(tx,session_req);sent=True
+       if st=="failed":raise RuntimeError(f"Guest startup failed with {m.get('code')}")
+       if st=="running":done=True
+     if done:break
+    if not done:raise RuntimeError(f"Guest didn't report running; last phase {phase}")
+   health=api("GET","/health")
+   me=api("GET","/devices/me");assert me["role"]=="admin"
+   ver=api("GET","/version");assert ver.get("version")=="0.0.1"
+   try:api("GET","/devices/me",auth=False)
+   except urllib.error.HTTPError as e:assert e.code==401
+   else:raise RuntimeError("Unauthenticated admin endpoint accessible")
+   if number==1:
+    conn=api("POST","/desktop/connections",{"name":"QA local dummy endpoint (never called)",
+      "base_url":"http://127.0.0.1:19999/v1","protocol":"open_ai_chat_completions",
+      "model_ids":["fixture-model"],"api_key":"fixture-only-not-a-real-key"})
+    connection_id=conn["id"]
+    assert connection_id
+    session_id=api("POST","/sessions",{"connection_id":connection_id,"model":"fixture-model","name":"QA persistence marker"})["id"]
+    assert session_id
+   else:
+    detail=api("GET",f"/sessions/{session_id}")
+    assert detail["id"]==session_id and detail["connection_id"]==connection_id
+   print(f"PASS boot{number}: authenticated API/version, admin auth required, {'created session' if number==1 else 'persisted prior session'}",flush=True)
+   # Graceful shutdown from QMP; no forced disk replacement.
+   with socket.create_connection(("127.0.0.1",qp),timeout=5) as q:
+    f=q.makefile("rwb")
+    json.loads(f.readline())
+    f.write(b'{"execute":"qmp_capabilities"}\n');f.flush()
+    while True:
+     m=json.loads(f.readline())
+     if "return" in m:break
+    f.write(b'{"execute":"system_powerdown"}\n');f.flush()
+    try:vm.wait(timeout=90)
+    except subprocess.TimeoutExpired:raise RuntimeError("Guest did not perform graceful shutdown")
+    assert vm.returncode==0,vm.returncode
+   print(f"PASS boot{number}: graceful VM shutdown",flush=True)
+ finally:
+  if vm and vm.poll() is None:
+   vm.terminate()
+   try:vm.wait(timeout=10)
+   except subprocess.TimeoutExpired:vm.kill();vm.wait()
+  if rx is not None:os.close(rx)
+  if tx is not None:os.close(tx)
+boot(1);boot(2)
+print("PASS: full ARM64 production provisioning, real authenticated API, persistent reboot.",flush=True)

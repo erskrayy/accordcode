@@ -15,12 +15,21 @@ public final class LinuxService extends Service {
     private EmbeddedLinux vm;
     private final Runnable ticker=new Runnable(){public void run(){
         if(vm!=null&&(vm.busy||vm.ready||vm.stopping)){
-            getSystemService(NotificationManager.class).notify(NOTIFICATION,notification());handler.postDelayed(this,1000);
+            LinuxServicePolicy.optionalNotification(()->{
+                NotificationManager manager=getSystemService(NotificationManager.class);
+                if(manager!=null)manager.notify(NOTIFICATION,notification());
+            });
+            handler.postDelayed(this,1000);
         }
     }};
     @Override public void onCreate(){
         super.onCreate();vm=EmbeddedLinux.get(this);
-        getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(CHANNEL,"AccordCode Linux",NotificationManager.IMPORTANCE_LOW));
+        LinuxServicePolicy.optionalNotification(this::ensureChannel);
+    }
+    private void ensureChannel(){
+        NotificationManager manager=getSystemService(NotificationManager.class);
+        if(manager==null)throw new IllegalStateException("Notification service unavailable");
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL,"AccordCode Linux",NotificationManager.IMPORTANCE_LOW));
     }
     private Notification notification(){
         PendingIntent open=PendingIntent.getActivity(this,10,new Intent(this,MainActivity.class).setAction(OPEN_WORKSPACE).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
@@ -35,10 +44,23 @@ public final class LinuxService extends Service {
             if(vm.busy||vm.ready||vm.stopping)new Thread(()->vm.stop(),"linux-stop").start();else stopSelf();
             return START_NOT_STICKY;
         }
-        startForeground(NOTIFICATION,notification());
+        if(!LinuxServicePolicy.promote(()->{ensureChannel();startForeground(NOTIFICATION,notification());})){
+            vm.foregroundStartRefused();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if(!vm.busy&&!vm.ready&&!vm.start(()->handler.post(()->{if(!vm.busy&&!vm.ready&&!vm.stopping)stopSelf();}))){stopSelf();return START_NOT_STICKY;}
         handler.removeCallbacks(ticker);handler.post(ticker);return START_NOT_STICKY;
     }
-    @Override public void onDestroy(){handler.removeCallbacksAndMessages(null);stopForeground(STOP_FOREGROUND_REMOVE);getSystemService(NotificationManager.class).cancel(NOTIFICATION);if(vm.busy||vm.ready||vm.stopping)new Thread(()->vm.stop(),"linux-destroy").start();super.onDestroy();}
+    @Override public void onDestroy(){
+        handler.removeCallbacksAndMessages(null);
+        LinuxServicePolicy.optionalNotification(()->stopForeground(STOP_FOREGROUND_REMOVE));
+        LinuxServicePolicy.optionalNotification(()->{
+            NotificationManager manager=getSystemService(NotificationManager.class);
+            if(manager!=null)manager.cancel(NOTIFICATION);
+        });
+        if(vm!=null&&(vm.busy||vm.ready||vm.stopping))new Thread(()->vm.stop(),"linux-destroy").start();
+        super.onDestroy();
+    }
     @Override public IBinder onBind(Intent i){return null;}
 }

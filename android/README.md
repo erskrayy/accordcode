@@ -190,3 +190,28 @@ The Linux wizard checks for the official Termux app. If absent, it opens the off
 The command is fixed in source, pinned to the `0.0.1` release tag, and sends no user/model/WebView data through the intent. It invokes the runtime bootstrap's `--setup-and-start` workflow, which downloads and verifies runtime assets, preserves the VM disk, and starts the Linux engine in a visible terminal. The keyring prompt remains interactive. The user returns to the wizard, checks the local engine and pastes its token manually; there is no transcript-returning PendingIntent or secret transfer between apps. The Android app cannot itself install Termux on a locked-down Android device. Granting broad Termux command permission is optional.
 
 Official Termux service requirements: [RUN_COMMAND Intent](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent). The setup flow requires tag 0.0.1 and its matching runtime/checksum assets to be published before users can run it.
+
+### Android skins and background operation
+
+The Android client targets standard Android APIs (minimum API 26) and does not
+gate the Linux VM on device brand, MIUI/HyperOS, Samsung One UI or a specific
+launcher. Starting Linux is user-initiated in a foreground activity and uses a
+foreground service with a bounded setup wake lock. Android 13+ notification
+permission is optional: if declined, the app still provides its own Stop action.
+If Android refuses mandatory foreground promotion, no new VM worker starts;
+the app shows a retryable status without deleting disks or saved credentials.
+
+Android and OEM power policies may still interrupt foreground processes,
+particularly with aggressive background restrictions. If the standard
+`isBackgroundRestricted` signal is true, the runtime screen provides a link
+to Android's app settings; otherwise a false result does not guarantee that
+vendor restrictions are absent. If Linux stops unexpectedly after locking the
+screen, review this app's battery/background policy in Android Settings
+(the exact labels differ by skin). AccordCode does not request a battery
+optimization exemption, auto-start at boot, use undocumented manufacturer
+intents or alter the user's battery settings. Ordinary running guests do not
+hold the initial setup wake lock.
+
+Host tests exercise permission-denial, stale preference and foreground-service
+failure paths; physical HyperOS and One UI device testing is still required
+to verify their background and thermal behavior.

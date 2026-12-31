@@ -1186,8 +1186,12 @@ public final class MainActivity extends Activity {
             if(clip!=null)clip.setPrimaryClip(ClipData.newPlainText("AccordCode Linux boot",vm.bootDiagnosticsText()));
         });box.addView(diagnostics,fill(44));spacer(box,6);
         Button notificationSettings=button("Enable status & Stop in notifications",false,v->openNotificationSettings());box.addView(notificationSettings,fill(44));spacer(box,6);
+        TextView backgroundHint=label("Android currently restricts background activity for this app. Review its battery settings if Linux stops unexpectedly.",13,MUTED);
+        backgroundHint.setVisibility(View.GONE);box.addView(backgroundHint,fill(-2));
+        Button powerSettings=button("Open Android app settings",false,v->openAppSettings());powerSettings.setVisibility(View.GONE);box.addView(powerSettings,fill(44));
         Button fallback=button("Manual Termux setup (optional)",false,v->{linuxDialog.dismiss();showManualLinuxHelp();});box.addView(fallback,fill(44));
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("This phone").setView(box).setNegativeButton("Close",null).create();
+        ScrollView runtimeScroll=new ScrollView(this);runtimeScroll.addView(box);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("This phone").setView(runtimeScroll).setNegativeButton("Close",null).create();
         linuxDialog=dialog;final boolean[] autoOpen={false};
         repair.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Repair Linux bootstrap?")
             .setMessage("Rebuild the verified Linux startup files from the packages already saved on this phone. Your virtual disk, projects and secure keyring will not be replaced. The original startup seed is kept until Linux starts successfully.")
@@ -1210,9 +1214,10 @@ public final class MainActivity extends Activity {
             stop.setVisibility(vm.ready?View.VISIBLE:View.GONE);stop.setEnabled(!vm.stopping);
             repair.setVisibility(vm.canRepair()?View.VISIBLE:View.GONE);
             diagnostics.setVisibility(vm.hasBootDiagnostics()?View.VISIBLE:View.GONE);
-            if(screenForeground&&vm.setupActive())dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            else dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            screenWake(dialog.getWindow(),screenForeground&&vm.setupActive());
             notificationSettings.setVisibility(notificationsEnabled()?View.GONE:View.VISIBLE);
+            boolean restricted=backgroundRestricted();
+            backgroundHint.setVisibility(restricted?View.VISIBLE:View.GONE);powerSettings.setVisibility(restricted?View.VISIBLE:View.GONE);
             if(vm.ready&&!vm.stopping&&autoOpen[0]){connectEmbedded(dialog);return;}
             ui.postDelayed(refresh[0],400);
         };
@@ -1220,29 +1225,60 @@ public final class MainActivity extends Activity {
         dialog.show();refresh[0].run();
     }
     private boolean notificationsEnabled(){
-        android.app.NotificationManager nm=getSystemService(android.app.NotificationManager.class);
-        if(!nm.areNotificationsEnabled())return false;
-        android.app.NotificationChannel channel=nm.getNotificationChannel("accordcode-linux");
-        return channel==null||channel.getImportance()!=android.app.NotificationManager.IMPORTANCE_NONE;
+        try{
+            android.app.NotificationManager nm=getSystemService(android.app.NotificationManager.class);
+            if(nm==null||!nm.areNotificationsEnabled())return false;
+            android.app.NotificationChannel channel=nm.getNotificationChannel("accordcode-linux");
+            return channel==null||channel.getImportance()!=android.app.NotificationManager.IMPORTANCE_NONE;
+        }catch(RuntimeException|LinkageError ignored){return false;}
     }
-    private void openNotificationSettings(){
-        if(android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED
-            &&!prefs.getBoolean("linux_notification_prompted",false)){
-            prefs.edit().putBoolean("linux_notification_prompted",true).apply();
-            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},ENABLE_LINUX_NOTIFICATIONS);
-        }else{
-            Intent intent=new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName());
-            try{startActivity(intent);}catch(Exception ignored){}
+    private boolean backgroundRestricted(){
+        if(android.os.Build.VERSION.SDK_INT<28)return false;
+        try{android.app.ActivityManager am=getSystemService(android.app.ActivityManager.class);
+            return am!=null&&am.isBackgroundRestricted();}
+        catch(RuntimeException|LinkageError ignored){return false;}
+    }
+    private void openAppSettings(){
+        Intent intent=new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package",getPackageName(),null));
+        try{startActivity(intent);}catch(RuntimeException ignored){
+            Toast.makeText(this,"Open Android Settings, then Apps → AccordCode.",Toast.LENGTH_LONG).show();
         }
     }
-    private boolean startAfterNotificationPrompt;
+    private boolean notificationPermissionGranted(){
+        if(android.os.Build.VERSION.SDK_INT<33)return true;
+        try{return checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED;}
+        catch(RuntimeException|LinkageError ignored){return false;}
+    }
+    private boolean shouldAskForNotifications(){
+        return LinuxServicePolicy.askForNotifications(android.os.Build.VERSION.SDK_INT,notificationPermissionGranted(),prefs.getAll());
+    }
+    private void openNotificationSettings(){
+        if(shouldAskForNotifications()){
+            prefs.edit().putBoolean("linux_notification_prompted",true).apply();
+            try{requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},ENABLE_LINUX_NOTIFICATIONS);}
+            catch(RuntimeException|LinkageError ignored){openAppSettings();}
+        }else{
+            Intent intent=new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName());
+            try{startActivity(intent);}catch(RuntimeException ignored){openAppSettings();}
+        }
+    }
+    private boolean startAfterNotificationPrompt,startWhenResumed;
     private void startEmbedded(){
-        if(android.os.Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED
-           &&!prefs.getBoolean("linux_notification_prompted",false)){
+        if(shouldAskForNotifications()){
             new AlertDialog.Builder(this).setTitle("Linux in notifications")
                 .setMessage("Show a persistent Linux status and Stop Linux button in the Android notification shade. Linux can still run and be stopped inside AccordCode if you decline.")
                 .setNegativeButton("Continue without",(d,w)->{prefs.edit().putBoolean("linux_notification_prompted",true).apply();startEmbeddedService();})
-                .setPositiveButton("Allow notifications",(d,w)->{prefs.edit().putBoolean("linux_notification_prompted",true).apply();startAfterNotificationPrompt=true;requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},ENABLE_LINUX_NOTIFICATIONS);})
+                .setPositiveButton("Allow notifications",(d,w)->{
+                    prefs.edit().putBoolean("linux_notification_prompted",true).apply();
+                    startAfterNotificationPrompt=true;
+                    try{requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},ENABLE_LINUX_NOTIFICATIONS);}
+                    catch(RuntimeException|LinkageError ignored){
+                        startAfterNotificationPrompt=false;
+                        Toast.makeText(this,"Android could not open notification permission. You can still stop Linux in AccordCode.",Toast.LENGTH_LONG).show();
+                        startEmbeddedService();
+                    }
+                })
                 .show();
             return;
         }
@@ -1255,8 +1291,16 @@ public final class MainActivity extends Activity {
         if(startAfterNotificationPrompt){startAfterNotificationPrompt=false;startEmbeddedService();}
     }
     private void startEmbeddedService(){
+        // A permission dialog may finish while the Activity is still paused on
+        // some phones. Android 12+ refuses FGS startup from the background.
+        if(isFinishing()||isDestroyed())return;
+        if(LinuxServicePolicy.deferStart(screenForeground,isFinishing(),isDestroyed())){startWhenResumed=true;return;}
+        startWhenResumed=false;
         try{startForegroundService(new Intent(this,LinuxService.class));}
-        catch(Exception e){if(linuxStatus!=null)linuxStatus.setText("Android refused Linux startup. Reopen the app and try again.");}
+        catch(RuntimeException|LinkageError failure){
+            vm.foregroundStartRefused();
+            if(linuxStatus!=null)linuxStatus.setText(vm.status);
+        }
     }
     @Override protected void onNewIntent(Intent intent){
         super.onNewIntent(intent);setIntent(intent);openNotificationTarget(intent);
@@ -1280,18 +1324,25 @@ public final class MainActivity extends Activity {
     }
 
     private boolean screenForeground;
+    private static void screenWake(android.view.Window window,boolean keep){
+        if(window==null)return;
+        try{
+            if(keep)window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }catch(RuntimeException|LinkageError ignored){}
+    }
     private final Runnable setupScreenPulse=new Runnable(){@Override public void run(){
         if(isFinishing()||isDestroyed())return;
-        if(vm!=null&&vm.setupActive())getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        screenWake(getWindow(),vm!=null&&vm.setupActive());
         ui.postDelayed(this,1000);
     }};
     @Override protected void onResume(){
         super.onResume();screenForeground=true;ui.removeCallbacks(setupScreenPulse);ui.post(setupScreenPulse);
+        if(startWhenResumed)ui.post(()->{if(startWhenResumed)startEmbeddedService();});
     }
     @Override protected void onPause(){
-        screenForeground=false;ui.removeCallbacks(setupScreenPulse);getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if(linuxDialog!=null&&linuxDialog.getWindow()!=null)linuxDialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        screenForeground=false;ui.removeCallbacks(setupScreenPulse);screenWake(getWindow(),false);
+        if(linuxDialog!=null)screenWake(linuxDialog.getWindow(),false);
         super.onPause();
     }
 

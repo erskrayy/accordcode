@@ -174,6 +174,13 @@ final class EmbeddedLinux {
     static String secret(){byte[] b=new byte[32];RNG.nextBytes(b);return RuntimeFiles.hex(b);}
     private void cancelled()throws IOException{if(stopping||Thread.currentThread().isInterrupted())throw new IOException("Linux setup cancelled.");}
     private void report(String state,int amount){status=state;percent=amount;}
+    synchronized void foregroundStartRefused(){
+        if(busy||ready||stopping)return; // never replace a live worker's progress
+        repairRequested=false;
+        report(LinuxServicePolicy.FOREGROUND_REFUSED,-1);
+        try{context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit()
+            .putString("last-safe-failure",status).apply();}catch(RuntimeException ignored){}
+    }
     private void stage(LinuxFailure.Stage next){stage=next;}
     private RuntimeFiles.Progress progress(String label){
         return (done,total)->{cancelled();report(label+" · "+(done/1048576)+" MiB"+(total>0?" / "+(total/1048576)+" MiB":""),total>0?(int)(done*100/total):-1);};

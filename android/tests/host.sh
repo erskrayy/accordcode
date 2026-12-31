@@ -57,3 +57,7 @@ java -cp "$tmp" su.accordcode.work.BootDiagnosticsTest "$tmp"
 javac -cp "$tmp" -d "$tmp" "$src/EarlyKernelLog.java" "$src/RepairAttestation.java" tests/EarlyKernelLogTest.java tests/RepairAttestationTest.java
 java -cp "$tmp" su.accordcode.work.EarlyKernelLogTest "$tmp"
 java -cp "$tmp" su.accordcode.work.RepairAttestationTest
+
+# Foreground promotion, permission-result lifecycle and stale preferences.
+javac -d "$tmp" "$src/StartupPrefs.java" "$src/LinuxServicePolicy.java" tests/LinuxServicePolicyTest.java
+java -cp "$tmp" su.accordcode.work.LinuxServicePolicyTest

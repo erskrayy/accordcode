@@ -13,6 +13,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("apk", type=Path)
 parser.add_argument("--build-tools", type=Path, required=True)
 parser.add_argument("--version", required=True)
+parser.add_argument("--package", choices=("su.accordcode.agent", "su.accordcode.agent.qa"), default="su.accordcode.agent")
 parser.add_argument("--minimum-code", type=int, required=True)
 parser.add_argument("--certificate-sha256", required=True)
 parser.add_argument("--require-offline-manifest", action="store_true")
@@ -31,7 +32,7 @@ def tool(name, *values):
 
 badging = tool("aapt2", "dump", "badging", args.apk)
 package = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging, re.M)
-require(package and package[1] == "su.accordcode.agent", "Unexpected Android package")
+require(package and package[1] == args.package, "Unexpected Android package")
 require(package[3] == args.version and int(package[2]) >= args.minimum_code,
         "Unexpected version or nonmonotonic Android version code")
 native = re.search(r"^native-code: (.+)$", badging, re.M)
