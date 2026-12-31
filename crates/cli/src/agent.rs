@@ -1539,7 +1539,7 @@ fn auto_safe_input(runtime: &ToolRuntime, name: &str, input: &Value) -> bool {
     let regular_read = |raw: &str| {
         path(raw).is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir() || m.is_file()))
     };
-    let allowed = match name {
+    match name {
         "read_file" | "read" => input["path"].as_str().is_some_and(regular_read),
         "glob" | "grep" | "list" => {
             // Glob patterns remain relative to the verified base. Reject
@@ -1594,8 +1594,7 @@ fn auto_safe_input(runtime: &ToolRuntime, name: &str, input: &Value) -> bool {
             }) && !tools::preview_change(runtime, name, input).is_error
         }
         _ => false,
-    };
-    allowed
+    }
 }
 
 async fn check_permission(

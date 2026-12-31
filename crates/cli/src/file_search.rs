@@ -167,7 +167,7 @@ impl Results {
             self.rows.join("\n")
         };
         if self.truncated {
-            output.push_str("\n");
+            output.push('\n');
             output.push_str(notice);
         }
         ToolOutcome::ok(output)
@@ -355,8 +355,10 @@ pub(crate) fn grep(
     let notice = format!("Results limited to {max} or search budget; narrow the path or pattern.");
     // Do not launch a PATH-resolved executable in restricted modes. In-process
     // search cannot bypass sandbox or no-network through hostile executables.
-    if runtime.access.sandbox.is_none() && !runtime.access.no_network && !runtime.read_only {
-        if let Some(result) = grep_rg(
+    if runtime.access.sandbox.is_none()
+        && !runtime.access.no_network
+        && !runtime.read_only
+        && let Some(result) = grep_rg(
             runtime,
             &base,
             pattern,
@@ -365,9 +367,9 @@ pub(crate) fn grep(
             max,
             cancellation,
             &notice,
-        ) {
-            return result;
-        }
+        )
+    {
+        return result;
     }
     grep_rust(
         runtime,
