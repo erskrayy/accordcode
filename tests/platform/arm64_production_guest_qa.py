@@ -5,7 +5,7 @@ provision/bootstrap/engine. The only transport substitutions are host-side
 FIFO for the unavailable AF_UNIX chardev and loopback QMP; NAT restrict=on.
 Fixture credentials are generated in memory and never written to logs.
 """
-import argparse,hashlib,json,os,pathlib,secrets,select,socket,subprocess,tempfile,time,urllib.request,urllib.error
+import argparse,hashlib,json,os,pathlib,secrets,select,socket,subprocess,tempfile,time,urllib.request,urllib.error,shutil
 P=pathlib.Path
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--repo",type=P,default=P(__file__).resolve().parents[2])
@@ -17,6 +17,7 @@ parser.add_argument("--qemu-img",default="qemu-img")
 parser.add_argument("--firmware",type=P,required=True)
 parser.add_argument("--qemu-data",type=P,required=True)
 parser.add_argument("--output-dir",type=P,required=True,help="Creates a fresh fixture directory below this path")
+parser.add_argument("--repair-helper",action="store_true",help="Recreate seed on same disk/instance with harmless modified bootstrap before reboot")
 parser.add_argument("--java",default="java")
 parser.add_argument("--javac",default="javac")
 args=parser.parse_args()
@@ -75,7 +76,10 @@ classes=work/"classes"; classes.mkdir(exist_ok=True)
 run([javac,"-d",classes,*[sources/n for n in ("RuntimeFiles.java","Cidata.java","PackageTar.java","VmBootConfig.java","HarnessSeed.java")],helper])
 seed=work/"seed.img"; disk=work/"disk.qcow2"
 if disk.exists(): raise SystemExit("Fixture disk already exists; refuse overwriting it")
-run([java,"-cp",classes,"su.accordcode.work.ProductionSeed","seed",assets,work/"debian-packages.tar",packages,meta,engine_hash,engine,assets/"runtime-manifest.json",seed,*[p["filename"] for p in manifest["packages"]]])
+def create_seed(asset_dir, destination):
+ run([java,"-cp",classes,"su.accordcode.work.ProductionSeed","seed",asset_dir,work/"debian-packages.tar",packages,meta,engine_hash,engine,asset_dir/"runtime-manifest.json",destination,*[p["filename"] for p in manifest["packages"]]])
+create_seed(assets,seed)
+expected_bootstrap=hashlib.file_digest((assets/"bootstrap.py").open("rb"),"sha256").hexdigest()
 run([qi,"create","-f","qcow2","-F","qcow2","-b",image,disk])
 run([qi,"resize",disk,"8G"])
 print("Pinned image and 106 packages; full Java seed generated. AArch64 engine SHA256:",digest,flush=True)
@@ -107,7 +111,7 @@ def boot(number):
     req=urllib.request.Request(f"http://127.0.0.1:{hp}/api/v1"+path,data=None if data is None else json.dumps(data).encode(),method=method,
     headers={"Content-Type":"application/json",**({"Authorization":"Bearer "+token} if auth else {})})
     with urllib.request.urlopen(req,timeout=10) as res:return json.load(res)
- sent=done=False;started=time.monotonic(); buf=b""; phase=None
+ sent=done=False;started=time.monotonic(); buf=b""; phase=None; helper_verified=False
  try:
   with (folder/"console.log").open("wb") as console:
    vm=subprocess.Popen([qemu,*argv],env=env,stdout=console,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
@@ -125,7 +129,16 @@ def boot(number):
        safe={k:v for k,v in m.items() if k in ("version","status","phase","code","done","total","engine_sha256","bootstrap_sha256")}
        text=f"boot{number} {time.monotonic()-started:.1f}s {json.dumps(safe)}"
        print(text,flush=True);log.write(text+"\n");log.flush()
-       if st=="ready" and not sent:os.write(tx,session_req);sent=True
+       if st=="progress" and phase=="engine-upgrade-ready":
+        helper_verified=(m.get("bootstrap_sha256")==expected_bootstrap and m.get("engine_sha256")==digest)
+       if st=="ready" and not sent:
+        # Match Android's RepairAttestation gate: an old service may
+        # announce ready before the worker replaces the helper. Never
+        # send credentials to that service; wait for expected hashes.
+        if not helper_verified:
+         print(f"boot{number}: ignored stale ready before repaired bootstrap attestation",flush=True)
+         continue
+        os.write(tx,session_req);sent=True
        if st=="failed":raise RuntimeError(f"Guest startup failed with {m.get('code')}")
        if st=="running":done=True
      if done:break
@@ -168,5 +181,15 @@ def boot(number):
    except subprocess.TimeoutExpired:vm.kill();vm.wait()
   if rx is not None:os.close(rx)
   if tx is not None:os.close(tx)
-boot(1);boot(2)
-print("PASS: full ARM64 production provisioning, real authenticated API, persistent reboot.",flush=True)
+boot(1)
+if args.repair_helper:
+ patched=work/"repair-assets";shutil.copytree(assets,patched)
+ # Test-only harmless change, no change to engine, instance-id, disk or credentials.
+ with (patched/"bootstrap.py").open("ab") as f:f.write(b"\n# same-engine repair fixture\n")
+ expected_bootstrap=hashlib.file_digest((patched/"bootstrap.py").open("rb"),"sha256").hexdigest()
+ replacement=work/"seed-repair.img"
+ create_seed(patched,replacement)
+ os.replace(replacement,seed)
+ print("Repair fixture: replaced seed using same disk/instance and unchanged engine, new bootstrap digest:",expected_bootstrap,flush=True)
+boot(2)
+print("PASS: full ARM64 production provisioning, real authenticated API, persistent reboot"+(", and same-engine helper repair." if args.repair_helper else "."),flush=True)

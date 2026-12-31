@@ -61,3 +61,14 @@ Linux guest and protocol; it does not qualify Android's native QEMU/Bionic
 process, the in-app Repair button, battery policy, or a physical One UI or
 HyperOS installation. On real Android use the isolated QA package before
 any release signing or migration.
+
+The optional `--repair-helper` mode also passed on the same fixture setup.
+It deliberately changed only a comment in the seed's bootstrap helper,
+preserving the qcow2, instance ID and actual engine hash. First production
+boot reached running in 100.1 s. The new seed was atomically installed,
+the prior service's stale ready at 30.7 s was ignored (no credentials
+sent), the new bootstrap hash was attested at 34.9 s, and running at
+37.3 s. The saved fixture connection/session remained accessible with
+authentication, and both shutdowns succeeded. This validates the guest
+same-engine repair path and host attestation semantics, not the physical
+Android host's Repair button.

@@ -215,11 +215,14 @@ def check_result(events, fragment):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--login-shell", choices=("fish", "bash"), default="fish")
     parser.add_argument("--require-agent", action="store_true")
     parser.add_argument("--require-remote-pty", action="store_true")
     args = parser.parse_args()
-    fish = Path(os.environ.get("FISH_BIN", shutil.which("fish") or "/usr/bin/fish")).resolve()
-    require(fish.is_file(), "Fish shell is required (or set FISH_BIN)")
+    shell_name = args.login_shell
+    shell_override = "FISH_BIN" if shell_name == "fish" else "BASH_BIN"
+    fish = Path(os.environ.get(shell_override, shutil.which(shell_name) or f"/usr/bin/{shell_name}")).resolve()
+    require(fish.is_file(), f"{shell_name} is required (or set {shell_override})")
     binary = Path(os.environ.get("ACCORDCODE_BIN", ROOT / "target/debug/accordcode")).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="accord-real-ssh-") as path, tempfile.TemporaryDirectory(prefix="accord-ssh-tmp-") as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
         root, tmp = Path(path), Path(temp)
@@ -229,11 +232,14 @@ def main():
         bindir = home / ".local/bin"
         bindir.mkdir(parents=True, mode=0o700)
         marker = bindir / "accord-fixture-path"
-        marker.write_text("#!/bin/sh\nprintf 'FISH_LOGIN_PATH_OK\\n'\n")
+        marker.write_text("#!/bin/sh\nprintf 'LOGIN_PATH_OK\\n'\n")
         marker.chmod(0o755)
-        fish_config = home / ".config/fish"
-        fish_config.mkdir(parents=True, mode=0o700)
-        (fish_config / "config.fish").write_text('set -gx PATH "$HOME/.local/bin" $PATH\n')
+        if shell_name == "fish":
+            fish_config = home / ".config/fish"
+            fish_config.mkdir(parents=True, mode=0o700)
+            (fish_config / "config.fish").write_text('set -gx PATH "$HOME/.local/bin" $PATH\n')
+        else:
+            (home / ".bash_profile").write_text('export PATH="$HOME/.local/bin:$PATH"\n')
         provider.requests, provider.scripts = [], {}
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         try:
@@ -242,9 +248,9 @@ def main():
                     e = d.turn("probe login path without host grant", [("bash", {"command":
                         'accord-fixture-path && test -z "${SSH_AUTH_SOCK:-}" && test ! -e "' +
                         pwd.getpwuid(os.getuid()).pw_dir + '/.ssh/config" && printf "NO_SSH_GRANT_OK\\n"'})])
-                    check_result(e, "FISH_LOGIN_PATH_OK")
+                    check_result(e, "LOGIN_PATH_OK")
                     check_result(e, "NO_SSH_GRANT_OK")
-                    print("PASS: desktop environment recovered real Fish PATH; SSH config and socket absent without grant")
+                    print("PASS: desktop environment recovered real " + shell_name + " PATH; SSH config and socket absent without grant")
                 with desktop_server(root, tmp, work, provider, binary, fish, socket_path, True) as d:
                     if agent_ok:
                         e = d.turn("verify agent grant", [("bash", {"command": "test -S \"$SSH_AUTH_SOCK\" && ssh-add -l"})])

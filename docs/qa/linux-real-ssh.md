@@ -29,3 +29,13 @@ python3 crates/cli/tests/pty_smoke.py
 ```
 Use `--require-remote-pty` when the disposable server supports remote TTY
 login accounting. Do not weaken host permissions to make tests pass.
+
+An additional real Debian ARM64 guest run removed the outer cloud AF_UNIX
+limitation by executing the matching fresh AArch64 engine in a disposable
+QEMU TCG overlay, with the same fixture logic and Bash login profile.
+Actual SSH-agent signing (no IdentityFile), pinned host key authentication,
+remote SSH PTY with cross-turn typed input, readonly SSH config, wrong-key
+rejection and scoped cancellation all passed. The QA overlay was separate
+from the original provisioned disk and shut down after the test. This does
+not substitute for the physical user's Arch desktop or their real SSH server.
+Use `--login-shell bash` to exercise Bash as well as the default Fish.
