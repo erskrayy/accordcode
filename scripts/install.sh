@@ -14,6 +14,12 @@ source_install() (
   local menu_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --bundle|--source|--ref|--version|--dir|--app-dir)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == --* ]]; then
+          echo "Missing value for $1" >&2; exit 2
+        fi ;;
+    esac
+    case "$1" in
       --bundle) bundle="$2"; shift 2 ;;
       --source) source="$2"; shift 2 ;;
       --ref) ref="$2"; ref_set=1; shift 2 ;;
@@ -43,7 +49,7 @@ source_install() (
   local required=(python3 git cargo)
   if [ -n "$bundle" ]; then
     [ -z "$source" ] && [ "$ref_set" = 0 ] || { echo "Conflicting installation sources" >&2; exit 2; }
-    required=(python3 sha256sum)
+    required=(python3)
   fi
   for cmd in "${required[@]}"; do
     command -v "$cmd" >/dev/null || { echo "Required tool missing: $cmd" >&2; exit 1; }
@@ -60,10 +66,17 @@ source_install() (
   local roots
   roots="$(python3 - "$bin_dir" "$app_dir" "$menu_dir" <<'PYROOTS'
 import os, sys
-for value in sys.argv[1:]:
-    path = os.path.abspath(os.path.expanduser(value))
+paths = [os.path.abspath(os.path.expanduser(value)) for value in sys.argv[1:]]
+for path in paths:
     if any(ord(c) < 32 or ord(c) == 127 for c in path):
         raise SystemExit("Invalid installation path")
+bin_dir, app_dir, menu_dir = map(os.path.realpath, paths)
+# Never allow a launcher update to modify a stored generation or the
+# installation transaction itself. Ordinary symlinked user-paths still work.
+for launcher_dir in (bin_dir, menu_dir):
+    if os.path.commonpath((launcher_dir, app_dir)) == app_dir:
+        raise SystemExit("Launcher directory must be outside generation storage")
+for path in paths:
     print(path)
 PYROOTS
 )"
@@ -89,8 +102,48 @@ PYROOTS
   trap 'exit 143' TERM
   if [ -n "$bundle" ]; then
     work="$(mktemp -d "$app_dir/.checkout.XXXXXX")"
-    cp -R -- "$bundle"/{accordcode,revision,Cargo.toml,desktop,assets,scripts,SHA256SUMS} "$work/"
-    (cd "$work" && sha256sum --strict --quiet -c SHA256SUMS)
+    # Verify a complete, exact file manifest before running the engine. A
+    # local bundle is trusted by the user, but malformed/partial checksums
+    # and symlinked members must never bypass the integrity checks.
+    python3 - "$bundle" "$work" <<'PYBUNDLE'
+import hashlib, pathlib, re, shutil, stat, sys
+root, out = map(pathlib.Path, sys.argv[1:])
+required = {"accordcode", "revision", "Cargo.toml", "desktop/desktop.py",
+    "desktop/native_clients.py", "desktop/native_rpc.py", "desktop/update_check.py",
+    "assets/accordcode-logo.png", "assets/accordcode-logo.svg", "scripts/install.sh"}
+for directory in ("desktop", "assets", "scripts"):
+    if not stat.S_ISDIR((root / directory).lstat().st_mode):
+        raise SystemExit("Invalid bundle directory: " + directory)
+sums = root / "SHA256SUMS"
+meta = sums.lstat()
+if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= 4096:
+    raise SystemExit("Invalid bundle checksum manifest")
+hashes = {}
+for line in sums.read_text(encoding="ascii").splitlines():
+    match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+    if not match or match[2] not in required or match[2] in hashes:
+        raise SystemExit("Invalid or duplicate bundle checksum")
+    hashes[match[2]] = match[1]
+if set(hashes) != required:
+    raise SystemExit("Incomplete bundle checksum manifest")
+total = 0
+for rel, expected in hashes.items():
+    source = root / rel
+    meta = source.lstat()
+    if not stat.S_ISREG(meta.st_mode):
+        raise SystemExit("Invalid bundle member: " + rel)
+    total += meta.st_size
+    if total > 268435456:
+        raise SystemExit("Expanded bundle exceeds limit")
+    dest = out / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as src, dest.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+    with dest.open("rb") as data:
+        if hashlib.file_digest(data, "sha256").hexdigest() != expected:
+            raise SystemExit("SHA-256 mismatch; existing installation unchanged: " + rel)
+    dest.chmod(0o700 if rel == "accordcode" else 0o600)
+PYBUNDLE
     ref="$(cat "$work/revision")"
     [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid bundle revision" >&2; exit 1; }
   elif [ -n "$source" ]; then
@@ -121,8 +174,8 @@ PYROOTS
   local built="$work/accordcode"
   if [ -z "$bundle" ]; then
     echo "Building AccordCode $version at $ref"
-    (cd "$work" && cargo build --release --locked --bin accordcode --target-dir "$app_dir/build")
-    built="$app_dir/build/release/accordcode"
+    (cd "$work" && cargo build --release --locked --bin accordcode --target-dir "$work/build")
+    built="$work/build/release/accordcode"
   fi
   local reported
   reported="$( "$built" --version )"
@@ -138,7 +191,7 @@ PYROOTS
     install -Dm644 "$work/assets/accordcode-logo.png" "$stage/assets/accordcode-logo.png"
     install -Dm644 "$work/assets/accordcode-logo.svg" "$stage/assets/accordcode-logo.svg"
     local desktop_ver
-    desktop_ver="$(env -u ACCORDCODE_BIN /usr/bin/python3 -I "$stage/desktop/desktop.py" --version)"
+    desktop_ver="$(env -u ACCORDCODE_BIN /usr/bin/python3 -I -B "$stage/desktop/desktop.py" --version)"
     [[ "$desktop_ver" == *"$version"* && "$desktop_ver" == *"$ref"* ]] ||
       { echo "Matching desktop version check failed" >&2; exit 1; }
   elif [ -e "$app_dir/current/desktop/desktop.py" ]; then
@@ -151,7 +204,7 @@ PYROOTS
   # First-time migration backs up preexisting entry points and rolls back
   # touched paths on any exception; it never touches the user's data store.
   python3 - "$app_dir" "$bin_dir" "$menu_dir" "$stage" "$version" "$ref" "$cli_only" <<'PYINSTALL'
-import os, pathlib, shutil, signal, sys, uuid
+import filecmp, os, pathlib, shutil, signal, stat, sys, uuid
 app, bindir, menu, staging = map(pathlib.Path, sys.argv[1:5])
 version, revision, cli_only = sys.argv[5:]
 uid = uuid.uuid4().hex[:10]
@@ -168,12 +221,16 @@ def replace_link(path, destination):
     finally:
         if temp.is_symlink():
             temp.unlink()
+def desktop_value(value):
+    # The Desktop Entry string-value layer is decoded before Exec quoting.
+    return value.replace(chr(92), chr(92) * 2)
+
 def desktop_arg(path):
-    # Desktop Entry Exec quoting, including field-code percent escaping.
+    # Desktop Entry Exec quoting and field-code percent escaping.
     value = str(path).replace("%", "%%")
     for char in (chr(92), chr(34), chr(96), chr(36)):
-        value = value.replace(char, "\\" + char)
-    return '"' + value + '"'
+        value = value.replace(char, chr(92) + char)
+    return desktop_value('"' + value + '"')
 
 paths = {bindir / "accordcode": current / "accordcode"}
 if cli_only == "0":
@@ -183,16 +240,51 @@ if cli_only == "0":
 for path in paths:
     if path.exists() and not (path.is_file() or path.is_symlink()):
         raise SystemExit(f"Refusing to replace non-file launcher: {path}")
+menu_text = ("[Desktop Entry]\nType=Application\nName=AccordCode\n"
+             "Comment=Local coding agent\nExec=" + desktop_arg(bindir / "accordcode-desktop") +
+             "\nIcon=" + desktop_value(str(current / "assets/accordcode-logo.svg")) +
+             "\nTerminal=false\nCategories=Development;\nStartupWMClass=accordcode\n")
+
+def same_install():
+    if not current.is_dir():
+        return False
+    for staged_file in staging.rglob("*"):
+        if not staged_file.is_file():
+            continue
+        installed = current / staged_file.relative_to(staging)
+        if not installed.is_file() or installed.is_symlink():
+            return False
+        if stat.S_IMODE(installed.stat().st_mode) != stat.S_IMODE(staged_file.stat().st_mode):
+            return False
+        if not filecmp.cmp(staged_file, installed, shallow=False):
+            return False
+    for path, target in paths.items():
+        if target is not None:
+            if not path.is_symlink() or os.readlink(path) != str(target):
+                return False
+        elif (not path.is_file() or path.is_symlink()
+              or path.read_bytes() != menu_text.encode("utf-8")):
+            return False
+    return True
+
+# An identical reinstall should not consume an extra generation. A different
+# immutable revision or damaged/missing desired file still stages a fresh one.
+if same_install():
+    shutil.rmtree(staging)
+    print(f"Already installed: {version} ({revision})")
+    print(f"Current generation: {current.resolve()}")
+    raise SystemExit(0)
+
 backups = app / "backups" / uid
 backups.mkdir(parents=True)
 changes = []
 old_current = os.readlink(current) if current.is_symlink() else None
-os.replace(staging, generation)
 def interrupted(*_):
     raise InterruptedError("Installation interrupted")
 signal.signal(signal.SIGTERM, interrupted)
 signal.signal(signal.SIGINT, interrupted)
 try:
+    os.replace(staging, generation)
     for path, target in paths.items():
         if target and path.is_symlink() and os.readlink(path) == str(target):
             continue
@@ -209,11 +301,7 @@ try:
         else:
             temp = path.parent / f".accordcode-new-{uid}.desktop"
             try:
-                text = ("[Desktop Entry]\nType=Application\nName=AccordCode\n"
-                        "Comment=Local coding agent\nExec=" + desktop_arg(bindir / "accordcode-desktop") +
-                        "\nIcon=" + str(current / "assets/accordcode-logo.svg") +
-                        "\nTerminal=false\nCategories=Development;\nStartupWMClass=accordcode\n")
-                temp.write_text(text, encoding="utf-8")
+                temp.write_text(menu_text, encoding="utf-8")
                 temp.chmod(0o644)
                 os.replace(temp, path)
             finally:
@@ -236,6 +324,10 @@ except BaseException:
             current.unlink()
         else:
             replace_link(current, old_current)
+    if generation.is_dir():
+        shutil.rmtree(generation)
+    if backups.is_dir():
+        shutil.rmtree(backups)
     raise
 print(f"Installed CLI{' and desktop' if cli_only == '0' else ''}: {version} ({revision})")
 print(f"Current generation: {generation}")
@@ -243,8 +335,12 @@ if any(backups.iterdir()):
     print(f"Existing launchers backed up: {backups}")
 PYINSTALL
   stage=""
-  echo "Installed commands: $bin_dir/accordcode and (Linux desktop) $bin_dir/accordcode-desktop"
-  echo "Fully quit existing AccordCode desktop windows/tray before starting the new version."
+  if [ "$cli_only" = 0 ]; then
+    echo "Installed commands: $bin_dir/accordcode and $bin_dir/accordcode-desktop"
+    echo "Fully quit existing AccordCode desktop windows/tray before starting the new version."
+  else
+    echo "Installed command: $bin_dir/accordcode"
+  fi
   local resolved
   resolved="$(command -v accordcode || true)"
   if [ "$resolved" != "$bin_dir/accordcode" ]; then
@@ -264,6 +360,9 @@ PYINSTALL
 remote_install() (
   set -euo pipefail
   umask 077
+  if [ "$(id -u)" = 0 ]; then
+    echo "Run as your normal desktop user, not root." >&2; exit 1
+  fi
   [ "$(uname -s):$(uname -m)" = "Linux:x86_64" ] || {
     echo "Prebuilt installer supports Linux x86_64; use --source or --ref for other platforms." >&2
     exit 1
@@ -272,6 +371,27 @@ remote_install() (
     command -v "$cmd" >/dev/null || { echo "Required tool missing: $cmd" >&2; exit 1; }
   done
   local base="https://github.com/erskrayy/accordcode/releases/latest/download"
+  # --version is a constraint on the selected release, not an instruction
+  # to accept whatever version happens to be inside its archive.
+  local requested="" args=("$@")
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --version|--dir|--app-dir)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == --* ]]; then
+          echo "Missing value for $1" >&2; exit 2
+        fi
+        if [ "$1" = --version ]; then
+          [ -z "$requested" ] || { echo "Duplicate --version" >&2; exit 2; }
+          requested="$2"
+          [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Invalid requested release version" >&2; exit 2;
+          }
+        fi
+        shift 2 ;;
+      --cli-only) shift ;;
+      *) echo "Unknown installer option: $1" >&2; exit 2 ;;
+    esac
+  done
   local tmp
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/accordcode-release.XXXXXX")"
   trap 'rm -rf -- "$tmp"' EXIT
@@ -286,7 +406,9 @@ remote_install() (
 import json, re, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     m = json.load(f)
-if (m.get("schema") != 1 or m.get("platform") != "linux-x86_64"
+if (type(m.get("schema")) is not int or m["schema"] != 1
+    or type(m.get("release_epoch", 1)) is not int or m.get("release_epoch", 1) != 1
+    or m.get("platform") != "linux-x86_64"
     or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(m.get("version", "")))
     or not re.fullmatch(r"[0-9a-f]{40}", str(m.get("revision", "")))
     or not re.fullmatch(r"[0-9a-f]{64}", str(m.get("sha256", "")))
@@ -299,6 +421,9 @@ print(m["version"], m["revision"], m["file"], m["sha256"], m["size"])
 PYMANIFEST
 )"
   read -r version revision name digest size <<< "$fields"
+  if [ -n "$requested" ] && [ "$version" != "$requested" ]; then
+    echo "Latest release $version does not match requested $requested. Existing install unchanged." >&2; exit 1
+  fi
   echo "Downloading AccordCode $version ($revision)"
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
     --retry 2 --connect-timeout 15 --max-time 300 --max-filesize 134217728 \
@@ -349,7 +474,7 @@ if not required <= seen:
 if (out / "revision").read_text().strip() != rev:
     raise SystemExit("Release revision mismatch")
 PYUNPACK
-  source_install --bundle "$tmp/bundle" --version "$version" "$@"
+  source_install --bundle "$tmp/bundle" --version "$version" "${args[@]}"
 )
 
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
@@ -451,58 +576,95 @@ fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/accordcode-install.XXXXXX")"
 cleanup() { rm -rf "$TMP_DIR"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 MANIFEST_FILE="$TMP_DIR/manifest.json"
 
 validate_url() {
-  case "$1" in
-    https://*) return 0 ;;
-    http://127.0.0.1[:/]*) return 0 ;;
-    http://localhost[:/]*) return 0 ;;
-    http://\[::1\][:/]*) return 0 ;;
-    *://*) echo "Insecure or unsupported URL: $1" >&2; exit 1 ;;
-    *) return 0 ;;
+  python3 - "$1" <<'PYURL'
+import ipaddress, sys, urllib.parse
+raw = sys.argv[1]
+if not raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+    raise SystemExit("Empty or invalid release URL")
+# Explicit local paths are retained for offline legacy testing.
+if "://" not in raw:
+    raise SystemExit(0)
+try:
+    url = urllib.parse.urlsplit(raw)
+    host = url.hostname
+    if url.username is not None or url.password is not None or not host:
+        raise ValueError
+    # Accessing port validates the actual authority, not a string prefix.
+    _ = url.port
+    if url.scheme == "https":
+        raise SystemExit(0)
+    if url.scheme == "http":
+        if host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback:
+            raise SystemExit(0)
+except ValueError:
+    pass
+raise SystemExit("Insecure or unsupported release URL")
+PYURL
+}
+
+# HTTPS redirects cannot downgrade to HTTP. Explicit loopback HTTP fixtures
+# are deliberately not allowed to redirect to a different authority.
+download_legacy() {
+  local url="$1" destination="$2" seconds="$3" limit="$4"
+  case "$url" in
+    https://*) curl -fsSL --proto '=https' --proto-redir '=https' --max-time "$seconds" --max-filesize "$limit" "$url" -o "$destination" ;;
+    http://*) curl -fsSL --proto '=http' --proto-redir '=http' --max-redirs 0 --max-time "$seconds" --max-filesize "$limit" "$url" -o "$destination" ;;
+    *) echo "Unsupported release download URL" >&2; exit 1 ;;
   esac
 }
 
 case "$MANIFEST" in
   http://*|https://*)
     validate_url "$MANIFEST"
-    curl -fsSL --max-time 30 --max-filesize 262144 "$MANIFEST" -o "$MANIFEST_FILE"
+    download_legacy "$MANIFEST" "$MANIFEST_FILE" 30 262144
     ;;
-  *) cp "$MANIFEST" "$MANIFEST_FILE" ;;
+  *) cp -- "$MANIFEST" "$MANIFEST_FILE" ;;
 esac
 
 read_manifest() {
-  python3 - "$MANIFEST_FILE" "$TARGET" <<'PY'
-import json, sys
-path, target = sys.argv[1], sys.argv[2]
+  python3 - "$MANIFEST_FILE" "$TARGET" <<'PYMAN'
+import json, pathlib, re, sys
+path, target = pathlib.Path(sys.argv[1]), sys.argv[2]
 try:
-    data = json.load(open(path, encoding="utf-8"))
-except Exception as error:
+    if not path.is_file() or path.stat().st_size > 262144:
+        raise ValueError("manifest too large or not a file")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    version = data["version"]
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?", version):
+        raise ValueError("invalid version")
+    if type(data.get("release_epoch", 1)) is not int or data.get("release_epoch", 1) != 1:
+        raise ValueError("unsupported release epoch")
+    entry = data["targets"][target]
+    url, digest, size = entry["url"], entry["sha256"], entry.get("size", "")
+    if not isinstance(url, str) or not url or any(ord(c) < 32 or ord(c) == 127 for c in url):
+        raise ValueError("invalid URL")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        raise ValueError("invalid checksum")
+    if size != "" and (type(size) is not int or not 0 < size <= 134217728):
+        raise ValueError("invalid artifact size")
+    print(version)
+    print(url)
+    print(digest)
+    print(size)
+except (TypeError, KeyError, ValueError, OSError) as error:
     print(f"Invalid manifest: {error}", file=sys.stderr)
     sys.exit(1)
-print(data.get("version", ""))
-entry = (data.get("targets") or {}).get(target)
-if not entry:
-    print(f"No release target {target} in manifest", file=sys.stderr)
-    sys.exit(1)
-print(entry.get("url", ""))
-print(entry.get("sha256", ""))
-print(entry.get("size", ""))
-PY
+PYMAN
 }
 
-MANIFEST_VERSION=""
-TARGET_URL=""
-EXPECTED_SHA=""
-EXPECTED_SIZE=""
+MANIFEST_FIELDS="$(read_manifest)"
 {
   IFS= read -r MANIFEST_VERSION
   IFS= read -r TARGET_URL
   IFS= read -r EXPECTED_SHA
   IFS= read -r EXPECTED_SIZE || true
-} < <(read_manifest)
+} <<< "$MANIFEST_FIELDS"
 
 validate_url "$TARGET_URL"
 case "$EXPECTED_SHA" in
@@ -513,22 +675,26 @@ if [ "${#EXPECTED_SHA}" -ne 64 ]; then
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR"
-STAGED="$INSTALL_DIR/.$BINARY_NAME.download.$$"
-BACKUP="$INSTALL_DIR/.$BINARY_NAME.backup.$$"
+mkdir -p -- "$INSTALL_DIR"
 TARGET_PATH="$INSTALL_DIR/$BINARY_NAME"
-trap 'rm -rf "$TMP_DIR"; rm -f "$STAGED"' EXIT INT TERM
-if [ -L "$TARGET_PATH" ] && [ -f "$(dirname "$(readlink -f "$TARGET_PATH")")/desktop/desktop.py" ]; then
-  echo "Update the CLI and desktop together using the matched installer." >&2
+# A private staging directory prevents predictable-name symlink attacks.
+STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.accordcode-install.XXXXXX")"
+STAGED="$STAGE_DIR/$BINARY_NAME"
+LOCK="$INSTALL_DIR/.accordcode-install-lock"
+cleanup_legacy() { rm -rf -- "$TMP_DIR" "$STAGE_DIR"; }
+trap cleanup_legacy EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [ -L "$TARGET_PATH" ] || { [ -e "$TARGET_PATH" ] && [ ! -f "$TARGET_PATH" ]; }; then
+  echo "Refusing to replace non-regular or symlinked $TARGET_PATH. Update matched installs together." >&2
   exit 1
 fi
 
 case "$TARGET_URL" in
   http://*|https://*)
-    curl -fsSL --max-time 120 --max-filesize 134217728 "$TARGET_URL" -o "$STAGED"
+    download_legacy "$TARGET_URL" "$STAGED" 120 134217728
     ;;
-  file://*) cp "${TARGET_URL#file://}" "$STAGED" ;;
-  *) cp "$TARGET_URL" "$STAGED" ;;
+  *) cp -- "$TARGET_URL" "$STAGED" ;;
 esac
 
 if [ -n "$EXPECTED_SIZE" ] && [ "$(wc -c < "$STAGED" | tr -d ' ')" != "$EXPECTED_SIZE" ]; then
@@ -553,23 +719,17 @@ if [ "$(printf '%s' "$ACTUAL_SHA" | tr 'A-F' 'a-f')" != "$(printf '%s' "$EXPECTE
 fi
 
 chmod 755 "$STAGED"
-EXISTED=0
-if [ -e "$TARGET_PATH" ] || [ -L "$TARGET_PATH" ]; then
-  if [ -L "$TARGET_PATH" ] || [ ! -f "$TARGET_PATH" ]; then
-    echo "Refusing to replace non-regular or symlinked $TARGET_PATH" >&2
-    exit 1
-  fi
-  EXISTED=1
-  if ! mv "$TARGET_PATH" "$BACKUP"; then
-    echo "Cannot create backup of existing binary" >&2
-    exit 1
-  fi
+# Keep the existing binary in place until the atomic rename succeeds.
+# The same directory (and filesystem) is used for both paths.
+if ! mkdir -- "$LOCK"; then
+  echo "Another standalone installation is active (or a stale lock exists)." >&2; exit 1
 fi
-
-if ! mv "$STAGED" "$TARGET_PATH"; then
-  if [ "$EXISTED" = "1" ]; then mv "$BACKUP" "$TARGET_PATH" || true; fi
-  echo "Cannot install binary; previous version restored" >&2
-  exit 1
+trap 'cleanup_legacy; rmdir -- "$LOCK" 2>/dev/null || true' EXIT
+if [ -L "$TARGET_PATH" ] || { [ -e "$TARGET_PATH" ] && [ ! -f "$TARGET_PATH" ]; }; then
+  echo "Refusing to replace non-regular or symlinked $TARGET_PATH" >&2; exit 1
 fi
-if [ "$EXISTED" = "1" ]; then rm -f "$BACKUP"; fi
+python3 - "$STAGED" "$TARGET_PATH" <<'PYCOMMIT'
+import os, sys
+os.replace(sys.argv[1], sys.argv[2])
+PYCOMMIT
 echo "Installed AccordCode $MANIFEST_VERSION ($TARGET) to $TARGET_PATH"

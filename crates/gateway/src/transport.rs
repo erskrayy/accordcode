@@ -642,7 +642,27 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 if replay.as_deref().is_some_and(DeepSeekTurn::suppress_raw) {
                     frame.data.zeroize();
                 }
-                for event in decoded? {
+                let decoded = decoded?;
+                let terminal = decoded.iter().any(|event| {
+                    matches!(
+                        event,
+                        StreamEvent::Finished(FinishReason::Stop | FinishReason::ToolUse)
+                    )
+                });
+                if let Some(turn) = replay.as_deref_mut()
+                    && let Some(text) = turn.live_preview(lease.secret().expose(), terminal)
+                {
+                    cancellation.check()?;
+                    if let Err(error) = guard.deliver(
+                        &mut delivery,
+                        lease.secret().expose(),
+                        StreamEvent::VendorReasoningDelta { text },
+                    ) {
+                        *sink_failed = true;
+                        return Err(error);
+                    }
+                }
+                for event in decoded {
                     cancellation.check()?;
                     if matches!(
                         event,

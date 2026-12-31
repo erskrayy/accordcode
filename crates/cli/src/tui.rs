@@ -4284,7 +4284,9 @@ impl App {
                     AgentEvent::Notice { text, tone } => {
                         self.set_notice(text, tone);
                     }
-                    AgentEvent::MessageComplete { .. } | AgentEvent::Finished { .. } => {}
+                    AgentEvent::VendorReasoningDelta(_)
+                    | AgentEvent::MessageComplete { .. }
+                    | AgentEvent::Finished { .. } => {}
                 },
                 CouncilReply::Event(CouncilEvent::PhaseDone {
                     role,
@@ -4385,7 +4387,9 @@ impl App {
                     push_chunk(&mut pending, chars);
                     pending.text.push_str(&text);
                 }
-                Reply::Event(AgentEvent::ReasoningDelta(text)) => {
+                Reply::Event(
+                    AgentEvent::ReasoningDelta(text) | AgentEvent::VendorReasoningDelta(text),
+                ) => {
                     let chars = text.chars().count();
                     push_chunk(&mut pending, chars);
                     pending.reasoning.push_str(&text);

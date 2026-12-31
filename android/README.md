@@ -185,11 +185,30 @@ AccordCode Agent 0.0.1 (versionCode 10010) uses a new signing certificate and ap
 ## Native Linux setup and connection (0.0.1)
 The launcher exposes phone Linux and PC/VPS pairing as distinct entries rather than a shared token/pairing switch. Phone Linux accepts only loopback addresses (127.0.0.1); remote access uses scoped device pairing and a trusted HTTPS endpoint. Pairing accepts the server's eight-character hexadecimal code and normalizes capitalization. Pending approval stays in one dialog, checks periodically for a limited period, and allows manual retry.
 
-The Linux wizard checks for the official Termux app. If absent, it opens the official installation instructions; Android still requires an explicit app install. With Termux present, the user may copy a fixed setup command into an ordinary terminal without granting extra permissions, or explicitly approve foreground execution using Termux's documented RUN_COMMAND service. The automatic option requires Android's `com.termux.permission.RUN_COMMAND` permission and Termux's independently user-enabled `allow-external-apps = true` setting. The wizard never modifies that setting, requests root, requests shared storage, or requests overlay permission. Android may require tapping the Termux notification to open the terminal.
+The Android UI uses its built-in Debian installation only. The former manual Termux setup is no longer exposed. The optional standalone Linux tooling remains in the repository for developers.
 
-The command is fixed in source, pinned to the `0.0.1` release tag, and sends no user/model/WebView data through the intent. It invokes the runtime bootstrap's `--setup-and-start` workflow, which downloads and verifies runtime assets, preserves the VM disk, and starts the Linux engine in a visible terminal. The keyring prompt remains interactive. The user returns to the wizard, checks the local engine and pastes its token manually; there is no transcript-returning PendingIntent or secret transfer between apps. The Android app cannot itself install Termux on a locked-down Android device. Granting broad Termux command permission is optional.
+### Fast Linux boot
 
-Official Termux service requirements: [RUN_COMMAND Intent](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent). The setup flow requires tag 0.0.1 and its matching runtime/checksum assets to be published before users can run it.
+First-time setup uses NoCloud with a fixed private IPv4 address on the
+QEMU slirp network, and only the required cloud-init modules. After initial
+provisioning, a verified, root-owned, persistent systemd boot service runs
+the same read-only seed repair script on each start. Cloud-init is disabled
+only when the durable launcher is enabled and persistent network config
+exists. Existing disks are never replaced. Older seeds are migrated with
+the existing verified Repair mechanism.
+
+A fast QA build may optionally bundle a clean pre-provisioned qcow2 plus
+the exact pinned offline Debian package archive. Both are checked against
+the APK-pinned base and engine digest; the package archive is reverified
+member-by-member. The normal APK without these assets downloads the
+official Debian image as before. The prepared image is used only for an
+installation with no existing disk.
+
+Host ARM64 QEMU TCG validation: ordinary packaged-dependency first boot
+102.9s, subsequent boot 24.7s (previous 33.5s), repair 28.4s. Fresh prepared
+image 26.9s and subsequent boot 25.2s. Both preserve authenticated session
+state; no cloud-init on the fast path. These are host timings, not claims
+about phone hardware.
 
 ### Android skins and background operation
 

@@ -10,8 +10,8 @@
     }
   };
   const common = {cursorBlink:true,convertEol:false,scrollback:1000,fontFamily:"monospace",fontSize:14,lineHeight:1.16,allowProposedApi:false};
-  const dark = {background:"#14171d",foreground:"#e2e5ef",cursor:"#aec6ff",selectionBackground:"#38465f"};
-  const light = {background:"#f9f9ff",foreground:"#191b25",cursor:"#3c5dad",selectionBackground:"#dce5ff",black:"#252836",white:"#5f687a",brightBlack:"#656d7b",brightWhite:"#15171d"};
+  const dark = {background:"#111315",foreground:"#e4e8ec",cursor:"#9bcbff",selectionBackground:"#25384b"};
+  const light = {background:"#f6f8fa",foreground:"#17212b",cursor:"#265e90",selectionBackground:"#dce8f5",black:"#252836",white:"#5f687a",brightBlack:"#656d7b",brightWhite:"#15171d"};
   const term = new Terminal({...common,theme:dark});
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -29,7 +29,7 @@
   };
   new ResizeObserver(resize).observe(document.getElementById("terminal"));
   window.AccordTerminal={
-    start(isLight){term.options.theme=isLight?light:dark;document.body.style.background=isLight?"#f9f9ff":"#14171d";resize();term.focus();},
+    start(isLight){term.options.theme=isLight?light:dark;document.body.style.background=isLight?"#f6f8fa":"#111315";resize();term.focus();},
     write(base64){const input=atob(base64);term.write(Uint8Array.from(input,c=>c.charCodeAt(0)));},
     focus(){term.focus();},
     selectOutput(){term.selectAll();},

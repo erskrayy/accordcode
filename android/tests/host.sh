@@ -61,3 +61,21 @@ java -cp "$tmp" su.accordcode.work.RepairAttestationTest
 # Foreground promotion, permission-result lifecycle and stale preferences.
 javac -d "$tmp" "$src/StartupPrefs.java" "$src/LinuxServicePolicy.java" tests/LinuxServicePolicyTest.java
 java -cp "$tmp" su.accordcode.work.LinuxServicePolicyTest
+
+javac -d "$tmp" "$src/PreparedImage.java" tests/PreparedImageTest.java
+java -cp "$tmp" su.accordcode.work.PreparedImageTest
+
+# Platform-neutral adaptive screen and accent contrast policy.
+javac -d "$tmp" "$src/MobileUiPolicy.java" tests/MobileUiPolicyTest.java
+java -cp "$tmp" su.accordcode.work.MobileUiPolicyTest
+
+# DNS relay refuses malformed questions and emits bounded transient failure.
+javac -d "$tmp" "$src/DnsRelayPolicy.java" tests/AndroidDnsRelayTest.java
+java -cp "$tmp" su.accordcode.work.AndroidDnsRelayTest
+
+
+# OAuth cancellation/URL policy, guest-scoped install receipts, and support-only seed updates.
+javac -cp "$tmp" -d "$tmp" "$src/OpenRouterPolicy.java" tests/OpenRouterPolicyTest.java   "$src/HarnessPolicy.java" "$src/HarnessJobs.java" tests/HarnessJobsTest.java   "$src/SeedSupportHash.java" tests/SeedSupportHashTest.java
+java -cp "$tmp" su.accordcode.work.OpenRouterPolicyTest
+java -cp "$tmp" su.accordcode.work.HarnessJobsTest "$tmp"
+java -cp "$tmp" su.accordcode.work.SeedSupportHashTest

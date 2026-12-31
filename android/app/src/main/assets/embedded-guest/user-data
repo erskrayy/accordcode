@@ -12,7 +12,22 @@ users:
     lock_passwd: true
     groups: []
     sudo: []
-# bootcmd runs on each boot, including retries with the same instance-id.
+# This private offline guest does not need cloud-config/final package or
+# metadata scripts. Keep the initial filesystem, entropy, user and SSH
+# security modules; bootcmd owns AccordCode provisioning.
+cloud_init_modules:
+  - seed_random
+  - bootcmd
+  - growpart
+  - resizefs
+  - set_hostname
+  - update_hostname
+  - update_etc_hosts
+  - users_groups
+  - ssh
+cloud_config_modules: []
+cloud_final_modules: []
+# bootcmd runs on each boot until the durable local launcher is enabled.
 # Queue a local provisioning job after cloud-init user creation, without
 # waiting for cloud-final/network-online (offline packages do not use either).
 bootcmd:

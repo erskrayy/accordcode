@@ -156,8 +156,15 @@ fn preflight(root: &Path, access: &ToolAccess) -> Result<(), String> {
     if access.read_only() {
         return Err("Shell disabled in read-only mode".into());
     }
+    if access.full_access
+        && (access.no_network || access.sandbox.is_some() || nix::unistd::geteuid().is_root())
+    {
+        return Err("Full access requires an ordinary user and unrestricted local launch".into());
+    }
     for dir in std::iter::once(root).chain(access.extra_dirs.iter().map(PathBuf::as_path)) {
-        if !safe_workspace(dir) || dir.canonicalize().as_deref().ok() != Some(dir) {
+        if (!access.full_access && !safe_workspace(dir))
+            || dir.canonicalize().as_deref().ok() != Some(dir)
+        {
             return Err("bash requires an unchanged non-system workspace".into());
         }
     }
@@ -329,7 +336,12 @@ fn build_shell_from_snapshot(
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("HOME", "/tmp")
         .env("LANG", "C.UTF-8");
-    if access.sandbox.is_some() || access.no_network {
+    if access.full_access {
+        // Complete filesystem access as the same ordinary UID. The PID
+        // namespace remains only to reap PTY/child processes on cancellation;
+        // network and ordinary filesystem are the actual host; /run is masked.
+        cmd.args(["--bind", "/", "/"]);
+    } else if access.sandbox.is_some() || access.no_network {
         for path in [
             "/usr",
             "/bin",
@@ -364,12 +376,24 @@ fn build_shell_from_snapshot(
     } else {
         cmd.args(["--ro-bind", "/", "/"]);
     }
-    cmd.args(["--tmpfs", "/tmp", "--tmpfs", "/run"]);
+    if access.full_access {
+        // Hide host admin/keyring/desktop sockets even with real home access.
+        // /var/run normally aliases /run; handle a separate real directory too.
+        cmd.args(["--tmpfs", "/run"]);
+        if Path::new("/var/run")
+            .canonicalize()
+            .is_ok_and(|p| p != Path::new("/run"))
+        {
+            cmd.args(["--tmpfs", "/var/run"]);
+        }
+    } else {
+        cmd.args(["--tmpfs", "/tmp", "--tmpfs", "/run"]);
+    }
     if let Some(snap) = shell {
         let full = access.sandbox.is_none() || access.host_environment;
         for (key, val) in snap.vars() {
             let name = key.to_str().unwrap_or("");
-            if name == "SSH_AUTH_SOCK" || name == "XDG_RUNTIME_DIR" || name == "GPG_TTY" {
+            if name == "SSH_AUTH_SOCK" || name == "GPG_TTY" || name == "XDG_RUNTIME_DIR" {
                 continue;
             }
             if full
@@ -389,7 +413,16 @@ fn build_shell_from_snapshot(
                 bind_ssh_config(&mut cmd, snap);
             }
         }
-        if full
+        if access.full_access {
+            if access.host_environment
+                && let Some(socket) = snap.ssh_socket()
+            {
+                cmd.arg("--ro-bind")
+                    .arg(socket)
+                    .arg("/run/accordcode-ssh-agent.sock")
+                    .env("SSH_AUTH_SOCK", "/run/accordcode-ssh-agent.sock");
+            }
+        } else if full
             && !access.no_network
             && let Some(socket) = snap.ssh_socket()
         {
@@ -399,22 +432,29 @@ fn build_shell_from_snapshot(
                 .env("SSH_AUTH_SOCK", PTY_AGENT);
         }
     }
-    for dir in std::iter::once(root).chain(access.extra_dirs.iter().map(PathBuf::as_path)) {
-        cmd.arg("--bind").arg(dir).arg(dir);
+    if access.full_access {
+        cmd.args(["--unshare-user", "--unshare-pid"]);
+    } else {
+        for dir in std::iter::once(root).chain(access.extra_dirs.iter().map(PathBuf::as_path)) {
+            cmd.arg("--bind").arg(dir).arg(dir);
+        }
+        cmd.arg("--unshare-all");
+        if !access.no_network {
+            cmd.arg("--share-net");
+        }
     }
-    cmd.arg("--unshare-all");
-    if !access.no_network {
-        cmd.arg("--share-net");
-    }
-    cmd.arg("--chdir").arg(root).args([
-        "--die-with-parent",
-        "--new-session",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--",
-    ]);
+    cmd.arg("--chdir")
+        .arg(root)
+        .args(["--die-with-parent", "--new-session", "--proc", "/proc"]);
+    // A private device namespace keeps /dev/null and PTYs usable while
+    // preventing direct access to host device nodes.
+    cmd.args(["--dev", "/dev"]);
+    // No privilege elevation even if a script contains a missed/obfuscated
+    // command. Bubblewrap sets NNP by default; check it inside the child and
+    // refuse to run rather than rely on a version-specific implicit default.
+    cmd.args(["--", "/bin/bash", "--noprofile", "--norc", "-c",
+        r#"/usr/bin/grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || { printf 'Privilege protection unavailable\n' >&2; exit 126; }; exec "$@""#,
+        "accordcode-privilege-check"]);
     if tty {
         if !Path::new("/usr/bin/script").is_file() {
             return Err("Install util-linux (script) for PTY tools; tty:false runs a noninteractive pipe command".into());
@@ -473,6 +513,69 @@ fn build_shell_from_snapshot(
     Ok(cmd)
 }
 
+/// Execute only a previously classified literal inspection, no shell
+/// interpolation or user PATH. The workspace bind is read-only and the
+/// network is unshared, even when the owner enabled Full access.
+fn build_routine_shell(
+    root: &Path,
+    routine: &crate::routine::RoutineCommand,
+) -> Result<tokio::process::Command, String> {
+    let access = ToolAccess {
+        sandbox: Some(crate::tools::Sandbox::WorkspaceWrite),
+        no_network: true,
+        ..Default::default()
+    };
+    preflight(root, &access)?;
+    let mut cmd = tokio::process::Command::new("/usr/bin/bwrap");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/tmp")
+        .env("LANG", "C.UTF-8")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    for path in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc/ld.so.cache",
+    ] {
+        cmd.args(["--ro-bind-try", path, path]);
+    }
+    cmd.args([
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/run",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+    ]);
+    cmd.arg("--ro-bind")
+        .arg(root)
+        .arg(root)
+        .arg("--chdir")
+        .arg(root);
+    cmd.args(["--", "/bin/bash", "--noprofile", "--norc", "-c",
+        r#"/usr/bin/grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || exit 126; exec "$@""#,
+        "accordcode-routine"]);
+    cmd.arg(routine.program).args(&routine.args);
+    cmd.current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    Ok(cmd)
+}
+
 struct Group(Option<u32>);
 impl Group {
     fn kill(&self) {
@@ -493,6 +596,12 @@ pub(crate) async fn wait_cancel(token: &Cancellation) {
     }
 }
 
+enum ShellExecution<'a> {
+    Normal,
+    Interactive(mpsc::Receiver<String>),
+    Routine(&'a crate::routine::RoutineCommand),
+}
+
 async fn shell_run(
     root: &Path,
     access: &ToolAccess,
@@ -500,18 +609,26 @@ async fn shell_run(
     token: &Cancellation,
     tx: Option<Sender>,
     capture: Arc<Mutex<Capture>>,
-    mut input: Option<mpsc::Receiver<String>>,
+    execution: ShellExecution<'_>,
 ) -> ToolOutcome {
+    let (mut input, routine) = match execution {
+        ShellExecution::Normal => (None, None),
+        ShellExecution::Interactive(rx) => (Some(rx), None),
+        ShellExecution::Routine(command) => (None, Some(command)),
+    };
     if token.is_cancelled() {
         return ToolOutcome::error("Command cancelled before launch");
     }
     let interactive = input.is_some();
     let command = args["command"].as_str().unwrap_or("");
+    if crate::tools::requests_privilege_escalation(command) {
+        return ToolOutcome::error("Privilege escalation commands are prohibited");
+    }
     let tty = args["tty"].as_bool().unwrap_or(true);
     if interactive && !tty {
         return ToolOutcome::error("Interactive sessions require tty=true");
     }
-    if command.trim().is_empty() && !interactive {
+    if command.trim().is_empty() && !interactive && routine.is_none() {
         return ToolOutcome::error("bash requires command");
     }
     let timeout_ms = args["timeout_ms"]
@@ -520,7 +637,10 @@ async fn shell_run(
         .clamp(100, if interactive { 1_800_000 } else { 600_000 });
     let mut command = tokio::select! {
         _ = wait_cancel(token) => return ToolOutcome::error("Command cancelled before launch"),
-        result = build_shell(root, access, command, tty, interactive) => match result {
+        result = async {
+            if let Some(routine) = routine { build_routine_shell(root, routine) }
+            else { build_shell(root, access, command, tty, interactive).await }
+        } => match result {
             Ok(cmd) => cmd,
             Err(e) => return ToolOutcome::error(e),
         }
@@ -618,7 +738,28 @@ pub(crate) async fn run_shell(
         token,
         output,
         Arc::new(Mutex::new(Capture::default())),
-        None,
+        ShellExecution::Normal,
+    )
+    .await
+}
+
+pub(crate) async fn run_routine(
+    root: &Path,
+    routine: &crate::routine::RoutineCommand,
+    token: &Cancellation,
+    output: Option<Sender>,
+) -> ToolOutcome {
+    // The original request never reaches a shell. Only validated argv is
+    // passed to the fixed, private routine builder.
+    let args = serde_json::json!({"tty":false,"timeout_ms":routine.timeout_ms});
+    shell_run(
+        root,
+        &ToolAccess::default(),
+        &args,
+        token,
+        output,
+        Arc::new(Mutex::new(Capture::default())),
+        ShellExecution::Routine(routine),
     )
     .await
 }
@@ -702,7 +843,16 @@ pub(crate) async fn start(
     tokio::spawn(async move {
         let token = job.cancel.clone();
         let capture = job.capture.clone();
-        let result = shell_run(&root, &access, &args, &token, None, capture, Some(rx)).await;
+        let result = shell_run(
+            &root,
+            &access,
+            &args,
+            &token,
+            None,
+            capture,
+            ShellExecution::Interactive(rx),
+        )
+        .await;
         *job.result.lock().unwrap() = Some((result.output, result.is_error));
     });
     ToolOutcome::ok(format!(
@@ -746,6 +896,9 @@ pub(crate) async fn action(
             else {
                 return ToolOutcome::error("write requires 1–8192 bytes of terminal text");
             };
+            if crate::tools::requests_privilege_escalation(text) {
+                return ToolOutcome::error("Privilege escalation commands are prohibited");
+            }
             if job.result.lock().unwrap().is_some() {
                 return ToolOutcome::error("Session has ended; collect with wait");
             }

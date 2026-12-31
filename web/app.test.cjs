@@ -29,6 +29,20 @@ assert.match(python, /syn-string">&quot;hello&quot;/);
 assert.match(highlightCode('{"foo":42}', 'json'), /syn-property">&quot;foo&quot;/);
 assert.match(highlightCode('<script>alert(1)</script>', 'unknown'), /&lt;script&gt;/);
 assert.match(renderMarkdown('```python\ndef main():\n    pass\n```'), /syn-keyword">def/);
+// Code remains literal, including markup-looking text, and ordinary text
+// must never collide with internal renderer markers.
+assert.equal(renderMarkdown('Use `a * b * c` and `[label](https://example.com)`.'),
+  '<p>Use <code>a * b * c</code> and <code>[label](https://example.com)</code>.</p>');
+assert.equal(renderMarkdown('@@CODEBLOCK0@@'), '<p>@@CODEBLOCK0@@</p>');
+const marker = renderMarkdown('@@CODEBLOCK0@@\n```text\nhello\n```');
+assert.match(marker, /<p>@@CODEBLOCK0@@<\/p>/);
+assert.equal((marker.match(/class="code-block"/g)||[]).length,1);
+assert.match(renderMarkdown('````text\n```\ninside\n```\n````'), /<code>```\ninside\n```<\/code>/);
+assert.match(renderMarkdown('```python\nprint("partial")'), /class="code-block"/);
+assert.equal(renderMarkdown('[**example**](https://example.com/a?x=1&y=2)'),
+  '<p><a href="https://example.com/a?x=1&amp;y=2" target="_blank" rel="noopener noreferrer"><strong>example</strong></a></p>');
+assert.match(renderMarkdown('`<img src=x onerror=alert(1)>`'), /&lt;img/);
+
 const coloredDiff=renderDiff('--- a/example.py\n+++ b/example.py\n@@ -1 +1 @@\n-def old():\n+def new():');
 assert.match(coloredDiff,/diff-hunk/); assert.match(coloredDiff,/diff-line add/); assert.match(coloredDiff,/syn-keyword">def/);
 assert.match(renderToolDescription('Proposed change\n--- a/example.py\n+++ b/example.py\n+print("hi")'),/diff-line add/);

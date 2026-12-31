@@ -133,6 +133,25 @@ dest.chmod(0o755)
         self.exercise(False)
 
     @unittest.skipUnless(gtk_available(), "GTK/WebKit dependencies missing")
+    def test_desktop_exec_quoting_with_custom_directory(self):
+        # Filename shell metacharacters must survive desktop-entry parsing,
+        # not become commands/expansions or invalidate the launcher.
+        folder = self.home / ('bin space ' + chr(92) + chr(34) + chr(36) + chr(96))
+        result = self.install("--dir", str(folder))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        menu = self.home / ".local/share/applications/accordcode.desktop"
+        probe = """import gi, sys
+from gi.repository import GLib
+key = GLib.KeyFile()
+key.load_from_file(sys.argv[1], GLib.KeyFileFlags.NONE)
+ok, argv = GLib.shell_parse_argv(key.get_string("Desktop Entry", "Exec"))
+assert ok and argv == [sys.argv[2]], argv
+"""
+        parsed = run(["/usr/bin/python3", "-I", "-c", probe, str(menu),
+                      str(folder / "accordcode-desktop")], env=self.env)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
+
+    @unittest.skipUnless(gtk_available(), "GTK/WebKit dependencies missing")
     def test_desktop_and_cli_share_generation(self):
         self.exercise(True)
 

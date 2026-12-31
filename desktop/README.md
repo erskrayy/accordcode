@@ -6,7 +6,7 @@ For Arch Linux, install the dependencies first,
 including an unlocked Secret Service implementation. For example:
 
 ```sh
-sudo pacman -S --needed curl bubblewrap ripgrep python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator libsecret
+sudo pacman -S --needed curl bubblewrap ripgrep util-linux python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator libsecret
 ```
 
 Update as your regular user. The desktop and CLI have to be updated together;
@@ -16,12 +16,12 @@ Update as your regular user. The desktop and CLI have to be updated together;
 curl -fsSL https://raw.githubusercontent.com/erskrayy/accordcode/main/scripts/install.sh | bash
 ```
 
-The official prebuilt bundle is downloaded and verified; no local Rust build is needed.
+The official published prebuilt bundle is downloaded and verified; no local Rust build is needed. The command works from Bash or Fish (the installer itself runs in Bash). Python 3.11+ is required for verification.
 Existing launchers are backed up
 on migration. New launches use one generation selected by an atomic
 `current` pointer in `${XDG_DATA_HOME:-$HOME/.local/share}/accordcode-app`.
 A failed download or installation keeps the previous generation, and old generations remain
-available for deliberate manual rollback. A desktop entry is created in
+available for deliberate manual rollback. An exact reinstall is a no-op; a different or corrupt generation is replaced only after verification. A desktop entry is created in
 `${XDG_DATA_HOME:-$HOME/.local/share}/applications`.
 User configuration, connection keys and session storage are not part of
 the installation. Quit the old tray process before launching the updated

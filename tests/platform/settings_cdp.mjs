@@ -9,7 +9,7 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
     const shot = await cdp.send("Page.captureScreenshot", {format:"png", captureBeyondViewport:false});
     writeFileSync(process.env.ACCORDCODE_TEST_SCREENSHOTS + "/profile-v2-" + name + ".png", Buffer.from(shot.data,"base64"));
   };
-  if (process.env.ACCORDCODE_TEST_SCREENSHOTS) await cdp.send("Emulation.setDeviceMetricsOverride", {width:1200,height:800,deviceScaleFactor:1,mobile:false});
+  await cdp.send("Emulation.setDeviceMetricsOverride", {width:1280,height:800,deviceScaleFactor:1,mobile:false});
   const click = async label => cdp.evaluate(`[...document.querySelectorAll('#settings-body button')].find(b=>b.textContent===${JSON.stringify(label)}).click()`);
   const page = async key => cdp.evaluate(`document.querySelector('#settings-nav [data-page=${key}]').click()`);
   const text = async (label,value) => cdp.evaluate(`(()=>{ const field=[...document.querySelectorAll('#settings-body label')].find(e=>e.firstChild.textContent.trim()===${JSON.stringify(label)});const input=field.querySelector('input,textarea');input.value=${JSON.stringify(value)};input.dispatchEvent(new Event('input'));})()`);
@@ -25,6 +25,29 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await cdp.evaluate(`(()=>{const input=document.querySelector('#prompt-input');input.value='';input.dispatchEvent(new Event('input'));})()`);
   await wait("cleared prompt compact and disabled again", "document.querySelector('#send-btn').disabled && document.querySelector('#composer').getBoundingClientRect().height <= 60");
   await wait("desktop entry","document.body.classList.contains('desktop')");
+  if (await cdp.evaluate("innerWidth >= 761")) {
+    await cdp.evaluate("document.querySelector('#sidebar-resize').dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}))");
+    await wait("keyboard sidebar resize", "document.querySelector('#sidebar-resize').getAttribute('aria-valuenow')==='320' && Math.round(document.querySelector('#sidebar').getBoundingClientRect().width)===320");
+    await cdp.evaluate("document.querySelector('#sidebar-resize').dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true}))");
+    await wait("sidebar width bounded", "Math.round(document.querySelector('#sidebar').getBoundingClientRect().width)===200");
+  }
+
+  // Exercise real mouse dragging and the three-column workspace at desktop width.
+  const sidebarHandle = await cdp.evaluate("(()=>{const r=document.querySelector('#sidebar-resize').getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}})()");
+  await cdp.send("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",buttons:1,clickCount:1,...sidebarHandle});
+  await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",button:"left",buttons:1,x:sidebarHandle.x+64,y:sidebarHandle.y});
+  await cdp.send("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",buttons:0,x:sidebarHandle.x+64,y:sidebarHandle.y});
+  await wait("mouse sidebar resize", "Math.round(document.querySelector('#sidebar').getBoundingClientRect().width)===264");
+  await cdp.evaluate("document.querySelector('#details').click()");
+  await wait("environment panel", "document.querySelector('#environment').getBoundingClientRect().width===286");
+  await cdp.evaluate("document.querySelector('#environment-resize').dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}))");
+  await wait("keyboard environment resize", "Math.round(document.querySelector('#environment').getBoundingClientRect().width)===360");
+  await cdp.send("Input.dispatchMouseEvent",{type:"mouseMoved",x:540,y:96});
+  await cdp.evaluate("document.activeElement.blur()");
+  await capture("workspace");
+  await cdp.evaluate("document.querySelector('#details').click()");
+  await cdp.evaluate("document.querySelector('#sidebar-resize').dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true}))");
+
   await cdp.evaluate("document.querySelector('#profile').click()");
   await wait("profile opens account menu","document.querySelector('#account-menu').matches(':popover-open')");
   await wait("actual settings is the first profile action","document.querySelector('#account-menu button').id === 'settings-open'");
@@ -47,7 +70,12 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await wait("Git branch loaded","document.querySelector('#branch-open').textContent==='desktop-fixture' && !document.querySelector('#branch-open').hidden");
   await page("connections");
   await wait("default connection and model", "document.querySelector('.connection-card strong small')?.textContent === 'Default' && document.querySelector('.connection-card code')?.textContent === 'mock-model'");
+  await wait("desktop provider links resolve only to native actions", "JSON.stringify([...document.querySelectorAll('.connection-tools a')].map(a=>a.getAttribute('href')))===JSON.stringify(['accordcode://connections/new','accordcode://connections/oauth','accordcode://clients'])");
   await capture("connections");
+  await cdp.send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:false});
+  await wait("narrow provider settings fit", "document.querySelector('#settings').scrollWidth<=391 && document.querySelector('#settings-body').scrollWidth<=document.querySelector('#settings-body').clientWidth+1");
+  await capture("connections-narrow");
+  await cdp.send("Emulation.setDeviceMetricsOverride", {width:1260,height:760,deviceScaleFactor:1,mobile:false});
   for (const slug of ["open_code", "default"]) {
     await cdp.evaluate(`(()=>{const s=document.querySelector('.connection-card select');s.value='${slug}';s.dispatchEvent(new Event('change'));})()`);
     await wait("saved client header " + slug, `!document.querySelector('#settings').inert && document.querySelector('.connection-card select')?.value === '${slug}'`);
@@ -60,6 +88,22 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await click("Confirm");
   await wait("explicit workspace trust saved","document.querySelector('#settings-body')?.textContent.includes('Folder trusted') && [...document.querySelectorAll('#settings-body button')].some(b=>b.textContent==='Trust current folder' && b.disabled)");
   await page("appearance");
+  await wait("real grouped settings", "document.querySelectorAll('#settings-body .setting-group').length===4 && [...document.querySelectorAll('#settings-body .setting-group .setting-row')].every(row=>row.querySelector('[name]') && row.getBoundingClientRect().height>=48)");
+  await capture("appearance");
+  await cdp.evaluate("window.fixtureTheme = document.documentElement.dataset.theme;document.documentElement.dataset.theme='light'");
+  await wait("shared light palette","getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()==='#265e90'");
+  await capture("appearance-light");
+  await cdp.send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:false});
+  await wait("narrow full screen settings fit", "document.querySelector('#settings').clientWidth===390 && document.querySelector('#settings').scrollWidth<=391 && document.querySelector('#settings').scrollHeight<=845");
+  await wait("narrow 48px control", "document.querySelector('#settings-close').getBoundingClientRect().height>=48 && document.querySelector('#settings-nav button').getBoundingClientRect().height>=48");
+  await capture("appearance-narrow");
+  await cdp.send("Emulation.setDeviceMetricsOverride", {width:844,height:390,deviceScaleFactor:1,mobile:false});
+  await cdp.send("Emulation.setTouchEmulationEnabled",{enabled:true,maxTouchPoints:1});
+  await wait("landscape settings remains usable", "document.querySelector('#settings-body').clientHeight>200 && document.querySelector('#settings').scrollWidth<=845");
+  await capture("appearance-landscape");
+  await cdp.send("Emulation.setTouchEmulationEnabled",{enabled:false});
+  await cdp.send("Emulation.setDeviceMetricsOverride", {width:1280,height:800,deviceScaleFactor:1,mobile:false});
+  await cdp.evaluate("if(window.fixtureTheme)document.documentElement.dataset.theme=window.fixtureTheme;else delete document.documentElement.dataset.theme;delete window.fixtureTheme");
   await wait("winter preference defaults on", "document.querySelector('[name=winter_decorations]')?.checked===true");
   await cdp.evaluate("document.querySelector('[name=winter_decorations]').click();document.querySelector('#settings-save').click()");
   await wait("winter decorations disabled", "document.documentElement.dataset.season==='none' && !document.querySelector('#settings').open && getComputedStyle(document.querySelector('.winter-weather')).display==='none'");

@@ -1,4 +1,5 @@
 import hashlib
+import gzip
 import base64
 import io
 import json
@@ -36,11 +37,13 @@ class HarnessTests(unittest.TestCase):
     def fixture(self, version="1.2.3", bad=False, filename="opencode"):
         data = f'#!/bin/sh\nprintf "%s\\n" "{version if not bad else "9.9.9"}"\n'.encode()
         archive = self.home / f"asset-{version}-{bad}.tgz"
-        with tarfile.open(archive, "w:gz") as tf:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
             member = tarfile.TarInfo(filename)
             member.size = len(data)
             member.mode = 0o755
             tf.addfile(member, io.BytesIO(data))
+        archive.write_bytes(gzip.compress(buf.getvalue(),mtime=0))
         return archive
 
     def install(self, version="1.2.3", bad=False, bad_hash=False):
@@ -59,6 +62,64 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(current["version"], "1.2.4")
         self.assertTrue(old.is_file())
         self.assertNotEqual(old, (self.bin / "opencode").resolve())
+
+    def test_interrupted_activation_reuses_only_verified_identical_generation(self):
+        self.install()
+        prior = (self.bin / "opencode").resolve()
+        real_replace = harness.os.replace
+        def fail_link(source,destination):
+            if destination == self.bin / "opencode":
+                raise OSError("simulated shutdown before link")
+            return real_replace(source,destination)
+        with patch.object(harness.os,"replace",side_effect=fail_link):
+            with self.assertRaisesRegex(OSError,"simulated shutdown"):
+                self.install("1.2.4")
+        orphan = next((self.root / "opencode").glob("1.2.4-*"))
+        self.assertEqual((self.bin / "opencode").resolve(),prior)
+        self.assertEqual(self.install("1.2.4")["version"],"1.2.4")
+        self.assertEqual((self.bin / "opencode").resolve(),orphan / "opencode")
+        self.assertTrue(prior.exists())
+
+    def test_corrupted_orphan_refused_with_previous_link_preserved(self):
+        self.install()
+        prior = (self.bin / "opencode").resolve()
+        with patch.object(harness.os,"replace",side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self.install("1.2.4")
+        orphan = next((self.root / "opencode").glob("1.2.4-*"))
+        (orphan / "opencode").write_bytes(b"tampered")
+        with self.assertRaisesRegex(RuntimeError,"differs"):
+            self.install("1.2.4")
+        self.assertEqual((orphan / "opencode").read_bytes(),b"tampered")
+        self.assertEqual((self.bin / "opencode").resolve(),prior)
+
+    def test_noop_update_does_not_require_spare_staging_disk(self):
+        self.install()
+        with patch.object(harness.shutil,"disk_usage",return_value=type("Disk",(),{"free":0})()):
+            self.assertEqual(self.install()["version"],"1.2.3")
+            with self.assertRaisesRegex(RuntimeError,"2 GiB"):
+                self.install("1.2.4")
+
+    def test_http2_stream_retries_over_verified_https1(self):
+        dest=self.home / "artifact"
+        seen=[]
+        def fetch(command,**kwargs):
+            seen.append(command)
+            if len(seen)==1:
+                dest.write_bytes(b"partial")
+                raise subprocess.CalledProcessError(92,command)
+            self.assertFalse(dest.exists())
+            dest.write_bytes(b"success")
+        with patch.object(harness.sp,"run",side_effect=fetch):
+            harness.download("https://github.com/example",dest,1024)
+        self.assertNotIn("--http1.1",seen[0])
+        self.assertIn("--http1.1",seen[1])
+        self.assertNotIn("--insecure",seen[1])
+        self.assertIn("=https",seen[1])
+        with patch.object(harness.sp,"run",side_effect=subprocess.CalledProcessError(60,["curl"])) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                harness.download("https://github.com/example",dest,1024)
+            self.assertEqual(run.call_count,1)
 
     def test_hash_failure_preserves_existing(self):
         self.install()
@@ -123,7 +184,23 @@ class HarnessTests(unittest.TestCase):
         with patch.object(harness, "memory_mib", return_value=1500):
             result = harness.status(self.root, self.bin, "claude")
             self.assertFalse(result["launch_ready"])
-            self.assertEqual(result["minimum_guest_mib"], 4096)
+            self.assertFalse(result["memory_ok"])
+            self.assertEqual(result["minimum_guest_mib"], 2048)
+
+    def test_experimental_2g_memory(self):
+        with patch.object(harness, "memory_mib", return_value=1960):
+            self.assertTrue(harness.status(self.root, self.bin, "claude")["memory_ok"])
+
+    def test_safe_install_failure_categories(self):
+        with patch.object(harness, "INSTALL_STAGE", "download"):
+            self.assertEqual(harness.failure_code(subprocess.CalledProcessError(6, ["curl", "secret"])), "dns")
+            self.assertEqual(harness.failure_code(subprocess.CalledProcessError(22, ["curl", "secret"])), "http")
+            self.assertEqual(harness.failure_code(harness.DownloadInterrupted(6)), "dns")
+            self.assertEqual(harness.failure_code(harness.DownloadInterrupted(7)), "connect")
+            self.assertEqual(harness.failure_code(harness.DownloadInterrupted(28)), "timeout")
+            self.assertEqual(harness.failure_code(subprocess.CalledProcessError(60, ["curl","secret"])), "tls")
+        with patch.object(harness, "INSTALL_STAGE", "probe"):
+            self.assertEqual(harness.failure_code(subprocess.TimeoutExpired(["secret"], 5)), "probe_timeout")
 
     def test_secret_env_not_forwarded(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "ANTHROPIC_API_KEY": "fixture", "PATH": "/malicious/project"}):

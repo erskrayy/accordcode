@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -25,8 +25,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Plugin syntax
         run: node --check plugin/hooks/register.js
-      - name: Install ripgrep for project search tests
-        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: Install and verify sandbox test dependencies
+        run: bash .github/scripts/prepare-linux-tests.sh
       - name: Tests
         run: cargo test --workspace --locked --quiet
       - name: Diff check
@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         # Full workspace currently requires Unix file permissions and Linux sandboxing.
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -49,14 +49,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --locked --workspace
-      - name: Install ripgrep for project search tests
-        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: Install and verify sandbox test dependencies
+        run: bash .github/scripts/prepare-linux-tests.sh
       - name: Test
         run: cargo test --workspace --locked --quiet
 
   platform-interfaces:
     name: Web, SDK and installer checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -81,13 +81,30 @@ jobs:
             "$PWD/scripts/install.ps1", [ref]$null, [ref]$errors
           ) | Out-Null
           if ($errors.Count -gt 0) { $errors | Out-String | Write-Error; exit 1 }
+      - name: Install desktop dependencies for transactional installer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-ayatanaappindicator3-0.1 fish xvfb xauth
       - name: Installer/update mock release tests
-        run: python3 tests/platform/test_update.py
+        run: |
+          python3 tests/platform/test_update.py
+          python3 tests/platform/test_remote_installer.py
+          python3 tests/platform/test_package_linux.py
+      - name: Native clients and graphical authorization fixtures
+        run: |
+          ACCORDCODE_TEST_ENGINE="$PWD/target/debug/accordcode" ACCORDCODE_TEST_GTK=1 \
+            xvfb-run -a /usr/bin/python3 tests/platform/test_native_clients.py
+          xvfb-run -a /usr/bin/python3 tests/platform/test_desktop_oauth_ui.py
       - name: Shell syntax checks
         run: |
           bash -n scripts/install.sh
           bash -n scripts/build-release.sh
+          bash -n scripts/package-linux.sh
           bash -n desktop/accordcode-desktop.sh
+      # tests/platform/test_full_access.py also exercises real loopback SSH
+      # and nested bubblewrap (including --tmp-overlay). Run on a dedicated
+      # test VM where those capabilities are present; do not make sandbox
+      # isolation weaker merely to run it on this runner.
       # SDK/ACP/remote/Web end-to-end tests require an unlocked Secret Service
       # keyring (gnome-keyring + dbus) and optionally Chromium. Run them with:
       #   dbus-run-session -- bash -c 'echo -n test | gnome-keyring-daemon --unlock --components=secrets; \

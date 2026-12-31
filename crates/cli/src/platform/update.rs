@@ -136,14 +136,79 @@ fn validate_url(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn redirect_allowed(origin: &Url, next: &Url) -> bool {
+    if !next.username().is_empty() || next.password().is_some() || next.fragment().is_some() {
+        return false;
+    }
+    let same_origin = origin.scheme() == next.scheme()
+        && origin.host() == next.host()
+        && origin.port_or_known_default() == next.port_or_known_default();
+    if same_origin {
+        return true;
+    }
+    // GitHub Release URLs redirect to its signed asset storage. Never follow
+    // an arbitrary cross-host hop or a TLS downgrade. No auth headers are sent.
+    origin.scheme() == "https"
+        && origin.host_str() == Some("github.com")
+        && origin.port_or_known_default() == Some(443)
+        && next.scheme() == "https"
+        && next.port_or_known_default() == Some(443)
+        && matches!(
+            next.host_str(),
+            Some(
+                "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        )
+}
+fn update_client(origin: Url, limit: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(limit)
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 || !redirect_allowed(&origin, attempt.url()) {
+                attempt.error("Unsafe update redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|_| AccordError::invalid("Cannot create HTTP client"))
+}
+async fn bounded_response(
+    mut response: reqwest::Response,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(AccordError::invalid(format!(
+            "{label} exceeds the size limit"
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| AccordError::invalid(format!("Cannot read {label}")))?
+    {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(AccordError::invalid(format!(
+                "{label} exceeds the size limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn load_manifest(source: &str) -> Result<Manifest> {
     let bytes = if source.starts_with("http://") || source.starts_with("https://") {
         let url = validate_url(source)?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| AccordError::invalid("Cannot create HTTP client"))?;
+        let client = update_client(url.clone(), Duration::from_secs(20))?;
         let response = client.get(url).send().await.map_err(|error| {
             AccordError::invalid(format!("Cannot fetch update manifest: {error}"))
         })?;
@@ -153,20 +218,7 @@ async fn load_manifest(source: &str) -> Result<Manifest> {
                 response.status().as_u16()
             )));
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_MANIFEST_BYTES)
-        {
-            return Err(AccordError::invalid("Update manifest is too large"));
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| AccordError::invalid("Cannot read update manifest"))?;
-        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(AccordError::invalid("Update manifest is too large"));
-        }
-        bytes.to_vec()
+        bounded_response(response, MAX_MANIFEST_BYTES as usize, "Update manifest").await?
     } else if let Some(path) = source.strip_prefix("file://") {
         let metadata =
             fs::metadata(path).map_err(|_| AccordError::invalid("Cannot read update manifest"))?;
@@ -193,7 +245,7 @@ async fn load_manifest(source: &str) -> Result<Manifest> {
     }
     for target in manifest.targets.values() {
         validate_url(&target.url)?;
-        if target.sha256.len() != 64 {
+        if target.sha256.len() != 64 || !target.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(AccordError::invalid(
                 "Manifest SHA-256 must be 64 hex characters",
             ));
@@ -212,11 +264,7 @@ async fn load_manifest(source: &str) -> Result<Manifest> {
 
 async fn download(url: &str, expected_size: Option<u64>) -> Result<Vec<u8>> {
     let url = validate_url(url)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| AccordError::invalid("Cannot create HTTP client"))?;
+    let client = update_client(url.clone(), Duration::from_secs(60))?;
     let response = client
         .get(url)
         .send()
@@ -238,19 +286,16 @@ async fn download(url: &str, expected_size: Option<u64>) -> Result<Vec<u8>> {
             ));
         }
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| AccordError::invalid("Cannot read update binary"))?;
-    if bytes.len() > MAX_BINARY_BYTES {
-        return Err(AccordError::invalid("Update binary exceeds the size limit"));
-    }
+    let limit = expected_size.map_or(MAX_BINARY_BYTES, |size| {
+        size.min(MAX_BINARY_BYTES as u64) as usize
+    });
+    let bytes = bounded_response(response, limit, "Update binary").await?;
     if expected_size.is_some_and(|size| size != bytes.len() as u64) {
         return Err(AccordError::invalid(
             "Update binary size does not match the manifest",
         ));
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn temp_sibling(target: &Path) -> Result<PathBuf> {
@@ -543,6 +588,43 @@ mod tests {
         assert!(validate_url("http://example.com/a").is_err());
         assert!(validate_url("file:///etc/passwd").is_err());
         assert!(validate_url("https://user:pass@example.com/a").is_err());
+    }
+
+    #[test]
+    fn release_redirect_only_allows_origin_and_github_https_asset_hosts() {
+        let start = Url::parse(
+            "https://github.com/erskrayy/accordcode/releases/download/v0.0.1/manifest.json",
+        )
+        .unwrap();
+        for url in [
+            "https://github.com/x",
+            "https://release-assets.githubusercontent.com/asset?signature=fixture",
+            "https://objects.githubusercontent.com/asset",
+        ] {
+            assert!(redirect_allowed(&start, &Url::parse(url).unwrap()));
+        }
+        for url in [
+            "http://github.com/x",
+            "https://evil.invalid/x",
+            "https://release-assets.githubusercontent.com.evil.invalid/x",
+            "https://user:pass@release-assets.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com:8443/x",
+            "http://127.0.0.1:8080/a",
+        ] {
+            assert!(
+                !redirect_allowed(&start, &Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+        let local = Url::parse("http://127.0.0.1:8080/manifest").unwrap();
+        assert!(redirect_allowed(
+            &local,
+            &Url::parse("http://127.0.0.1:8080/next").unwrap()
+        ));
+        assert!(!redirect_allowed(
+            &local,
+            &Url::parse("http://127.0.0.1:8081/next").unwrap()
+        ));
     }
 
     #[test]

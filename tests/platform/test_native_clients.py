@@ -9,9 +9,12 @@ import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop"))
-from native_rpc import Turn, discover, read_bootstrap
+from native_rpc import (Turn, discover, read_bootstrap, launch_login,
+                        parse_openrouter_begin, openrouter_request, valid_oauth_code)
 
 ENGINE = '''#!/usr/bin/python3
 import json, sys
@@ -58,6 +61,128 @@ class Fixture(unittest.TestCase):
 
 
 class Protocol(Fixture):
+    def test_login_uses_fixed_vendor_argv_and_no_project_executables(self):
+        project = self.path / "project"
+        tools = self.path / "trusted"
+        project.mkdir(); tools.mkdir()
+        for directory in (project, tools):
+            for name in ("opencode", "kitty", "codex", "claude"):
+                f=directory/name; f.write_text("#!/bin/sh\nexit 0\n"); f.chmod(0o700)
+        with patch.dict(os.environ, {"PATH":os.pathsep.join(map(str,(project,tools)))}):
+            with patch("native_rpc.subprocess.Popen") as launch:
+                for client, args in (("opencode",["auth","login"]),("codex",["login","--device-auth"]),("claude",["auth","login"])):
+                    launch_login(client,project)
+                    self.assertEqual(launch.call_args.args[0],[str(tools/"kitty"),str(tools/client),*args])
+                    self.assertNotIn(str(project), launch.call_args.kwargs["env"]["PATH"])
+                    self.assertNotEqual(launch.call_args.kwargs["cwd"], project)
+                    self.assertNotIn("shell",launch.call_args.kwargs)
+                with self.assertRaises(ValueError):
+                    launch_login("opencode;anything",project)
+
+    def test_login_does_not_inherit_other_provider_secrets_or_config(self):
+        project, tools = self.path / "project", self.path / "trusted"
+        project.mkdir(); tools.mkdir()
+        for name in ("codex", "kitty"):
+            file = tools/name
+            file.write_text("#!/bin/sh\nexit 0\n")
+            file.chmod(0o700)
+        env = {
+            "PATH": str(tools), "HOME": str(self.path), "DISPLAY": ":1",
+            "OPENAI_API_KEY": "fixture-key", "OPENAI_BASE_URL": "https://example.invalid",
+            "ANTHROPIC_API_KEY": "other-fixture", "CLAUDE_CONFIG_DIR": "/other/client",
+            "CODEX_HOME": "/local/codex", "LD_PRELOAD": "/must/not/load",
+        }
+        with patch.dict(os.environ, env, clear=True), patch("native_rpc.subprocess.Popen") as launch:
+            launch_login("codex", project)
+            actual = launch.call_args.kwargs["env"]
+            self.assertEqual(actual["CODEX_HOME"], "/local/codex")
+            self.assertEqual(actual["DISPLAY"], ":1")
+            for name in env.keys() - {"PATH","HOME","DISPLAY","CODEX_HOME"}:
+                self.assertNotIn(name, actual)
+            with patch.dict(os.environ, {"CODEX_HOME": "relative/path"}):
+                with self.assertRaises(ValueError):
+                    launch_login("codex", project)
+
+    def test_openrouter_begin_validation(self):
+        challenge = "a"*43
+        expected = f"https://openrouter.ai/auth?code_challenge={challenge}&code_challenge_method=S256&key_label=AccordCode"
+        valid = dict(id="b"*64, expires_in=600, url=expected)
+        self.assertEqual(parse_openrouter_begin(valid), ("b"*64, expected, 600))
+        # URL fields may be ordered differently; never pass the original raw
+        # input to the browser. Reject duplicate parameters, controls, URL
+        # credential/port variations, and a malicious or unrelated host.
+        for value in [
+            valid | {"url": expected + "&code_challenge=duplicate"},
+            valid | {"url": expected + "&next=https://evil.invalid"},
+            valid | {"url": expected.replace("openrouter.ai", "openrouter.ai@evil.invalid")},
+            valid | {"url": expected.replace("openrouter.ai", "openrouter.ai:443")},
+            valid | {"url": expected.replace("https:", "http:")},
+            valid | {"url": expected.replace("/auth?", "/other?")},
+            valid | {"url": expected.replace("key_label=AccordCode", "key_label=")},
+            valid | {"url": expected.replace("S256", "plain")},
+            valid | {"url": expected.replace(challenge, challenge[:-1])},
+            valid | {"url": "\n"+expected},
+            valid | {"url": expected + "#other"},
+            valid | {"id": "../unexpected"}, valid | {"expires_in": True},
+            valid | {"expires_in": 601}, valid | {"expires_in": 0},
+        ]:
+            with self.assertRaises(ValueError):
+                parse_openrouter_begin(value)
+        self.assertTrue(valid_oauth_code("abc_01-~"))
+        for code in ("", "http://example.invalid", "a b", "a\n", "абв", "x"*4097):
+            self.assertFalse(valid_oauth_code(code))
+
+    def test_openrouter_rpc_is_local_and_single_attempt(self):
+        records = []
+        pending = "a"*64
+        challenge = "b"*43
+        token = "c"*64
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def do_POST(self):
+                content = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                records.append((self.path, content, self.headers["Authorization"]))
+                action = self.path.rsplit("/", 1)[-1]
+                if action == "begin":
+                    status, result = 200, {"id": pending, "expires_in": 600,
+                        "url": f"https://openrouter.ai/auth?code_challenge={challenge}&code_challenge_method=S256&key_label=AccordCode"}
+                elif action == "finish":
+                    status, result = 201, {"id": "test_connection", "name": "Fixture", "cleanup_pending": False}
+                else:
+                    status, result = 200, {"cancelled": True}
+                self.send_response(status)
+                self.send_header("Content-Type","application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode())
+        server = ThreadingHTTPServer(("127.0.0.1",0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        origin = f"http://127.0.0.1:{server.server_port}"
+        try:
+            begin = openrouter_request(origin, token, "begin", {"name":"Fixture","model_ids":["fixture/model"]})
+            self.assertEqual(parse_openrouter_begin(begin)[0], pending)
+            for args in [
+                ("https://example.invalid", token, "begin", {"name":"x","model_ids":["x"]}),
+                (origin, token, "finish", {"id": pending, "code":"https://evil.invalid"}),
+                (origin, token, "cancel", {"id":"../x"}),
+                (origin, token, "begin", {"name":"x","model_ids":["x"],"base_url":"https://evil.invalid"}),
+                (origin, token, "../outside", {}),
+            ]:
+                with self.assertRaises(ValueError):
+                    openrouter_request(*args)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(openrouter_request(origin, token, "finish", {"id":pending,"code":"fixture-code"})["id"], "test_connection")
+            self.assertTrue(openrouter_request(origin, token, "cancel", {"id":pending})["cancelled"])
+            self.assertEqual([x[0] for x in records], [
+                "/api/v1/desktop/oauth/openrouter/begin",
+                "/api/v1/desktop/oauth/openrouter/finish",
+                "/api/v1/desktop/oauth/openrouter/cancel",
+            ])
+            self.assertTrue(all(x[2] == "Bearer "+token for x in records))
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_discovery_and_streams(self):
         self.assertTrue(discover(self.engine, self.path, self.path)["codex"]["installed"])
         for control in ({"type": "decide", "id": "fixture-id", "allow": False}, {"type": "cancel"}):

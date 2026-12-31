@@ -40,8 +40,9 @@ old releases are deliberately retained so updates do not disrupt active agents.
 Existing unmanaged CLI installations and authentication configuration are not
 overwritten.
 
-Claude Code officially requires 4 GiB RAM. The default 1.5 GiB guest will not
-be able to launch it via the manager. Increase the VM's assigned memory only
+Claude Code officially recommends a 4 GiB minimum. AccordCode offers an
+experimental 2 GiB launch option; full workloads may need more. The default
+1.5 GiB guest remains below the experimental threshold. Increase the VM's assigned memory only
 after checking physical phone capacity, and restart gracefully; no auto-memory
 change is made. Other tools may also require more memory for demanding work.
 

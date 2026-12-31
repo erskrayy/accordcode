@@ -32,6 +32,11 @@ public final class GuestRepairTest {
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_105_SHA,target));
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_107_SHA,target));
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_001_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_HARNESS_QA_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_FINAL_QA_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_DUO_QA_SHA,target));
+        ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_DUO_QA_SHA,EngineUpgrade.PREVIOUS_DUO_QA_SHA,target));
+        ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_FINAL_QA_SHA,EngineUpgrade.PREVIOUS_FINAL_QA_SHA,target));
         ok(GuestProtocol.failure(new JSONObject().put("code","port")).getMessage().contains("bootstrap port"));
         ok(!EngineUpgrade.acceptVersion(target,"0.1.8"));
         ok(EngineUpgrade.trustedPrevious(target,target));
@@ -107,6 +112,13 @@ public final class GuestRepairTest {
         File manifest=new File(dir,"harness.sha256");Files.write(manifest.toPath(),sums.toString().getBytes(StandardCharsets.US_ASCII));files.put("harness.sha256",manifest);
         HarnessSeed.verify(files);checks++;
         Cidata.create(seed,files);SeedReader.extract(seed,Collections.emptyMap(),required,HarnessSeed.limits(),(a,b)->{});checks++;
+        List<Map<String,Long>> groups=Arrays.asList(HarnessSeed.limits(),Collections.singletonMap("network-config",4096L));
+        SeedReader.extract(seed,Collections.emptyMap(),required,groups,(a,b)->{});checks++;
+        File net=new File(dir,"network-config");Files.write(net.toPath(),new byte[]{1});files.put("network-config",net);
+        Cidata.create(seed,files);SeedReader.extract(seed,Collections.emptyMap(),required,groups,(a,b)->{});checks++;
+        Map<String,File> networkOnly=new LinkedHashMap<>();networkOnly.put("meta-data",base);networkOnly.put("network-config",net);
+        Cidata.create(seed,networkOnly);SeedReader.extract(seed,Collections.emptyMap(),required,groups,(a,b)->{});checks++;
+        files.remove("network-config");
         Files.write(files.get("harness.py").toPath(),new byte[]{2});reject(()->HarnessSeed.verify(files));
         files.remove("harness.py");Cidata.create(seed,files);reject(()->SeedReader.extract(seed,Collections.emptyMap(),required,HarnessSeed.limits(),(a,b)->{}));
     }

@@ -20,6 +20,7 @@
 
   <div id="app-shell" class="app-shell" hidden>
     <aside id="sidebar" class="sidebar">
+      <div id="sidebar-resize" class="panel-resize" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" aria-valuemin="200" aria-valuenow="220" aria-valuemax="320" tabindex="0" data-ui></div>
       <div class="rail"><strong class="work-mark"><svg class="signature" aria-hidden="true" viewBox="0 0 32 32"><path d="M4 25 15 5h5L9 25zm10 0 7-13 7 13h-5l-2-4-2 4z"/></svg>AccordCode</strong>
         <button id="close-sidebar" title="Hide sidebar" aria-label="Hide sidebar"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h16v12H2zM8 4v12"/></svg></button>
         <button id="previous" aria-label="Previous session"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M12 5l-5 5 5 5"/></svg></button>
@@ -144,10 +145,12 @@
       </div>
       <div class="compose-area">
 
+      <button type="button" id="chat-latest" data-ui title="Jump to latest" aria-label="Jump to latest" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v12m-5-5 5 5 5-5"/></svg></button>
       <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Commands" data-ui hidden></div>
       <form id="composer" class="composer">
         <input id="file" type="file" hidden>
         <textarea id="prompt-input" aria-label="Message" aria-autocomplete="list" aria-controls="slash-menu" rows="1" placeholder="Describe a task" required></textarea>
+        <button type="button" id="insert-line" data-ui aria-label="New line" title="New line"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M16 4v7H4m4-4-4 4 4 4"/></svg></button>
         <div class="composer-actions">
           <button type="submit" id="send-btn" aria-label="Send" title="Send" disabled><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 10h11m-4-4 4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           <button type="button" id="stop-btn" aria-label="Stop" title="Stop" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="1"/></svg></button>
@@ -176,11 +179,11 @@
             <div id="model-results"></div>
           </div>
           <select hidden id="model-select" aria-label="Model" title="Model"></select>
-          <select id="mode-select" aria-label="Mode" title="Mode">
+          <span class="mode-control"><span id="mode-readout" aria-hidden="true"></span><select id="mode-select" aria-label="Mode" title="Mode">
             <option value="plan">Plan · read only</option>
             <option value="write" selected>Confirm edits</option>
             <option value="auto">Auto · safe local edits</option>
-          </select>
+          </select></span>
           <button type="button" id="context-open" aria-label="Context" data-ui popovertarget="context-panel"><span id="context-percent">—</span><svg class="context-ring" aria-hidden="true" viewBox="0 0 20 20"><circle class="context-ring-track" cx="10" cy="10" r="7"/><circle id="context-ring-fill" cx="10" cy="10" r="7" pathLength="100" transform="rotate(-90 10 10)" stroke-dasharray="0 100"/></svg></button>
           <div id="context-panel" class="popup" popover></div>
         </div>
@@ -188,6 +191,7 @@
       </div>
       </div>
       <aside id="environment">
+        <div id="environment-resize" class="panel-resize" role="separator" aria-label="Resize environment" aria-orientation="vertical" aria-valuemin="240" aria-valuenow="286" aria-valuemax="360" tabindex="0" data-ui></div>
         <section><h3>Environment</h3>
           <p>Local</p><p id="session-meta"></p><p id="branch-details" hidden></p>
           <a class="native" href="accordcode://project">Open another project…</a>

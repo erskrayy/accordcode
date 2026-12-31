@@ -356,6 +356,7 @@ pub(crate) fn grep(
     // Do not launch a PATH-resolved executable in restricted modes. In-process
     // search cannot bypass sandbox or no-network through hostile executables.
     if runtime.access.sandbox.is_none()
+        && !runtime.access.full_access
         && !runtime.access.no_network
         && !runtime.read_only
         && let Some(result) = grep_rg(

@@ -1,14 +1,14 @@
 /* Native Android client only. Material 3 role pairs, surface hierarchy, shape
  * and touch layout; desktop's styles and preferences are not modified. */
 :root.android-app[data-android-theme=dark] {
- color-scheme:dark; --font:Roboto,system-ui,sans-serif; --bg:#14171d; --panel:#1c2028; --panel-2:#2b303b; --surface-high:#343945;
- --selected:#38465f;--selected-text:#dce5ff;--text:#e2e5ef;--muted:#c2c6d1;--border:#454955;--accent:#aec6ff;--accent-text:#0b2e68;--mode:#aec6ff;
- --state-hover:#303644;--state-press:#414b61;--danger:#ffb4ab;--ok:#a8d5b4;--code-bg:#101219;--code-text:#e1e4ef;--permission-on-ok:#10351e;--permission-on-danger:#4c1612;
+ color-scheme:dark; --font:Roboto,system-ui,sans-serif; --bg:#111315; --panel:#191c20; --panel-2:#22262b; --surface-high:#2b3138;
+ --selected:#25384b;--selected-text:#dce8f5;--text:#e4e8ec;--muted:#a2aab4;--border:#343a42;--accent:#9bcbff;--accent-text:#10283f;--mode:#9bcbff;
+ --state-hover:#22262b;--state-press:#303d4a;--danger:#ffb4ab;--ok:#8bd5ac;--code-bg:#101315;--code-text:#e4e8ec;--permission-on-ok:#10351e;--permission-on-danger:#4c1612;
 }
 :root.android-app[data-android-theme=light] {
- color-scheme:light; --font:Roboto,system-ui,sans-serif; --bg:#f9f9ff; --panel:#eceef6; --panel-2:#e0e4ef; --surface-high:#d3d8e6;
- --selected:#dce5ff;--selected-text:#172f62;--text:#191b25;--muted:#444754;--border:#c4c6d0;--accent:#3c5dad;--accent-text:#fff;--mode:#3c5dad;
- --state-hover:#dce2f1;--state-press:#cbd5ed;--danger:#ba1a1a;--ok:#226a43;--code-bg:#e8eaf3;--code-text:#222735;--permission-on-ok:#fff;--permission-on-danger:#fff;
+ color-scheme:light; --font:Roboto,system-ui,sans-serif; --bg:#f6f8fa; --panel:#ffffff; --panel-2:#e7ebf0; --surface-high:#dce3ea;
+ --selected:#dce8f5;--selected-text:#17212b;--text:#17212b;--muted:#5d6874;--border:#d3dae1;--accent:#265e90;--accent-text:#fff;--mode:#265e90;
+ --state-hover:#e7ebf0;--state-press:#d7e3ef;--danger:#a52826;--ok:#246b47;--code-bg:#e7ebf0;--code-text:#17212b;--permission-on-ok:#fff;--permission-on-danger:#fff;
 }
 .android-app .app-shell {height:100dvh;font-family:var(--font);grid-template-columns:minmax(0,1fr)}
 .android-app .main {min-height:0;grid-template-rows:48px minmax(0,1fr)}
@@ -29,22 +29,22 @@
 .android-app .message.assistant .bubble {border:0;background:transparent;padding:4px 0;line-height:1.55}
 .android-app .compose-area,.android-app .active-chat .compose-area {width:calc(100% - 16px);margin:0 auto 8px;flex:none}
 .android-app .composer {border:0;border-radius:24px;background:var(--panel-2);gap:4px;padding:8px 8px 4px 14px}
-.android-app .composer textarea {font-size:16px;max-height:24dvh;min-height:44px;line-height:1.4}
+.android-app .composer textarea {font-size:16px;max-height:24dvh;min-height:48px;line-height:1.4}
 .android-app .composer button {border-radius:24px}
-.android-app #stop-btn {width:44px;height:44px;min-width:44px;min-height:44px;background:#24262c;color:#fff;border-radius:16px}
+.android-app #stop-btn {width:48px;height:48px;min-width:48px;min-height:48px;background:#24262c;color:#fff;border-radius:16px}
 .android-app .options {gap:2px 6px;padding:1px 4px;flex-wrap:wrap}
-.android-app .options :is(button,select,a) {min-height:36px;max-width:100%;font-size:12px}
+.android-app .options :is(button,select,a) {min-height:48px;max-width:100%;font-size:12px}
 .android-app .app-shell:not(.active-chat):not(.reviewing) .task-intro {flex:1 1 0;min-height:0;overflow:auto;padding:12px}
 .android-app .app-shell:not(.active-chat):not(.reviewing) .task-intro .work-mascot {width:64px;height:48px}
 .android-app .intro-body h1 {font-size:22px;line-height:28px}
-.android-app .suggestions button {min-height:40px}
+.android-app .suggestions button {min-height:48px}
 .android-app .tool-card,.android-app .permission-box,.android-app .settings-card,.android-app .plugin-card,.android-app .popup {border:0;border-radius:16px;background:var(--panel)}
-.android-app .tool-head {min-height:44px;border:0;background:var(--panel-2)}
+.android-app .tool-head {min-height:48px;border:0;background:var(--panel-2)}
 .android-app .tool-body,.android-app .tool-card pre,.android-app .code-block {font-family:var(--mono);font-size:var(--code-size,13px);overflow-x:auto;line-height:1.55}
 .android-app .code-block,.android-app .diff {border-radius:12px}
 .android-app .tool-status {font-size:12px}
 .android-app .thinking {border:0;border-radius:16px;background:var(--panel);color:var(--muted)}
-.android-app .thinking summary {min-height:38px}
+.android-app .thinking summary {min-height:48px}
 .android-app .thinking pre {font-size:13px}
 .android-app .permission-actions button {min-height:48px;border-radius:24px}
 .android-app .native,.android-app .native.controls {display:none!important}
@@ -56,14 +56,14 @@
 .android-app #settings .settings-navigation {padding:0 12px;border:0}
 .android-app .settings-navigation .find {min-height:48px;border-radius:28px}
 .android-app #settings-nav {padding:2px 4px;gap:6px}
-.android-app #settings-nav button {min-height:44px;border:0;border-radius:22px;padding:8px 14px}
+.android-app #settings-nav button {min-height:48px;border:0;border-radius:22px;padding:8px 14px}
 .android-app #settings-nav button[aria-current=true] {background:var(--selected);color:var(--selected-text)}
 .android-app #settings-body {padding:12px 16px}
 .android-app #settings-body .setting-row {min-height:56px;border:0}
-.android-app #settings-body button,.android-app #settings-body a {min-height:44px}
+.android-app #settings-body button,.android-app #settings-body a {min-height:48px}
 .android-app #settings-body a[href="accordcode://connections"] {display:inline-flex;align-items:center;background:var(--accent);color:var(--accent-text);border-radius:24px;padding-inline:18px;text-decoration:none;margin-top:12px}
 .android-app #settings #settings-save {background:var(--accent);color:var(--accent-text)}
-.android-app #settings-body select {min-height:44px;border:0;border-radius:12px;background:var(--panel-2)}
+.android-app #settings-body select {min-height:48px;border:0;border-radius:12px;background:var(--panel-2)}
 .android-app .winter-weather {display:none}
 @media(max-height:530px) {
  .android-app .compose-area,.android-app .active-chat .compose-area {margin-bottom:3px}
@@ -71,5 +71,169 @@
  .android-app .suggestions {display:none}
  .android-app .task-intro .work-mascot {display:none}
  .android-app .intro-body h1 {font-size:17px;margin:4px}
- .android-app .topbar,.android-app .main {grid-template-rows:44px minmax(0,1fr)}
+ .android-app .topbar,.android-app .main {grid-template-rows:48px minmax(0,1fr)}
 }
+
+/* Tablet/landscape: keep a readable chat column without hiding controls. */
+@media(min-width:760px) {
+ .android-app .messages {padding-inline:max(24px, calc((100% - 760px)/2))}
+ .android-app .compose-area,.android-app .active-chat .compose-area {width:min(calc(100% - 32px),760px)}
+ .android-app #settings-body {width:min(100%,760px);margin-inline:auto}
+}
+
+/* Phone workspace is one compact app, not desktop chrome wrapped in another
+ * header. Keep all touch targets >= 48 CSS px, but smaller visible typography
+ * and chip surfaces; preserve system accessibility font scaling. */
+:root.android-app {
+ --size:14px; -webkit-text-size-adjust:100%; text-size-adjust:100%;
+ font-synthesis:none;
+}
+:root.android-app .app-shell {font-weight:400;line-height:1.45}
+:root.android-app .app-shell :is(button,input,select,textarea,a) {font-weight:400;letter-spacing:normal}
+:root.android-app .topbar {min-height:56px;gap:0;padding:0 6px;background:var(--bg);border-bottom:1px solid color-mix(in srgb,var(--border) 32%,transparent)}
+:root.android-app .main {grid-template-rows:56px minmax(0,1fr)}
+:root.android-app #session-title {flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:15px;font-weight:500;color:var(--text);padding-inline:6px}
+:root.android-app .topbar :is(button,a.mobile-work-action) {display:inline-flex;flex:0 0 48px;min-width:48px;min-height:48px;width:48px;padding:0;justify-content:center;align-items:center;color:var(--muted);background:transparent}
+:root.android-app .topbar [hidden] {display:none!important}
+:root.android-app .topbar #fork {display:none}
+:root.android-app .active-chat .topbar #fork {display:inline-flex;font-size:0;gap:0}
+:root.android-app .topbar svg, :root.android-app .mobile-work-action svg {width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex:none}
+:root.android-workspace-ready.android-app #settings-fallback {display:none!important}
+:root.android-app #details {margin-left:0}
+:root.android-app .sidebar {width:min(88vw,320px);padding:10px 12px}
+:root.android-app #android-workspaces {display:flex;align-items:center;gap:12px;padding-inline:12px;min-height:48px;color:var(--text);border-radius:14px}
+:root.android-app #android-workspaces:active {background:var(--panel-2)}
+:root.android-app[data-season] .app-shell:not(.active-chat) .winter-weather {display:none!important}
+:root.android-app #android-intro-mark {display:block;width:36px;height:36px;fill:var(--accent);opacity:.88;flex:none}
+:root.android-app .app-shell:not(.active-chat) .task-intro {margin:0;flex:1 1 0;place-items:center;min-height:0;padding:16px;overflow:auto}
+:root.android-app .intro-identity {display:flex;flex-direction:column;align-items:center;gap:10px}
+:root.android-app .intro-body .work-mascot {display:none!important}
+:root.android-app .app-shell:not(.active-chat) .intro-body h1 {display:none}
+:root.android-app .intro-body .suggestions {display:flex;justify-content:center;gap:4px;margin:6px 0 0}
+:root.android-app .suggestions #instructions {font-size:13px;font-weight:400;color:var(--muted);min-height:48px}
+:root.android-app .compose-area, :root.android-app .active-chat .compose-area,
+:root.android-app .app-shell:not(.active-chat) .compose-area {
+ width:calc(100% - 24px);max-width:760px;margin:0 auto 6px;max-height:45dvh;flex:none;
+}
+:root.android-app .composer {padding:4px 5px 4px 12px;gap:4px;border-radius:20px;background:var(--panel-2);align-items:end;box-shadow:none}
+:root.android-app .composer textarea {font-size:15px;line-height:1.5;min-height:48px;max-height:22dvh;padding:12px 0;resize:none;font-weight:400}
+:root.android-app .composer textarea::placeholder {font-weight:400;color:var(--muted)}
+:root.android-app .composer-actions {align-self:end}
+:root.android-app .composer-actions :is(#send-btn,#stop-btn) {width:48px;height:48px;min-width:48px;min-height:48px;padding:0;border-radius:24px}
+:root.android-app #send-btn:not(:disabled) {background:var(--accent);color:var(--accent-text)}
+:root.android-app .options {display:flex;align-items:center;gap:0;flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;padding:0;width:100%;max-width:100%;min-height:48px}
+:root.android-app .options::-webkit-scrollbar {display:none}
+:root.android-app .options .local {display:none}
+:root.android-app .options :is(button,select,a) {min-height:48px;padding:0 8px;line-height:1.3;font-size:12px;background:transparent;flex-shrink:0;border-radius:12px}
+:root.android-app #attach {width:48px;min-width:48px;justify-content:center;padding:0}
+:root.android-app #attach svg {width:20px;height:20px}
+:root.android-app .options #model-open, :root.android-app .options #android-connect-model {
+ flex:1 1 0;min-width:64px;max-width:none;margin:0;justify-content:flex-start;gap:4px;overflow:hidden;color:var(--text);
+}
+:root.android-app #android-connect-model {color:var(--accent);font-weight:500;white-space:nowrap;text-overflow:ellipsis}
+:root.android-app #model-open.android-no-model {display:none!important}
+:root.android-app #model-provider {display:none}
+:root.android-app #model-name {font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+:root.android-app #model-open svg {width:14px;height:14px;flex:none}
+:root.android-app .options #mode-select {width:112px;max-width:112px;min-width:112px;color:var(--accent);padding:0 3px;font-size:12px}
+:root.android-app #context-open {min-width:44px;width:48px;justify-content:center;padding:0;color:var(--muted)}
+:root.android-app #context-open svg {width:18px;height:18px}
+:root.android-app #context-open #context-label {font-size:10px}
+:root.android-app #branch-open {max-width:88px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+:root.android-app #environment {border:0;border-radius:18px 0 0 18px}
+:root.android-app .inspecting #environment {inset-block-start:56px}
+:root.android-app .messages {padding-inline:14px}
+:root.android-app .message.assistant .bubble {font-size:15px;line-height:1.6;font-weight:400}
+:root.android-app .tool-head strong {font-weight:500}
+@media (max-width:360px) {
+ :root.android-app .topbar {padding-inline:0}
+ :root.android-app .topbar #session-title {padding-inline:2px;font-size:14px}
+ :root.android-app .topbar #fork {display:none}
+ :root.android-app .compose-area, :root.android-app .active-chat .compose-area,
+ :root.android-app .app-shell:not(.active-chat) .compose-area {width:calc(100% - 16px)}
+ :root.android-app .options #mode-select {width:103px;min-width:103px;max-width:103px}
+}
+@media (max-height:480px) {
+ :root.android-app .app-shell:not(.active-chat) .task-intro {padding:0}
+ :root.android-app .intro-body .suggestions {margin:0}
+ :root.android-app #android-intro-mark {display:none}
+ :root.android-app .compose-area {max-height:60dvh}
+}
+
+/* The phone composer is one continuous surface, inspired by a compact
+ * agent composer: controls are text/icon actions inside it, not desktop chips. */
+:root.android-app .composer {grid-template-columns:minmax(0,1fr) 48px;grid-template-areas:"input input" "options submit";gap:0;padding:4px 5px 2px 9px;border-radius:20px;align-items:center;background:var(--panel-2)}
+:root.android-app .composer textarea {grid-area:input;padding:12px 4px 4px;line-height:1.45;min-height:44px}
+:root.android-app .composer .options {grid-area:options;margin:0;padding:0;min-width:0;align-items:center}
+:root.android-app .composer .composer-actions {grid-area:submit;align-self:end;justify-self:end}
+:root.android-app .composer .options :is(#model-open,#mode-select,#android-connect-model,#context-open,#attach,#branch-open) {
+ background-color:transparent!important;box-shadow:none!important;border:0!important;
+}
+:root.android-app .composer .options #android-connect-model {color:var(--accent);font-weight:500}
+:root.android-app .composer .options #model-open {font-size:12px;min-width:54px;padding-inline:2px;gap:3px}
+:root.android-app .composer #model-name {font-size:12px;font-weight:450}
+:root.android-app .composer #mode-select {width:102px;min-width:102px;max-width:102px;color:var(--muted);font-size:11.5px}
+:root.android-app .composer #attach {width:48px;min-width:48px;color:var(--muted)}
+:root.android-app .composer #context-open {width:40px;min-width:40px;padding:0;color:var(--muted)}
+:root.android-app .composer #context-open #context-percent {font-size:10px}
+:root.android-app .composer #send-btn {background:var(--surface-high);color:var(--text);border-radius:24px;min-height:48px;min-width:48px;opacity:1}
+:root.android-app .composer #send-btn:disabled {background:transparent;color:var(--muted);opacity:.5}
+:root.android-app .composer #send-btn:not(:disabled) {background:var(--accent);color:var(--accent-text)}
+:root.android-app #android-review-strip {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:48px;margin:0 0 5px;padding:0 6px 0 12px;border-radius:12px;background:var(--panel);color:var(--muted);font-size:12px}
+:root.android-app #android-review-strip[hidden] {display:none!important}
+:root.android-app #android-review-strip button {min-height:48px;padding-inline:12px;color:var(--accent);font-size:13px;background:transparent}
+:root.android-app #android-project-home {display:none}
+:root.android-app .android-project-home-view #android-project-home {display:inline-flex}
+:root.android-app .android-project-home-view #android-project-home svg {fill:var(--accent);stroke:none;width:24px;height:24px}
+:root.android-app .android-project-home-view #open-sidebar {display:none}
+:root.android-app .android-project-home-view #session-title {visibility:hidden}
+:root.android-app .android-project-home-view .task-intro {display:flex;flex-direction:column;align-items:stretch;justify-content:stretch;min-height:0;padding:0;overflow:hidden}
+:root.android-app .android-project-home-view .intro-body {display:none}
+:root.android-app .android-project-home-view .sidebar.android-project-list {
+ display:flex;position:static;inset:auto;width:100%;height:100%;min-height:0;z-index:auto;box-shadow:none;border:0;border-radius:0;background:var(--bg);padding:4px 14px;gap:2px;overflow:hidden
+}
+:root.android-app .sidebar.android-project-list :is(.rail,#android-workspaces,#new-chat) {display:none!important}
+:root.android-app .sidebar.android-project-list .find {margin-bottom:0;background:transparent;min-height:48px}
+:root.android-app .sidebar.android-project-list .folders-title {font-size:13px;font-weight:500;margin:8px 0;color:var(--muted)}
+:root.android-app .sidebar.android-project-list .folder-heading {border:0;align-items:center;padding:0 6px}
+:root.android-app .sidebar.android-project-list .project {padding:10px 6px;font-size:14px;font-weight:500;min-height:48px}
+:root.android-app .sidebar.android-project-list .session-item {padding-left:22px;border-radius:10px;font-size:14px;font-weight:400;background:transparent}
+:root.android-app .sidebar.android-project-list .session-item:active {background:var(--state-press)}
+:root.android-app .sidebar.android-project-list .sidebar-footer {border:0;padding:4px 6px;display:flex;flex-wrap:wrap;gap:0}
+:root.android-app .sidebar.android-project-list :is(#settings-direct,#profile) {min-height:48px;max-width:55%;font-size:12px}
+:root.android-app .sidebar.android-project-list #settings-direct kbd {display:none}
+:root.android-app .sidebar.android-project-list #plugins-open {order:4;min-height:48px;font-size:12px;background:transparent;color:var(--muted)}
+@media(max-width:360px) {
+ :root.android-app .composer #mode-select {width:94px;min-width:94px;max-width:94px;font-size:11px}
+ :root.android-app .composer #context-open {width:33px;min-width:33px}
+ :root.android-app .composer #context-percent {display:none}
+}
+@media(min-width:761px) {
+ :root.android-app .composer #model-open {max-width:240px;margin-right:auto}
+ :root.android-app .android-project-home-view .sidebar.android-project-list {max-width:760px;align-self:center}
+}
+:root.android-app .app-shell.android-project-home-view:not(.active-chat) .task-intro {padding:0}
+:root.android-app .android-project-home-view #details {display:none!important}
+:root.android-app .sidebar.android-project-list {padding:6px 16px}
+:root.android-app .sidebar.android-project-list .session-list {scrollbar-width:none}
+:root.android-app .sidebar.android-project-list .session-list::-webkit-scrollbar {display:none}
+:root.android-app .sidebar.android-project-list .sidebar-footer,
+:root.android-app .sidebar.android-project-list #plugins-open {display:none!important}
+:root.android-app .sidebar.android-project-list .find {display:none}
+:root.android-app .sidebar.android-project-list.android-search-open .find {display:flex}
+:root.android-app .sidebar.android-project-list .folder-heading {min-height:48px;display:flex;gap:0;padding:0}
+:root.android-app .sidebar.android-project-list .folders-title {flex:1;margin:0;font-size:14px;color:var(--text);font-weight:500}
+:root.android-app #android-project-search {display:none}
+:root.android-app .sidebar.android-project-list #android-project-search {display:inline-flex;justify-content:center;align-items:center;width:48px;height:48px;color:var(--muted);padding:0}
+:root.android-app .sidebar.android-project-list #archive-view:not([hidden]) {display:inline-flex;justify-content:center;align-items:center;width:48px;height:48px;color:var(--muted);padding:0}
+:root.android-app .sidebar.android-project-list .project {padding:10px 0}
+:root.android-app .sidebar.android-project-list .session-item {padding-left:24px}
+:root.android-app .composer #context-open {min-width:48px;width:48px}
+@media(max-width:360px) {
+ :root.android-app .composer #mode-select {width:86px;min-width:86px;max-width:86px}
+}
+:root.android-app .sidebar.android-project-list {text-align:left}
+:root.android-app .sidebar.android-project-list .folders-title {text-align:left}
+:root.android-app .active-chat .topbar #fork,
+:root.android-app .active-chat .topbar #android-native-settings {display:none!important}
+:root.android-app #task-menu :is(#android-task-settings,#android-task-fork) {display:flex;align-items:center;width:100%;min-height:48px;padding-inline:12px;font-size:13px;font-weight:400;text-align:left;color:var(--text);background:transparent}

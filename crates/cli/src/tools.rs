@@ -439,6 +439,29 @@ pub fn is_destructive_command(command: &str) -> bool {
         .any(|segment| destructive_segment(segment))
 }
 
+/// Reject obvious privilege escalation commands, including wrapper arguments
+/// and quoted nested shell snippets. This is a conservative user-facing guard,
+/// not a security boundary: the shell child must also have NoNewPrivs=1.
+pub(crate) fn requests_privilege_escalation(command: &str) -> bool {
+    fn scan(command: &str, depth: usize) -> bool {
+        if depth > 4 {
+            return true;
+        }
+        shell_segments(command).iter().flatten().any(|word| {
+            // Quoted command strings, e.g. bash -c 'sudo true'.
+            if word.chars().any(char::is_whitespace) {
+                scan(word, depth + 1)
+            } else {
+                matches!(
+                    basename(word),
+                    "sudo" | "sudoedit" | "doas" | "su" | "pkexec" | "runuser"
+                )
+            }
+        })
+    }
+    scan(command, 0)
+}
+
 fn shell_segments(command: &str) -> Vec<Vec<String>> {
     let mut segments = Vec::new();
     let mut segment: Vec<String> = Vec::new();
@@ -718,6 +741,17 @@ pub(crate) fn validate_data_tool(name: &str, input: &Value) -> Result<(), String
         ));
     }
     if name == "bash" {
+        if input
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(requests_privilege_escalation)
+            || input
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(requests_privilege_escalation)
+        {
+            return Err("Privilege escalation commands (sudo/doas/su/pkexec) are prohibited; use ordinary user permissions.".into());
+        }
         let job_action = input.get("job_id").is_some() || input.get("action").is_some();
         if job_action {
             let valid = input["job_id"].as_u64().is_some_and(|id| id > 0)
@@ -1250,11 +1284,26 @@ pub struct ToolAccess {
     /// Explicit local owner opt-in to compatible shell env and SSH-agent.
     #[serde(default)]
     pub host_environment: bool,
+    /// Local owner launch only. Real user files/network, private PID boundary.
+    #[serde(default)]
+    pub full_access: bool,
 }
 
 impl ToolAccess {
     pub fn prepare(&mut self) -> accordcode_domain::Result<()> {
         use accordcode_domain::AccordError;
+        if self.full_access {
+            if self.sandbox.is_some() || self.no_network || !self.extra_dirs.is_empty() {
+                return Err(AccordError::invalid(
+                    "Full access conflicts with sandbox, add-dir and no-network",
+                ));
+            }
+            if nix::unistd::geteuid().is_root() {
+                return Err(AccordError::invalid(
+                    "Full access must run as an ordinary local user, not root",
+                ));
+            }
+        }
         if !self.extra_dirs.is_empty() {
             self.sandbox.get_or_insert(Sandbox::WorkspaceWrite);
         }
@@ -1283,12 +1332,34 @@ impl ToolAccess {
         Ok(())
     }
 
+    /// Never propagate a local full-access grant into a paired/plan context.
+    pub fn restricted_for_remote_or_plan(&self, plan: bool) -> Self {
+        let mut access = self.clone();
+        access.host_environment = false;
+        access.desktop_environment = false;
+        if access.full_access {
+            access.full_access = false;
+            access.sandbox = Some(if plan {
+                Sandbox::ReadOnly
+            } else {
+                Sandbox::WorkspaceWrite
+            });
+            access.no_network = true;
+            access.extra_dirs.clear();
+        }
+        access
+    }
+
     pub fn read_only(&self) -> bool {
         self.sandbox == Some(Sandbox::ReadOnly)
     }
 
     pub fn blocked(&self, tool: &str) -> Option<&'static str> {
-        if is_mcp_tool(tool) && (self.no_network || self.read_only()) {
+        if is_mcp_tool(tool) && self.full_access {
+            Some(
+                "MCP is disabled in full-access mode because its configuration is outside the workspace boundary",
+            )
+        } else if is_mcp_tool(tool) && (self.no_network || self.read_only()) {
             Some("MCP disabled in read-only and no-network modes")
         } else if self.no_network && matches!(tool, "web_fetch" | "web_search") {
             Some("Web tools are disabled by --no-network")
@@ -1363,13 +1434,23 @@ fn writable_path(
         return Err("Workspace is read-only".into());
     }
     let raw_path = Path::new(raw);
-    let root = runtime
-        .access
-        .extra_dirs
-        .iter()
-        .find(|dir| raw_path.starts_with(dir))
-        .unwrap_or(&runtime.root);
-    if !safe_workspace(root) || root.canonicalize().as_ref().ok() != Some(root) {
+    // Full access still uses conservative structured edit semantics (no
+    // symlinks, hardlinks, devices or traversal), but absolute paths no longer
+    // need to live under the selected project. OS permissions remain authoritative.
+    let unrestricted_root = Path::new("/");
+    let root = if runtime.access.full_access && raw_path.is_absolute() {
+        unrestricted_root
+    } else {
+        runtime
+            .access
+            .extra_dirs
+            .iter()
+            .find(|dir| raw_path.starts_with(dir))
+            .unwrap_or(&runtime.root)
+    };
+    if (!runtime.access.full_access && !safe_workspace(root))
+        || root.canonicalize().as_deref().ok() != Some(root)
+    {
         return Err("Editing system or changed workspace roots is disabled".into());
     }
     let relative = if raw_path.is_absolute() {
@@ -1409,6 +1490,8 @@ fn writable_path(
                     }
                 } else if !last {
                     return Err(format!("{tool} parent is not a directory"));
+                } else if !metadata.is_file() {
+                    return Err(format!("{tool} requires a regular file"));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1427,13 +1510,60 @@ fn create_parent(path: &Path, tool: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+fn permission_path_variants(root: &Path, raw: &str) -> Vec<PathBuf> {
+    let path = Path::new(raw);
+    let absolute = root.join(path);
+    let mut variants = vec![path.to_owned(), absolute.clone()];
+    if let Ok(relative) = absolute.strip_prefix(root) {
+        variants.push(relative.to_owned());
+    }
+    if let Ok(canonical) = absolute.canonicalize() {
+        if let Ok(relative) = canonical.strip_prefix(root) {
+            variants.push(relative.to_owned());
+        }
+        variants.push(canonical);
+    }
+    variants.sort();
+    variants.dedup();
+    variants
+}
+/// A deny must match either spelling of a local path. File move rules apply
+/// to the destination too, and apply_patch inherits every edit_file deny.
+pub(crate) fn path_denied(rule: &str, name: &str, input: &Value, root: &Path) -> bool {
+    if name == "apply_patch" {
+        return patch_denied(rule, input, root);
+    }
+    let keys: &[&str] = if name == "move_file" {
+        &["from", "to"]
+    } else if matches!(
+        name,
+        "read_file" | "edit_file" | "write_file" | "delete_file" | "glob" | "list" | "grep" | "lsp"
+    ) {
+        &["path"]
+    } else {
+        return false;
+    };
+    keys.iter().any(|key| {
+        input[*key].as_str().is_some_and(|raw| {
+            permission_path_variants(root, raw).iter().any(|candidate| {
+                let item = if name == "move_file" {
+                    json!({"from":candidate})
+                } else {
+                    json!({"path":candidate})
+                };
+                rule_matches(rule, name, &item)
+                    || (name == "list" && rule_matches(rule, "glob", &item))
+            })
+        })
+    })
+}
 pub fn patch_denied(rule: &str, input: &Value, root: &Path) -> bool {
     input["edits"].as_array().is_some_and(|edits| {
         edits.iter().any(|edit| {
             let Some(path) = edit["path"].as_str() else {
                 return true;
             };
-            [PathBuf::from(path), root.join(path)]
+            permission_path_variants(root, path)
                 .iter()
                 .any(|candidate| {
                     let item = json!({"path":candidate});
@@ -1453,6 +1583,7 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
     };
     struct Change {
         file: fs::File,
+        display: String,
         before: String,
         after: String,
     }
@@ -1468,7 +1599,7 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
     else {
         return ToolOutcome::error("apply_patch requires 1-32 edits");
     };
-    let mut changes = std::collections::BTreeMap::<&str, Change>::new();
+    let mut changes = std::collections::BTreeMap::<PathBuf, Change>::new();
     for edit in edits {
         let (Some(raw), Some(old), Some(new)) = (
             edit["path"].as_str(),
@@ -1477,12 +1608,9 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
         ) else {
             return ToolOutcome::error("Each edit requires path, old_string and new_string");
         };
-        // Keep a single spelling per file so repeated edits share one staged change.
-        let parts = if Path::new(raw).starts_with(&runtime.root) {
-            raw
-        } else {
-            raw.strip_prefix('/').unwrap_or(raw)
-        };
+        // Validate components without rejecting legitimate absolute project
+        // paths, and stage every spelling of the same target together.
+        let parts = raw.strip_prefix('/').unwrap_or(raw);
         if raw.len() > 4096
             || raw.chars().any(char::is_control)
             || parts
@@ -1495,13 +1623,13 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
                 "Use a relative workspace path or absolute --add-dir path, a unique nonempty old_string and a text replacement",
             );
         }
-        let change = match changes.entry(raw) {
+        let path = match writable_path(runtime, raw, "apply_patch") {
+            Ok(p) => p,
+            Err(e) => return ToolOutcome::error(e),
+        };
+        let change = match changes.entry(path.clone()) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let path = match writable_path(runtime, raw, "apply_patch") {
-                    Ok(p) => p,
-                    Err(e) => return ToolOutcome::error(e),
-                };
                 let load = || -> std::io::Result<Change> {
                     let mut file = fs::OpenOptions::new()
                         .read(true)
@@ -1523,6 +1651,7 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
                     }
                     Ok(Change {
                         file,
+                        display: raw.to_owned(),
                         after: before.clone(),
                         before,
                     })
@@ -1546,8 +1675,8 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
     }
     changes.retain(|_, c| c.before != c.after);
     let mut diff = String::new();
-    for (&path, c) in &changes {
-        diff.push_str(&simple_diff(&c.before, &c.after, path));
+    for c in changes.values() {
+        diff.push_str(&simple_diff(&c.before, &c.after, &c.display));
         if diff.len() > 256 * 1024 {
             return ToolOutcome::error("Patch preview exceeds 256 KiB. Split the changes.");
         }
@@ -1555,7 +1684,8 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
     if !preview {
         // Keep the original descriptors open so rollback never follows a replaced path.
         let mut applied = Vec::new();
-        for (&path, c) in &mut changes {
+        for c in changes.values_mut() {
+            let path = c.display.clone();
             let mut current = Vec::new();
             let check = c.file.rewind().and_then(|_| {
                 (&mut c.file)
@@ -1568,7 +1698,7 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
                 ))
             } else {
                 let result = save(&mut c.file, &c.after);
-                applied.push((path, &mut c.file, &c.before));
+                applied.push((path.clone(), &mut c.file, &c.before));
                 result
             };
             if let Err(err) = write {
@@ -1585,7 +1715,7 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
         }
     }
     let mut result = ToolOutcome::ok(format!("apply_patch: {} files changed", changes.len()));
-    result.files_changed = changes.keys().map(|p| p.to_string()).collect();
+    result.files_changed = changes.values().map(|c| c.display.clone()).collect();
     result.diff = Some(diff);
     result
 }
@@ -1607,6 +1737,53 @@ pub(crate) fn preview_change(runtime: &ToolRuntime, name: &str, input: &Value) -
         "move_file" => move_file_impl(runtime, input, true),
         _ => preview_edit(runtime, input),
     }
+}
+
+fn checked_write_text(path: &Path, before: Option<&str>, content: &str) -> std::io::Result<()> {
+    use std::{
+        io::{Read, Seek, Write},
+        os::unix::fs::OpenOptionsExt,
+    };
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    if before.is_none() {
+        // A file that appeared after preview/validation must not be overwritten.
+        let mut file = options.create_new(true).open(path)?;
+        file.write_all(content.as_bytes())?;
+        return file.sync_data();
+    }
+    let old = before.unwrap();
+    let mut file = options.read(true).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_WRITE_BYTES as u64 {
+        return Err(std::io::Error::other(
+            "expected a regular single-link text file",
+        ));
+    }
+    let mut current = Vec::new();
+    (&mut file)
+        .take(old.len() as u64 + 1)
+        .read_to_end(&mut current)?;
+    if current != old.as_bytes() {
+        return Err(std::io::Error::other(
+            "file changed before writing; retry review",
+        ));
+    }
+    let save = |f: &mut fs::File, value: &str| -> std::io::Result<()> {
+        f.rewind()?;
+        f.write_all(value.as_bytes())?;
+        f.set_len(value.len() as u64)?;
+        f.sync_data()
+    };
+    if let Err(error) = save(&mut file, content) {
+        let restored = save(&mut file, old).is_ok();
+        return Err(std::io::Error::other(format!(
+            "{error}; rollback successful: {restored}"
+        )));
+    }
+    Ok(())
 }
 
 fn write_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
@@ -1661,7 +1838,9 @@ fn write_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolO
         if let Err(error) = create_parent(&target, "write_file") {
             return ToolOutcome::error(error);
         }
-        if let Err(error) = fs::write(&target, content) {
+        if let Err(error) =
+            checked_write_text(&target, exists.then_some(original.as_str()), content)
+        {
             return ToolOutcome::error(format!("write_file failed: {error}"));
         }
     }
@@ -1814,7 +1993,7 @@ fn edit_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
             if let Err(error) = create_parent(&path, "edit_file") {
                 return ToolOutcome::error(error);
             }
-            if let Err(error) = fs::write(&path, new) {
+            if let Err(error) = checked_write_text(&path, None, new) {
                 return ToolOutcome::error(format!("edit_file write failed: {error}"));
             }
         }
@@ -1899,7 +2078,7 @@ fn edit_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
     if updated == original {
         return ToolOutcome::ok(format!("edit_file: {raw} unchanged"));
     }
-    if !preview && let Err(error) = fs::write(&path, &updated) {
+    if !preview && let Err(error) = checked_write_text(&path, Some(&original), &updated) {
         return ToolOutcome::error(format!("edit_file write failed: {error}"));
     }
     let diff = simple_diff(&original, &updated, raw);
@@ -2369,6 +2548,70 @@ mod tests {
         assert_eq!(done.diff, preview.diff);
         assert_eq!(fs::read_to_string(a).unwrap(), "delta");
         assert_eq!(fs::read_to_string(b).unwrap(), "B");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deny_rules_match_absolute_relative_and_move_destination() {
+        let dir = temp_dir("deny-variants");
+        let p = dir.join("secret");
+        fs::write(&p, "fixture").unwrap();
+        assert!(path_denied(
+            "write_file:secret",
+            "write_file",
+            &json!({"path":p}),
+            &dir
+        ));
+        assert!(path_denied(
+            &format!("read_file:{}", p.display()),
+            "read_file",
+            &json!({"path":"secret"}),
+            &dir
+        ));
+        assert!(path_denied(
+            "move_file:secret",
+            "move_file",
+            &json!({"from":"a","to":p}),
+            &dir
+        ));
+        assert!(patch_denied(
+            "edit_file:secret",
+            &json!({"edits":[{"path":p}]}),
+            &dir
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn absolute_and_relative_patch_names_share_staged_file() {
+        let dir = temp_dir("absolute-patch");
+        let rt = runtime(&dir);
+        let path = dir.join("a");
+        fs::write(&path, "alpha").unwrap();
+        let patch = json!({"edits":[
+            {"path":"a","old_string":"alpha","new_string":"beta"},
+            {"path":path,"old_string":"beta","new_string":"gamma"}
+        ]});
+        let preview = preview_change(&rt, "apply_patch", &patch);
+        assert!(!preview.is_error, "{}", preview.output);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "alpha");
+        assert!(!apply_patch(&rt, &patch, false).is_error);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "gamma");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn checked_text_write_refuses_raced_existing_link_and_changed_content() {
+        let dir = temp_dir("checked-write");
+        let path = dir.join("x");
+        fs::write(&path, "original").unwrap();
+        assert!(checked_write_text(&path, None, "new").is_err());
+        assert!(checked_write_text(&path, Some("stale"), "new").is_err());
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(checked_write_text(&link, Some("original"), "new").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        checked_write_text(&path, Some("original"), "updated").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3275,5 +3518,53 @@ mod tests {
                 "should be destructive: {destructive}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod full_access_security_tests {
+    use super::*;
+    #[test]
+    fn obvious_privilege_escalation_is_denied_before_approval() {
+        for command in [
+            "sudo -n id",
+            "/usr/bin/doas true",
+            "sudoedit /etc/hosts",
+            "echo ok; su root",
+            "env pkexec id",
+            "bash -c 'sudo true'",
+            "ssh user@fixture 'sudo id'",
+            "command runuser -u root id",
+        ] {
+            assert!(requests_privilege_escalation(command), "{command}");
+            assert!(validate_data_tool("bash", &json!({"command":command})).is_err());
+        }
+        for command in ["ssh user@fixture 'id -u'", "rm -rf ./fixture", "git status"] {
+            assert!(!requests_privilege_escalation(command), "{command}");
+            assert!(validate_data_tool("bash", &json!({"command":command})).is_ok());
+        }
+    }
+    #[test]
+    fn full_access_absolute_path_is_not_workspace_scoped_but_plan_is() {
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("fixture.txt");
+        let mut runtime = ToolRuntime {
+            output: None,
+            root: work.path().canonicalize().unwrap(),
+            access: ToolAccess {
+                full_access: true,
+                ..Default::default()
+            },
+            jobs: Arc::new(Mutex::new(BashJobs::default())),
+            todos: Arc::new(Mutex::new(Vec::new())),
+            read_only: false,
+        };
+        assert_eq!(
+            writable_path(&runtime, path.to_str().unwrap(), "write_file").unwrap(),
+            path
+        );
+        runtime.access = runtime.access.restricted_for_remote_or_plan(true);
+        assert!(writable_path(&runtime, path.to_str().unwrap(), "write_file").is_err());
     }
 }

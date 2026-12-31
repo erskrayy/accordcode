@@ -10,22 +10,28 @@ import signal
 import sys
 import subprocess
 import threading
-from urllib.parse import quote
+import time
+from urllib.parse import quote, urlsplit
 
 import gi
 
 gi.require_version("Gtk", "3.0")
-gi.require_version("GLibUnix", "2.0")
 gi.require_version("WebKit2", "4.1")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, GLib, GLibUnix, Gtk, WebKit2
+from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, GLib, Gtk, WebKit2
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+except (ImportError, ValueError):
+    GLibUnix = None
 
 # In isolated mode, trust only modules shipped beside this host, never the
 # selected project directory or PYTHONPATH.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_clients import ClientWindow
-from native_rpc import read_bootstrap, stop_process
-from update_check import check as check_source_update, update_instructions
+from native_rpc import (read_bootstrap, stop_process, openrouter_request,
+                        pending_oauth_id, parse_openrouter_begin, valid_oauth_code)
+from update_check import check as check_release_update, update_instructions
 
 HOST_DIR = Path(__file__).resolve().parent
 PACKAGED_BIN = HOST_DIR.parent / "accordcode"
@@ -41,11 +47,58 @@ def error(parent, message):
     dialog.destroy()
 
 
-def settings(parent, storage, open_clients=None, new=False):
-    command = [BIN, "connections", storage]
+def connection_request(origin, token, method="GET", ident=None, payload=None):
+    """Authenticated native-only loopback request. Never return credentials."""
+    match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", origin)
+    if (not match or not 1 <= int(match[1]) <= 65535
+            or not re.fullmatch(r"[A-Fa-f0-9]{32,128}", token)):
+        raise ValueError("Invalid local connection endpoint")
+    path = "/api/v1/desktop/connections"
+    expected = 200
+    if ident is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ident):
+            raise ValueError("Invalid profile ID")
+        path += "/" + ident
+        if method == "POST":
+            path += "/activate"
+        elif method != "PUT":
+            raise ValueError("Invalid profile action")
+    elif method == "POST":
+        expected = 201
+    elif method != "GET":
+        raise ValueError("Invalid profile action")
+    body = json.dumps(payload).encode() if payload is not None else None
+    if body is not None and len(body) > 20 * 1024:
+        raise ValueError("Connection form is too large")
+    client = HTTPConnection("127.0.0.1", int(match[1]), timeout=15)
     try:
-        profiles = json.loads(subprocess.check_output(command + ["list-json"], timeout=10))
-    except (OSError, ValueError, subprocess.SubprocessError):
+        client.request(method, path, body=body, headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        response = client.getresponse()
+        if response.status != expected:
+            raise OSError("Connection request failed")
+        raw = response.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("Invalid connection response")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid connection response")
+        return data
+    finally:
+        client.close()
+
+
+def endpoint_origin(value):
+    url = urlsplit(value)
+    if url.scheme not in ("https", "http") or not url.hostname or url.username is not None or url.password is not None:
+        raise ValueError("Invalid endpoint")
+    return url.scheme, url.hostname.lower(), url.port or (443 if url.scheme == "https" else 80)
+
+
+def settings(parent, origin, token, open_clients=None, new=False, on_changed=None):
+    try:
+        profiles = connection_request(origin, token)
+    except (OSError, ValueError, HTTPException):
         error(parent, "Could not read the connection store.")
         return
     dialog = Gtk.Dialog(title="Add API connection" if new else "Connections", transient_for=parent, modal=True)
@@ -56,18 +109,21 @@ def settings(parent, storage, open_clients=None, new=False):
     profile.append("", "New API connection")
     for item in profiles["connections"]:
         profile.append(item["id"], item["name"] + "  ·  " + item["base_url"])
-    profile.set_active(0)
     protocol = Gtk.ComboBoxText()
-    capabilities = profiles["capabilities"]
-    for slug, title in capabilities["api_protocols"]:
+    for slug, title in (
+            ("open_ai_chat_completions", "OpenAI Chat Completions"),
+            ("open_ai_responses", "OpenAI Responses"),
+            ("anthropic_messages", "Anthropic Messages")):
         protocol.append(slug, title)
     protocol.set_active(0)
     name, endpoint, models, key = [Gtk.Entry(width_chars=38) for _ in range(4)]
+    name.set_max_length(120)
+    endpoint.set_max_length(2048)
+    key.set_max_length(4096)
     endpoint.set_placeholder_text("https://…")
     models.set_placeholder_text("Comma-separated, default first")
     key.set_visibility(False)
     key.set_input_purpose(Gtk.InputPurpose.PASSWORD)
-    key.set_placeholder_text("Stored in the OS keyring")
     fields = [("Connection", profile), ("Name", name), ("Protocol", protocol),
               ("Endpoint", endpoint), ("Models", models), ("API key", key)]
     for row, (label, widget) in enumerate(fields):
@@ -81,42 +137,70 @@ def settings(parent, storage, open_clients=None, new=False):
         button.connect("clicked", lambda *_: dialog.response(Gtk.ResponseType.APPLY))
         grid.attach(button, 1, len(fields), 1, 1)
 
-    def select(combo):
-        ident = combo.get_active_id()
-        selected = next((item for item in profiles["connections"] if item["id"] == ident), None)
+    def selected_profile():
+        return next((item for item in profiles["connections"] if item["id"] == profile.get_active_id()), None)
+
+    def select(_combo):
+        selected = selected_profile()
+        editable = selected is None or selected.get("editable") is True
         for _, field in fields[1:]:
-            field.set_sensitive(selected is None)
+            field.set_sensitive(editable)
         name.set_text(selected["name"] if selected else "")
         endpoint.set_text(selected["base_url"] if selected else "")
         models.set_text(", ".join(selected["model_ids"]) if selected else "")
-        if selected:
-            protocol.set_active_id(selected["protocol"])
+        protocol.set_active_id(selected["protocol"]) if selected else protocol.set_active(0)
         key.set_text("")
+        key.set_placeholder_text("Leave blank to keep saved key" if selected and editable
+                                 else "Not editable" if selected else "Stored in the OS keyring")
+        key.set_tooltip_text("Changing the provider origin requires a new key." if selected and editable else None)
+        dialog.get_widget_for_response(Gtk.ResponseType.OK).set_label(
+            "Activate" if selected and not editable else "Save and activate")
 
     profile.connect("changed", select)
-    if not new:
-        profile.set_active_id(profiles["active_id"] or "")
+    if new or not profiles.get("active_connection") or not profile.set_active_id(profiles["active_connection"]):
+        profile.set_active(0)
+    select(profile)
     dialog.show_all()
-    while (response := dialog.run()) == Gtk.ResponseType.OK:
-        ident = profile.get_active_id()
-        args = ["activate", ident] if ident else [
-            "add-stdin", name.get_text().strip(), endpoint.get_text().strip(),
-            protocol.get_active_id(), models.get_text().strip()]
-        try:
-            if not ident and (not all(args) or not key.get_text()):
-                error(dialog, "Fill in all fields to add an API connection.")
-                continue
-            subprocess.run(command + args, input=key.get_text().encode(), timeout=60,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            parent.get_child().evaluate_javascript(
-                'window.dispatchEvent(new Event("accordcode:connections-changed"))',
-                -1, None, None, None, None, None)
-            break
-        except (OSError, subprocess.SubprocessError):
-            error(dialog, "Could not activate the connection. Check the endpoint, models and unlocked keyring.")
-        finally:
-            key.set_text("")
-    dialog.destroy()
+    try:
+        while (response := dialog.run()) == Gtk.ResponseType.OK:
+            selected = selected_profile()
+            ident = selected["id"] if selected else None
+            try:
+                if selected and selected.get("editable") is not True:
+                    saved = connection_request(origin, token, "POST", ident)
+                else:
+                    payload = {"name": name.get_text().strip(),
+                               "base_url": endpoint.get_text().strip(),
+                               "protocol": protocol.get_active_id(),
+                               "model_ids": [model.strip() for model in models.get_text().split(",")]}
+                    if (not all(payload.values()) or not 1 <= len(payload["model_ids"]) <= 32
+                            or not all(payload["model_ids"])):
+                        error(dialog, "Enter a name, endpoint, protocol and 1–32 model IDs.")
+                        continue
+                    proposed = endpoint_origin(payload["base_url"])
+                    if key.get_text():
+                        payload["api_key"] = key.get_text()
+                    elif not selected or endpoint_origin(selected["base_url"]) != proposed:
+                        error(dialog, "Enter a new API key when changing the provider origin." if selected
+                              else "Enter an API key to add this connection.")
+                        continue
+                    saved = connection_request(origin, token, "PUT" if ident else "POST", ident, payload)
+                if saved.get("active") is not True or saved.get("cleanup_pending") is True:
+                    error(dialog, "Connection saved, but activation or secure-store cleanup needs attention. Review your saved connections.")
+                if on_changed is not None:
+                    on_changed()
+                else:
+                    parent.get_child().evaluate_javascript(
+                        'window.dispatchEvent(new Event("accordcode:connections-changed"))',
+                        -1, None, None, None, None, None)
+                break
+            except (OSError, HTTPException, ValueError):
+                error(dialog, "Could not save or activate the connection. Check the endpoint, models and unlocked keyring, then review saved connections before retrying.")
+            finally:
+                key.set_text("")
+    finally:
+        key.set_text("")
+        dialog.destroy()
     if open_clients and response == Gtk.ResponseType.APPLY:
         open_clients()
 
@@ -126,9 +210,11 @@ class Desktop:
         self.args = args
         self.servers = {}
         self.host_grants = {}
+        self.full_grants = {}
         self.windows = {}
         self.client_windows = {}
         self.checking_update = False
+        self.oauth_busy = False
         self.tray = Indicator.Indicator.new("accordcode", str(ICON) if ICON.exists() else "accordcode",
                                            Indicator.IndicatorCategory.APPLICATION_STATUS)
         menu = Gtk.Menu()
@@ -191,6 +277,10 @@ class Desktop:
         host_environment.set_active(self.args.host_environment and self.args.sandbox == "workspace-write")
         host_environment.set_sensitive(self.args.sandbox == "workspace-write")
         content.pack_start(host_environment, False, False, 0)
+        full_access = Gtk.CheckButton(label="Full access to my Linux files and network (local owner only)")
+        full_access.set_sensitive(self.args.sandbox == "workspace-write")
+        full_access.set_tooltip_text("Off by default. Safe local edits and limited inspection need no prompt; unknown, sensitive, destructive and outside-project actions require one-time approval. No sudo; paired devices disabled.")
+        content.pack_start(full_access, False, False, 0)
 
         def navigate(raw):
             nonlocal current
@@ -252,9 +342,10 @@ class Desktop:
             except (OSError, RuntimeError, ValueError):
                 note.set_text("Choose an existing directory before opening.")
         allow_host = host_environment.get_active() and self.args.sandbox == "workspace-write"
+        allow_full = full_access.get_active() and self.args.sandbox == "workspace-write"
         dialog.destroy()
         if chosen is not None:
-            self.new(chosen, host_environment=allow_host)
+            self.new(chosen, host_environment=allow_host, full_access=allow_full, parent=parent)
 
     def show(self):
         if not self.windows:
@@ -263,9 +354,25 @@ class Desktop:
             for window in list(self.windows):
                 window.present()
 
-    def start(self, folder, host_environment=False):
+    def confirm_full_access(self, parent):
+        warning = Gtk.MessageDialog(transient_for=parent, modal=True,
+            message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.NONE,
+            text="Allow full Linux user access?")
+        warning.format_secondary_text(
+            "The agent can access or change all files readable/writable by your Linux account, "
+            "and use the network, including SSH. Safe local edits and limited read-only inspection run directly. Unknown commands, destructive actions, sensitive paths, and access outside the project require one-time approval. "
+            "No root escalation. Paired devices are disabled and full-access history is kept separately. "
+            "Quit AccordCode from the tray and reopen without this option to revoke.")
+        warning.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Enable full access", Gtk.ResponseType.OK)
+        warning.set_default_response(Gtk.ResponseType.CANCEL)
+        response = warning.run()
+        warning.destroy()
+        return response == Gtk.ResponseType.OK
+
+    def start(self, folder, host_environment=False, full_access=False):
         argv = [BIN, "serve", "--cwd", folder, "--storage", self.args.storage,
-                "--host", "127.0.0.1", "--port", "0", "--sandbox", self.args.sandbox, "--desktop-environment"]
+                "--host", "127.0.0.1", "--port", "0", "--desktop-environment"]
+        argv += ["--full-access"] if full_access else ["--sandbox", self.args.sandbox]
         if host_environment and self.args.sandbox == "workspace-write":
             argv.append("--host-environment")
         proc = subprocess.Popen(argv,
@@ -275,29 +382,38 @@ class Desktop:
             url, token = read_bootstrap(proc.stdout)
             self.servers[folder] = proc, url, token, WebKit2.WebContext.new_ephemeral()
             self.host_grants[folder] = bool(host_environment and self.args.sandbox == "workspace-write")
+            self.full_grants[folder] = bool(full_access)
         except BaseException:
             stop_process(proc)
             proc.stdout.close()
             raise
 
-    def new(self, folder=None, resume="", host_environment=None):
+    def new(self, folder=None, resume="", host_environment=None, full_access=None, parent=None):
         if folder is None:
             if not self.windows:
                 return self.choose()
             folder = list(self.windows.values())[-1]
         folder = folder.resolve()
+        active = folder in self.servers and self.servers[folder][0].poll() is None
+        if active and full_access is not None and bool(full_access) != self.full_grants.get(folder, False):
+            error(parent, "Access is fixed for a running workspace. Quit AccordCode from the tray before reopening with a different access scope.")
+            return
         if (host_environment is not None and folder in self.servers and self.servers[folder][0].poll() is None
                 and bool(host_environment) != self.host_grants.get(folder, False)):
             error(None, "SSH access is fixed for the running workspace. Close its windows or quit AccordCode from the tray before reopening with a different grant.")
             return
         if folder not in self.servers or self.servers[folder][0].poll() is not None:
             try:
-                self.start(folder, self.args.host_environment if host_environment is None else host_environment)
+                allow_full = bool(getattr(self.args, "full_access", False) if full_access is None else full_access)
+                if allow_full and (self.args.sandbox != "workspace-write" or not self.confirm_full_access(parent)):
+                    return
+                self.start(folder, getattr(self.args, "host_environment", False) if host_environment is None else host_environment, allow_full)
             except OSError:
                 error(None, "Cannot start AccordCode. Check the workspace and connection storage.")
                 return
         proc, origin, token, context = self.servers[folder]
-        window = Gtk.Window(title=f"AccordCode 0.0.1  ·  {folder.name}")
+        access_label = "  ·  Full access" if self.full_grants.get(folder, False) else ""
+        window = Gtk.Window(title=f"AccordCode 0.0.1  ·  {folder.name}{access_label}")
         self.windows[window] = folder
         window.set_default_size(1260, 760)
         view = WebKit2.WebView.new_with_context(context)
@@ -312,6 +428,16 @@ class Desktop:
         if resume:
             fragment += "&resume=" + quote(resume)
         view.load_uri(f"{origin}/#{fragment}")
+
+    def connection_settings(self, window, new=False):
+        if window not in self.windows:
+            return
+        proc, origin, token, _ = self.servers[self.windows[window]]
+        if proc.poll() is not None:
+            error(window, "The local workspace is not running.")
+            return
+        settings(window, origin, token, None if new else lambda: self.clients(window),
+                 new=new, on_changed=self.connections_changed)
 
     def tray_clients(self):
         if self.windows:
@@ -374,27 +500,218 @@ class Desktop:
             if result is None:
                 error(window, "Could not check for updates. Verify your Internet connection and try again.")
                 return False
-            current, latest, available = result
+            titles = {
+                "newer": "Update available", "current": "AccordCode is up to date",
+                "different_build": "Official release differs from installed build",
+                "ahead": "Installed version is newer than the official release",
+                "unknown_revision": "Release version matches; installed revision unknown",
+            }
             dialog = Gtk.MessageDialog(transient_for=window, modal=True,
-                text="Update available" if available else "AccordCode is up to date",
-                message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE)
+                text=titles[result.status], message_type=Gtk.MessageType.INFO,
+                buttons=Gtk.ButtonsType.CLOSE)
             instructions, command = update_instructions(HOST_DIR.parent)
-            dialog.format_secondary_text(f"Installed: {current}\nLatest source: {latest}" +
-                (f"\n\n{instructions}" if available else ""))
-            if available and command:
+            detail = (f"Installed: {result.current} ({(result.current_revision or 'unknown')[:12]})\n"
+                      f"Official release: {result.latest} ({result.latest_revision[:12]})")
+            if result.status == "different_build":
+                detail += "\n\nThe revisions differ. The official build may be older than your local or QA build."
+            if result.can_install:
+                detail += f"\n\n{instructions}"
+            dialog.format_secondary_text(detail)
+            if result.can_install and command:
                 dialog.add_button("Copy update command", Gtk.ResponseType.APPLY)
-            if dialog.run() == Gtk.ResponseType.APPLY and command:
+            if dialog.run() == Gtk.ResponseType.APPLY and result.can_install and command:
                 Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(command, -1)
             dialog.destroy()
             return False
 
         def work():
             try:
-                result = check_source_update(BIN)
-            except (OSError, ValueError, subprocess.SubprocessError):
+                result = check_release_update(BIN, HOST_DIR.parent)
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
                 result = None
             GLib.idle_add(show_result, result)
         threading.Thread(target=work, daemon=True).start()
+
+    def connections_changed(self):
+        # All windows share the connection store. Keep each session's model;
+        # the Web UI refreshes its catalog without selecting for the user.
+        for window in list(self.windows):
+            view = window.get_child()
+            if view is not None:
+                view.evaluate_javascript(
+                    'window.dispatchEvent(new Event("accordcode:connections-changed"))',
+                    -1, None, None, None, None, None)
+
+    def open_oauth(self, window):
+        # Native UI; the authorization code never enters the WebKit origin.
+        if window not in self.windows:
+            return False
+        if self.oauth_busy:
+            error(window, "An OpenRouter sign-in is already in progress.")
+            return False
+        folder = self.windows[window]
+        proc, origin, token, _ = self.servers[folder]
+        if proc.poll() is not None:
+            error(window, "Local engine is not running.")
+            return False
+        self.oauth_busy = True
+
+        def alive():
+            return (window in self.windows and self.windows[window] == folder
+                    and self.servers.get(folder, (None,))[0] is proc and proc.poll() is None)
+
+        def call(action, payload):
+            return openrouter_request(origin, token, action, payload)
+
+        def fail(message, refresh=False):
+            self.oauth_busy = False
+            if refresh:
+                self.connections_changed()
+            if alive():
+                error(window, message)
+            return False
+
+        def release():
+            self.oauth_busy = False
+            return False
+
+        def cancel(ident):
+            # Cancel only this particular pending attempt, not a later login.
+            try:
+                call("cancel", {"id": ident})
+            except (OSError, ValueError, HTTPException, TypeError):
+                pass
+            GLib.idle_add(release)
+
+        dialog = Gtk.Dialog(title="Sign in with OpenRouter", transient_for=window,
+                            modal=True, destroy_with_parent=True)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Continue", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        box = dialog.get_content_area()
+        box.set_spacing(12)
+        box.set_border_width(18)
+        name = Gtk.Entry(text="OpenRouter", placeholder_text="Connection name", max_length=120,
+                         activates_default=True)
+        models = Gtk.Entry(placeholder_text="Model IDs, comma-separated", max_length=8192,
+                           activates_default=True)
+        note = Gtk.Label(xalign=0, wrap=True)
+        note.set_max_width_chars(55)
+        box.add(Gtk.Label(label="OpenRouter account · your own credits", xalign=0))
+        box.add(name)
+        box.add(models)
+        box.add(note)
+        dialog.show_all()
+        payload = None
+        while dialog.run() == Gtk.ResponseType.OK:
+            label = name.get_text().strip()
+            ids = [v.strip() for v in models.get_text().split(",") if v.strip()]
+            bounded = lambda v, n: bool(v) and len(v.encode("utf-8")) <= n and not any(
+                ord(char) < 32 or 127 <= ord(char) <= 159 for char in v)
+            if bounded(label, 120) and 1 <= len(ids) <= 32 and all(bounded(v, 256) for v in ids):
+                payload = {"name": label, "model_ids": list(dict.fromkeys(ids))}
+                break
+            note.set_text("Enter a connection name and 1–32 valid model IDs.")
+        dialog.destroy()
+        if payload is None or not alive():
+            return release()
+
+        def begin():
+            data = None
+            try:
+                data = call("begin", payload)
+                ident, url, expires = parse_openrouter_begin(data)
+                GLib.idle_add(show_code, ident, url, time.monotonic() + expires)
+            except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                # If we have a valid ID but malformed browser parameters, close
+                # that attempt without ever opening the malformed URL.
+                if isinstance(data, dict) and pending_oauth_id(data.get("id")):
+                    try:
+                        call("cancel", {"id": data["id"]})
+                    except (OSError, ValueError, HTTPException, TypeError):
+                        pass
+                GLib.idle_add(fail, "Could not start OpenRouter sign-in.")
+
+        def show_code(ident, url, deadline):
+            if not alive() or time.monotonic() >= deadline:
+                threading.Thread(target=cancel, args=(ident,), daemon=True).start()
+                return False
+            prompt = Gtk.Dialog(title="OpenRouter authorization", transient_for=window,
+                                modal=True, destroy_with_parent=True)
+            prompt.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Connect", Gtk.ResponseType.OK)
+            prompt.set_default_response(Gtk.ResponseType.OK)
+            content = prompt.get_content_area()
+            content.set_border_width(18)
+            content.set_spacing(12)
+            text = Gtk.Label(label="Authorize in your browser, then enter the one-time code.",
+                             xalign=0, wrap=True)
+            text.set_max_width_chars(55)
+            content.add(text)
+            launch = Gtk.Button(label="Open OpenRouter")
+            def launch_browser(*_):
+                if time.monotonic() >= deadline:
+                    return
+                try:
+                    if not Gtk.show_uri_on_window(prompt, url, Gdk.CURRENT_TIME):
+                        error(prompt, "Could not open your browser.")
+                except GLib.Error:
+                    error(prompt, "Could not open your browser.")
+            launch.connect("clicked", launch_browser)
+            content.add(launch)
+            code = Gtk.Entry(visibility=False, placeholder_text="Authorization code",
+                             max_length=4096, activates_default=True)
+            code.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+            content.add(code)
+            timer_text = Gtk.Label(xalign=0)
+            content.add(timer_text)
+            def update_prompt(*_):
+                remaining = max(0, int(deadline - time.monotonic() + 0.999))
+                prompt.set_response_sensitive(Gtk.ResponseType.OK,
+                                              remaining > 0 and valid_oauth_code(code.get_text().strip()))
+                launch.set_sensitive(remaining > 0)
+                timer_text.set_text(f"Code expires in {remaining // 60}:{remaining % 60:02d}"
+                                    if remaining else "Sign-in expired. Cancel and start again.")
+                return True
+            code.connect("changed", update_prompt)
+            prompt.show_all()
+            update_prompt()
+            tick = GLib.timeout_add_seconds(1, update_prompt)
+            response = prompt.run()
+            value = code.get_text().strip()
+            code.set_text("")
+            GLib.source_remove(tick)
+            prompt.destroy()
+            if (response == Gtk.ResponseType.OK and alive() and time.monotonic() < deadline
+                    and valid_oauth_code(value)):
+                threading.Thread(target=finish, args=(ident, value), daemon=True).start()
+            else:
+                threading.Thread(target=cancel, args=(ident,), daemon=True).start()
+            return False
+
+        def finish(ident, value):
+            try:
+                result = call("finish", {"id": ident, "code": value})
+                GLib.idle_add(completed, result["cleanup_pending"])
+            except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                # Exchange may already have succeeded. Refresh local metadata;
+                # no blind retry or API-key exchange for an uncertain outcome.
+                GLib.idle_add(fail, "Sign-in failed or expired. Check your saved connections and OpenRouter keys before repeating.", True)
+
+        def completed(cleanup_pending):
+            self.oauth_busy = False
+            self.connections_changed()
+            if alive():
+                dialog = Gtk.MessageDialog(transient_for=window, modal=True,
+                    text="OpenRouter connection saved.", buttons=Gtk.ButtonsType.OK)
+                detail = "Choose it in the model menu or Connections settings."
+                if cleanup_pending:
+                    detail += "\nSecure-store cleanup is pending. Review your saved connections."
+                dialog.format_secondary_text(detail)
+                dialog.run()
+                dialog.destroy()
+            return False
+
+        threading.Thread(target=begin, daemon=True).start()
+        return False
 
     @staticmethod
     def open_settings(window):
@@ -427,9 +744,9 @@ class Desktop:
                        "accordcode://new": lambda: self.new(self.windows[window]),
                        "accordcode://settings": lambda: self.open_settings(window),
                        "accordcode://check-updates": lambda: self.check_updates(window),
-                       "accordcode://connections/new": lambda: settings(window, self.args.storage, new=True),
-                       "accordcode://connections": lambda: settings(window, self.args.storage,
-                                                                     lambda: self.clients(window)),
+                       "accordcode://connections/new": lambda: self.connection_settings(window, new=True),
+                       "accordcode://connections/oauth": lambda: self.open_oauth(window),
+                       "accordcode://connections": lambda: self.connection_settings(window),
                        "accordcode://clients": lambda: self.clients(window),
                        "accordcode://project": lambda: self.choose(window)}
             callback = actions.get(uri.rstrip("/"))
@@ -454,6 +771,7 @@ class Desktop:
         folder = self.windows.pop(window)
         if folder not in self.windows.values():
             self.host_grants.pop(folder, None)
+            self.full_grants.pop(folder, None)
             proc, *_ = self.servers.pop(folder)
             stop_process(proc)
             proc.stdout.close()
@@ -467,6 +785,7 @@ class Desktop:
             proc.stdout.close()
         self.servers.clear()
         self.host_grants.clear()
+        self.full_grants.clear()
 
 
 def main():
@@ -475,9 +794,12 @@ def main():
     parser.add_argument("--cwd", type=Path, default=desktop if desktop.is_dir() else None)
     parser.add_argument("--storage", type=Path, default=os.getenv("ACCORDCODE_STORAGE", DATA / "accordcode/connections"))
     parser.add_argument("--sandbox", choices=["workspace-write", "read-only"], default="workspace-write")
+    parser.add_argument("--full-access", action="store_true", help="Show owner confirmation for full user file/network access (paired devices disabled, no sudo)")
     parser.add_argument("--host-environment", action="store_true", help="Opt in to the local SSH agent and user SSH configuration for opened workspaces")
     parser.add_argument("--version", action="store_true", help="Show the matched engine version and source revision")
     args = parser.parse_args()
+    if args.full_access and args.sandbox != "workspace-write":
+        parser.error("--full-access conflicts with read-only sandbox")
     if args.version:
         try:
             version = subprocess.check_output([BIN, "--version"], text=True, timeout=10).strip()
@@ -499,8 +821,9 @@ def main():
     else:
         Gtk.Window.set_default_icon_name("accordcode")
     app = Desktop(args)
+    add_unix_signal = getattr(GLibUnix, "signal_add", None) or GLib.unix_signal_add
     for sig in (signal.SIGTERM, signal.SIGINT):
-        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
+        add_unix_signal(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
     try:
         app.new(args.cwd)
         if app.windows:

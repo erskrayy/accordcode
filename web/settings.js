@@ -13,6 +13,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
   const extraSearch = {
     agent: ["Reasoning effort", "Context window"],
     usage:["Input tokens","Output tokens","Cost","Requests"],
+    connections:["API", "OpenRouter", "OAuth", "Provider accounts", "Native clients", "Check models"],
     devices:["Pair phone","Pairing code","Read-only access","Confirm edits","Revoke device"],
     mcp: ["Add server", "Test server", "Command", "Arguments"],
     plugins: ["Plugins","Claude Code","Codex","Browse plugins", "Install plugin"],
@@ -41,6 +42,40 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
       ["transcript", "Transcript", {normal: "Normal", focus: "Compact", verbose: "Expanded"}],
     ],
   };
+  // Groups only contain existing server-backed preferences. A server may omit
+  // unsupported fields; omit empty groups too rather than exposing stubs.
+  const fieldGroups = {
+    work: [["Workspace & input", ["send_enter", "show_environment"]]],
+    appearance: [
+      ["Display", ["theme", "language", "high_contrast"]],
+      ["Typography", ["interface_font", "font_size", "code_font", "code_font_size"]],
+      ["Conversation", ["transcript_width", "transcript", "scroll_on_send"]],
+      ["Motion & season", ["reduced_motion", "winter_decorations"]],
+    ],
+  };
+  const navIcons = {
+    work: "M2 4h16v12H2zM5 8h10m-10 3h7",
+    appearance: "M10 2a8 8 0 1 0 0 16zM10 2a8 8 0 0 1 0 16",
+    agent: "M10 2v3M5 5h10l2 3v7H3V8zM7 10v2m6-2v2M8 17h4",
+    usage: "M3 16V9h3v7m3 0V4h3v12m3 0v-5h3v5",
+    connections: "M6 2v5m8-5v5M4 7h12v2a6 6 0 01-12 0zM10 15v3",
+    devices: "M6 2h8v16H6zM9 15h2",
+    mcp: "M4 3h12v5H4zM4 12h12v5H4zM7 5.5h0m0 9h0",
+    plugins: "M3 3h6v6H3zM11 3h6v6h-6zM3 11h6v6H3zM14 11v6m-3-3h6",
+    skills: "M4 2h9l3 3v13H4zM13 2v4h3M7 10h6m-6 4h6",
+    hooks: "M4 4l-2 2 2 2m12 4 2 2-2 2M10 3v11m-3-2 3 3 3-3",
+    trust: "M10 2l7 3v5c0 4-3 6-7 8-4-2-7-4-7-8V5zM7 10l2 2 4-4",
+    help: "M3 5h14v10H3zM6 8h1m2 0h1m2 0h1M6 12h8",
+  };
+  function navigationIcon(key) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 20 20");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", navIcons[key]);
+    svg.append(path);
+    return svg;
+  }
   const descriptions = {
     default_mode:"Choose whether a new task starts in read-only planning or confirm-edits mode.",
     send_enter:"Send a message with Enter; Shift+Enter inserts a new line.",
@@ -545,16 +580,39 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     return element;
   }
 
+  function group(title) {
+    if (title) {
+      const heading = node("h3", t(title));
+      heading.className = "setting-group-title";
+      body.append(heading);
+    }
+    const list = node("section");
+    list.className = "setting-group";
+    body.append(list);
+    return list;
+  }
+
   function row(title, value) {
-    const line = node("div", t(title));
-    line.append(node("span", value));
-    body.append(line);
+    let list = body.lastElementChild;
+    if (!list?.classList.contains("setting-group") || !list.dataset.readonly) {
+      list = group();
+      list.dataset.readonly = "true";
+    }
+    const line = node("div");
+    line.className = "setting-row";
+    const info = node("span");
+    info.className = "setting-info";
+    const text = node("strong", t(title));
+    text.className = "setting-title";
+    info.append(text);
+    line.append(info, node("span", value));
+    list.append(line);
   }
 
   function draw() {
     const query = search.value.trim().toLowerCase();
     const matches = Object.keys(pages).filter(key => {
-      const labels = [pages[key], ...(fields[key] || []).map(field => field[1]), ...(extraSearch[key] || [])];
+      const labels = [pages[key], ...(fields[key] || []).map(field => field[1]), ...(fieldGroups[key] || []).map(g => g[0]), ...(extraSearch[key] || [])];
       return labels.some(label => t(label).toLowerCase().includes(query));
     });
     if (!matches.includes(page)) page = matches[0];
@@ -562,6 +620,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     body.replaceChildren();
     for (const key of matches) {
       const button = node("button", t(pages[key]));
+      button.prepend(navigationIcon(key));
       button.dataset.page = key;
       button.setAttribute("aria-current", String(page === key));
       button.onclick = () => { page = key; loadError = ""; confirmation = null; notice = ""; draw(); nav.querySelector('[aria-current=true]').focus(); };
@@ -569,36 +628,45 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     }
     if (!page) return body.append(node("p", t("No matches")));
     body.append(node("h2", t(pages[page])));
-    for (const [key, title, choices] of fields[page] || []) {
-      if (key === "theme" && document.body.classList.contains("android-app")) continue;
-      if (!(key in draft)) continue; // Older server: do not invent unsupported preferences.
-      const label = node("label");
-      label.className = "setting-row";
-      const info = node("span");
-      info.className = "setting-info";
-      const titleNode = node("strong",t(title));
-      titleNode.className = "setting-title";
-      info.append(titleNode);
-      if (descriptions[key]) {
-        const desc = node("small",t(descriptions[key]));
-        desc.className="setting-description";
-        info.append(desc);
+    for (const [groupTitle, keys] of fieldGroups[page] || []) {
+      const supported = keys.map(key => fields[page].find(field => field[0] === key)).filter(field =>
+        field && field[0] in draft && !(field[0] === "theme" && document.body.classList.contains("android-app")));
+      if (!supported.length) continue;
+      const list = group(groupTitle);
+      for (const [key, title, choices] of supported) {
+        const label = node("label");
+        label.className = "setting-row";
+        const info = node("span");
+        info.className = "setting-info";
+        const titleNode = node("strong",t(title));
+        titleNode.className = "setting-title";
+        titleNode.id = "setting-title-" + key;
+        info.append(titleNode);
+        if (descriptions[key]) {
+          const desc = node("small",t(descriptions[key]));
+          desc.className="setting-description visually-hidden";
+          desc.id = "setting-description-" + key;
+          label.title = t(descriptions[key]);
+          info.append(desc);
+        }
+        label.append(info);
+        const input = document.createElement(choices ? "select" : "input");
+        input.name = key;
+        input.setAttribute("aria-labelledby", "setting-title-" + key);
+        if (descriptions[key]) input.setAttribute("aria-describedby", "setting-description-" + key);
+        if (choices) {
+          for (const [value, name] of Object.entries(choices)) input.add(new Option(t(name), value));
+          input.value = draft[key];
+        } else {
+          input.type = "checkbox";
+          input.checked = draft[key];
+        }
+        input.onchange = () => {
+          draft[key] = !choices ? input.checked : ["font_size","code_font_size"].includes(key) ? Number(input.value) : input.value;
+        };
+        label.append(input);
+        list.append(label);
       }
-      label.append(info);
-      const input = document.createElement(choices ? "select" : "input");
-      input.name = key;
-      if (choices) {
-        for (const [value, name] of Object.entries(choices)) input.add(new Option(t(name), value));
-        input.value = draft[key];
-      } else {
-        input.type = "checkbox";
-        input.checked = draft[key];
-      }
-      input.onchange = () => {
-        draft[key] = !choices ? input.checked : ["font_size","code_font_size"].includes(key) ? Number(input.value) : input.value;
-      };
-      label.append(input);
-      body.append(label);
     }
     if (confirmation) {
       const pending = confirmation;
@@ -653,7 +721,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
       }
       const tools = node("section");
       tools.className = "connection-tools";
-      if (desktop) tools.append(link("Add API connection", "connections/new"), link("Installed clients", "clients"));
+      if (desktop) tools.append(link("Add API connection", "connections/new"), link("Sign in with OpenRouter", "connections/oauth"), link("Provider accounts (native clients)", "clients"));
       else if (native) tools.append(link("Manage connections…", "connections"));
       else hint("Manage API connections in the terminal with /connections.");
       body.append(tools);

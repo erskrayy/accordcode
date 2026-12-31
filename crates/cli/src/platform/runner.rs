@@ -137,6 +137,16 @@ impl EventHub {
         self.notify.notify_waiters();
     }
 
+    /// Keep live DeepSeek previews in the bounded process-only SSE buffer
+    /// until the next user prompt, never normal session history.
+    fn clear_vendor_previews(&self) {
+        self.inner
+            .lock()
+            .unwrap()
+            .buffer
+            .retain(|event| event.value["vendor_live_only"] != true);
+    }
+
     pub fn since(&self, since: u64) -> Vec<SequencedEvent> {
         let inner = self.inner.lock().unwrap();
         inner
@@ -318,7 +328,14 @@ impl Platform {
             SecretToolStore::default(),
         )?);
         let transport = Arc::new(HttpModelTransport::new(Arc::clone(&store))?);
-        let sessions = SessionStore::open(&storage)?;
+        // Full-access tool results may contain outside-project data. They
+        // must not become visible to paired clients after a restricted restart.
+        let session_storage = if config.access.full_access {
+            storage.join("owner-full-access")
+        } else {
+            storage.clone()
+        };
+        let sessions = SessionStore::open(&session_storage)?;
         Ok(Self {
             storage,
             cwd,
@@ -679,6 +696,7 @@ impl Platform {
                 "no_network": self.config.access.no_network,
                 "host_environment": self.config.access.host_environment,
                 "desktop_environment": self.config.access.desktop_environment,
+                "full_access": self.config.access.full_access,
             },
         }))
     }
@@ -818,6 +836,7 @@ impl Platform {
         state.apply(&event);
         let log = Arc::new(log);
         let hub = self.hub(session_id);
+        hub.clear_vendor_previews();
         let run_state = Arc::new(RunState {
             hub: hub.clone(),
             prompt_id: format!("prompt-{}", random_hex()),
@@ -916,14 +935,13 @@ impl Platform {
     ) -> Result<(bool, bool, String)> {
         // Native desktop process flags express local owner consent, not
         // authorization for any paired device to use the same SSH agent.
-        let prompt_store = if owner_client {
+        let plan = mode == RunMode::Plan;
+        let prompt_store = if owner_client && !(plan && self.config.access.full_access) {
             Arc::clone(&self.config)
         } else {
             let mut restricted = ConfigStore::open(&self.storage)?;
             restricted.tool_limit = self.config.tool_limit.clone();
-            restricted.access = self.config.access.clone();
-            restricted.access.host_environment = false;
-            restricted.access.desktop_environment = false;
+            restricted.access = self.config.access.restricted_for_remote_or_plan(plan);
             Arc::new(restricted)
         };
         let turn = state.turn;
@@ -932,10 +950,16 @@ impl Platform {
             hub.publish(json!({
                 "type": "notice",
                 "prompt_id": run_state.prompt_id,
-                "text": "DeepSeek tool turns can think using private, in-memory replay when the complete reasoning history is available. Older/restarted history uses explicit non-thinking compatibility; private traces are never saved.",
+                "text": "DeepSeek live reasoning is shown when the exact provider stream is available. Exact in-memory replay is not saved. Older/restarted history uses non-thinking compatibility.",
             }));
         }
         let mut config = self.config.load_for(&self.cwd)?;
+        // Existing hooks are launched outside the tool PID/privilege boundary.
+        // Full access requires an explicit grant for nonroutine shell operations;
+        // automatic hook launch would violate that. Preserve their saved config.
+        if self.config.access.full_access {
+            config.hooks.clear();
+        }
         let (window, _) = models::context_window(&profile, &state.model, config.context_window);
         config.context_window = window;
         let extra = (mode == RunMode::Plan).then(|| {
@@ -972,6 +996,19 @@ impl Platform {
                         "response_index": response_index,
                         "text": text,
                     }));
+                }
+                AgentEvent::VendorReasoningDelta(text) => {
+                    if owner_client {
+                        reasoning_rate.observe(&text, std::time::Instant::now());
+                        hub_for_cb.publish(json!({
+                            "type": "reasoning_delta",
+                            "prompt_id": prompt_id,
+                            "response_index": response_index,
+                            "text": text,
+                            "vendor_live_only": true,
+                            "reasoning_chars_per_second": reasoning_rate.chars_per_second(),
+                        }));
+                    }
                 }
                 AgentEvent::ReasoningDelta(text) => {
                     reasoning_rate.observe(&text, std::time::Instant::now());

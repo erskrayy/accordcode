@@ -36,8 +36,12 @@ public final class ApiTest {
             expectFailure(()->c.get("/devices/me","dummy\r\nheader:evil"));
             expectFailure(()->c.get("/redirect","dummy_token"));
             expectFailure(()->c.get("/large","dummy_token"));
+            try{c.get("/not-found","dummy_token");throw new AssertionError("Expected HTTP 404");}
+            catch(ApiClient.HttpFailure missing){check(missing.status==404,"typed missing status");}
+            try{c.get("/redirect","dummy_token");throw new AssertionError("Expected HTTP 302");}
+            catch(ApiClient.HttpFailure redirect){check(redirect.status==302,"typed redirect refusal");}
             check(leaked.get()==0&&requests.get()==2,"request/redirect count");
-            System.out.println("ANDROID_API_TEST_OK 7");
+            System.out.println("ANDROID_API_TEST_OK 9");
         } finally{s.stop(0);}
     }
     static void expectFailure(Check action)throws Exception{

@@ -120,6 +120,7 @@ pub async fn get(platform: &Platform) -> accordcode_domain::Result<Value> {
         "trusted": trusted,
         "sandbox": sandbox,
         "no_network": platform.config.access.no_network,
+        "full_access": platform.config.access.full_access,
         "git": details(&platform.cwd).await
     }))
 }

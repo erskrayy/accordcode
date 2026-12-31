@@ -12,9 +12,16 @@ final class EngineUpgrade {
     // Published v0.0.1 APK SHA256 8fd74d8733ab7272ab1e64e6baea46a8d743f7ecac1e5c259933723ce6120221;
     // the extracted embedded engine digest matches its packaged engine.sha256.
     static final String PREVIOUS_001_SHA="c70a97d6dfe771fe3a5295f378f0cafcfb8996f5d71465b4a2f7bba651337dba";
+    // Private Harness QA build signed by the same development certificate.
+    static final String PREVIOUS_HARNESS_QA_SHA="958974f67cc86a24576215f9a562459f8d0db44f3d3c5c95297b2d592552581e";
+    static final String PREVIOUS_REDESIGN_QA_SHA="b297077caf879f0b9e716d2685c92ab3eac1e20800bf9b5b38d90c97bf118019";
+    static final String PREVIOUS_FULL_QA_SHA="9afdc9b7c5ad4c32daa93b7525c7ba4aabbc82967a87b98b98c87703767e3359";
+    static final String PREVIOUS_OAUTH_QA_SHA="74eca71b5a805aa3af4fc6f81491341aa1eb65866779590f00a6e8844e1cb8d6";
+    static final String PREVIOUS_FINAL_QA_SHA="41870273a2f58662cd48ccffcb0cef09a66152e069ca5f9cbdd5f0f82b6bfce7";
+    static final String PREVIOUS_DUO_QA_SHA="fc2ca6816f00a84a45789429194dfb6b4d32f973ba9b840e5392414dd097e2ae";
     static final String TARGET_VERSION="0.0.1";
     static boolean trustedPrevious(String oldHash,String targetHash){
-        return oldHash!=null&&targetHash!=null&&targetHash.matches("[0-9a-f]{64}")&&(oldHash.equals(targetHash)||oldHash.equals(PREVIOUS_SHA)||oldHash.equals(PREVIOUS_105_SHA)||oldHash.equals(PREVIOUS_107_SHA)||oldHash.equals(PREVIOUS_001_SHA));
+        return oldHash!=null&&targetHash!=null&&targetHash.matches("[0-9a-f]{64}")&&(oldHash.equals(targetHash)||oldHash.equals(PREVIOUS_SHA)||oldHash.equals(PREVIOUS_105_SHA)||oldHash.equals(PREVIOUS_107_SHA)||oldHash.equals(PREVIOUS_001_SHA)||oldHash.equals(PREVIOUS_HARNESS_QA_SHA)||oldHash.equals(PREVIOUS_REDESIGN_QA_SHA)||oldHash.equals(PREVIOUS_FULL_QA_SHA)||oldHash.equals(PREVIOUS_OAUTH_QA_SHA)||oldHash.equals(PREVIOUS_FINAL_QA_SHA)||oldHash.equals(PREVIOUS_DUO_QA_SHA));
     }
     static boolean needsSeedRebuild(String pending,String seeded,String target)throws IOException{
         if(pending!=null&&!trustedPrevious(pending,target))

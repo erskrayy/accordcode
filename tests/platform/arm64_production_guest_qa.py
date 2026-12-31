@@ -18,6 +18,9 @@ parser.add_argument("--firmware",type=P,required=True)
 parser.add_argument("--qemu-data",type=P,required=True)
 parser.add_argument("--output-dir",type=P,required=True,help="Creates a fresh fixture directory below this path")
 parser.add_argument("--repair-helper",action="store_true",help="Recreate seed on same disk/instance with harmless modified bootstrap before reboot")
+parser.add_argument("--fastboot-check",action="store_true",help="Require persistent fast launcher and no cloud-init on second (and repair) boot")
+parser.add_argument("--prepared-image",type=P,help="Optional locally built verified clean fast template")
+parser.add_argument("--prepared-sha512",help="Required SHA512 for prepared image")
 parser.add_argument("--java",default="java")
 parser.add_argument("--javac",default="javac")
 args=parser.parse_args()
@@ -55,7 +58,7 @@ public class ProductionSeed {
      for(int i=9;i<a.length;i++) packages.put(a[i],new File(pkgs,a[i]));
      PackageTar.create(tar,packages,(x,y)->{});
      LinkedHashMap<String,File> inputs=new LinkedHashMap<>();
-     for(String n:new String[]{"user-data","provision.sh","accordcode-embedded.service","bootstrap.py","harness.py","harness_pty.py","harness.sha256"})
+     for(String n:new String[]{"user-data","provision.sh","accordcode-embedded.service","bootstrap.py","harness.py","harness_pty.py","harness.sha256","network-config"})
        inputs.put(n,new File(assets,n));
      HarnessSeed.verify(inputs);
      inputs.put("meta-data",new File(a[4]));
@@ -80,7 +83,11 @@ def create_seed(asset_dir, destination):
  run([java,"-cp",classes,"su.accordcode.work.ProductionSeed","seed",asset_dir,work/"debian-packages.tar",packages,meta,engine_hash,engine,asset_dir/"runtime-manifest.json",destination,*[p["filename"] for p in manifest["packages"]]])
 create_seed(assets,seed)
 expected_bootstrap=hashlib.file_digest((assets/"bootstrap.py").open("rb"),"sha256").hexdigest()
-run([qi,"create","-f","qcow2","-F","qcow2","-b",image,disk])
+backing=image
+if args.prepared_image:
+ backing=args.prepared_image.resolve(strict=True)
+ assert args.prepared_sha512 and hashlib.file_digest(backing.open("rb"),"sha512").hexdigest()==args.prepared_sha512
+run([qi,"create","-f","qcow2","-F","qcow2","-b",backing,disk])
 run([qi,"resize",disk,"8G"])
 print("Pinned image and 106 packages; full Java seed generated. AArch64 engine SHA256:",digest,flush=True)
 def choose_port():
@@ -174,6 +181,11 @@ def boot(number):
     except subprocess.TimeoutExpired:raise RuntimeError("Guest did not perform graceful shutdown")
     assert vm.returncode==0,vm.returncode
    print(f"PASS boot{number}: graceful VM shutdown",flush=True)
+   if args.fastboot_check and (number>1 or args.prepared_image):
+    serial=(folder/"console.log").read_text(errors="replace")
+    assert "ACCORD_BOOT: fast-launcher" in serial,"Persistent fast launcher not observed"
+    assert "cloud-init v." not in serial.lower(),"Cloud-init unexpectedly ran on fast boot"
+    print(f"PASS boot{number}: persistent local launcher, no cloud-init execution",flush=True)
  finally:
   if vm and vm.poll() is None:
    vm.terminate()
@@ -182,6 +194,8 @@ def boot(number):
   if rx is not None:os.close(rx)
   if tx is not None:os.close(tx)
 boot(1)
+if args.fastboot_check and args.repair_helper:
+ boot(2)
 if args.repair_helper:
  patched=work/"repair-assets";shutil.copytree(assets,patched)
  # Test-only harmless change, no change to engine, instance-id, disk or credentials.
@@ -191,5 +205,5 @@ if args.repair_helper:
  create_seed(patched,replacement)
  os.replace(replacement,seed)
  print("Repair fixture: replaced seed using same disk/instance and unchanged engine, new bootstrap digest:",expected_bootstrap,flush=True)
-boot(2)
+boot(3 if args.fastboot_check and args.repair_helper else 2)
 print("PASS: full ARM64 production provisioning, real authenticated API, persistent reboot"+(", and same-engine helper repair." if args.repair_helper else "."),flush=True)

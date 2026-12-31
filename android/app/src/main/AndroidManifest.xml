@@ -9,14 +9,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <queries><package android:name="com.termux" /></queries>
     <application android:label="AccordCode Agent" android:theme="@style/AccordTheme"
         android:icon="@drawable/ic_accord" android:allowBackup="false"
         android:extractNativeLibs="true" android:usesCleartextTraffic="false" android:networkSecurityConfig="@xml/network_security">
         <service android:name="su.accordcode.work.LinuxService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated local Linux virtual machine and coding workspace" />
         </service>
-        <activity android:name="su.accordcode.work.MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden">
+        <activity android:name="su.accordcode.work.MainActivity" android:exported="true" android:enableOnBackInvokedCallback="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

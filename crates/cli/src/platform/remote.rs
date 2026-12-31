@@ -6,7 +6,7 @@
 
 use std::{fs, os::unix::fs::OpenOptionsExt, path::PathBuf, time::Duration};
 
-use accordcode_domain::{AccordError, Result};
+use accordcode_domain::{AccordError, ErrorKind, Result};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -199,7 +199,9 @@ fn write_token_file(path: &PathBuf, stored: &DeviceToken) -> Result<()> {
 
 fn http_client() -> Result<Client> {
     Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        // SSE can legitimately run for minutes; timeout only on inactivity.
+        .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AccordError::invalid("Cannot create HTTP client"))
@@ -212,7 +214,7 @@ async fn request_json(
     token: Option<&str>,
     body: Option<&Value>,
 ) -> Result<Value> {
-    let mut request = client.request(method, url);
+    let mut request = client.request(method, url).timeout(Duration::from_secs(30));
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
@@ -248,7 +250,11 @@ async fn request_json(
                 (StatusCode::BAD_GATEWAY, _) => accordcode_domain::ErrorKind::Transport,
                 _ => accordcode_domain::ErrorKind::InvalidInput,
             },
-            message: format!("HTTP {}: {message}", status.as_u16()),
+            message: format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                crate::terminal::clean_text(message)
+            ),
         });
     }
     Ok(value)
@@ -258,6 +264,115 @@ struct SseEvent {
     id: u64,
     event: String,
     data: Value,
+}
+
+const MAX_REMOTE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+fn stream_error(message: &'static str) -> AccordError {
+    AccordError {
+        kind: ErrorKind::Transport,
+        message: message.to_owned(),
+    }
+}
+
+/// The HTTP chunk boundary may split a multibyte UTF-8 code point. Decode
+/// complete SSE lines, never individual response chunks. Keep memory bounded
+/// even when an upstream response omits line or event delimiters.
+#[derive(Default)]
+struct RemoteSseDecoder {
+    line: Vec<u8>,
+    id: Option<u64>,
+    event: String,
+    data: String,
+    has_data: bool,
+    frame_bytes: usize,
+    after_cr: bool,
+}
+
+impl RemoteSseDecoder {
+    fn push(
+        &mut self,
+        chunk: &[u8],
+        mut on_event: impl FnMut(SseEvent) -> Result<bool>,
+    ) -> Result<bool> {
+        for &byte in chunk {
+            if self.after_cr && byte == b'\n' {
+                self.after_cr = false;
+                continue;
+            }
+            self.after_cr = byte == b'\r';
+            if byte == b'\r' || byte == b'\n' {
+                if let Some(event) = self.finish_line()?
+                    && on_event(event)?
+                {
+                    return Ok(true);
+                }
+            } else {
+                if self.frame_bytes + self.line.len() >= MAX_REMOTE_EVENT_BYTES {
+                    return Err(stream_error("Remote SSE event exceeds size limit"));
+                }
+                self.line.push(byte);
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish_line(&mut self) -> Result<Option<SseEvent>> {
+        let bytes = std::mem::take(&mut self.line);
+        let line = std::str::from_utf8(&bytes)
+            .map_err(|_| stream_error("Remote SSE contains invalid UTF-8"))?;
+        if line.is_empty() {
+            let id = self.id.take();
+            let event = std::mem::take(&mut self.event);
+            let data = std::mem::take(&mut self.data);
+            self.frame_bytes = 0;
+            if !std::mem::take(&mut self.has_data) {
+                return Ok(None);
+            }
+            let id = id
+                .filter(|value| *value > 0)
+                .ok_or_else(|| stream_error("Remote SSE event is missing its sequence id"))?;
+            let data = serde_json::from_str::<Value>(&data)
+                .map_err(|_| stream_error("Remote SSE contains invalid JSON"))?;
+            if !data.is_object() {
+                return Err(stream_error("Remote SSE event is not a JSON object"));
+            }
+            return Ok(Some(SseEvent {
+                id,
+                event: if event.is_empty() {
+                    "message".into()
+                } else {
+                    event
+                },
+                data,
+            }));
+        }
+        if line.starts_with(':') {
+            return Ok(None);
+        }
+        self.frame_bytes += bytes.len();
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "id" => {
+                self.id = Some(
+                    value
+                        .parse()
+                        .map_err(|_| stream_error("Invalid remote SSE sequence id"))?,
+                )
+            }
+            "event" => self.event = value.to_owned(),
+            "data" => {
+                if self.has_data {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                self.has_data = true;
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
 }
 
 async fn read_sse_once(
@@ -275,7 +390,7 @@ async fn read_sse_once(
     let mut response = request
         .send()
         .await
-        .map_err(|error| AccordError::invalid(format!("SSE connect failed: {error}")))?;
+        .map_err(|_| stream_error("Remote SSE connection failed"))?;
     let status = response.status();
     if !status.is_success() {
         let bytes = response.bytes().await.unwrap_or_default();
@@ -285,7 +400,11 @@ async fn read_sse_once(
             .unwrap_or("SSE request failed");
         let error = AccordError {
             kind: accordcode_domain::ErrorKind::Transport,
-            message: format!("HTTP {}: {message}", status.as_u16()),
+            message: format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                crate::terminal::clean_text(message)
+            ),
         };
         if status.is_client_error() {
             return Err(AccordError {
@@ -295,60 +414,24 @@ async fn read_sse_once(
         }
         return Err(error);
     }
-    let mut buffer = String::new();
-    let mut current_id = 0u64;
-    let mut current_event = String::new();
-    let mut data_lines: Vec<String> = Vec::new();
+    if !response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
+    {
+        return Err(AccordError::invalid("Expected remote SSE response"));
+    }
+    let mut decoder = RemoteSseDecoder::default();
     loop {
         let chunk = response
             .chunk()
             .await
-            .map_err(|error| AccordError {
-                kind: accordcode_domain::ErrorKind::Transport,
-                message: format!("SSE stream interrupted: {error}"),
-            })?
-            .ok_or_else(|| AccordError {
-                kind: accordcode_domain::ErrorKind::Transport,
-                message: "SSE stream closed".to_owned(),
-            })?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(position) = buffer.find('\n') {
-            let line = buffer[..position].trim_end_matches('\r').to_owned();
-            buffer.drain(..=position);
-            if line.is_empty() {
-                if !data_lines.is_empty() {
-                    let data_text = data_lines.join("\n");
-                    data_lines.clear();
-                    let data: Value = serde_json::from_str(&data_text)
-                        .unwrap_or_else(|_| json!({"type": "message", "raw": data_text}));
-                    let event = SseEvent {
-                        id: current_id,
-                        event: if current_event.is_empty() {
-                            "message".to_owned()
-                        } else {
-                            current_event.clone()
-                        },
-                        data,
-                    };
-                    let stop = on_event(event)?;
-                    if stop {
-                        return Ok(true);
-                    }
-                }
-                current_event.clear();
-                continue;
-            }
-            if line.starts_with(':') {
-                continue;
-            }
-            let (field, value) = line.split_once(':').unwrap_or((&line, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match field {
-                "id" => current_id = value.parse::<u64>().unwrap_or(current_id),
-                "event" => current_event = value.to_owned(),
-                "data" => data_lines.push(value.to_owned()),
-                _ => {}
-            }
+            .map_err(|_| stream_error("Remote SSE stream interrupted"))?
+            .ok_or_else(|| stream_error("Remote SSE stream closed"))?;
+        if decoder.push(&chunk, &mut on_event)? {
+            return Ok(true);
         }
     }
 }
@@ -369,10 +452,15 @@ async fn stream_events(
     loop {
         let url = format!("{base}/api/v1/sessions/{session_id}/events?since={last}");
         let result = read_sse_once(client, &url, token, last, |event| {
-            if event.id > last {
-                last = event.id;
+            if event.id <= last {
+                return Ok(false);
             }
-            on_event(event)
+            let id = event.id;
+            let stop = on_event(event)?;
+            last = id;
+            // Progress resets consecutive reconnect failures, not the cursor.
+            attempts = 0;
+            Ok(stop)
         })
         .await;
         match result {
@@ -405,7 +493,9 @@ async fn handle_permission(
     let description = event["description"].as_str().unwrap_or_default();
     let decision = if approve_tools { "allow" } else { "deny" };
     eprintln!(
-        "[permission] {tool}: {description} -> {decision}{}",
+        "[permission] {}: {} -> {decision}{}",
+        crate::terminal::clean_text(tool),
+        crate::terminal::clean_text(description),
         if approve_tools {
             ""
         } else {
@@ -433,15 +523,18 @@ fn print_event(event: &SseEvent, json: bool) {
     }
     match kind {
         "text_delta" => {
-            print!("{}", value["text"].as_str().unwrap_or_default());
+            print!(
+                "{}",
+                crate::terminal::clean_text(value["text"].as_str().unwrap_or_default())
+            );
             use std::io::Write;
             let _ = std::io::stdout().flush();
         }
         "reasoning_delta" => {}
         "tool_start" => eprintln!(
             "\n⚙ {} {}",
-            value["name"].as_str().unwrap_or("tool"),
-            value["description"].as_str().unwrap_or_default()
+            crate::terminal::clean_text(value["name"].as_str().unwrap_or("tool")),
+            crate::terminal::clean_text(value["description"].as_str().unwrap_or_default())
         ),
         "tool_output" => eprint!(
             "{}",
@@ -449,15 +542,21 @@ fn print_event(event: &SseEvent, json: bool) {
         ),
         "tool_result" => eprintln!(
             "\n[{} {}]",
-            value["name"].as_str().unwrap_or("tool"),
+            crate::terminal::clean_text(value["name"].as_str().unwrap_or("tool")),
             if value["is_error"].as_bool().unwrap_or(false) {
                 "error"
             } else {
                 "done"
             }
         ),
-        "notice" => eprintln!("\n{}", value["text"].as_str().unwrap_or_default()),
-        "error" => eprintln!("\nError: {}", value["message"].as_str().unwrap_or_default()),
+        "notice" => eprintln!(
+            "\n{}",
+            crate::terminal::clean_text(value["text"].as_str().unwrap_or_default())
+        ),
+        "error" => eprintln!(
+            "\nError: {}",
+            crate::terminal::clean_text(value["message"].as_str().unwrap_or_default())
+        ),
         "finished" => println!(),
         _ => {}
     }
@@ -476,11 +575,15 @@ async fn run_prompt_stream(
     });
     let url = format!("{}/api/v1/sessions/{session_id}/messages", options.url);
     let started = request_json(client, Method::POST, &url, Some(token), Some(&body)).await?;
-    let prompt_id = started["prompt_id"].as_str().unwrap_or_default().to_owned();
+    let prompt_id = started["prompt_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| stream_error("Remote prompt response is missing its id"))?
+        .to_owned();
     if options.json {
         println!("{}", started);
     }
-    let mut finished = false;
+    let mut outcome = None;
     let base = options.url.clone();
     let approve = options.approve_tools;
     let json_mode = options.json;
@@ -520,15 +623,22 @@ async fn run_prompt_stream(
             }
             print_event(&event, json_mode);
             if kind == "finished" {
-                finished = true;
+                // Intentional cancellation is a successful stop for the
+                // existing remote CLI contract; provider failure is not.
+                outcome = Some(
+                    if event.data["ok"] == false && event.data["interrupted"] != true {
+                        Err(stream_error("Remote prompt failed"))
+                    } else {
+                        Ok(())
+                    },
+                );
                 return Ok(true);
             }
             Ok(false)
         },
     )
     .await?;
-    let _ = finished;
-    Ok(())
+    outcome.unwrap_or_else(|| Err(stream_error("Remote prompt ended without a terminal event")))
 }
 
 async fn run_command(options: &RemoteOptions) -> Result<()> {
@@ -878,6 +988,69 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn remote_sse_decodes_unicode_at_every_byte_boundary() {
+        let input = ": keep-alive\r\n\r\nid: 7\r\nevent: text_delta\r\ndata: {\r\ndata: \"type\": \"text_delta\", \"text\": \"Привет 🌍 中文\"}\r\n\r\n";
+        let check = |chunks: Vec<&[u8]>| {
+            let mut decoder = RemoteSseDecoder::default();
+            let mut events = Vec::new();
+            for chunk in chunks {
+                assert!(
+                    !decoder
+                        .push(chunk, |event| {
+                            events.push(event);
+                            Ok(false)
+                        })
+                        .unwrap()
+                );
+            }
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].id, 7);
+            assert_eq!(events[0].event, "text_delta");
+            assert_eq!(events[0].data["text"], "Привет 🌍 中文");
+        };
+        let bytes = input.as_bytes();
+        for split in 0..=bytes.len() {
+            check(vec![&bytes[..split], &bytes[split..]]);
+        }
+        check(bytes.chunks(1).collect());
+    }
+
+    #[test]
+    fn remote_sse_rejects_bad_or_oversized_frames_without_delivery() {
+        for input in [
+            &b"id: 1\ndata: {\"text\":\"\xff\"}\n\n"[..],
+            &b"id: 1\ndata: not JSON\n\n"[..],
+            &b"data: {}\n\n"[..],
+            &b"id: 0\ndata: {}\n\n"[..],
+            &b"id: nope\ndata: {}\n\n"[..],
+            &b"id: 1\ndata: []\n\n"[..],
+        ] {
+            let mut decoder = RemoteSseDecoder::default();
+            assert!(
+                decoder
+                    .push(input, |_| panic!("malformed frame delivered"))
+                    .is_err()
+            );
+        }
+        let mut decoder = RemoteSseDecoder::default();
+        assert!(
+            decoder
+                .push(&vec![b'x'; MAX_REMOTE_EVENT_BYTES + 1], |_| panic!(
+                    "oversized frame delivered"
+                ))
+                .is_err()
+        );
+        let mut decoder = RemoteSseDecoder::default();
+        assert!(
+            !decoder
+                .push(b"id: 1\ndata: {}\n", |_| panic!(
+                    "incomplete frame delivered"
+                ))
+                .unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn reconnect_resumes_from_last_event_id() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -895,7 +1068,7 @@ mod tests {
                     "id: 1\nevent: text_delta\ndata: {\"type\":\"text_delta\",\"text\":\"a\"}\n\n"
                 } else {
                     assert!(request.contains("since=1"), "request: {request}");
-                    "id: 2\nevent: finished\ndata: {\"type\":\"finished\",\"interrupted\":false}\n\n"
+                    "id: 1\nevent: text_delta\ndata: {\"type\":\"text_delta\",\"text\":\"duplicate\"}\n\nid: 3\nevent: finished\ndata: {\"type\":\"finished\",\"interrupted\":false}\n\n"
                 };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
@@ -923,13 +1096,102 @@ mod tests {
         server.await.unwrap();
         assert_eq!(
             events,
-            vec![(1, "text_delta".to_owned()), (2, "finished".to_owned())]
+            vec![(1, "text_delta".to_owned()), (3, "finished".to_owned())]
         );
         let requests = seen.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert!(
             requests[1].contains("last-event-id: 1") || requests[1].contains("Last-Event-ID: 1")
         );
+    }
+
+    #[tokio::test]
+    async fn remote_prompt_returns_failure_and_cancellation_to_cli() {
+        use tokio::io::AsyncBufReadExt;
+        for (ok, interrupted, expected) in [
+            (true, false, None),
+            (false, false, Some(ErrorKind::Transport)),
+            (false, true, None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for connection in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = tokio::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with(if connection == 0 { "POST " } else { "GET " }));
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    let mut request_body = vec![0; length];
+                    stream.read_exact(&mut request_body).await.unwrap();
+                    let (content_type, body) = if connection == 0 {
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&request_body).unwrap()["text"],
+                            "fixture"
+                        );
+                        (
+                            "application/json",
+                            r#"{"prompt_id":"prompt-test"}"#.to_owned(),
+                        )
+                    } else {
+                        let unrelated =
+                            json!({"type":"finished", "prompt_id":"old-prompt", "ok":true});
+                        let event = json!({"type":"finished", "prompt_id":"prompt-test", "ok":ok, "interrupted":interrupted});
+                        (
+                            "text/event-stream",
+                            format!(
+                                "id: 1\nevent: finished\ndata: {unrelated}\n\nid: 2\nevent: finished\ndata: {event}\n\n"
+                            ),
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                    stream.get_mut().shutdown().await.unwrap();
+                }
+            });
+            let options = parse_options(&[
+                format!("http://{address}"),
+                "prompt".into(),
+                "test".into(),
+                "fixture".into(),
+            ])
+            .unwrap()
+            .unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_prompt_stream(
+                    &options,
+                    "fixture-token",
+                    &http_client().unwrap(),
+                    "test",
+                    "fixture",
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.err().map(|error| error.kind), expected);
+            server.await.unwrap();
+        }
     }
 
     #[test]

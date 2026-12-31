@@ -77,7 +77,7 @@ pub(crate) async fn collect(
                     text.push_str(&delta);
                     progress(block_index, delta)?;
                 }
-                StreamEvent::ReasoningDelta { .. } => {}
+                StreamEvent::ReasoningDelta { .. } | StreamEvent::VendorReasoningDelta { .. } => {}
                 StreamEvent::Usage(counts) => usage = Some(counts),
                 StreamEvent::Finished(FinishReason::Stop) => finished = true,
                 StreamEvent::Error(_) | StreamEvent::Cancelled => invalid = true,

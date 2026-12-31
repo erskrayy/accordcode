@@ -12,6 +12,20 @@ final class HarnessApi {
         ApiClient.requireToken(token);this.api=new ApiClient(endpoint);this.token=token;
     }
     JSONArray status()throws Exception{return api.get("/harnesses",token).getJSONArray("harnesses");}
+    /** Reconciliation is deliberately read-only. Installed state is not an active-job query. */
+    String observe(String client)throws Exception{
+        client=HarnessPolicy.client(client);String state=null;JSONArray rows=status();
+        for(int i=0;i<rows.length();i++){
+            JSONObject row=rows.getJSONObject(i);
+            if(client.equals(row.optString("client"))){
+                if(state!=null)throw new java.io.IOException("Ambiguous harness status");
+                state=row.getString("state");
+            }
+        }
+        if(!("managed".equals(state)||"external".equals(state)||"not_installed".equals(state)))
+            throw new java.io.IOException("Unknown harness status");
+        return state;
+    }
     String install(String client,String action)throws Exception{
         return HarnessPolicy.id(api.post("/harnesses/install",token,new JSONObject().put("client",HarnessPolicy.client(client)).put("action",HarnessPolicy.installAction(action)).put("confirm",true)).getString("id"));
     }

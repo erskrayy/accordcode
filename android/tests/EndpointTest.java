@@ -32,6 +32,14 @@ public final class EndpointTest {
         }
         String url=e.bootstrap("a+b&x", "/opt/project space");
         check(url.equals("https://example.com/#token=a%2Bb%26x&workspace=%2Fopt%2Fproject+space"),"fragment token encoding");passed++;
+        Exception[] transientErrors={new java.net.ConnectException(),new java.net.UnknownHostException(),new java.net.NoRouteToHostException(),new java.net.SocketTimeoutException()};
+        for(Exception ex:transientErrors){
+            check(ConnectionPolicy.probeRetryMillis(ex,0)==300 && ConnectionPolicy.probeRetryMillis(ex,1)==900,"probe backoff");passed++;
+            check(ConnectionPolicy.probeRetryMillis(ex,2)<0,"probe budget");passed++;
+        }
+        for(Exception ex:new Exception[]{new javax.net.ssl.SSLHandshakeException("certificate"),new java.io.IOException("denied"),new java.net.ProtocolException("incompatible")}){
+            check(ConnectionPolicy.probeRetryMillis(ex,0)<0,"non-transport retry");passed++;
+        }
         System.out.println("ANDROID_ENDPOINT_TEST_OK "+passed);
     }
     static void check(boolean yes,String text){if(!yes)throw new AssertionError(text);}

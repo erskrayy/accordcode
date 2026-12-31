@@ -13,11 +13,13 @@ echo 1.0.7 > "$app/releases/legacy/version"
 ln -s releases/legacy "$app/current"
 echo preserved > "$XDG_DATA_HOME/accordcode/session"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+first=""
 for run in 1 2; do
   bash install.sh --version "$version"
   "$HOME/.local/bin/accordcode" --version | grep -F "$version"
   "$HOME/.local/bin/accordcode-desktop" --version | grep -F "$(cat revision)"
   test "$(find "$XDG_DATA_HOME/applications" -name '*accordcode*.desktop' | wc -l)" = 1
+  if [ "$run" = 1 ]; then first="$(readlink "$app/current")"; else test "$(readlink "$app/current")" = "$first"; fi
 done
 current="$(readlink "$app/current")"
 echo damaged >> accordcode

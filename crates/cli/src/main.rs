@@ -14,6 +14,7 @@ mod models;
 mod platform;
 mod pricing;
 mod providers;
+mod routine;
 mod session;
 mod shell_env;
 mod shell_terminal;

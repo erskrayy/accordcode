@@ -5,7 +5,7 @@ import threading
 
 from gi.repository import Gdk, GLib, Gtk
 
-from native_rpc import CLIENTS, TERMINAL, Turn, discover
+from native_rpc import CLIENTS, TERMINAL, Turn, discover, launch_login
 
 
 class ClientWindow(Gtk.Window):
@@ -19,6 +19,7 @@ class ClientWindow(Gtk.Window):
         self.dead = False
         self.refreshing = False
         self.has_turn = False
+        self.login_process = None
         self.usage = ""
         bar = Gtk.HeaderBar(title="Installed clients", subtitle=str(folder), show_close_button=True)
         self.set_titlebar(bar)
@@ -35,6 +36,9 @@ class ClientWindow(Gtk.Window):
         self.refresh_btn = Gtk.Button(label="Refresh")
         self.refresh_btn.connect("clicked", lambda *_: self.refresh())
         header.pack_start(self.refresh_btn, False, False, 0)
+        self.login_btn = Gtk.Button(label="Sign in…")
+        self.login_btn.connect("clicked", self.login)
+        header.pack_start(self.login_btn, False, False, 0)
         self.fresh = Gtk.Button(label="New conversation")
         self.fresh.connect("clicked", lambda *_: self.reset())
         header.pack_end(self.fresh, False, False, 0)
@@ -74,6 +78,30 @@ class ClientWindow(Gtk.Window):
         self.show_all()
         self.refresh()
 
+    def login(self, *_):
+        if not self.login_btn.get_sensitive() or self.turn or self.read_only:
+            return
+        try:
+            self.login_process = launch_login(self.combo.get_active_id(), self.folder)
+            self.status.set_text("Finish sign-in in the native client's terminal, then refresh.")
+            self.controls()
+            GLib.timeout_add(500, self.poll_login)
+        except (ValueError, OSError):
+            self.status.set_text("Login terminal unavailable. Run the displayed command in your terminal.")
+
+    def poll_login(self):
+        if self.dead or self.login_process is None:
+            return False
+        # Some terminal launchers return before the vendor process; never
+        # interpret launcher exit as authentication success.
+        if self.login_process.poll() is None:
+            return True
+        self.login_process = None
+        self.controls()
+        if not self.turn and not self.refreshing:
+            self.status.set_text("Login launcher exited. Finish sign-in if still open; use Refresh to check installed clients.")
+        return False
+
     def refresh(self):
         if self.refreshing or self.turn:
             return
@@ -111,6 +139,8 @@ class ClientWindow(Gtk.Window):
         idle = self.turn is None and not self.refreshing
         for widget in (self.refresh_btn, self.combo, self.fresh):
             widget.set_sensitive(idle)
+        self.login_btn.set_sensitive(idle and installed and not self.read_only
+                                     and self.login_process is None)
         self.stop.set_sensitive(self.turn is not None)
         buf = self.input.get_buffer()
         text = buf.get_text(*buf.get_bounds(), True)

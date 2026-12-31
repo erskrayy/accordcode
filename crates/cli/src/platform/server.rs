@@ -88,7 +88,17 @@ struct DeviceDocument {
     pairings: Vec<Pairing>,
 }
 
+struct PendingProviderOAuth {
+    id: String,
+    expires: Instant,
+    pending: accordcode_gateway::PendingHeadlessOpenRouterOAuth,
+    name: String,
+    models: Vec<String>,
+}
+
 struct AppState {
+    oauth_local: bool,
+    oauth_pending: tokio::sync::Mutex<Option<PendingProviderOAuth>>,
     harnesses: super::harness::Harnesses,
     platform: Arc<Platform>,
     admin_token_hash: [u8; 32],
@@ -211,7 +221,7 @@ impl AppState {
             StatusCode::OK,
             json!({
                 "preferences": preferences, "workspace": platform.cwd, "trusted": trusted,
-                "sandbox": sandbox, "username": std::env::var("USER").unwrap_or_else(|_| "Local".into())
+                "sandbox": sandbox, "full_access": platform.config.access.full_access, "username": std::env::var("USER").unwrap_or_else(|_| "Local".into())
             }),
         ))
     }
@@ -463,6 +473,11 @@ fn authorize(headers: &hyper::HeaderMap, state: &AppState) -> std::result::Resul
     let digest = hash_token(token);
     if constant_time_eq(&digest, &state.admin_token_hash) {
         return Ok(Caller::Admin);
+    }
+    if state.platform.config.access.full_access {
+        // Reject before reading the paired registry: no paired token can see or
+        // approve the owner's full-access run.
+        return Err(unauthorized());
     }
     let (_lock, document) = state.devices(false).map_err(accord_error)?;
     let token_hex = hex(&digest);
@@ -750,6 +765,9 @@ fn sse_response(
                         continue;
                     }
                     last = event.id;
+                    if device.is_some() && event.value["vendor_live_only"] == true {
+                        continue;
+                    }
                     let kind = event
                         .value
                         .get("type")
@@ -779,6 +797,9 @@ fn sse_response(
                             continue;
                         }
                         last = event.id;
+                        if device.is_some() && event.value["vendor_live_only"] == true {
+                            continue;
+                        }
                         let kind = event
                             .value
                             .get("type")
@@ -914,6 +935,9 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         return Ok(json_response(StatusCode::OK, openapi_spec()));
     }
     if segments.as_slice() == ["api", "v1", "devices", "pair"] && method == hyper::Method::POST {
+        if state.platform.config.access.full_access {
+            return Err(forbidden("Pairing is disabled in full-access mode"));
+        }
         let body = read_json(req, state.max_body).await?;
         return handle_pair(body, &state);
     }
@@ -988,6 +1012,132 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 "not_found",
                 "Unknown session",
             ));
+        }
+    }
+    // OAuth is deliberately local admin only. The browser never receives an API
+    // key or verifier, and an arbitrary endpoint cannot be selected here.
+    if segments
+        .as_slice()
+        .starts_with(&["api", "v1", "desktop", "oauth"])
+    {
+        caller.require_admin()?;
+        if !state.oauth_local {
+            return Err(forbidden("OAuth requires a local administrator"));
+        }
+        if method != hyper::Method::POST {
+            return Err(bad_request("Use POST"));
+        }
+        let mut body = read_json(req, 16 * 1024).await?;
+        let parts = segments.as_slice();
+        match parts {
+            ["api", "v1", "desktop", "oauth", "openrouter", "begin"] => {
+                let obj = body
+                    .as_object_mut()
+                    .ok_or_else(|| bad_request("Invalid OAuth form"))?;
+                if obj.len() != 2 || !obj.contains_key("name") || !obj.contains_key("model_ids") {
+                    return Err(bad_request("Expected name and model_ids"));
+                }
+                // Validate using the existing form contract with immutable provider identity.
+                obj.insert("base_url".into(), json!("https://openrouter.ai/api/v1"));
+                obj.insert("protocol".into(), json!("open_ai_chat_completions"));
+                obj.insert("api_key".into(), json!("pending"));
+                let input = parse_connection(body, false)?;
+                let oauth = accordcode_gateway::OpenRouterOAuth::new().map_err(accord_error)?;
+                let (url, pending) = oauth.begin_headless().map_err(accord_error)?;
+                let mut random = [0u8; 32];
+                aws_lc_rs::rand::fill(&mut random)
+                    .map_err(|_| bad_request("Cannot start OAuth"))?;
+                let id = hex(&random);
+                let mut slot = state.oauth_pending.lock().await;
+                *slot = Some(PendingProviderOAuth {
+                    id: id.clone(),
+                    expires: Instant::now() + Duration::from_secs(600),
+                    pending,
+                    name: input.name,
+                    models: input.model_ids,
+                });
+                drop(slot);
+                let weak = Arc::downgrade(&state);
+                let expire_id = id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    if let Some(state) = weak.upgrade() {
+                        let mut slot = state.oauth_pending.lock().await;
+                        if slot.as_ref().is_some_and(|p| p.id == expire_id) {
+                            *slot = None;
+                        }
+                    }
+                });
+                return Ok(json_response(
+                    StatusCode::OK,
+                    json!({"id":id,"url":url,"expires_in":600}),
+                ));
+            }
+            [
+                "api",
+                "v1",
+                "desktop",
+                "oauth",
+                "openrouter",
+                "finish" | "cancel",
+            ] => {
+                let finish = parts.last() == Some(&"finish");
+                let obj = body
+                    .as_object_mut()
+                    .ok_or_else(|| bad_request("Invalid OAuth request"))?;
+                if obj.len() != if finish { 2 } else { 1 } {
+                    return Err(bad_request("Invalid OAuth request"));
+                }
+                let id = obj
+                    .remove("id")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| bad_request("Invalid OAuth request"))?;
+                let code = if finish {
+                    Some(
+                        obj.remove("code")
+                            .and_then(|v| match v {
+                                Value::String(s) => Some(s),
+                                _ => None,
+                            })
+                            .and_then(|s| SecretValue::from_bytes(s.into_bytes()).ok())
+                            .ok_or_else(|| bad_request("Invalid authorization code"))?,
+                    )
+                } else {
+                    None
+                };
+                let pending = {
+                    let mut slot = state.oauth_pending.lock().await;
+                    if slot.as_ref().is_some_and(|p| p.expires <= Instant::now()) {
+                        *slot = None;
+                    }
+                    if !slot.as_ref().is_some_and(|p| p.id == id) {
+                        return Err(bad_request("Authorization expired or already used"));
+                    }
+                    slot.take().expect("checked")
+                };
+                if let Some(code) = code {
+                    let oauth = accordcode_gateway::OpenRouterOAuth::new().map_err(accord_error)?;
+                    let key = pending
+                        .pending
+                        .finish(&oauth, code)
+                        .await
+                        .map_err(accord_error)?;
+                    let saved = accordcode_gateway::OpenRouterOAuth::create_connection(
+                        Arc::clone(&state.platform.store), pending.name, pending.models, key,
+                    ).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"oauth_save",
+                        "Authorization exchanged but key could not be saved; inspect OpenRouter keys"))?;
+                    return Ok(json_response(
+                        StatusCode::CREATED,
+                        json!({
+                            "id": saved.profile.id.as_str(), "name": saved.profile.name,
+                            "cleanup_pending": saved.cleanup_pending
+                        }),
+                    ));
+                }
+                return Ok(json_response(StatusCode::OK, json!({"cancelled":true})));
+            }
+            _ => return Err(bad_request("Unknown OAuth operation")),
         }
     }
     // Original harness actions are available only to the embedded guest's
@@ -1780,6 +1930,9 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         }
         ["api", "v1", "devices", "pairing"] if method == hyper::Method::POST => {
             caller.require_admin()?;
+            if state.platform.config.access.full_access {
+                return Err(forbidden("Pairing is disabled in full-access mode"));
+            }
             let code = random_hex()[..8].to_owned();
             let expires_at = unix_seconds() + PAIRING_TTL_SECONDS;
             let (_lock, mut document) = state.devices(true).map_err(accord_error)?;
@@ -2315,6 +2468,8 @@ pub async fn run(options: ServerOptions) -> Result<()> {
     ));
     let (shutdown, _) = watch::channel(false);
     let state = Arc::new(AppState {
+        oauth_local: options.host.is_loopback(),
+        oauth_pending: tokio::sync::Mutex::new(None),
         harnesses: super::harness::Harnesses::new(options.host.is_loopback()),
         platform,
         admin_token_hash: hash_token(&token),
@@ -2415,6 +2570,7 @@ pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
         sandbox: Some(crate::tools::Sandbox::WorkspaceWrite),
         ..Default::default()
     };
+    let mut sandbox_explicit = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -2460,6 +2616,7 @@ pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
             "--storage" => storage = Some(PathBuf::from(value()?)),
             "--cwd" => cwd = Some(PathBuf::from(value()?)),
             "--sandbox" => {
+                sandbox_explicit = true;
                 access.sandbox = Some(match value()?.as_str() {
                     "read-only" => crate::tools::Sandbox::ReadOnly,
                     "workspace-write" => crate::tools::Sandbox::WorkspaceWrite,
@@ -2470,6 +2627,7 @@ pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
                     }
                 });
             }
+            "--full-access" if inline.is_none() => access.full_access = true,
             "--no-network" => access.no_network = true,
             "--desktop-environment" => access.desktop_environment = true,
             "--host-environment" => access.host_environment = true,
@@ -2484,6 +2642,18 @@ pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
             }
         }
         index += 1;
+    }
+    if access.full_access {
+        if sandbox_explicit
+            || access.no_network
+            || !access.extra_dirs.is_empty()
+            || !host.is_loopback()
+        {
+            return Err(AccordError::invalid(
+                "--full-access is local owner only and conflicts with --sandbox, --no-network and --add-dir",
+            ));
+        }
+        access.sandbox = None;
     }
     Ok(ServerOptions {
         storage: storage.unwrap_or(crate::terminal::default_storage()?),
@@ -2509,6 +2679,7 @@ Options:
   --storage DIR              Storage directory (default ACCORDCODE_STORAGE)
   --cwd DIR                  Workspace directory (isolated default workspace)
   --sandbox read-only|workspace-write  Tool sandbox (default workspace-write)
+  --full-access              DANGER: local owner opt-in, all user files/network; routine local inspection/edits run directly; risky, unknown and outside-project actions require one-time confirmation. Separate private history; pairing disabled.
   --add-dir DIR              Additional authorized directory (repeatable)
   --no-network               Disable web tools and isolate shell networking
   --desktop-environment      Local Desktop user PATH (no credentials)
@@ -2615,5 +2786,34 @@ mod connection_edit_tests {
                 code
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod full_access_launch_tests {
+    use super::*;
+    #[test]
+    fn full_access_requires_owner_launch_flag_and_is_order_independent() {
+        let parse =
+            |args: &[&str]| parse_options(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let normal = parse(&[]).unwrap();
+        assert!(!normal.access.full_access && normal.access.sandbox.is_some());
+        let full = parse(&["--full-access"]).unwrap();
+        assert!(full.access.full_access && full.access.sandbox.is_none());
+        for forbidden in [
+            vec!["--full-access", "--no-network"],
+            vec!["--no-network", "--full-access"],
+            vec!["--full-access", "--sandbox=read-only"],
+            vec!["--sandbox=workspace-write", "--full-access"],
+            vec!["--full-access", "--host=0.0.0.0"],
+            vec!["--full-access", "--add-dir=/tmp/project"],
+            vec!["--full-access=false"],
+        ] {
+            assert!(parse(&forbidden).is_err(), "{forbidden:?}");
+        }
+        let remote = full.access.restricted_for_remote_or_plan(false);
+        let plan = full.access.restricted_for_remote_or_plan(true);
+        assert!(!remote.full_access && remote.no_network && remote.sandbox.is_some());
+        assert!(!plan.full_access && plan.no_network && plan.read_only());
     }
 }

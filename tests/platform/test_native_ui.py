@@ -24,7 +24,7 @@ def main():
         (storage / "connections.json").write_text(json.dumps({
             "version": 1, "connections": [{"id": "fixture", "name": "Fixture",
             "base_url": "http://127.0.0.1:9/v1", "protocol": "open_ai_chat_completions",
-            "auth": {"type": "api_key", "data": "unused-fixture"}, "model_ids": ["fixture-model"]}],
+            "auth": {"type": "api_key", "data": "unused-fixture"}, "model_ids": ["fixture-model", "alternate-model"]}],
             "pending_cleanup": [], "selected_connection": "fixture"}))
         os.chmod(storage / "connections.json", 0o600)
         os.environ["HOME"] = str(temp)
@@ -100,6 +100,21 @@ def main():
             evaluate("document.querySelector('#model-open').click(); true")
             expect("document.querySelector('#model-results button[aria-pressed=true]')?.textContent === 'fixture-model'")
             capture("native-models.png")
+            # A native profile save / focus refresh must not invalidate an
+            # already-open model picker or lose its focused row.
+            evaluate("""window.oldOption = document.querySelectorAll('#model-select option')[1];
+                window.oldModelRow = [...document.querySelectorAll('#model-results button')].find(e=>e.textContent==='alternate-model');
+                window.oldModelRow.focus();
+                window.dispatchEvent(new Event('accordcode:connections-changed')); true""")
+            expect("!window.oldOption.isConnected && !window.oldModelRow.isConnected && document.activeElement?.textContent==='alternate-model'")
+            evaluate("[...document.querySelectorAll('#model-results button')].find(e=>e.textContent==='alternate-model').click(); true")
+            expect("document.querySelector('#model-name').textContent==='alternate-model' && !document.querySelector('#model-open').disabled")
+            evaluate("document.querySelector('#model-open').click(); true")
+            expect("document.querySelector('#model-results button[aria-pressed=true]')?.textContent === 'alternate-model'")
+            evaluate("[...document.querySelectorAll('#model-results button')].find(e=>e.textContent==='fixture-model').click(); true")
+            expect("document.querySelector('#model-name').textContent==='fixture-model' && !document.querySelector('#model-open').disabled")
+            evaluate("document.querySelector('#model-open').click(); true")
+            expect("document.querySelector('#model-results button[aria-pressed=true]')?.textContent === 'fixture-model'")
             evaluate("const q=document.querySelector('#model-search'); q.value='missing'; q.dispatchEvent(new Event('input')); true")
             expect("!document.querySelector('#model-results button')")
             evaluate("document.querySelector('#model-open').click(); true")
@@ -113,6 +128,15 @@ def main():
             evaluate("document.querySelector('#settings-open').click(); true")
             expect("document.querySelector('#settings').open && document.querySelectorAll('#settings-nav [data-page]').length >= 10")
             capture("native-settings.png")
+            evaluate("document.querySelector('#settings-nav [data-page=connections]').click(); true")
+            expect("JSON.stringify([...document.querySelectorAll('.connection-tools a')].map(a=>a.getAttribute('href')))===JSON.stringify(['accordcode://connections/new','accordcode://connections/oauth','accordcode://clients'])")
+            expect("document.querySelector('.connection-card code')?.textContent === 'fixture-model'")
+            capture("native-connections.png")
+            window.resize(390, 720)
+            expect("window.innerWidth <= 420 && document.querySelector('#settings-body').scrollWidth <= document.querySelector('#settings-body').clientWidth+1")
+            capture("native-connections-narrow.png")
+            window.resize(1260, 760)
+            expect("window.innerWidth >= 1000")
             evaluate("document.querySelector('#settings-nav [data-page=plugins]').click(); true")
             expect("document.querySelector('.market-item strong')?.textContent === 'native-review'")
             evaluate("document.querySelector('#settings-nav [data-page=skills]').click(); true")

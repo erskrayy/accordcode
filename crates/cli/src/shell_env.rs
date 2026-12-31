@@ -114,7 +114,10 @@ fn shell_path() -> PathBuf {
 }
 
 fn capture_command(shell: &Path) -> io::Result<Vec<u8>> {
-    let mut child = Command::new(shell)
+    // A login profile is user code, not an authorization to elevate.
+    let mut child = Command::new("/usr/bin/setpriv")
+        .args(["--no-new-privs", "--"])
+        .arg(shell)
         .args([
             "-l",
             "-i",

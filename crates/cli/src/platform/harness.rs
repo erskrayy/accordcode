@@ -24,8 +24,10 @@ use tokio::{
 const GUEST_HOME: &str = "/home/accord";
 const SCRIPTS: &str = "/usr/local/lib/accordcode";
 const PYTHON: &str = "/usr/bin/python3";
-const JOB_LIMIT: Duration = Duration::from_secs(20 * 60);
+const JOB_LIMIT: Duration = Duration::from_secs(40 * 60);
 const TERM_IDLE: Duration = Duration::from_secs(30);
+const LOGIN_IDLE: Duration = Duration::from_secs(10 * 60);
+const LOGIN_MAX: Duration = Duration::from_secs(15 * 60);
 const TERM_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_FRAME: usize = 16 * 1024;
 const MAX_INPUT: usize = 32 * 1024;
@@ -88,6 +90,12 @@ impl TerminalAction {
             Self::Run => "run",
         }
     }
+    fn lifetime(self) -> (Duration, Duration) {
+        match self {
+            Self::Login => (LOGIN_IDLE, LOGIN_MAX),
+            Self::Run => (TERM_IDLE, TERM_MAX),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -148,6 +156,61 @@ struct Receipt {
     state: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InstallOutcome {
+    Receipt(Receipt),
+    Failure(InstallFailure),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallFailure {
+    failure: FailureCode,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureCode {
+    Preflight,
+    DiskSpace,
+    Dns,
+    Connect,
+    Tls,
+    Timeout,
+    Network,
+    Http,
+    Release,
+    Download,
+    Checksum,
+    Archive,
+    Probe,
+    ProbeTimeout,
+    Activate,
+}
+impl InstallFailure {
+    fn message(&self) -> &'static str {
+        match self.failure {
+            FailureCode::Preflight => {
+                "Install prerequisites failed. Check existing client and storage."
+            }
+            FailureCode::DiskSpace => "Not enough free space inside Debian.",
+            FailureCode::Dns => "Debian could not resolve the download host (DNS).",
+            FailureCode::Connect => "Debian resolved the host but could not open a TCP connection.",
+            FailureCode::Tls => "HTTPS certificate or TLS handshake failed in Debian.",
+            FailureCode::Timeout => "Debian download timed out.",
+            FailureCode::Network => "Debian network or TLS connection interrupted.",
+            FailureCode::Http => "Official download server returned an HTTP error.",
+            FailureCode::Release => "Could not verify official release metadata or signature.",
+            FailureCode::Download => "Package download did not complete.",
+            FailureCode::Checksum => "Official package verification failed.",
+            FailureCode::Archive => "Official package could not be unpacked or is incomplete.",
+            FailureCode::Probe => "Verified client failed its startup/version check.",
+            FailureCode::ProbeTimeout => "Verified client startup timed out.",
+            FailureCode::Activate => "Could not activate the verified installation.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HarnessStatus {
@@ -197,7 +260,7 @@ fn valid_status(r: &HarnessStatus) -> bool {
         && r.launch_ready == (managed && r.memory_ok)
         && r.minimum_guest_mib
             == if r.client == Client::Claude {
-                Some(4096)
+                Some(2048)
             } else {
                 None
             }
@@ -459,28 +522,35 @@ impl Harnesses {
         });
         state.job = Some(job.clone());
         let mut cmd = self.runtime.command("harness.py");
-        cmd.args([request.action.name(), request.client.name(), "--yes"]);
+        cmd.args([
+            request.action.name(),
+            request.client.name(),
+            "--yes",
+            "--json-errors",
+        ]);
         if !request.version.is_empty() {
             cmd.args(["--version", &request.version]);
         }
         tokio::spawn(async move {
-            let result = collect(cmd, JOB_LIMIT, Some(rx))
-                .await
-                .and_then(|bytes| {
-                    serde_json::from_slice::<Receipt>(&bytes).map_err(|_| HarnessError::Failed)
-                })
-                .and_then(|receipt| {
-                    valid_receipt(&receipt, request.client)
-                        .then_some(receipt)
-                        .ok_or(HarnessError::Failed)
-                });
-            *lock(&job.state) = match result {
-                Ok(receipt) => JobState::Done(receipt),
+            let result = collect(cmd, JOB_LIMIT, Some(rx)).await;
+            let outcome = match result {
+                Ok(bytes) => match serde_json::from_slice::<InstallOutcome>(&bytes) {
+                    Ok(InstallOutcome::Receipt(receipt))
+                        if valid_receipt(&receipt, request.client) =>
+                    {
+                        JobState::Done(receipt)
+                    }
+                    Ok(InstallOutcome::Failure(failure)) => JobState::Error(failure.message()),
+                    _ => JobState::Error(
+                        "Invalid installer result; no verified release was reported.",
+                    ),
+                },
                 Err(_) if *job.cancel.borrow() => JobState::Error("Installation cancelled"),
-                Err(_) => JobState::Error(
-                    "Installation failed. Check guest network, free disk space and GPG for Claude Code.",
-                ),
+                Err(_) => {
+                    JobState::Error("Installer exited or timed out before reporting a result.")
+                }
             };
+            *lock(&job.state) = outcome;
         });
         Ok(json!({"id": id}))
     }
@@ -675,6 +745,7 @@ async fn terminal_task(
     let mut normal = false;
     let mut ready = false;
     let start = Instant::now();
+    let (idle_limit, max_lifetime) = req.action.lifetime();
     let pid = child.id();
     if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
         let mut reader = BufReader::new(stdout);
@@ -683,11 +754,11 @@ async fn terminal_task(
             let (idle, can_read) = {
                 let d = lock(&t.data);
                 (
-                    d.last_seen.elapsed() > TERM_IDLE,
+                    d.last_seen.elapsed() > idle_limit,
                     d.frames.len() < FRAME_QUEUE,
                 )
             };
-            if idle || start.elapsed() > TERM_MAX || *cancel.borrow() {
+            if idle || start.elapsed() > max_lifetime || *cancel.borrow() {
                 break;
             }
             let mut bounded = (&mut reader).take((MAX_FRAME + 1 - buffer.len()) as u64);
@@ -742,12 +813,30 @@ async fn terminal_task(
         d.closed = true;
     }
     // Bounded in-memory output retention even if no caller ever polls again.
-    sleep(TERM_IDLE).await;
+    sleep(idle_limit).await;
     t.clear();
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_login_handoffs_allow_browser_round_trip_but_stay_bounded() {
+        assert_eq!(TerminalAction::Login.lifetime(), (LOGIN_IDLE, LOGIN_MAX));
+        assert_eq!(TerminalAction::Run.lifetime(), (TERM_IDLE, TERM_MAX));
+        assert!(LOGIN_IDLE > TERM_IDLE && LOGIN_MAX < TERM_MAX);
+    }
+
+    #[test]
+    fn install_error_outcome_is_fixed_and_cannot_claim_success() {
+        let result = serde_json::from_str::<InstallOutcome>(r#"{"failure":"dns"}"#).unwrap();
+        assert!(matches!(result, InstallOutcome::Failure(f) if f.message().contains("DNS")));
+        assert!(serde_json::from_str::<InstallOutcome>(r#"{"failure":"arbitrary text"}"#).is_err());
+        assert!(
+            serde_json::from_str::<InstallOutcome>(r#"{"failure":"dns","secret":"do not expose"}"#)
+                .is_err()
+        );
+    }
+
     use super::*;
     #[test]
     fn strict_input_and_consumable_frames() {

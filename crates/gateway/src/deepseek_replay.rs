@@ -48,6 +48,9 @@ pub struct DeepSeekTurn {
     pending: Zeroizing<String>,
     saw_exact_field: bool,
     completed: bool,
+    preview_enabled: bool,
+    preview_offset: usize,
+    preview_blocked: bool,
 }
 
 impl Default for DeepSeekTurn {
@@ -72,11 +75,20 @@ impl DeepSeekTurn {
             pending: Zeroizing::new(String::new()),
             saw_exact_field: false,
             completed: false,
+            preview_enabled: false,
+            preview_offset: 0,
+            preview_blocked: false,
         }
     }
 
     pub fn mode(&self) -> DeepSeekReplayMode {
         self.mode
+    }
+
+    /// Opt in to a live-only, credential-checked preview of the documented
+    /// reasoning_content. Exact receipts stay private and unmodified.
+    pub fn enable_live_preview(&mut self) {
+        self.preview_enabled = true;
     }
 
     fn clear_pending(&mut self) {
@@ -85,6 +97,8 @@ impl DeepSeekTurn {
         self.request_prefix = None;
         self.saw_exact_field = false;
         self.completed = false;
+        self.preview_offset = 0;
+        self.preview_blocked = false;
     }
 
     /// Cancellation, compaction, credential/model switch or an incomplete
@@ -325,6 +339,37 @@ impl DeepSeekTurn {
         }
         self.saw_exact_field = true;
         self.pending.push_str(text);
+    }
+
+    /// Read only the new safe portion, withholding any suffix that might
+    /// become the credential across SSE chunks. Never alter exact replay.
+    pub(crate) fn live_preview(&mut self, key: &[u8], terminal: bool) -> Option<String> {
+        if !self.preview_enabled
+            || self.preview_blocked
+            || self.disabled
+            || self.mode != DeepSeekReplayMode::Thinking
+        {
+            return None;
+        }
+        let key = std::str::from_utf8(key)
+            .ok()
+            .filter(|key| !key.is_empty() && key.is_ascii())?;
+        let text = self.pending.get(self.preview_offset..)?;
+        if text.contains(key) {
+            self.preview_blocked = true;
+            return None;
+        }
+        let held = if terminal {
+            0
+        } else {
+            (1..=text.len().min(key.len() - 1))
+                .rev()
+                .find(|n| text.ends_with(&key[..*n]))
+                .unwrap_or(0)
+        };
+        let safe = &text[..text.len() - held];
+        self.preview_offset += safe.len();
+        (!safe.is_empty()).then(|| safe.to_owned())
     }
 
     pub(crate) fn finish(&mut self, key: &[u8], eligible: bool) {
@@ -793,6 +838,63 @@ mod tests {
         }
         assert!(turn.receipts.is_empty() && turn.pending.is_empty());
         assert_compatibility(&mut turn, &profile, KEY, &request);
+    }
+
+    #[test]
+    fn owner_preview_is_opt_in_exact_and_blocks_split_credentials() {
+        let (profile, request, _, _) = setup();
+        let mut turn = DeepSeekTurn::new();
+        let mut wire = body(&profile, &request);
+        assert!(turn.prepare(&profile, KEY, &request, &mut wire, true));
+        turn.capture(Some("first 中文 "));
+        assert!(turn.live_preview(KEY, false).is_none());
+        turn.enable_live_preview();
+        assert_eq!(
+            turn.live_preview(KEY, false).as_deref(),
+            Some("first 中文 ")
+        );
+        let key = std::str::from_utf8(KEY).unwrap();
+        let (prefix, suffix) = key.split_at(key.len() / 2);
+        turn.capture(Some(prefix));
+        assert!(turn.live_preview(KEY, false).is_none());
+        turn.capture(Some(suffix));
+        assert!(turn.live_preview(KEY, false).is_none());
+        turn.capture(Some("not shown after credential echo"));
+        assert!(turn.live_preview(KEY, true).is_none());
+        turn.finish(KEY, true);
+        assert!(turn.disabled);
+    }
+
+    #[test]
+    fn preview_does_not_change_exact_same_turn_replay() {
+        let (profile, request, assistant, result) = setup();
+        let mut turn = DeepSeekTurn::new();
+        turn.enable_live_preview();
+        let mut wire = body(&profile, &request);
+        assert!(turn.prepare(&profile, KEY, &request, &mut wire, true));
+        let exact = [" first\n", "中文  🤝"];
+        for text in exact {
+            turn.capture(Some(text));
+            assert_eq!(turn.live_preview(KEY, false).as_deref(), Some(text));
+        }
+        turn.finish(KEY, true);
+        turn.record_assistant(&assistant);
+        let next = followup(request, assistant, result);
+        let mut wire = body(&profile, &next);
+        assert!(turn.prepare(&profile, KEY, &next, &mut wire, true));
+        let a = wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(a["reasoning_content"], exact.concat());
+        assert!(
+            serde_json::to_string(&accordcode_domain::StreamEvent::VendorReasoningDelta {
+                text: "preview".into()
+            })
+            .is_err()
+        );
     }
 
     #[test]

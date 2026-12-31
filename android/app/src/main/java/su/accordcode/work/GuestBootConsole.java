@@ -14,6 +14,10 @@ final class GuestBootConsole {
         ROOT_MOUNTED("Debian root filesystem mounted…"),
         SYSTEMD("Debian system services starting…"),
         CLOUD_INIT("Debian initial boot configuration…"),
+        CLOUD_INIT_LOCAL("Debian local setup…"),
+        CLOUD_INIT_NETWORK("Debian network setup…"),
+        CLOUD_INIT_CONFIG("Debian user/config setup…"),
+        CLOUD_INIT_FINAL("Debian final setup…"),
         PROVISIONING("Debian provisioning service starting…");
         final String label;
         Stage(String label){this.label=label;}
@@ -83,7 +87,14 @@ final class GuestBootConsole {
         if(s.contains("run /sbin/init as init process")||s.contains("run /init as init process"))evidence(Evidence.INIT_PROCESS);
         if(s.contains("datasource")&&s.contains("nocloud"))evidence(Evidence.CLOUD_INIT_DATASOURCE);
         if(s.contains("systemd[1]:")||s.contains("welcome to debian"))stage(Stage.SYSTEMD);
-        if((s.contains("cloud-init v.")||s.contains("cloud-init["))&&(s.contains("running")||s.contains("finished")))stage(Stage.CLOUD_INIT);
+        if((s.contains("cloud-init v.")||s.contains("cloud-init["))&&(s.contains("running")||s.contains("finished"))){
+            stage(Stage.CLOUD_INIT);
+            if(s.contains("'init-local'"))stage(Stage.CLOUD_INIT_LOCAL);
+            else if(s.contains("'init'"))stage(Stage.CLOUD_INIT_NETWORK);
+            else if(s.contains("'modules:config'"))stage(Stage.CLOUD_INIT_CONFIG);
+            else if(s.contains("'modules:final'"))stage(Stage.CLOUD_INIT_FINAL);
+        }
+        if(s.equals("accord_boot: fast-launcher"))stage(Stage.PROVISIONING);
         if((s.contains("accordcode-provision")||s.contains("accordcode-offline-install"))&&
                 (s.contains("starting")||s.contains("started")))stage(Stage.PROVISIONING);
     }

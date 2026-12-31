@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import stat
 import subprocess as sp
 import sys
 import tarfile
@@ -27,6 +28,10 @@ GPG = "/usr/bin/gpg"
 # Avoid unbounded downloads or tar expansion on a phone: 2 GiB installed.
 LIMIT = 1024 * 1024 * 1024
 EXPANDED_LIMIT = 2 * LIMIT
+CLAUDE_MIN_MIB = 2048
+# Account for kernel-reserved memory on a 2 GiB guest. 4 GiB remains recommended.
+CLAUDE_MIN_TOTAL_MIB = 1900
+INSTALL_STAGE = "preflight"
 PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
@@ -42,25 +47,53 @@ def digest(s):
     return s
 
 
+class DownloadInterrupted(RuntimeError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"Download interrupted (curl {code}). Check network and retry.")
+
+
+def download_error_code(code):
+    if code in (5, 6):
+        return "dns"
+    if code == 7:
+        return "connect"
+    if code == 28:
+        return "timeout"
+    if code in (35, 51, 58, 60, 77):
+        return "tls"
+    if code == 22:
+        return "http"
+    return "network"
+
+
 def download(url, dest, maximum):
     # Fixed HTTPS official origins only. CDN redirects are HTTPS only, artifact
     # contents are checked against release metadata before any execution.
     if not url.startswith(("https://api.github.com/repos/", "https://github.com/",
                            "https://downloads.claude.ai/")):
         raise RuntimeError("Unsupported download origin")
+    # Metadata/keys are small; do not make a failed metadata request wait as
+    # long as a full binary. The actual binary keeps the slow-network budget.
+    max_seconds = 90 if maximum <= 8 * 1024 * 1024 else 900
     command = ["curl", "--disable", "--proto", "=https", "--proto-redir", "=https",
             "--location", "--max-redirs", "5", "--fail", "--silent", "--show-error",
-            "--connect-timeout", "20", "--max-time", "900", "--max-filesize", str(maximum),
-            "--user-agent", "AccordCode-Harness/1", "--output", str(dest), url]
+            "--connect-timeout", "20", "--max-time", str(max_seconds), "--max-filesize", str(maximum),
+            "--user-agent", "AccordCode-Harness/1", "--output", str(dest)]
+    http1 = False
     for attempt in range(2):
         try:
-            sp.run(command, check=True, timeout=920)
+            sp.run(command + (["--http1.1"] if http1 else []) + [url], check=True, timeout=max_seconds+20)
             break
         except sp.CalledProcessError as error:
-            if error.returncode not in (6, 7, 18, 28, 52, 55, 56):
+            # Retry a transient handshake or exhausted HTTP/2 stream once.
+            # Certificate and signature errors remain fatal; TLS verification
+            # and HTTPS-only redirects are unchanged on both attempts.
+            if error.returncode not in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92):
                 raise
             if attempt:
-                raise RuntimeError(f"Download interrupted (curl {error.returncode}). Check network and retry.") from error
+                raise DownloadInterrupted(error.returncode) from error
+            http1 = error.returncode in (16, 92)
             dest.unlink(missing_ok=True)
     if dest.stat().st_size > maximum:
         raise RuntimeError("Download exceeds limit")
@@ -273,10 +306,10 @@ def status(root, bindir, client):
     if not receipt:
         present = (bindir / client).exists() or (bindir / client).is_symlink() or shutil.which(client)
         receipt = {"client": client, "state": "external" if present else "not_installed"}
-    # A 4 GiB assigned VM reports slightly less after kernel reservation.
-    memory_ok = client != "claude" or memory_mib() >= 3900
+    # A 2 GiB assigned VM reports slightly less after kernel reservation.
+    memory_ok = client != "claude" or memory_mib() >= CLAUDE_MIN_TOTAL_MIB
     return receipt | {"launch_ready": receipt["state"] == "managed" and memory_ok, "memory_ok": memory_ok,
-                      "minimum_guest_mib": 4096 if client == "claude" else None}
+                      "minimum_guest_mib": CLAUDE_MIN_MIB if client == "claude" else None}
 
 
 def clean_env(client):
@@ -296,7 +329,60 @@ def clean_env(client):
     return env
 
 
+def generation_manifest(root):
+    """Fingerprint a real, private tree without following links.
+    Used only for a verified staged release and a same-named orphan left by
+    interrupted activation. Never replace or delete an old generation.
+    """
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise RuntimeError("Unsafe existing generation directory")
+    result = {}
+    for path in root.rglob("*"):
+        info = path.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise RuntimeError("Unsafe existing generation permissions")
+        rel = path.relative_to(root)
+        if stat.S_ISDIR(info.st_mode):
+            result[rel] = ("dir",)
+        elif stat.S_ISREG(info.st_mode):
+            with path.open("rb") as f:
+                checksum = hashlib.file_digest(f, "sha256").hexdigest()
+            result[rel] = ("file", info.st_size, stat.S_IMODE(info.st_mode)&0o111, checksum)
+        else:
+            raise RuntimeError("Unsafe existing generation entry")
+    return result
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_generation(root):
+    """Persist all checked files and directories before the launch link."""
+    directories = [root]
+    for path in root.rglob("*"):
+        if path.is_dir() and not path.is_symlink():
+            directories.append(path)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise RuntimeError("Unsafe generation file")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    for path in sorted(directories,key=lambda d:len(d.parts),reverse=True):
+        fsync_dir(path)
+
+
 def install(root, bindir, client, requested, arch):
+    global INSTALL_STAGE
+    INSTALL_STAGE = "preflight"
     private_dir(root)
     private_dir(bindir)
     base = root / client
@@ -306,22 +392,26 @@ def install(root, bindir, client, requested, arch):
         raise RuntimeError("Existing external installation is not managed; refusing to overwrite")
     if not (link.exists() or link.is_symlink()) and shutil.which(client):
         raise RuntimeError("Existing external installation is on PATH; refusing to shadow")
-    if shutil.disk_usage(base).free < 2 * LIMIT:
-        raise RuntimeError("At least 2 GiB free guest disk is required for a safe staged install")
     with tempfile.TemporaryDirectory(prefix=".install-", dir=base) as tempname:
         temp = Path(tempname)
+        INSTALL_STAGE = "release"
         print(f"Resolving {client} official stable release...", file=sys.stderr, flush=True)
         release = claude_release(requested, arch, temp) if client == "claude" else github(client, requested, arch, temp)
         resolved, expected, url, size, provenance = release
         current = managed(root, bindir, client)
         if current and current["version"] == resolved and current["sha256"] == expected:
             return current
+        if shutil.disk_usage(base).free < 2 * LIMIT:
+            raise RuntimeError("At least 2 GiB free guest disk is required for a safe staged install")
         archive = temp / "asset"
+        INSTALL_STAGE = "download"
         print(f"Downloading {client} {resolved}...", file=sys.stderr, flush=True)
         download(url, archive, size or LIMIT)
         if size is not None and archive.stat().st_size != size:
             raise RuntimeError("Official release size mismatch")
+        INSTALL_STAGE = "verify"
         check(archive, expected)
+        INSTALL_STAGE = "unpack"
         stage = temp / "release"
         if client == "claude":
             stage.mkdir(mode=0o700)
@@ -348,16 +438,27 @@ def install(root, bindir, client, requested, arch):
         probe_home.mkdir(mode=0o700)
         probe_env = {"HOME": str(probe_home), "PATH": "/usr/local/bin:/usr/bin:/bin",
                      "LANG": "C.UTF-8", "DISABLE_UPDATES": "1", "OPENCODE_DISABLE_AUTOUPDATE": "true"}
+        INSTALL_STAGE = "probe"
         result = sp.run([str(binary), "--version"], cwd=temp, env=probe_env,
-                        stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=120, check=True)
+                        stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=300, check=True)
         if not re.search(r"(?<![0-9.])" + re.escape(resolved) + r"(?![0-9.])", result.stdout):
             raise RuntimeError("CLI does not report expected version")
+        INSTALL_STAGE = "activate"
         receipt = {"client": client, "version": resolved, "sha256": expected, "provenance": provenance}
         (stage / "accordcode-receipt.json").write_text(json.dumps(receipt) + "\n")
         generation = base / f"{resolved}-{expected}"
         if generation.exists() or generation.is_symlink():
-            raise RuntimeError("Existing generation found; refusing to replace possible active installation")
-        stage.rename(generation)
+            # If shutdown interrupted the last activation after the durable
+            # rename, an identical generation may be safely reused. Compare
+            # every file against the fresh checksum-verified stage, not just
+            # its locally stored receipt. Never overwrite an unknown tree.
+            if generation_manifest(generation) != generation_manifest(stage):
+                raise RuntimeError("Existing generation differs from verified release; refusing to overwrite")
+            sync_generation(generation)
+        else:
+            sync_generation(stage)
+            stage.rename(generation)
+            fsync_dir(base)
         # A previous generation stays untouched; running processes retain it.
         tmp_link = bindir / (".accord-harness-" + __import__("secrets").token_hex(16))
         tmp_link.symlink_to(generation / layout(client))
@@ -365,6 +466,7 @@ def install(root, bindir, client, requested, arch):
             if (link.exists() or link.is_symlink()) and not managed(root, bindir, client):
                 raise RuntimeError("External installation appeared while downloading")
             os.replace(tmp_link, link)
+            fsync_dir(bindir)
         finally:
             tmp_link.unlink(missing_ok=True)
         return receipt | {"state": "managed"}
@@ -373,8 +475,8 @@ def install(root, bindir, client, requested, arch):
 def run_cli(root, bindir, client, project, login):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RuntimeError("Open a foreground guest terminal for the native CLI")
-    if client == "claude" and memory_mib() < 3900:
-        raise RuntimeError("Claude Code officially requires 4 GiB RAM; increase the guest's assigned memory only after checking phone capacity")
+    if client == "claude" and memory_mib() < CLAUDE_MIN_TOTAL_MIB:
+        raise RuntimeError("Claude Code needs at least 2 GiB in AccordCode experimental mode; 4 GiB is recommended")
     if not managed(root, bindir, client):
         raise RuntimeError("Install this harness first, or launch your external installation yourself")
     projects = Path.home() / "Projects"
@@ -400,6 +502,7 @@ def main():
     for action in ("install", "update"):
         s = sub.add_parser(action); s.add_argument("client", choices=CLIENTS)
         s.add_argument("--version", default="latest"); s.add_argument("--yes", action="store_true")
+        s.add_argument("--json-errors", action="store_true", help=argparse.SUPPRESS)
     for action in ("run", "login"):
         s = sub.add_parser(action); s.add_argument("client", choices=CLIENTS)
         s.add_argument("--project", required=True)
@@ -426,10 +529,38 @@ def main():
         print(json.dumps(install(root, bindir, a.client, a.version, arch)))
 
 
+def failure_code(exc):
+    # Report only a fixed failure category, never subprocess args or stdout.
+    import errno
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "disk_space"
+    if isinstance(exc, DownloadInterrupted):
+        return download_error_code(exc.code)
+    if isinstance(exc, sp.CalledProcessError) and INSTALL_STAGE in ("release", "download"):
+        # A non-curl signature or metadata subprocess error remains release verification.
+        cmd=exc.cmd
+        if isinstance(cmd,(list,tuple)) and cmd and Path(str(cmd[0])).name=="curl":
+            return download_error_code(exc.returncode)
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        if msg.startswith("At least 2 GiB free"):
+            return "disk_space"
+        if msg.startswith("Download interrupted"):
+            return "network"
+    if isinstance(exc, sp.TimeoutExpired):
+        return "probe_timeout" if INSTALL_STAGE == "probe" else "network"
+    return {"preflight":"preflight", "release":"release", "download":"download",
+            "verify":"checksum", "unpack":"archive", "probe":"probe",
+            "activate":"activate"}.get(INSTALL_STAGE, "preflight")
+
+
 if __name__ == "__main__":
     try:
         main()
     except (RuntimeError, OSError, KeyError, TypeError, ValueError, tarfile.TarError, sp.SubprocessError) as exc:
         # Avoid printing raw subprocess command arguments or response bodies.
         print("Harness operation failed: " + (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__), file=sys.stderr)
+        if len(sys.argv) > 1 and sys.argv[1] in ("install", "update") and "--json-errors" in sys.argv:
+            print(json.dumps({"failure": failure_code(exc)}))
+            sys.exit(0)  # typed operation failure, not a verified receipt
         sys.exit(1)

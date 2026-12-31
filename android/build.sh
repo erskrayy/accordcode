@@ -36,8 +36,14 @@ if [ "${ACCORD_REQUIRE_EMBEDDED_LINUX:-0}" = "1" ]; then
   done
 fi
 "$tools/aapt2" compile --dir app/src/main/res -o "$tmp/resources.zip"
+asset_flags=()
+if [ -f app/src/main/assets/embedded-guest/fast-image.qcow2 ]; then
+  # QCOW2 clusters and .deb files already contain compression. Store the
+  # prepared assets without an additional APK decompression pass.
+  asset_flags+=(-0 qcow2 -0 tar)
+fi
 "$tools/aapt2" link --manifest app/src/main/AndroidManifest.xml -I "$platform" \
-  --custom-package su.accordcode.work --java "$tmp/gen" -A app/src/main/assets -o "$tmp/resources.apk" "$tmp/resources.zip"
+  --custom-package su.accordcode.work --java "$tmp/gen" -A app/src/main/assets "${asset_flags[@]}" -o "$tmp/resources.apk" "$tmp/resources.zip"
 mapfile -d '' sources < <(find app/src/main/java "$tmp/gen" -name '*.java' -print0)
 javac -encoding UTF-8 --release 8 -classpath "$platform" -d "$tmp/classes" "${sources[@]}"
 jar cf "$tmp/classes.jar" -C "$tmp/classes" .
@@ -58,7 +64,16 @@ fi
 if [ -n "${ACCORD_ANDROID_SIGNING_KEYSTORE:-}" ]; then
   [ -f "$ACCORD_ANDROID_SIGNING_KEYSTORE" ] || { echo "Signing keystore missing" >&2; exit 1; }
   # apksigner prompts securely when needed; no password in args, logs or source.
-  "$tools/apksigner" sign --ks "$ACCORD_ANDROID_SIGNING_KEYSTORE" --out "$tmp/signed.apk" "$tmp/aligned.apk"
+  if [ -n "${ACCORD_ANDROID_SIGNING_PASS_FILE:-}" ]; then
+    [ -s "$ACCORD_ANDROID_SIGNING_PASS_FILE" ] && [ -n "${ACCORD_ANDROID_SIGNING_ALIAS:-}" ] || { echo "Signing pass file or alias missing" >&2; exit 1; }
+    # The signer reads both streams independently. Never expose the passphrase
+    # to process arguments, logs, or the source archive.
+    (umask 077; cp -- "$ACCORD_ANDROID_SIGNING_PASS_FILE" "$tmp/key-password")
+    "$tools/apksigner" sign --ks "$ACCORD_ANDROID_SIGNING_KEYSTORE" --ks-key-alias "$ACCORD_ANDROID_SIGNING_ALIAS" \
+      --ks-pass "file:$ACCORD_ANDROID_SIGNING_PASS_FILE" --key-pass "file:$tmp/key-password" --out "$tmp/signed.apk" "$tmp/aligned.apk"
+  else
+    "$tools/apksigner" sign --ks "$ACCORD_ANDROID_SIGNING_KEYSTORE" --out "$tmp/signed.apk" "$tmp/aligned.apk"
+  fi
 else
   key="$build/development.keystore"
   if [ ! -e "$key" ]; then

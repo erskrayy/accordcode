@@ -172,3 +172,23 @@ Desktop API использует SafeAuto: только проверенные �
 модального окна. Внешние/опасные и нераспознанные действия требуют
 одноразового решения (`permission_request.one_time: true`). Сохранённые
 правила allow не обходят эту проверку, а deny сохраняет приоритет.
+
+### Local administrator OAuth (API v1)
+Only a loopback-bound engine with its administrator token serves these operations.
+POST `/api/v1/desktop/oauth/openrouter/begin` with `{"name":"OpenRouter","model_ids":["provider/model"]}` returns a random attempt ID, vendor authorization URL, and 600-second lifetime. The server stores only one pending verifier in volatile memory.
+POST `/api/v1/desktop/oauth/openrouter/finish` with `{"id":"...","code":"..."}` consumes the attempt once before exchange, creates a new connection using the fixed OpenRouter HTTPS endpoint, and returns metadata only. Never log the body or retry an uncertain exchange.
+POST `/api/v1/desktop/oauth/openrouter/cancel` with that ID discards its pending verifier. Wrong, expired, used, or superseded attempts cannot exchange a code. Existing connections are not modified or activated automatically.
+
+### Routine commands and full-access approval
+The owner-selected full-access mode is a ceiling, not an unconditional grant.
+Direct read-only inspection commands (pwd, bounded ls/cat/head/tail/wc/stat, Git
+status and summary-only diff with fixed safety flags) are recognized by a
+literal argv allowlist and launched without shell expansion, in a separate
+read-only and networkless namespace. Ordinary exact project-file reads, new
+text files and nonempty exact edits may run locally. Deletes, moves, overwrites,
+sensitive/outside-project paths, interactive terminal input, network commands,
+build scripts and ambiguous/compound shell commands require fresh approval.
+Explicit deny rules win even if a path uses a different absolute/relative
+spelling. No stored allow rule may authorize a dangerous full-access action.
+Privilege-escalation commands are rejected before approval and shell children
+must have NoNewPrivs=1. The native vendor clients have their own permissions.

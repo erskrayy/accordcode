@@ -224,6 +224,9 @@ fn spawn_prompt(state: Arc<AcpState>, id: Value, session_id: String, text: Strin
                         );
                     }
                     "reasoning_delta" => {
+                        if value["vendor_live_only"] == true {
+                            continue;
+                        }
                         let text = value
                             .get("text")
                             .and_then(Value::as_str)

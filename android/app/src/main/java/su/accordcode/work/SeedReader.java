@@ -17,8 +17,13 @@ final class SeedReader {
     /** An installed prior release may lack the entire new signed-asset group.
      * Partial groups, unknown files and excess sizes are still rejected. */
     static void extract(File source,Map<String,File> requested,Map<String,Long> required,Map<String,Long> optional,RuntimeFiles.Progress progress)throws IOException{
+        extract(source,requested,required,Collections.singletonList(optional),progress);
+    }
+    /** Independent optional groups preserve all-or-none validation for each
+     * generation of signed guest assets, including older harness-only seeds. */
+    static void extract(File source,Map<String,File> requested,Map<String,Long> required,List<Map<String,Long>> groups,RuntimeFiles.Progress progress)throws IOException{
         Map<String,Long> limits=new LinkedHashMap<>(required);
-        for(Map.Entry<String,Long> e:optional.entrySet())if(limits.put(e.getKey(),e.getValue())!=null)throw invalid();
+        for(Map<String,Long> group:groups)for(Map.Entry<String,Long> e:group.entrySet())if(limits.put(e.getKey(),e.getValue())!=null)throw invalid();
         try(RandomAccessFile disk=new RandomAccessFile(source,"r")){
             byte[] boot=new byte[Cidata.SECTOR];disk.readFully(boot);
             if(disk.length()!=(long)Cidata.SECTORS*Cidata.SECTOR||u16(boot,11)!=Cidata.SECTOR||(boot[13]&255)!=Cidata.SPC||
@@ -68,7 +73,11 @@ final class SeedReader {
                     if(out!=null)out.getFD().sync();
                 }
             }
-            if(name!=null||!(seen.equals(required.keySet())||seen.equals(limits.keySet()))||!seen.containsAll(requested.keySet()))throw invalid();
+            if(name!=null||!seen.containsAll(required.keySet())||!seen.containsAll(requested.keySet()))throw invalid();
+            for(Map<String,Long> group:groups){
+                boolean any=false;for(String key:group.keySet())if(seen.contains(key)){any=true;break;}
+                if(any&&!seen.containsAll(group.keySet()))throw invalid();
+            }
         }
     }
 }

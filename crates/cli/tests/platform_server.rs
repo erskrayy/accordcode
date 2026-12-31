@@ -484,6 +484,68 @@ fn server_health_auth_web_devices_and_limits() {
             );
         }
     }
+    let oauth = "/api/v1/desktop/oauth/openrouter";
+    let begin = format!("{oauth}/begin");
+    let finish = format!("{oauth}/finish");
+    let cancel = format!("{oauth}/cancel");
+    let form = r#"{"name":"OpenRouter test","model_ids":["fixture/model"]}"#;
+    assert_eq!(
+        request(port, "POST", &begin, Some(device_token), Some(form)).0,
+        403
+    );
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            &begin,
+            Some(token),
+            Some(r#"{"name":"x","model_ids":["x"],"base_url":"https://evil.invalid"}"#)
+        )
+        .0,
+        400
+    );
+    let (status, response) = request(port, "POST", &begin, Some(token), Some(form));
+    assert_eq!(status, 200);
+    let first: serde_json::Value = serde_json::from_str(&response).unwrap();
+    let first_id = first["id"].as_str().unwrap();
+    let url = url::Url::parse(first["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.host_str(), Some("openrouter.ai"));
+    assert!(!response.contains("code_verifier"));
+    let (status, response) = request(port, "POST", &begin, Some(token), Some(form));
+    assert_eq!(status, 200);
+    let second: serde_json::Value = serde_json::from_str(&response).unwrap();
+    let current_id = second["id"].as_str().unwrap();
+    assert_ne!(first_id, current_id);
+    let fake =
+        |id: &str| serde_json::json!({"id":id,"code":"https://invalid.example/code"}).to_string();
+    assert_eq!(
+        request(port, "POST", &finish, Some(token), Some(&fake(first_id))).0,
+        400
+    );
+    assert_eq!(
+        request(port, "POST", &finish, Some(token), Some(&fake(current_id))).0,
+        400
+    );
+    assert_eq!(
+        request(port, "POST", &finish, Some(token), Some(&fake(current_id))).0,
+        400
+    );
+    let (_, response) = request(port, "POST", &begin, Some(token), Some(form));
+    let third: serde_json::Value = serde_json::from_str(&response).unwrap();
+    let id = third["id"].as_str().unwrap();
+    let data = serde_json::json!({"id":id}).to_string();
+    assert_eq!(
+        request(port, "POST", &cancel, Some(device_token), Some(&data)).0,
+        403
+    );
+    assert_eq!(
+        request(port, "POST", &cancel, Some(token), Some(&data)).0,
+        200
+    );
+    assert_eq!(
+        request(port, "POST", &finish, Some(token), Some(&fake(id))).0,
+        400
+    );
     let add_connection = "/api/v1/desktop/connections";
     for (method, suffix) in [
         ("GET", ""),

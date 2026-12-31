@@ -11,6 +11,14 @@ import java.nio.charset.StandardCharsets;
 
 /** Authentication is sent only to the selected exact origin. No redirect is followed. */
 final class ApiClient {
+    /** Status only, deliberately no arbitrary response body or redirect URL. */
+    static final class HttpFailure extends IOException {
+        final int status;
+        HttpFailure(int status){
+            super(status==401||status==403?"Authorization rejected. Check token, code or device approval.":"Server returned HTTP "+status+".");
+            this.status=status;
+        }
+    }
     private final Endpoint endpoint;
     ApiClient(Endpoint endpoint) { this.endpoint = endpoint; }
 
@@ -40,7 +48,7 @@ final class ApiClient {
         conn.setRequestMethod(method);
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(8000);
-        conn.setReadTimeout(route.endsWith("/test") ? 40000 : 8000);
+        conn.setReadTimeout(route.endsWith("/test") || route.endsWith("/oauth/openrouter/finish") ? 40000 : 8000);
         conn.setRequestProperty("Accept", "application/json");
         conn.setUseCaches(false);
         if (token != null) {
@@ -58,8 +66,7 @@ final class ApiClient {
             int status = conn.getResponseCode();
             if (status < 200 || status > 299) {
                 // Do not relay arbitrary response bodies, redirects or URL-derived secrets to display/logs.
-                if (status == 401 || status == 403) throw new IOException("Authorization rejected. Check token, code or device approval.");
-                throw new IOException("Server returned HTTP " + status + ".");
+                throw new HttpFailure(status);
             }
             try (InputStream in = conn.getInputStream()) {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();

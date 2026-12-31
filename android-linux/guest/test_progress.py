@@ -121,12 +121,14 @@ class WorkerHandoffTest(unittest.TestCase):
             marker = base/"marker"
             engine, unit = base/"engine", base/"runtime.service"
             installed_bootstrap = base/"installed-bootstrap.py"
+            installed_harness=base/"installed-harness"
             source = (SOURCE.replace("/run/accord-seed", str(seed))
                       .replace("/run/accordcode-provision-worker-launcher", str(launcher))
                       .replace("/var/lib/accordcode-embedded/provisioned-v1", str(marker))
                       .replace("/usr/local/bin/accordcode", str(engine))
                       .replace("/etc/systemd/system/accordcode-embedded.service", str(unit))
                       .replace("/usr/local/lib/accordcode-embedded/bootstrap.py", str(installed_bootstrap))
+                      .replace("local installed=/usr/local/lib/accordcode name",f"local installed={installed_harness} name")
                       .replace("/dev/virtio-ports/accordcode.bootstrap", str(base/"serial")))
             entry = base/"provision.sh"
             entry.write_text(source)
@@ -162,9 +164,19 @@ class WorkerHandoffTest(unittest.TestCase):
             # Already-successful guest must not schedule another worker.
             marker.write_text("a"*64+"\n"); (seed/"engine.sha256").write_text("a"*64+"  accordcode-linux-aarch64\n"); engine.touch(); engine.chmod(0o755); unit.touch()
             installed_bootstrap.write_text("matching bootstrap"); (seed/"bootstrap.py").write_text("matching bootstrap"); (seed/"accordcode-embedded.service").touch()
+            installed_harness.mkdir()
+            for name in ("harness.py","harness_pty.py"):
+                (installed_harness/name).write_text("matching "+name)
+                (seed/name).write_text("matching "+name)
             log.write_text("")
             subprocess.run(["bash", str(entry)], check=True, env=env)
             self.assertEqual(log.read_text(), "systemctl start --no-block accordcode-embedded.service\n")
+            # A stale harness-only update must not bypass repair either.
+            (seed/"harness.py").write_text("replacement harness")
+            log.write_text("")
+            subprocess.run(["bash",str(entry)],check=True,env=env)
+            self.assertIn("--unit=accordcode-provision-worker.service",log.read_text())
+            (seed/"harness.py").write_text("matching harness.py")
             # A same engine hash with differing support files must not bypass repair.
             (seed/"bootstrap.py").write_text("replacement bootstrap")
             log.write_text("")

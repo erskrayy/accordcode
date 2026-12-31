@@ -8,12 +8,13 @@ import re
 import subprocess
 import urllib.parse
 import zipfile
+import tarfile
 
 parser = argparse.ArgumentParser()
 parser.add_argument("apk", type=Path)
 parser.add_argument("--build-tools", type=Path, required=True)
 parser.add_argument("--version", required=True)
-parser.add_argument("--package", choices=("su.accordcode.agent", "su.accordcode.agent.qa"), default="su.accordcode.agent")
+parser.add_argument("--package", choices=("su.accordcode.agent", "su.accordcode.agent.qa", "su.accordcode.agent.fastqa", "su.accordcode.agent.harnessqa"), default="su.accordcode.agent")
 parser.add_argument("--minimum-code", type=int, required=True)
 parser.add_argument("--certificate-sha256", required=True)
 parser.add_argument("--require-offline-manifest", action="store_true")
@@ -98,7 +99,7 @@ with zipfile.ZipFile(args.apk) as z:
         elf = f.read(20)
     require(elf[:4] == b"\x7fELF" and elf[4:6] == b"\x02\x01"
             and int.from_bytes(elf[18:20], "little") == 183, "Wrong guest engine ABI")
-    for name in ("user-data", "provision.sh", "accordcode-embedded.service", "bootstrap.py"):
+    for name in ("user-data", "provision.sh", "accordcode-embedded.service", "bootstrap.py", "network-config"):
         require(z.read(prefix + name) == (root / "android-linux/guest" / name).read_bytes(),
                 f"Shipped guest {name} differs from repository")
     harness_names = ("harness.py", "harness_pty.py")
@@ -143,6 +144,27 @@ with zipfile.ZipFile(args.apk) as z:
         require(re.fullmatch(r"/images/cloud/trixie/([0-9]{8}-[0-9]+)/debian-13-genericcloud-arm64-\1\.qcow2", image_path)
                 and isinstance(image["size"], int) and 0 < image["size"] <= 900*1024*1024
                 and re.fullmatch(r"[0-9a-f]{128}", image["sha512"]), "Malformed pinned Debian image")
+        fast_meta = prefix + "fast-image.manifest"
+        fast_disk = prefix + "fast-image.qcow2"
+        fast_packages = prefix + "fast-packages.tar"
+        require((fast_meta in fileset) == (fast_disk in fileset) == (fast_packages in fileset), "Incomplete bundled fast image")
+        if fast_meta in fileset:
+            fm = re.fullmatch(r"version=1\nbase=([a-f0-9]{128})\nengine=([a-f0-9]{64})\nsha512=([a-f0-9]{128})\nsize=([1-9][0-9]{0,10})\n", z.read(fast_meta).decode("ascii"))
+            require(fm and fm[1] == image["sha512"] and fm[2] == m[1] and int(fm[4]) == z.getinfo(fast_disk).file_size <= 900*1024*1024, "Fast image provenance/size mismatch")
+            with z.open(fast_disk) as f:
+                require(hashlib.file_digest(f, "sha512").hexdigest() == fm[3], "Fast image checksum mismatch")
+            package_lock = {p["filename"]: p for p in packages}
+            with z.open(fast_packages) as f, tarfile.open(fileobj=f, mode="r|") as tar:
+                seen = set()
+                for entry in tar:
+                    require(entry.isfile() and entry.name in package_lock and entry.name not in seen, "Unexpected fast package member")
+                    pinned = package_lock[entry.name]
+                    require(entry.size == pinned["size"], "Fast package size mismatch")
+                    with tar.extractfile(entry) as item:
+                        require(hashlib.file_digest(item, "sha256").hexdigest() == pinned["sha256"], "Fast package digest mismatch")
+                    seen.add(entry.name)
+                require(seen == set(package_lock), "Missing fast package member")
+            print("Prepared Debian fast image provenance, size, SHA512, and offline packages verified.")
         print(f"Signed APK Debian lock: {len(packages)} pinned upstream artifact references.")
     print("Guest engine and source assets verified.")
 print("RELEASE_APK_OK")

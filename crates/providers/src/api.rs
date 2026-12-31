@@ -53,7 +53,9 @@ pub(crate) async fn run<S: SecretStore + 'static>(
             TransportUpdate::Retry => Event::Reconnect { attempt: 1 },
             TransportUpdate::Stream(event) => match event {
                 StreamEvent::TextDelta { text, .. } => Event::Message { text },
-                StreamEvent::ReasoningDelta { .. } => return Err(invalid()),
+                StreamEvent::ReasoningDelta { .. } | StreamEvent::VendorReasoningDelta { .. } => {
+                    return Err(invalid());
+                }
                 StreamEvent::ToolStart {
                     block_index,
                     id,

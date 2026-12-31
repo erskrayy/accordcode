@@ -27,7 +27,7 @@ final class EmbeddedLinux {
     static final long MAX_IMAGE=900*1024*1024L;
     static final long MAX_ENGINE=64*1024*1024L;
     private static final String[] LEGACY_GUEST={"user-data","provision.sh","accordcode-embedded.service","bootstrap.py"};
-    private static final String[] GUEST={"user-data","provision.sh","accordcode-embedded.service","bootstrap.py","harness.py","harness_pty.py","harness.sha256"};
+    private static final String[] GUEST={"user-data","provision.sh","accordcode-embedded.service","bootstrap.py","harness.py","harness_pty.py","harness.sha256","network-config"};
     private static final SecureRandom RNG=new SecureRandom();
     private static final int GRACEFUL_SHUTDOWN_SECONDS=60;
     private static EmbeddedLinux instance;
@@ -37,11 +37,13 @@ final class EmbeddedLinux {
     volatile int percent=-1;
     volatile boolean busy,ready,stopping;
     volatile String token;
+    final HarnessJobs harnessJobs;
     private volatile Process qemu;
     private volatile LinuxFailure.Stage stage=LinuxFailure.Stage.STORAGE;
     private volatile PinnedDownload.Transfer downloads;
     private boolean forcedStop;
     private volatile LocalSocket bootstrap;
+    private volatile AndroidDnsRelay dnsRelay;
     private volatile PowerManager.WakeLock setupWakeLock;
     private volatile boolean initialSetup,repairRequested,guestPhaseReceived;
     private String targetEngine,expectedBootstrap;
@@ -72,7 +74,11 @@ final class EmbeddedLinux {
             case "kernel":text="Debian kernel starting";break;
             case "root":text="Debian root filesystem mounted";break;
             case "systemd":text="Debian system services starting";break;
-            case "cloud-init":text="Debian cloud-init starting";break;
+            case "cloud-init":text="Debian cloud-init";break;
+            case "cloud-init-local":text="Debian local setup";break;
+            case "cloud-init-network":text="Debian network setup";break;
+            case "cloud-init-config":text="Debian user setup";break;
+            case "cloud-init-final":text="Debian final setup";break;
             case "provisioning":text="Debian provisioning service starting";break;
             case "panic":bootConsoleError="Debian kernel reported a boot failure";return;
             case "rootfs":bootConsoleError="Debian kernel could not mount its root filesystem";return;
@@ -96,11 +102,13 @@ final class EmbeddedLinux {
     }
     private File readyMarker(){return new File(root,"guest-ready-v3");}
     private File seedMarker(){return new File(root,"seed-v3.sha256");}
+    private File fastBootSeedMarker(){return new File(root,"seed-fastboot-v1.sha256");}
     private File seedBackup(){return new File(root,"seed-before-v3.img");}
     private File upgradeBackup(){return new File(root,"seed-before-engine-upgrade.img");}
     private File upgradeMarker(){return new File(root,"engine-upgrade-pending.sha256");}
     private File seededEngineMarker(){return new File(root,"seed-engine.sha256");}
     private File readyEngineMarker(){return new File(root,"ready-engine.sha256");}
+    private File seededSupportMarker(){return new File(root,"seed-support-v1.sha256");}
     private String readHashMarker(File f)throws IOException{
         if(!f.isFile())return null;
         if(f.length()>128)throw new IOException("Linux failed: invalid engine upgrade state; existing disk preserved.");
@@ -127,9 +135,15 @@ final class EmbeddedLinux {
         }
         return RuntimeFiles.hex(digest.digest());
     }
+    private String bundledSupportHash()throws IOException{
+        return SeedSupportHash.compute(GUEST,name->context.getAssets().open("embedded-guest/"+name));
+    }
+    private boolean supportChanged()throws IOException{
+        return SeedSupportHash.changed(readHashMarker(seededSupportMarker()),bundledSupportHash());
+    }
     private boolean requiresEngineSetup(){
         if(existingLegacy())return false;
-        try{return repairAttestationMarker().isFile()||upgradeMarker().isFile()||!bundledEngineHash().equals(readHashMarker(readyEngineMarker()));}
+        try{return repairAttestationMarker().isFile()||upgradeMarker().isFile()||!fastBootSeedMarker().isFile()||supportChanged()||!bundledEngineHash().equals(readHashMarker(readyEngineMarker()));}
         catch(IOException failure){return true;}
     }
     boolean setupActive(){return initialSetup&&busy&&!ready&&!stopping;}
@@ -147,6 +161,19 @@ final class EmbeddedLinux {
         if(lock!=null)try{if(lock.isHeld())lock.release();}catch(RuntimeException ignored){}
     }
     private EmbeddedLinux(Context c){
+        // The journal lives outside backups and the Linux disk; resetting the VM never
+        // clears its unresolved operations. Use a directory fd for durable rename on Android.
+        harnessJobs=new HarnessJobs(c.getNoBackupFilesDir(),dir->{
+            try{
+                java.io.FileDescriptor fd=android.system.Os.open(dir.getAbsolutePath(),
+                    android.system.OsConstants.O_RDONLY,0);
+                try{
+                    if(!android.system.OsConstants.S_ISDIR(android.system.Os.fstat(fd).st_mode))
+                        throw new IOException("Invalid installer journal directory");
+                    android.system.Os.fsync(fd);
+                }finally{android.system.Os.close(fd);}
+            }catch(android.system.ErrnoException e){throw new IOException("Cannot sync installer journal",e);}
+        });
         context=c;root=new File(c.getFilesDir(),"linux");disk=new File(root,"disk.qcow2");seed=new File(root,"seed.img");
         nativeDir=new File(c.getApplicationInfo().nativeLibraryDir);data=new File(root,"qemu-data");
         socket=new File(c.getFilesDir(),"boot.sock");qmpSocket=new File(c.getFilesDir(),"qmp.sock");
@@ -167,9 +194,44 @@ final class EmbeddedLinux {
     private RuntimeManifest runtimeManifest()throws Exception{
         try(InputStream in=context.getAssets().open(RuntimeManifest.ASSET)){return RuntimeManifest.read(in);}
     }
+    private PreparedImage preparedImage(RuntimeManifest manifest,String engine)throws IOException{
+        String[] entries=context.getAssets().list("embedded-guest");
+        if(entries==null||!Arrays.asList(entries).contains("fast-image.manifest"))return null;
+        try(InputStream stream=context.getAssets().open(PreparedImage.MANIFEST)){
+            return PreparedImage.parse(stream,manifest.image.hash,engine,RuntimeManifest.MAX_IMAGE);
+        }
+    }
+    private void stagePreparedImage(File base,PreparedImage image)throws Exception{
+        if(base.isFile()&&base.length()==image.size&&hash(base,"SHA-512").equals(image.sha512))return;
+        File partial=new File(base.getParentFile(),"fast-image.partial");
+        partial.delete();
+        java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-512");
+        long done=0;byte[] buffer=new byte[256*1024];
+        try{
+            RuntimeFiles.Progress update=progress("Preparing local Debian image");
+            try(InputStream in=context.getAssets().open(PreparedImage.ASSET);FileOutputStream out=new FileOutputStream(partial)){
+                for(int n;(n=in.read(buffer))!=-1;){
+                    cancelled();done+=n;if(done>image.size)throw new IOException("Bundled Linux image size mismatch.");
+                    digest.update(buffer,0,n);out.write(buffer,0,n);
+                    update.report(done,image.size);
+                }
+                out.getFD().sync();
+            }
+            if(done!=image.size||!RuntimeFiles.hex(digest.digest()).equals(image.sha512))
+                throw new IOException("Bundled Linux image checksum mismatch.");
+            RuntimeFiles.replace(partial,base);
+        }finally{partial.delete();}
+    }
     String installSummary(){
-        try{RuntimeManifest manifest=runtimeManifest();return "Download "+((manifest.image.size+manifest.packageBytes+RuntimeManifest.MIB-1)/RuntimeManifest.MIB)+" MiB of verified Debian files over HTTPS (including "+manifest.packages.size()+" offline Linux dependency packages). Wi-Fi recommended. First boot installs from the verified files without a second download. Setup can resume after cancellation. Needs at least 2 GiB free initially; the private disk can grow to 8 GiB. Existing projects are never replaced.";}
-        catch(Exception e){return "This APK has no valid pinned runtime manifest. Install Linux is unavailable until you use a complete release.";}
+        try{
+            RuntimeManifest manifest=runtimeManifest();
+            PreparedImage prepared=preparedImage(manifest,bundledEngineHash());
+            long mib=prepared==null?(manifest.image.size+manifest.packageBytes+RuntimeManifest.MIB-1)/RuntimeManifest.MIB:0;
+            android.app.ActivityManager.MemoryInfo memory=memoryInfo();
+            int cap=VmMemoryPolicy.maximumSafe(memory.totalMem,memory.availMem,memory.threshold);
+            int ram=VmMemoryPolicy.selected(memorySetting(),memory.totalMem,cap);
+            return "Debian ARM64"+(prepared==null?"":" · Fast image")+"\nDownload: "+mib+" MiB"+(prepared==null?"":" (bundled)")+"\nFree storage: at least 2 GiB\nDisk limit: 8 GiB\nRAM: "+(ram==0?"Not enough free memory":ram+" MiB");
+        }catch(Exception e){return "Linux setup unavailable: verified runtime files missing.";}
     }
     static String secret(){byte[] b=new byte[32];RNG.nextBytes(b);return RuntimeFiles.hex(b);}
     private void cancelled()throws IOException{if(stopping||Thread.currentThread().isInterrupted())throw new IOException("Linux setup cancelled.");}
@@ -188,7 +250,7 @@ final class EmbeddedLinux {
     synchronized boolean start(Runnable ended){
         if(busy||ready||stopping)return false;
         if(!available()){status="Embedded runtime is missing from this APK or unsupported by this phone.";return false;}
-        busy=true;ready=false;stopping=false;forcedStop=false;token=null;downloads=new PinnedDownload.Transfer();
+        busy=true;ready=false;stopping=false;forcedStop=false;token=null;harnessJobs.reset(null);downloads=new PinnedDownload.Transfer();
         initialSetup=!readyMarker().isFile()||repairRequested||requiresEngineSetup();targetEngine=null;expectedBootstrap=null;upgradePending=false;upgradeAttested=false;previousAttestationSeen=false;guestPhaseReceived=false;bootDiagnostics=null;earlyKernelLog=null;bootConsolePhase=null;bootConsoleAt=0;bootConsoleError=null;keepSetupAwake();report("Preparing Linux…",-1);
         Thread t=new Thread(()->{
             String failure=null;
@@ -201,7 +263,7 @@ final class EmbeddedLinux {
                 Process p=qemu;boolean hadVm=p!=null;
                 synchronized(this){
                     if(p!=null&&p.isAlive()){stopping=true;busy=true;}
-                    ready=false;token=null;releaseSetupWakeLock();
+                    ready=false;token=null;harnessJobs.reset(null);releaseSetupWakeLock();
                 }
                 LocalSocket channel=bootstrap;
                 if(channel!=null)try{channel.close();}catch(IOException ignored){}
@@ -212,7 +274,8 @@ final class EmbeddedLinux {
                     else if(forcedStop)report("Linux stopped after a forced shutdown. Uncommitted guest writes may have been lost.",-1);
                     else if(userStopped&&!hadVm)report("Linux setup stopped. Saved downloads and projects are preserved.",-1);
                     else report("Linux stopped.",-1);
-                    qemu=null;bootstrap=null;downloads=null;busy=false;ready=false;stopping=false;token=null;initialSetup=false;repairRequested=false;releaseSetupWakeLock();
+                    if(dnsRelay!=null){dnsRelay.close();dnsRelay=null;}
+                    qemu=null;bootstrap=null;downloads=null;busy=false;ready=false;stopping=false;token=null;harnessJobs.reset(null);initialSetup=false;repairRequested=false;releaseSetupWakeLock();
                 }
                 ended.run();
             }}, "accordcode-linux");
@@ -324,6 +387,10 @@ final class EmbeddedLinux {
                     case ROOT_MOUNTED:reportBootConsole("root");break;
                     case SYSTEMD:reportBootConsole("systemd");break;
                     case CLOUD_INIT:reportBootConsole("cloud-init");break;
+                    case CLOUD_INIT_LOCAL:reportBootConsole("cloud-init-local");break;
+                    case CLOUD_INIT_NETWORK:reportBootConsole("cloud-init-network");break;
+                    case CLOUD_INIT_CONFIG:reportBootConsole("cloud-init-config");break;
+                    case CLOUD_INIT_FINAL:reportBootConsole("cloud-init-final");break;
                     case PROVISIONING:reportBootConsole("provisioning");break;
                 }
             }
@@ -396,7 +463,7 @@ final class EmbeddedLinux {
         Map<String,File> extracts=new LinkedHashMap<>();
         for(String name:new String[]{"meta-data","engine.sha256","accordcode-linux-aarch64",RuntimeManifest.PACKAGE_JSON,RuntimeManifest.PACKAGE_TAR})extracts.put(name,new File(stage,name));
         try{
-            SeedReader.extract(seed,extracts,limits,HarnessSeed.limits(),progress("Reading existing bootstrap seed"));
+            SeedReader.extract(seed,extracts,limits,Arrays.asList(HarnessSeed.limits(),Collections.singletonMap("network-config",4096L)),progress("Reading existing bootstrap seed"));
             String metadata=new String(Files.readAllBytes(extracts.get("meta-data").toPath()),StandardCharsets.UTF_8);
             if(!metadata.equals("instance-id: "+id+"\nlocal-hostname: accordcode\n"))throw new IOException("Linux failed: existing seed identity mismatch; original disk preserved.");
             if(!Arrays.equals(Files.readAllBytes(extracts.get(RuntimeManifest.PACKAGE_JSON).toPath()),manifest.bytes))throw new IOException("Linux failed: existing offline manifest mismatch; original disk preserved.");
@@ -419,7 +486,7 @@ final class EmbeddedLinux {
             inputs.put("accordcode-linux-aarch64",packagedEngine);inputs.put("engine.sha256",packagedHash);
             stage(LinuxFailure.Stage.BUILD_SEED);Cidata.create(replacement,inputs,progress("Rebuilding verified Linux bootstrap"));
             cancelled();report("Checking repaired bootstrap image…",-1);
-            limits.putAll(HarnessSeed.limits());
+            limits.putAll(HarnessSeed.limits());limits.put("network-config",4096L);
             SeedReader.extract(replacement,Collections.emptyMap(),limits,(a,b)->cancelled());
             String sha=hash(replacement,"SHA-256");cancelled();
             File backup=migrate?upgradeBackup():seedBackup();
@@ -444,7 +511,8 @@ final class EmbeddedLinux {
             // and a rebuild on next start; a stale old service cannot get credentials.
             writeRepairAttestation(trustedHash,bundledBootstrapHash());
             RuntimeFiles.replace(replacement,seed);RuntimeFiles.replace(marker,seedMarker());
-            writeHashMarker(seededEngineMarker(),trustedHash);
+            writeHashMarker(seededEngineMarker(),trustedHash);writeHashMarker(fastBootSeedMarker(),sha);
+            writeHashMarker(seededSupportMarker(),bundledSupportHash());
             report(migrate?"Engine upgrade prepared · original disk and keyring preserved":"Repaired Linux bootstrap · original disk and keyring preserved",-1);
         }finally{
             replacement.delete();File[] files=stage.listFiles();if(files!=null)for(File file:files)if(file.isFile())file.delete();stage.delete();
@@ -468,44 +536,64 @@ final class EmbeddedLinux {
             // precise released seed and rebuild once, without replacing their disk.
             boolean migrate=pending!=null||!targetEngine.equals(seeded);
             upgradePending=migrate;
-            if(migrate&&(rebuild||repairRequested||repairPending!=null))repairSeed(true);
-            else if(!migrate&&(repairRequested||repairPending!=null||(!readyMarker().isFile()&&!seedMarker().isFile())))repairSeed(false);
+            boolean supportChanged=supportChanged();
+            if(migrate&&(rebuild||repairRequested||repairPending!=null||supportChanged))repairSeed(true);
+            else if(!migrate&&(repairRequested||repairPending!=null||supportChanged||!fastBootSeedMarker().isFile()||(!readyMarker().isFile()&&!seedMarker().isFile())))repairSeed(false);
             return;
         }
         targetEngine=bundledEngineHash();
         RuntimeManifest manifest=runtimeManifest();
+        PreparedImage prepared=preparedImage(manifest,targetEngine);
+        long imageSize=prepared==null?manifest.image.size:prepared.size;
         File cache=new File(root,"downloads-v2"), stage=new File(root,"seed-staging-v2");mkdir(cache);mkdir(stage);
         // Only generated, uncommitted install outputs are cleaned. Keep resumable
         // image/package bytes. A pre-existing mutable disk returned above.
         new File(root,"disk.partial").delete();new File(root,"seed.partial").delete();
         File[] stale=stage.listFiles();if(stale!=null)for(File file:stale)if(file.isFile())file.delete();
-        File base=new File(cache,manifest.image.filename),pkgDir=new File(cache,"packages");mkdir(pkgDir);
+        File base=new File(cache,prepared==null?manifest.image.filename:"debian-fast-"+prepared.sha512.substring(0,16)+".qcow2"),pkgDir=new File(cache,"packages");mkdir(pkgDir);
         // Conservative initial budget; account for resumable verified/prefix data to
         // avoid blocking a retry simply because its own download consumed storage.
-        long retained=base.isFile()?Math.min(base.length(),manifest.image.size):Math.min(PinnedDownload.partial(base,manifest.image.hash).length(),manifest.image.size);
+        long retained=base.isFile()?Math.min(base.length(),imageSize):prepared==null?Math.min(PinnedDownload.partial(base,manifest.image.hash).length(),imageSize):0;
         for(RuntimeManifest.Artifact pkg:manifest.packages){
             File f=new File(pkgDir,pkg.filename);
             retained+=f.isFile()?Math.min(f.length(),pkg.size):Math.min(PinnedDownload.partial(f,pkg.hash).length(),pkg.size);
         }
         long minimum=2L*1024*1024*1024;
-        long required=Math.max(minimum-retained,manifest.image.size*2+manifest.packageBytes*3+256*RuntimeManifest.MIB-retained);
+        long required=Math.max(minimum-retained,imageSize*(prepared==null?2:1)+manifest.packageBytes*3+256*RuntimeManifest.MIB-retained);
         if(new StatFs(root.getPath()).getAvailableBytes()<required)throw new IOException("Linux needs "+((required+RuntimeManifest.MIB-1)/RuntimeManifest.MIB)+" MiB free space to continue setup.");
         stage(LinuxFailure.Stage.DOWNLOAD_IMAGE);report("Downloading verified Debian image…",-1);
         PinnedDownload.Transfer transfer=downloads;
-        transfer.fetch(manifest.image.url,base,manifest.image.algorithm,manifest.image.hash,manifest.image.size,progress("Debian image"));
-        cancelled();stage(LinuxFailure.Stage.DOWNLOAD_PACKAGES);report("Downloading verified offline dependencies…",-1);
-        LinkedHashMap<String,File> packages=new LinkedHashMap<>();long complete=0;int index=0;
-        for(RuntimeManifest.Artifact pkg:manifest.packages){
-            cancelled();File file=new File(pkgDir,pkg.filename);final long prior=complete;final int number=++index;
-            RuntimeFiles.Progress packageProgress=(done,total)->{
-                cancelled();report("Linux packages "+number+"/"+manifest.packages.size()+" · "+((prior+done)/RuntimeManifest.MIB)+" / "+((manifest.packageBytes+RuntimeManifest.MIB-1)/RuntimeManifest.MIB)+" MiB",(int)((prior+done)*100/manifest.packageBytes));};
-            try{transfer.fetch(pkg.url,file,pkg.algorithm,pkg.hash,pkg.size,packageProgress);}
-            catch(PinnedDownload.Unavailable unavailable){if(pkg.fallback==null)throw unavailable;transfer.fetch(pkg.fallback,file,pkg.algorithm,pkg.hash,pkg.size,packageProgress);}
-            packages.put(pkg.filename,file);complete+=pkg.size;
-        }
-        stage(LinuxFailure.Stage.BUILD_SEED);report("Preparing offline Linux packages…",-1);
+        if(prepared==null)transfer.fetch(manifest.image.url,base,manifest.image.algorithm,manifest.image.hash,manifest.image.size,progress("Debian image"));
+        else{report("Preparing local Debian image…",-1);stagePreparedImage(base,prepared);}
+        cancelled();stage(LinuxFailure.Stage.DOWNLOAD_PACKAGES);
+        LinkedHashMap<String,File> packages=new LinkedHashMap<>();
         File packageTar=new File(stage,RuntimeManifest.PACKAGE_TAR),tarPart=new File(stage,RuntimeManifest.PACKAGE_TAR+".partial");
-        PackageTar.create(tarPart,packages,progress("Preparing offline packages"));RuntimeFiles.replace(tarPart,packageTar);
+        if(prepared!=null){
+            report("Verifying bundled Debian packages…",-1);
+            try{
+                long total=0,max=manifest.packageBytes+1024*1024;
+                try(InputStream in=context.getAssets().open(PreparedImage.PACKAGES);FileOutputStream out=new FileOutputStream(tarPart)){
+                    byte[] block=new byte[128*1024];for(int n;(n=in.read(block))!=-1;){
+                        cancelled();total+=n;if(total>max)throw new IOException("Bundled Debian packages exceed verified size.");out.write(block,0,n);
+                    }out.getFD().sync();
+                }
+                SeedPackageVerifier.verify(tarPart,manifest,progress("Verifying local packages"));
+                RuntimeFiles.replace(tarPart,packageTar);
+            }finally{tarPart.delete();}
+        }else{
+            report("Downloading verified offline dependencies…",-1);
+            long complete=0;int index=0;
+            for(RuntimeManifest.Artifact pkg:manifest.packages){
+                cancelled();File file=new File(pkgDir,pkg.filename);final long prior=complete;final int number=++index;
+                RuntimeFiles.Progress packageProgress=(done,total)->{
+                    cancelled();report("Linux packages "+number+"/"+manifest.packages.size()+" · "+((prior+done)/RuntimeManifest.MIB)+" / "+((manifest.packageBytes+RuntimeManifest.MIB-1)/RuntimeManifest.MIB)+" MiB",(int)((prior+done)*100/manifest.packageBytes));};
+                try{transfer.fetch(pkg.url,file,pkg.algorithm,pkg.hash,pkg.size,packageProgress);}
+                catch(PinnedDownload.Unavailable unavailable){if(pkg.fallback==null)throw unavailable;transfer.fetch(pkg.fallback,file,pkg.algorithm,pkg.hash,pkg.size,packageProgress);}
+                packages.put(pkg.filename,file);complete+=pkg.size;
+            }
+            stage(LinuxFailure.Stage.BUILD_SEED);report("Preparing offline Linux packages…",-1);
+            PackageTar.create(tarPart,packages,progress("Preparing offline packages"));RuntimeFiles.replace(tarPart,packageTar);
+        }
         File packageManifest=new File(stage,RuntimeManifest.PACKAGE_JSON);
         try(FileOutputStream out=new FileOutputStream(packageManifest)){out.write(manifest.bytes);out.getFD().sync();}
         cancelled();report("Verifying bundled AccordCode engine…",-1);
@@ -528,11 +616,15 @@ final class EmbeddedLinux {
         String seedHash=hash(tempSeed,"SHA-256");cancelled();
         File seedVersion=new File(root,"seed-v3.partial");write(seedVersion,seedHash+"\n");RuntimeFiles.replace(tempSeed,seed);RuntimeFiles.replace(seedVersion,seedMarker());
         cancelled();File tempDisk=new File(root,"disk.partial");
-        stage(LinuxFailure.Stage.COPY_DISK);copyFile(base,tempDisk,"Preparing private virtual disk");
+        stage(LinuxFailure.Stage.COPY_DISK);
+        if(prepared==null)copyFile(base,tempDisk,"Preparing private virtual disk");
+        else RuntimeFiles.replace(base,tempDisk);
         resize(tempDisk);cancelled();
         File marker=new File(root,"runtime-v2.partial");write(marker,manifest.image.hash+"\n");RuntimeFiles.replace(marker,new File(root,"runtime-v2"));
+        if(prepared!=null){File provenance=new File(root,"prepared-image.partial");write(provenance,prepared.sha512+"\n");RuntimeFiles.replace(provenance,new File(root,"prepared-image.sha512"));}
         RuntimeFiles.replace(tempDisk,disk);
-        writeHashMarker(seededEngineMarker(),targetEngine);
+        writeHashMarker(seededEngineMarker(),targetEngine);writeHashMarker(fastBootSeedMarker(),seedHash);
+        writeHashMarker(seededSupportMarker(),bundledSupportHash());
         // Commit point: no code path replaces the mutable disk thereafter. The
         // package bundle remains in seed for a failed/retried first guest boot.
         base.delete();for(File file:packages.values())file.delete();pkgDir.delete();cache.delete();for(File f:stage.listFiles())f.delete();stage.delete();
@@ -628,6 +720,13 @@ final class EmbeddedLinux {
     int maximumSafeMemory(){android.app.ActivityManager.MemoryInfo m=memoryInfo();return VmMemoryPolicy.maximumSafe(m.totalMem,m.availMem,m.threshold);}
     int[] memoryChoices(){return VmMemoryPolicy.choices(maximumSafeMemory());}
     int memorySetting(){return context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).getInt("vm-memory-mib",0);}
+    boolean fullAccessSetting(){
+        return Boolean.TRUE.equals(context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).getAll().get("full-access"));
+    }
+    synchronized boolean setFullAccessSetting(boolean enabled){
+        if(busy||ready||stopping||enabled&&existingLegacy())return false;
+        return context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putBoolean("full-access",enabled).commit();
+    }
     synchronized boolean setMemorySetting(int mib){
         if(busy||ready||stopping||!VmMemoryPolicy.validChoice(mib,maximumSafeMemory()))return false;
         return context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putInt("vm-memory-mib",mib).commit();
@@ -642,6 +741,7 @@ final class EmbeddedLinux {
             upgradePending=true; // gate same-engine legacy readiness during support repair
         }
         writeResolver();
+        dnsRelay=AndroidDnsRelay.tryStart(context);
         try(ServerSocket probe=new ServerSocket()){probe.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"),8787));}
         catch(IOException e){throw new IOException("Local port 8787 is already occupied. Stop the other Linux engine first.");}
         if(previousQmpListening())throw new IOException("Linux failed to stop a previous VM safely. Existing disk was preserved.");
@@ -674,6 +774,9 @@ final class EmbeddedLinux {
         stage(LinuxFailure.Stage.WAIT_GUEST);awaitGuest(in,reader,wait,"ready",false);
         cancelled();stage(LinuxFailure.Stage.SEND_CREDENTIALS);wait.phase="Debian guest ready · negotiating secure connection";wait.progress=-1;showGuestWait(wait);
         JSONObject request=new JSONObject().put("version",1).put("token",bootToken).put("keyring",password).put("project",PROJECT);
+        // The private native owner confirmation is the only sender of this opt-in.
+        // Absent remains the legacy restricted wire shape.
+        if(fullAccessSetting()&&!legacy)request.put("full_access",true);
         out.write((request.toString()+"\n").getBytes(StandardCharsets.UTF_8));out.flush();password=null;bootEvent(BootDiagnostics.Event.CREDENTIALS_SENT);
         awaitGuest(in,reader,wait,"accepted",true);
         wait.phase="Starting secure keyring and AccordCode engine";wait.progress=-1;
@@ -692,7 +795,7 @@ final class EmbeddedLinux {
                 seedBackup().delete();
             }catch(IOException ignored){/* Keep backup and pending if readiness cannot be persisted. */}
             context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().remove("last-safe-failure").apply();
-            initialSetup=false;releaseSetupWakeLock();token=bootToken;ready=true;busy=false;report(existingLegacy()?"Linux is ready · existing preview environment preserved.":"Linux is ready.",100);
+            initialSetup=false;releaseSetupWakeLock();harnessJobs.reset(bootToken);token=bootToken;ready=true;busy=false;report(existingLegacy()?"Linux is ready · existing preview environment preserved.":"Linux is ready.",100);
         }
         stage(LinuxFailure.Stage.RUNNING);while(qemu.isAlive()){cancelled();Thread.sleep(1000);}
         if(!stopping&&qemu.exitValue()!=0)throw new IOException("Linux failed: QEMU exited unexpectedly while Linux was running.");

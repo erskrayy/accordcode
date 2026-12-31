@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop"))
-from desktop import Desktop, GLib, Gtk, settings
+from desktop import Desktop, GLib, Gtk
 
 storage, work = map(Path, sys.argv[1:])
 app = Desktop(SimpleNamespace(storage=storage, sandbox="workspace-write"))
@@ -60,7 +60,7 @@ try:
         return True
 
     GLib.timeout_add(100, cancel_settings)
-    settings(window, storage)
+    app.connection_settings(window)
     assert dialogs
     session_id = evaluate("document.querySelector('.session-item.active').dataset.id")
     other = work / "other"

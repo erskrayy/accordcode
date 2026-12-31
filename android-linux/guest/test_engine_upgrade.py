@@ -100,6 +100,25 @@ class TransactionTest(unittest.TestCase):
         self.assertTrue((self.rollback/"health-commit.sha256").is_file())
         self.assertFalse(self.pending.exists())
 
+    def test_harness_only_repair_does_not_skip_matching_engine_and_support(self):
+        self.use_same_engine()
+        self.files["bootstrap"].write_bytes((self.seed/"bootstrap.py").read_bytes())
+        self.files["service"].write_bytes((self.seed/"accordcode-embedded.service").read_bytes())
+        self.harness.mkdir(mode=0o755)
+        (self.harness/"harness.py").write_text("stale signed script")
+        (self.harness/"harness_pty.py").write_text("stale signed PTY")
+        self.scope["wait_receipt"]=self.successful_receipt
+        self.scope["upgrade"](self.seed)
+        self.assertEqual((self.harness/"harness.py").read_bytes(),(self.seed/"harness.py").read_bytes())
+        self.assertTrue((self.rollback/"health-commit.sha256").is_file())
+        self.commands.clear()
+        # With the exact current payload, ordinary startup must not start a
+        # new upgrade transaction or re-provision existing user data.
+        self.scope["upgrade"](self.seed)
+        self.assertNotIn(("stop","accordcode-embedded.service"),self.commands)
+        self.assertIn(("start","--no-block","accordcode-embedded.service"),self.commands)
+        self.assertEqual((self.user/"preserve").read_text(),"untouched")
+
     def test_same_engine_swapped_without_receipt_recovers_old_support(self):
         self.use_same_engine()
         self.scope["prepare"](self.seed,self.old,self.new)

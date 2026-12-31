@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Guest-private bootstrap. No host mounts, credentials never in guest argv/logs."""
+"""Guest-private bootstrap. Supports durable local fast boot; credentials never in argv/logs."""
 import hashlib
 import errno
 import json
@@ -77,13 +77,16 @@ def parse(line):
     if len(line) > MAX:
         raise ValueError("oversize")
     obj = json.loads(line)
-    if not isinstance(obj, dict) or set(obj) != {"version", "token", "keyring", "project"} or type(obj["version"]) != int or obj["version"] != 1:
+    required = {"version", "token", "keyring", "project"}
+    if not isinstance(obj, dict) or set(obj) not in (required, required | {"full_access"}) or type(obj["version"]) != int or obj["version"] != 1:
         raise ValueError("invalid protocol")
     for key in ("token", "keyring"):
         if not isinstance(obj[key], str) or not re.fullmatch("[0-9a-f]{64}", obj[key]):
             raise ValueError("invalid secret")
     if not isinstance(obj["project"], str) or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9._-]{0,63}", obj["project"]):
         raise ValueError("invalid project")
+    if "full_access" in obj and type(obj["full_access"]) is not bool:
+        raise ValueError("invalid full access choice")
     return obj
 
 
@@ -333,7 +336,10 @@ def run_api(req):
         threading.Thread(target=bridge.serve_forever, daemon=True).start()
         cmd = [ENGINE, "serve", "--storage", str(HOME / ".local/share/accordcode/connections"),
                "--cwd", str(path), "--host", "127.0.0.1", "--port", "8787", "--token-file", str(token_file),
-               "--sandbox", "workspace-write", "--no-network"]
+               ]
+        # This choice arrives solely over the native owner's virtio boot
+        # channel. Web/API prompts cannot elevate it; restart to revoke.
+        cmd += ["--full-access"] if req.get("full_access", False) else ["--sandbox", "workspace-write", "--no-network"]
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 180

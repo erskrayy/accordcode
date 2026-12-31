@@ -67,6 +67,12 @@ pub enum StreamEvent {
         block_index: u32,
         text: String,
     },
+    /// Local owner preview of the provider's documented visible reasoning.
+    /// Never part of the serialized protocol or persisted normalized history.
+    #[serde(skip)]
+    VendorReasoningDelta {
+        text: String,
+    },
     ToolStart {
         block_index: u32,
         id: String,

@@ -23,7 +23,7 @@ public final class GuestBootConsoleTest{
         check(stages.equals(List.of(GuestBootConsole.Stage.KERNEL,GuestBootConsole.Stage.SYSTEMD)));
         feed(c,"Cloud-init v. 25.1 running 'init' at 00:00 UTC\n");
         feed(c,"[ OK ] Starting accordcode-provision.service\n");
-        check(stages.equals(List.of(GuestBootConsole.Stage.KERNEL,GuestBootConsole.Stage.SYSTEMD,GuestBootConsole.Stage.CLOUD_INIT,GuestBootConsole.Stage.PROVISIONING)));
+        check(stages.equals(List.of(GuestBootConsole.Stage.KERNEL,GuestBootConsole.Stage.SYSTEMD,GuestBootConsole.Stage.CLOUD_INIT,GuestBootConsole.Stage.CLOUD_INIT_NETWORK,GuestBootConsole.Stage.PROVISIONING)));
         feed(c,"Bearer example-sensitive-placeholder\n"+"x".repeat(2500)+"kernel panic - not syncing\n");
         check(issues.isEmpty()); // Long/unrelated output never published.
         feed(c,"Kernel panic - not syncing: fatal\r\nKernel panic - not syncing: repeat\n");
@@ -34,7 +34,7 @@ public final class GuestBootConsoleTest{
         check(issues.get(2)==GuestBootConsole.Issue.ROOT_FILESYSTEM);
         feed(c,"dpkg: No space left on device\n");
         check(issues.get(3)==GuestBootConsole.Issue.STORAGE);
-        check(stages.size()==4&&issues.size()==4);
+        check(stages.size()==5&&issues.size()==4);
         feed(c,"[0.02] virtio_console: initialized\n[0.03] virtio_console: repeated\nACCORD_BOOT: bootcmd\nACCORD_BOOT: port-ready\n");
         check(evidence.equals(List.of(GuestBootConsole.Evidence.VIRTIO_SERIAL_DRIVER,GuestBootConsole.Evidence.BOOTCMD,GuestBootConsole.Evidence.BOOTSTRAP_PORT_READY)));
         feed(c,"ACCORD_BOOT: port-permission\n");

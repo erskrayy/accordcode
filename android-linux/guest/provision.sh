@@ -9,6 +9,144 @@ test "$(uname -m)" = aarch64
 test "$(id -u)" -eq 0
 test "$(id -u accord)" -gt 0
 
+# Use the Android system resolver if the native app started its loopback
+# relay. The probe is local only and does not resolve a public name.
+# A missing relay/backend or older Android retains normal slirp DNS.
+configure_android_dns() {
+    command -v resolvectl >/dev/null 2>&1 || return 0
+    if ! python3 - <<'ACCORD_DNS_PROBE'
+import socket
+try:
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1.0)
+        sock.sendto(b"ACCORD-DNS-PROBE-v1",("10.0.2.2",15353))
+        answer,peer=sock.recvfrom(128)
+        if peer!=("10.0.2.2",15353) or answer!=b"ACCORD-DNS-READY-v1":
+            raise ValueError("unexpected relay")
+except (OSError,ValueError):
+    raise SystemExit(1)
+ACCORD_DNS_PROBE
+    then return 0; fi
+    # Apply only in memory to the default private NAT interface. Its persistent
+    # network configuration is preserved, and restart restores ordinary DNS.
+    local iface
+    for _ in {1..8}; do
+        iface="$(ip -o -4 addr show 2>/dev/null | awk '$4 ~ /^10\.0\.2\.15\// {print $2; exit}')"
+        if [[ -n "$iface" ]] && resolvectl dns "$iface" "10.0.2.2:15353" >/dev/null 2>&1; then
+            resolvectl domain "$iface" '~.' >/dev/null 2>&1 || true
+            resolvectl default-route "$iface" yes >/dev/null 2>&1 || true
+            resolvectl flush-caches >/dev/null 2>&1 || true
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 0
+}
+configure_android_dns || true
+
+# Once initial setup is durable, use a local boot unit instead of waiting for
+# cloud-init on each subsequent launch. Keep cloud-init enabled unless the
+# launcher and its enablement have both succeeded. Never change the disk's
+# identity, installed projects, keyring or the signed seed repair flow.
+install_fast_boot() {
+    local marker=/var/lib/accordcode-embedded/provisioned-v1
+    [[ -f "$marker" && -x /usr/local/bin/accordcode ]] || return 0
+    local lib=/usr/local/lib/accordcode-embedded
+    local flag=/var/lib/accordcode-embedded/fast-boot-v1
+    if [[ -f "$flag" && -x "$lib/fast-boot.sh" && -f /etc/systemd/system/accordcode-provision.service &&
+          -f /etc/cloud/cloud-init.disabled ]] && systemctl is-enabled --quiet accordcode-provision.service; then
+        return 0
+    fi
+    # cloud-init must have left a persistent network configuration. A boot
+    # using only /run network configuration still needs cloud-init.
+    local path network=""
+    for path in /etc/systemd/network /etc/netplan /etc/network/interfaces.d; do
+        [[ -d "$path" ]] || continue
+        network="$(find "$path" -maxdepth 1 -type f \( -name '*.network' -o -name '*.yaml' -o -name '*cloud-init*' \) -print -quit 2>/dev/null || true)"
+        [[ -z "$network" ]] || break
+    done
+    [[ -n "$network" ]] || return 0
+    install -d -o root -g root -m 0755 "$lib" || return 1
+    local launcher unit
+    launcher="$(mktemp "$lib/.fast-boot.XXXXXX")" || return 1
+    unit="$(mktemp /etc/systemd/system/.accordcode-provision.XXXXXX)" || { rm -f "$launcher"; return 1; }
+    cat > "$launcher" <<'ACCORD_FAST_BOOT' || { rm -f "$launcher" "$unit"; return 1; }
+#!/bin/bash
+set -euo pipefail
+umask 077
+emit() {
+    timeout 2 sh -c '[ -c /dev/virtio-ports/accordcode.bootstrap ] && printf "%s\n" "$1" > /dev/virtio-ports/accordcode.bootstrap' _ "$1" || true
+}
+cleanup() {
+    rc=$?
+    if (( rc != 0 )); then
+        emit '{"version":1,"status":"failed","phase":"mount-seed","code":"seed"}'
+    fi
+    umount /run/accord-seed 2>/dev/null || true
+}
+trap cleanup EXIT
+for i in $(seq 1 60); do
+    [[ ! -c /dev/virtio-ports/accordcode.bootstrap ]] || break
+    sleep 1
+done
+test -c /dev/virtio-ports/accordcode.bootstrap
+timeout 2 sh -c '[ -c /dev/ttyAMA0 ] && printf "%s\n" "ACCORD_BOOT: fast-launcher" > /dev/ttyAMA0' 2>/dev/null || true
+emit '{"version":1,"status":"progress","phase":"boot"}'
+mkdir -p /run/accord-seed
+for i in $(seq 1 60); do
+    [[ ! -b /dev/disk/by-label/CIDATA ]] || break
+    sleep 1
+done
+mount -o ro,nodev,nosuid,noexec -L CIDATA /run/accord-seed
+emit '{"version":1,"status":"progress","phase":"mount-seed"}'
+/bin/bash /run/accord-seed/provision.sh
+ACCORD_FAST_BOOT
+    cat > "$unit" <<'ACCORD_FAST_UNIT' || { rm -f "$launcher" "$unit"; return 1; }
+[Unit]
+Description=AccordCode local Debian boot
+After=local-fs.target systemd-udevd.service
+ConditionPathExists=/var/lib/accordcode-embedded/provisioned-v1
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/lib/accordcode-embedded/fast-boot.sh
+TimeoutStartSec=15min
+TimeoutStopSec=20s
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
+ACCORD_FAST_UNIT
+    chmod 0700 "$launcher" && chmod 0644 "$unit" &&
+        mv -f "$launcher" "$lib/fast-boot.sh" &&
+        mv -f "$unit" /etc/systemd/system/accordcode-provision.service ||
+        { rm -f "$launcher" "$unit"; return 1; }
+    if systemctl daemon-reload && systemctl enable accordcode-provision.service &&
+       systemctl is-enabled --quiet accordcode-provision.service &&
+       sync "$lib/fast-boot.sh" /etc/systemd/system/accordcode-provision.service /etc/systemd/system/multi-user.target.wants; then
+        # Disable only auto-start. This boot and the local launcher still
+        # explicitly start the engine; repair runs before that startup.
+        systemctl disable accordcode-embedded.service || return 0
+        touch /etc/cloud/cloud-init.disabled || return 1
+        sync /etc/cloud/cloud-init.disabled /etc/cloud || return 1
+        printf '1\n' > "$flag" || return 1
+        sync "$flag" || return 1
+    fi
+    return 0
+}
+
+# The harness payload is also part of a support repair. Reading the
+# unchanged signed seed is cheap; don't treat an older/missing harness as
+# current merely because engine, bootstrap and service hashes still match.
+harness_files_match() {
+    local installed=/usr/local/lib/accordcode name
+    [[ -d "$installed" && ! -L "$installed" ]] || return 1
+    for name in harness.py harness_pty.py; do
+        [[ -f "$installed/$name" && ! -L "$installed/$name" ]] || return 1
+        cmp -s "$name" "$installed/$name" || return 1
+    done
+}
+
 # Existing 1.0.2 cloud-init caches the old 15-minute launcher unit. Hand off
 # to a separate, bounded worker after that launcher has exited/unmounted the
 # seed. This keeps the same instance-id/disk and works even with cached
@@ -22,7 +160,9 @@ if [[ "${1:-}" != --worker ]]; then
         test "$(wc -l < engine.sha256)" -eq 1
         if [[ "$(cat "$marker")" == "$(cut -d ' ' -f 1 engine.sha256)" ]] &&
            cmp -s bootstrap.py /usr/local/lib/accordcode-embedded/bootstrap.py &&
-           cmp -s accordcode-embedded.service /etc/systemd/system/accordcode-embedded.service; then
+           cmp -s accordcode-embedded.service /etc/systemd/system/accordcode-embedded.service &&
+           harness_files_match; then
+            install_fast_boot || true
             systemctl start --no-block accordcode-embedded.service
             exit 0
         fi
@@ -165,6 +305,22 @@ def deploy_harness(payload):
                 os.close(fd)
         finally:
             Path(temp).unlink(missing_ok=True)
+
+def harness_matches(payload):
+    try:
+        info = HARNESS_DIR.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != HARNESS_OWNER or info.st_gid != HARNESS_GROUP or info.st_mode & 0o022:
+            return False
+        for name, data in payload.items():
+            f = HARNESS_DIR / name
+            info = f.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != HARNESS_OWNER or
+                    info.st_gid != HARNESS_GROUP or info.st_mode & 0o022 or
+                    info.st_size != len(data) or f.read_bytes() != data):
+                return False
+        return True
+    except OSError:
+        return False
 
 def digest(path):
     with path.open("rb") as f:
@@ -387,7 +543,7 @@ def upgrade(seed):
         support_matches = all(FILES[name].is_file() and not FILES[name].is_symlink()
                               and digest(FILES[name]) == digest(seed / SEED_FILES[name])
                               for name in ("bootstrap", "service"))
-        if support_matches:
+        if support_matches and harness_matches(harness):
             unlink_synced(FLAG)
             if DROPIN.exists():
                 clear_dropin()
@@ -439,7 +595,8 @@ if __name__ == "__main__":
         emit("failed", code="upgrade")
         sys.exit(1)
 ACCORD_ENGINE_UPGRADE_PY
-    exit $?
+    install_fast_boot || true
+    exit 0
 fi
 
 phase=mount-seed
@@ -848,4 +1005,5 @@ install -d -o root -g root -m 0700 /var/lib/accordcode-embedded
 marker="$(mktemp /var/lib/accordcode-embedded/provisioned-v1.XXXXXX)"
 printf '%s\n' "$(cut -d ' ' -f 1 engine.sha256)" >"$marker"
 mv -f "$marker" /var/lib/accordcode-embedded/provisioned-v1
+install_fast_boot || true
 systemctl start --no-block accordcode-embedded.service

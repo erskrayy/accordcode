@@ -66,7 +66,9 @@ impl Guard {
                     return Ok(());
                 }
             }
-            StreamEvent::ReasoningDelta { .. } => return send(TransportUpdate::Thinking),
+            StreamEvent::ReasoningDelta { .. } | StreamEvent::VendorReasoningDelta { .. } => {
+                return send(TransportUpdate::Thinking);
+            }
             StreamEvent::ToolInputDelta { .. } => return Ok(()),
             StreamEvent::ToolStart { id, name, .. } if id.contains(key) || name.contains(key) => {
                 return Err(withheld());
