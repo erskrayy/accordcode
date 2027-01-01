@@ -17,7 +17,7 @@ pub(crate) mod editor;
 mod plugins;
 pub use plugins::handle_plugins;
 pub(crate) use plugins::{
-    desktop_plugin_action, desktop_plugin_list, marketplace::desktop_catalog,
+    desktop_plugin_action, desktop_plugin_list, desktop_plugin_remove, marketplace::desktop_catalog,
 };
 
 pub struct CommandSpec {

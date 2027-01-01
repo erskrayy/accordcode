@@ -202,8 +202,18 @@ impl ConfigStore {
         crate::mcp::Servers::load(&self.mcp_path())
     }
 
-    pub fn save_mcp(&self, servers: &crate::mcp::Servers) -> Result<()> {
-        servers.save(&self.mcp_path())
+    pub fn save_mcp_checked(
+        &self,
+        servers: &crate::mcp::Servers,
+        revision: Option<&str>,
+        confirmed_removals: &[String],
+    ) -> Result<()> {
+        if self.access.read_only() {
+            return Err(AccordError::invalid(
+                "Read-only workspace: MCP configuration changes are disabled",
+            ));
+        }
+        servers.save_checked(&self.mcp_path(), revision, confirmed_removals)
     }
 
     pub fn load_for(&self, cwd: &Path) -> Result<AppConfig> {

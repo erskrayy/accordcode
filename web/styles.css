@@ -917,3 +917,7 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
 :root[data-mobile-chat] .has-prompt-nav #chat-latest { inset-inline-end:54px; }
 :root[data-mobile-chat] #prompt-nav .prompt-tick { width:48px; height:48px; min-height:48px; padding-inline:8px; }
 :root[data-mobile-chat] #messages :is(.tool-head,.turn-work-note > summary,.turn-thinking > summary) { min-height:48px; }
+
+/* Protected settings confirmations keep exact multi-line targets readable. */
+.settings-confirm p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.settings-card .mcp-health { overflow-wrap: anywhere; }

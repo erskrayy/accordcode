@@ -64,6 +64,10 @@ def main():
             folder = home / source / "skills" / skill
             folder.mkdir(parents=True)
             (folder / "SKILL.md").write_text(f"---\nname: {skill}\ndescription: {description}\n---\n{description}\n")
+        standalone = home / ".accordcode/skills/standalone-fixture"
+        standalone.mkdir(parents=True, mode=0o700)
+        (standalone / "SKILL.md").write_text("---\nname: standalone-fixture\ndescription: Local removable skill\n---\nFixture\n")
+        (standalone / "resource.txt").write_text("preserve me")
         plugin = work / "fixture-plugin"
         (plugin / "commands").mkdir(parents=True)
         (plugin / "commands/check.md").write_text("Review the synthetic fixture.\n")
@@ -119,6 +123,14 @@ def main():
             extensions = api(base, token, "GET", "/desktop/extensions")
             assert extensions["agent"]["global_context_window"] == 32768
             assert any(p["name"] == "desktop-fixture" and not p["enabled"] for p in extensions["plugins"])
+            assert not (standalone / "SKILL.md").exists()
+            assert (standalone / "resource.txt").read_text() == "preserve me"
+            assert not any(p["name"] == "review-patch" for p in extensions["plugins"])
+            assert (home / ".codex/skills/review-patch/SKILL.md").is_file()
+            health = api(base, token, "GET", "/desktop/mcp/health")
+            snapshot = api(base, token, "GET", "/desktop/mcp")
+            assert health["executed"] is False and health["revision"] == snapshot["revision"]
+            assert health["servers"][0]["status"] == "disabled"
             print("Settings persistence verified through Rust HTTP API")
         finally:
             if provider:

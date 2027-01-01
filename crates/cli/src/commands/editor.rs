@@ -112,6 +112,10 @@ pub(crate) fn handle(home: &Path, body: Value) -> Result<Value> {
     let id = field("id")?;
     let item = list.iter().find(|it| it["id"] == id).ok_or_else(bad)?;
     let kind = item["kind"].as_str().ok_or_else(bad)?;
+    let _plugin_lock = (action == "save" && item["plugin"].is_string())
+        .then(|| plugins::lifecycle_lock(home))
+        .transpose()
+        .map_err(|_| AccordError::invalid("Plugins are busy. Refresh and retry."))?;
     // Pin each directory so replacing an ancestor with a symlink cannot redirect a write.
     let mut parts = id.split('/');
     let name = parts.next_back().ok_or_else(bad)?;
@@ -119,6 +123,8 @@ pub(crate) fn handle(home: &Path, body: Value) -> Result<Value> {
     for part in parts {
         dir = open(&dir, part, OFlag::O_DIRECTORY).map_err(|_| bad())?;
     }
+    let dir = nix::fcntl::Flock::lock(dir, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .map_err(|_| AccordError::invalid("Markdown is busy. Refresh and retry."))?;
     let current = || read(&dir, name, limit(kind)).map_err(|_| bad());
     if action == "read" {
         return Ok(json!({"content":current()?}));
@@ -159,11 +165,11 @@ pub(crate) fn handle(home: &Path, body: Value) -> Result<Value> {
                 "Document changed. Reopen before saving.",
             ));
         }
-        renameat(&dir, temp.as_str(), &dir, name).map_err(|_| save())?;
+        renameat(&*dir, temp.as_str(), &*dir, name).map_err(|_| save())?;
         Ok(json!({"content":content}))
     })();
     if result.is_err() {
-        let _ = unlinkat(&dir, temp.as_str(), UnlinkatFlags::NoRemoveDir);
+        let _ = unlinkat(&*dir, temp.as_str(), UnlinkatFlags::NoRemoveDir);
     }
     result
 }

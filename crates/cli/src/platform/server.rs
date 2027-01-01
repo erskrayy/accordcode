@@ -1220,6 +1220,13 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .map(|value| json_response(StatusCode::OK, value))
                 .map_err(accord_error)
         }
+        ["api", "v1", "desktop", "extensions", "skills"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            let body = read_json(req, 2048).await?;
+            super::extensions::remove_skill(&state.platform, body)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
         ["api", "v1", "desktop", "extensions", "suggest"] if method == hyper::Method::POST => {
             caller.require_admin()?;
             let body = read_json(req, 512 * 1024).await?;
@@ -1291,43 +1298,65 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             if method == hyper::Method::GET || method == hyper::Method::PUT =>
         {
             caller.require_admin()?;
-            let store = &state.platform.config;
-            if method == hyper::Method::PUT {
+            let result = if method == hyper::Method::PUT {
                 let body = read_json(req, 65536).await?;
-                let document: crate::mcp::Servers = serde_json::from_value(body)
-                    .map_err(|_| bad_request("Expected MCP servers configuration"))?;
-                store.save_mcp(&document).map_err(accord_error)?;
-            }
-            let document = store.load_mcp().map_err(accord_error)?;
-            let config = state.platform.load_config().map_err(accord_error)?;
-            let reason =
-                crate::mcp::availability(&state.platform.cwd, &store.mcp_path(), &store.access)
-                    .or_else(|| {
-                        (!config.is_directory_trusted(&state.platform.cwd))
-                            .then_some("Trust the workspace before enabling MCP tools")
-                    });
-            Ok(json_response(
-                StatusCode::OK,
-                json!({"servers":document.servers,"available":reason.is_none(),"reason":reason}),
-            ))
+                super::mcp::update(&state.platform, body)
+            } else {
+                super::mcp::snapshot(&state.platform)
+            };
+            result
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "mcp", "health"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            super::mcp::health(&state.platform)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "mcp", id] if method == hyper::Method::DELETE => {
+            caller.require_admin()?;
+            let body = read_json(req, 2048).await?;
+            super::mcp::remove(&state.platform, id, body)
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
         }
         ["api", "v1", "desktop", "mcp", "test"] if method == hyper::Method::POST => {
             caller.require_admin()?;
             let body = read_json(req, 2048).await?;
             let id = body
                 .as_object()
-                .filter(|v| v.len() == 1)
+                .filter(|v| v.len() == 3)
                 .and_then(|v| v.get("id"))
                 .and_then(Value::as_str)
                 .filter(|id| crate::mcp::valid_id(id))
-                .ok_or_else(|| bad_request("Expected configured MCP server ID"))?;
+                .filter(|id| body["confirm"].as_str() == Some(*id))
+                .ok_or_else(|| bad_request("Confirm the configured MCP server ID"))?;
+            let revision = body["revision"]
+                .as_str()
+                .ok_or_else(|| bad_request("Expected current MCP configuration revision"))?;
             let store = &state.platform.config;
+            let servers = store.load_mcp().map_err(accord_error)?;
+            if servers.revision().map_err(accord_error)? != revision {
+                return Err(bad_request(
+                    "MCP settings changed. Refresh and confirm again.",
+                ));
+            }
+            if !state
+                .platform
+                .load_config()
+                .map_err(accord_error)?
+                .is_directory_trusted(&state.platform.cwd)
+            {
+                return Err(bad_request(
+                    "Trust the workspace before testing MCP servers",
+                ));
+            }
             if let Some(reason) =
                 crate::mcp::availability(&state.platform.cwd, &store.mcp_path(), &store.access)
             {
                 return Err(bad_request(reason));
             }
-            let servers = store.load_mcp().map_err(accord_error)?;
             let server = servers
                 .servers
                 .iter()
@@ -2260,7 +2289,8 @@ fn openapi_spec() -> Value {
             "/desktop/extensions/editor": {"post":{"summary":"List, read or update installed Markdown (administrator only)","responses":{"200":{"description":"Editor result"}}}},
             "/desktop/extensions": {"get":{"summary":"Plugin, skill, command and hook metadata (admin)","responses":{"200":{"description":"Extension settings"}}}},
             "/desktop/extensions/suggest": {"post":{"summary":"Request a tool-free Markdown draft from the selected API model (admin)","responses":{"200":{"description":"Draft only, no file changes"}}}},
-            "/desktop/extensions/plugins": {"post":{"summary":"Browse, import disabled Markdown, enable or disable a plugin (admin)","responses":{"200":{"description":"Plugin operation result"},"400":{"description":"Invalid request"}}}},
+            "/desktop/extensions/plugins": {"post":{"summary":"Browse, import disabled Markdown, enable, disable or confirm uninstall (admin)","responses":{"200":{"description":"Plugin operation result"},"400":{"description":"Invalid, busy or stale request"}}}},
+            "/desktop/extensions/skills": {"post":{"summary":"Delete standalone SKILL.md with id, confirm and revision (admin); adjacent resources are preserved","responses":{"200":{"description":"Skill document deleted"},"400":{"description":"Invalid, busy or stale request"}}}},
             "/desktop/extensions/agent": {"put":{"summary":"Update global reasoning and context preferences (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid request"}}}},
             "/desktop/extensions/hooks": {"post":{"summary":"Remove an existing hook after explicit confirmation (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid or stale request"}}}},
             "/desktop/usage": {"get":{"summary":"Retained local API usage metrics, not provider quota (admin)","responses":{"200":{"description":"Local counters"}}}},
@@ -2269,10 +2299,12 @@ fn openapi_spec() -> Value {
                 "put": {"summary":"Replace desktop preferences (admin)", "responses":{"200":{"description":"Saved preferences"}}}
             },
             "/desktop/mcp": {
-                "get":{"summary":"Read private local MCP stdio settings (admin)","responses":{"200":{"description":"Server configurations and workspace availability"}}},
-                "put":{"summary":"Validate and replace local MCP stdio settings (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid configuration"}}}
+                "get":{"summary":"Read private local MCP stdio settings and revision (admin)","responses":{"200":{"description":"Server configurations and workspace availability"}}},
+                "put":{"summary":"Replace MCP settings with current revision and exact confirmed_removals IDs (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid, busy, unconfirmed or stale configuration"}}}
             },
-            "/desktop/mcp/test":{"post":{"summary":"Explicitly launch an installed MCP stdio server and list tools (admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
+            "/desktop/mcp/health":{"get":{"summary":"Inspect MCP availability without executing any process (admin)","responses":{"200":{"description":"Static server health; executed is false"}}}},
+            "/desktop/mcp/{id}":{"delete":{"summary":"Remove MCP configuration with confirm=id and current revision (admin)","responses":{"200":{"description":"Remaining configuration"},"400":{"description":"Invalid, unconfirmed or stale request"}}}},
+            "/desktop/mcp/test":{"post":{"summary":"Explicitly launch the confirmed current revision of an MCP stdio server and list tools (admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
             "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
             "/desktop/connections": {"get":{"summary":"List editable connection metadata (administrator only; no secrets)","responses":{"200":{"description":"OK"}}},"post": {"summary": "Create API connection in secure local vault (administrator only; never returns credentials)", "responses": {"201": {"description":"Created"}, "400": {"description":"Invalid request"}, "403":{"description":"Administrator required"}}}},
             "/desktop/connections/{id}": {"put":{"summary":"Edit connection metadata and optionally replace API key (administrator only)","responses":{"200":{"description":"Updated"}}}},

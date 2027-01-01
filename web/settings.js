@@ -15,9 +15,9 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     usage:["Input tokens","Output tokens","Cost","Requests"],
     connections:["API", "OpenRouter", "OAuth", "Provider accounts", "Native clients", "Check models"],
     devices:["Pair phone","Pairing code","Read-only access","Confirm edits","Revoke device"],
-    mcp: ["Add server", "Test server", "Command", "Arguments"],
-    plugins: ["Plugins","Claude Code","Codex","Browse plugins", "Install plugin"],
-    skills: ["Skills", "Commands"],
+    mcp: ["Add server", "Test server", "Command", "Arguments", "Remove server", "Refresh MCP configuration"],
+    plugins: ["Plugins","Claude Code","Codex","Browse plugins", "Install plugin", "Uninstall plugin"],
+    skills: ["Skills", "Commands", "Delete skill"],
     hooks: ["Tool hooks", "Remove hook"],
     trust: ["Sandbox", "Tool approvals", "Local instructions"],
     help: ["Help", "Search tasks", "Send"],
@@ -94,7 +94,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     scroll_on_send:"Jump to the new message when you submit a prompt."
   };
   let current, draft, page, saving = false;
-  let workspaceInfo, usage, extensions, mcp, mcpDraft, devices, pairing, loading = null, loadError = "", notice = "", confirmation = null;
+  let workspaceInfo, usage, extensions, mcp, mcpDraft, mcpHealth, devices, pairing, loading = null, loadError = "", notice = "", confirmation = null;
   let pluginName="", pluginSource="", epoch=0;
   const extensionPages = new Set(["agent", "plugins", "skills", "hooks"]);
   const setText = value => value == null ? "" : String(value);
@@ -164,8 +164,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     api(kind === "mcp" ? "/desktop/mcp" : kind === "usage" ? "/desktop/usage" : kind === "workspace" ? "/desktop/workspace" : kind === "devices" ? "/devices" : "/desktop/extensions").then(data => {
       if (generation!==epoch) return;
       if (kind === "mcp") {
-        mcp = data;
-        mcpDraft = clone(data.servers || []).map(s => ({...s, argsText: JSON.stringify(s.args || [])}));
+        adoptMcp(data);
       } else if (kind === "usage") usage = data; else if (kind === "workspace") workspaceInfo=data; else if (kind === "devices") devices=data.devices || []; else extensions = data;
     }).catch(error => { if (generation===epoch) loadError = errorText(error); }).finally(() => {
       if (generation!==epoch) return;
@@ -212,6 +211,11 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
       controls(box, ...buttons);
     }
   }
+  function adoptMcp(data) {
+    mcp = data;
+    mcpHealth = data.health?.executed === false && data.health.revision === data.revision ? data.health : null;
+    mcpDraft = clone(data.servers || []).map(server => ({...server, argsText: JSON.stringify(server.args || [])}));
+  }
   function validateMcp() {
     return mcpDraft.map(s => {
       let args;
@@ -225,8 +229,22 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     hint("MCP servers run locally in the configured sandbox. Every tool call requires approval. Do not put secrets in arguments.");
     row("Sandbox availability", t(mcp.available ? "Available" : "Unavailable"));
     if (!mcp.available && mcp.reason) hint(mcp.reason);
+    if (mcpHealth?.error) hint(mcpHealth.error);
+    const readOnly = !!mcp.read_only || typeof mcp.revision !== "string";
+    if (readOnly) hint("Configuration is read-only in this environment.");
+    const healthLabels = {disabled:"Disabled", blocked:"Blocked", ready:"Ready for testing", unavailable:"Unavailable"};
     for (const entry of mcpDraft) {
+      const saved = (mcp.servers || []).find(server => server.id === entry.id);
+      const isPersisted = () => (mcp.servers || []).some(server => server.id === entry.id && server.command === entry.command &&
+        JSON.stringify(server.args || []) === entry.argsText && server.enabled === entry.enabled);
       const box = card(entry.id || t("New server"), "");
+      box.dataset.mcpId = entry.id;
+      const state = mcpHealth?.servers?.find(server => server.id === saved?.id);
+      if (state && isPersisted()) {
+        const detail = node("small",t("Saved configuration") + ": " + t(healthLabels[state.status] || "Unknown status") + (state.reason ? " · " + state.reason : ""));
+        detail.className = "mcp-health";
+        box.append(detail);
+      }
       box.append(input("text", "Server ID", entry.id, v => entry.id = v),
         input("text", "Executable (absolute path)", entry.command, v => entry.command = v),
         input("textarea", "Arguments (JSON array)", entry.argsText, v => entry.argsText = v));
@@ -237,30 +255,37 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
       check.onchange = () => entry.enabled = check.checked;
       toggle.append(check);
       box.append(toggle);
-      const isPersisted = () => (mcp.servers || []).some(s => s.id === entry.id && s.command === entry.command &&
-        JSON.stringify(s.args || []) === entry.argsText && s.enabled === entry.enabled);
-      // Test uses the saved configuration only: it must never silently run an unsaved executable.
+      if (readOnly) box.querySelectorAll("input,textarea").forEach(control => control.disabled = true);
+      // A test is a distinct, explicit execution of a saved configuration.
       controls(box,
         action("Test saved server", () => {
-          if (!isPersisted()) { notice = t("Save this server before testing it."); draw(); return; }
+          if (!isPersisted() || !entry.enabled) { notice = t("Save this server before testing it."); draw(); return; }
           const savedId = entry.id;
+          const revision = mcp.revision;
           confirmAction(t("Run this saved executable to discover its tools?") + "\n" + entry.command + " " + entry.argsText, () => transact(async () => {
-          const result = await api("/desktop/mcp/test", {method:"POST", body:{id:savedId}});
-          notice = t("Discovered tools") + ": " + (result.tools || []).length + "\n" + JSON.stringify(result.tools || [], null, 2);
-        })); }, !isPersisted() || !mcp.available),
-        action("Remove server", () => { mcpDraft = mcpDraft.filter(s => s !== entry); draw(); }));
+            const result = await api("/desktop/mcp/test", {method:"POST", body:{id:savedId,confirm:savedId,revision}});
+            notice = t("Discovered tools") + ": " + (result.tools || []).length + "\n" + JSON.stringify(result.tools || [], null, 2);
+          }));
+        }, readOnly || !isPersisted() || !entry.enabled || !mcp.available),
+        action("Remove server", () => { mcpDraft = mcpDraft.filter(s => s !== entry); draw(); }, readOnly));
     }
-    controls(body, action("Add server", () => { mcpDraft.push({id:"",command:"",argsText:"[]",enabled:false}); draw(); }),
+    const reload = () => { confirmation = null; mcp = mcpDraft = mcpHealth = null; loadError = notice = ""; draw(); };
+    controls(body, action("Add server", () => { mcpDraft.push({id:"",command:"",argsText:"[]",enabled:false}); draw(); },readOnly),
+      action("Refresh MCP configuration", () => confirmAction(t("Discard unsaved MCP changes and refresh the saved configuration?"), reload)),
       action("Save MCP configuration", () => {
         try {
           const servers = validateMcp();
-          confirmAction(t("Save these executable server configurations? Enabled servers may start when an agent runs.") + "\n" + servers.map(s=>s.id + ": " + (s.enabled ? t("Enabled") : t("Disabled")) + " · " + s.command).join("\n"), () => transact(async () => {
-            mcp = await api("/desktop/mcp", {method:"PUT",body:{servers}});
-            mcpDraft = clone(mcp.servers || []).map(s => ({...s,argsText:JSON.stringify(s.args || [])}));
+          const revision = mcp.revision;
+          const removed = (mcp.servers || []).filter(old=>!servers.some(server=>server.id===old.id)).map(old=>old.id);
+          const detail = servers.map(server=>server.id + ": " + (server.enabled ? t("Enabled") : t("Disabled")) + " · " + server.command + " " + JSON.stringify(server.args)).join("\n");
+          const removal = removed.length ? "\n" + t("Remove saved server configurations (executables are kept):") + "\n" + removed.join("\n") : "";
+          confirmAction(t("Save these executable server configurations? Enabled servers may start when an agent runs.") + "\n" + detail + removal, () => transact(async () => {
+            const changed = await api("/desktop/mcp", {method:"PUT",body:{servers,revision,confirmed_removals:removed}});
+            adoptMcp(changed);
             notice = t("MCP configuration saved.");
           }));
         } catch (error) { notice = errorText(error); draw(); }
-      }));
+      },readOnly));
     hint("MCP changes are saved separately from appearance preferences.");
   }
   function usagePage() {
@@ -494,6 +519,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     } else if (page === "plugins") {
       marketplace(readOnly);
       if (marketSource === "installed") {
+        controls(body,action("Refresh extensions",()=>{extensions=null;loadError=notice="";draw();}));
         const plugins = new Map();
         for (const plugin of extensions.plugins || []) {
           const box = card(plugin.name,plugin.summary);
@@ -503,7 +529,11 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
             t(plugin.enabled ? "Disable this plugin?" : "Enable this plugin and its installed capabilities?") + " " + plugin.name, () => transact(async () => {
               const result = await extensionRequest("plugins",{action:plugin.enabled?"disable":"enable",name:plugin.name});
               extensions = result.extensions; notice = result.message || "";
-            })),readOnly));
+            })),readOnly),
+            action("Uninstall plugin", () => confirmAction(t("Remove this installed plugin and its imported files?") + "\n" + plugin.name, () => transact(async () => {
+              const result = await extensionRequest("plugins",{action:"uninstall",name:plugin.name,confirm:plugin.name,revision:plugin.revision});
+              extensions = result.extensions; notice = result.message || t("Plugin uninstalled.");
+            })),readOnly || !plugin.removable || typeof plugin.revision !== "string"));
           if (plugin.enabled) box.append(node("small",t("Disable to edit files.")));
         }
         if (!plugins.size) hint("No plugins installed.");
@@ -539,23 +569,35 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
       library.className = "skill-library";
       const search = filterCards(library,"Search skills and commands");
       const skills = extensions.skills || [];
+      const removable = skill => !!skill?.removable && typeof skill.id === "string" && typeof skill.revision === "string";
+      const location = skill => (skill.scope === "workspace" ? t("Workspace skill") : t("Personal skill")) + (skill.location ? " · " + skill.location : "");
+      const removalButton = skill => action("Delete skill", () => confirmAction(t("Delete only this SKILL.md? Other files in its folder will be kept.") + "\n" + skill.name + "\n" + location(skill), () => transact(async () => {
+        const result = await extensionRequest("skills",{action:"delete",id:skill.id,confirm:skill.id,revision:skill.revision});
+        if (!result.deleted) throw Error(t("Skill deletion was not confirmed."));
+        extensions = null; notice = t("Skill deleted. Other resources preserved.");
+      })),readOnly || !removable(skill));
       function showSkills(files) {
         library.replaceChildren();
         const active = new Set((extensions.plugins || []).filter(p=>p.enabled).map(p=>p.name));
         const matched = new Set();
         for (const file of files) {
-          const skill = file.kind === "skill" && skills.find(s=>s.name === file.name);
+          const skill = file.kind === "skill" && skills.find(s=>!matched.has(s) && (s.location ? s.scope === "user" && s.location === file.id : !removable(s) && s.name === file.name));
           if (skill) matched.add(skill);
           const box = card(file.name,[file.plugin || file.origin,file.kind === "command" ? t("Commands") : "SKILL.md",skill?.description,skill?.manual_only?t("Manual invocation only"):""].filter(Boolean).join(" · "));
           if (active.has(file.plugin)) box.append(node("small",t("Disable to edit files.")));
-          else controls(box,action("Edit",()=>editDocument(file),readOnly));
+          else controls(box,action("Edit",()=>editDocument(file),readOnly),...(removable(skill)?[removalButton(skill)]:[]));
           library.append(box);
         }
-        for (const skill of skills) if (!matched.has(skill)) library.append(card(skill.name, [skill.description,skill.scope,skill.manual_only?t("Manual invocation only"):""].filter(Boolean).join(" · ")));
+        for (const skill of skills) if (!matched.has(skill)) {
+          const box=card(skill.name, [skill.description,removable(skill)?location(skill):t("Managed skill"),skill.manual_only?t("Manual invocation only"):""].filter(Boolean).join(" · "));
+          if (removable(skill)) controls(box,removalButton(skill));
+          library.append(box);
+        }
         search.oninput();
       }
       showSkills([]);
       if (!readOnly) listDocuments(showSkills);
+      controls(body,action("Refresh extensions",()=>{extensions=null;loadError=notice="";draw();}));
       heading("Terminal commands");
       hint("Commands are listed for reference; terminal commands are not automatically executed by desktop chat.");
       for (const command of extensions.commands || []) card(command.name, command.description + " · " + t(command.kind === "built_in" ? "Built-in" : "Custom"));
@@ -702,7 +744,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
         row("Network",t(workspaceInfo.no_network?"Disabled":"Available"));
         controls(body,action("Trust current folder",()=>confirmAction(t("Trust this folder and its descendants? Local instructions, hooks and approved executable tools may become active.")+"\n"+workspaceInfo.workspace,()=>transact(async()=>{
           workspaceInfo=await api("/desktop/workspace",{method:"POST",body:{trust:true}});
-          current.trusted=workspaceInfo.trusted; mcp=extensions=null;
+          current.trusted=workspaceInfo.trusted; mcp=mcpHealth=extensions=null;
           await refreshWorkspace();notice=t("Folder trusted.");
         })),workspaceInfo.trusted));
         if (notice) hint(notice);
@@ -814,7 +856,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     epoch++; loading=null;
     pluginName=pluginSource=marketQuery="";
     marketSource="local"; manualOpen=false; catalogs.clear();
-    workspaceInfo = usage = extensions = mcp = mcpDraft = devices = pairing = null; loadError = notice = ""; confirmation = null;
+    workspaceInfo = usage = extensions = mcp = mcpDraft = mcpHealth = devices = pairing = null; loadError = notice = ""; confirmation = null;
     status.textContent = search.value = "";
     draw();
     dialog.showModal();

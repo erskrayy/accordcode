@@ -1,15 +1,22 @@
 //! Explicitly configured, one-operation local MCP stdio sessions. No project imports.
 use std::{
     collections::HashSet,
-    fs,
+    fs::File,
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
 use accordcode_domain::{AccordError, Cancellation, ErrorKind, Result};
+use nix::{
+    fcntl::{OFlag, openat, renameat},
+    sys::stat::Mode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -31,7 +38,7 @@ pub struct Server {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Servers {
     pub servers: Vec<Server>,
@@ -57,6 +64,37 @@ pub fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn private_directory(path: &Path) -> Result<File> {
+    let parent = path.parent().ok_or_else(storage_error)?;
+    let mut dir =
+        File::open(if parent.is_absolute() { "/" } else { "." }).map_err(|_| storage_error())?;
+    for part in parent.components() {
+        match part {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                dir = openat(
+                    &dir,
+                    name,
+                    OFlag::O_RDONLY
+                        | OFlag::O_DIRECTORY
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_NONBLOCK
+                        | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|_| storage_error())?
+                .into();
+            }
+            _ => return Err(storage_error()),
+        }
+    }
+    let meta = dir.metadata().map_err(|_| storage_error())?;
+    if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(storage_error());
+    }
+    Ok(dir)
+}
+
 impl Servers {
     pub fn validate(&self) -> Result<()> {
         let mut ids = HashSet::new();
@@ -65,6 +103,12 @@ impl Servers {
                 !valid_id(&s.id)
                     || !ids.insert(&s.id)
                     || !Path::new(&s.command).is_absolute()
+                    || Path::new(&s.command).components().any(|part| {
+                        matches!(
+                            part,
+                            std::path::Component::ParentDir | std::path::Component::CurDir
+                        )
+                    })
                     || crate::tools::requests_privilege_escalation(&s.command)
                     || s.args
                         .iter()
@@ -84,13 +128,21 @@ impl Servers {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let file = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+        Self::load_from(
+            &private_directory(path)?,
+            path.file_name().ok_or_else(storage_error)?,
+        )
+    }
+
+    fn load_from(dir: &File, name: &std::ffi::OsStr) -> Result<Self> {
+        let file: File = match openat(
+            dir,
+            name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => file.into(),
+            Err(nix::errno::Errno::ENOENT) => return Ok(Self::default()),
             Err(_) => return Err(storage_error()),
         };
         let meta = file.metadata().map_err(|_| storage_error())?;
@@ -114,13 +166,90 @@ impl Servers {
         Ok(doc)
     }
 
+    #[cfg(test)]
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_checked(path, None, &[])
+    }
+
+    pub fn revision(&self) -> Result<String> {
+        let bytes = serde_json::to_vec(self).map_err(|_| invalid())?;
+        Ok(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes)
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+
+    pub fn save_checked(
+        &self,
+        path: &Path,
+        expected_revision: Option<&str>,
+        confirmed_removals: &[String],
+    ) -> Result<()> {
         self.validate()?;
-        let dir = path.parent().ok_or_else(storage_error)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| storage_error())?;
+        let dir = private_directory(path)?;
+        let name = path.file_name().ok_or_else(storage_error)?;
+        let lock = path.with_extension("lock");
+        let file: File = openat(
+            &dir,
+            lock.file_name().ok_or_else(storage_error)?,
+            OFlag::O_CREAT
+                | OFlag::O_WRONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK
+                | OFlag::O_CLOEXEC,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )
+        .map_err(|_| storage_error())?
+        .into();
+        let meta = file.metadata().map_err(|_| storage_error())?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != nix::unistd::geteuid().as_raw()
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(storage_error());
+        }
+        let _lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .map_err(|_| AccordError::invalid("MCP settings are busy. Refresh and retry."))?;
+        let previous = Self::load_from(&dir, name)?;
+        let revision = previous.revision()?;
+        if expected_revision.is_some_and(|value| value != revision)
+            || (expected_revision.is_none() && !previous.servers.is_empty() && previous != *self)
+        {
+            return Err(AccordError::invalid(
+                "MCP settings changed. Refresh and retry with the current revision.",
+            ));
+        }
+        let removed: HashSet<&str> = previous
+            .servers
+            .iter()
+            .filter(|old| !self.servers.iter().any(|new| new.id == old.id))
+            .map(|server| server.id.as_str())
+            .collect();
+        let confirmed: HashSet<&str> = confirmed_removals.iter().map(String::as_str).collect();
+        if removed != confirmed || confirmed.len() != confirmed_removals.len() {
+            return Err(AccordError::invalid(
+                "Explicitly confirm every MCP server removal by ID.",
+            ));
+        }
+        if previous == *self {
+            return Ok(());
+        }
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let mut tmp = tempfile::NamedTempFile::new_in(pinned).map_err(|_| storage_error())?;
         serde_json::to_writer(&mut tmp, self).map_err(|_| storage_error())?;
         tmp.as_file().sync_all().map_err(|_| storage_error())?;
-        tmp.persist(path).map_err(|_| storage_error())?;
+        renameat(
+            &dir,
+            tmp.path().file_name().ok_or_else(storage_error)?,
+            &dir,
+            name,
+        )
+        .map_err(|_| storage_error())?;
+        dir.sync_all().map_err(|_| storage_error())?;
         Ok(())
     }
 }
@@ -144,6 +273,36 @@ pub fn availability(
         return Some("Move MCP settings outside model-writable workspace directories");
     }
     None
+}
+
+/// Inspect configuration and executable metadata without starting any process.
+pub fn health(
+    servers: &Servers,
+    root: &Path,
+    config: &Path,
+    access: &crate::tools::ToolAccess,
+    trusted: bool,
+) -> Value {
+    let reason = availability(root, config, access)
+        .or_else(|| (!trusted).then_some("Trust the workspace before enabling MCP tools"));
+    let states: Vec<Value> = servers
+        .servers
+        .iter()
+        .map(|server| {
+            let (status, detail) = if !server.enabled {
+                ("disabled", None)
+            } else if let Some(reason) = reason {
+                ("blocked", Some(reason))
+            } else {
+                match sandbox_command(server, root, access) {
+                    Ok(_) => ("ready", None),
+                    Err(reason) => ("unavailable", Some(reason)),
+                }
+            };
+            json!({"id":server.id,"enabled":server.enabled,"status":status,"reason":detail})
+        })
+        .collect();
+    json!({"available":reason.is_none(),"reason":reason,"servers":states,"executed":false})
 }
 
 #[derive(Deserialize)]
@@ -400,6 +559,18 @@ pub async fn run(
     call: &Call,
     cancel: &Cancellation,
 ) -> std::result::Result<Value, &'static str> {
+    if !server.enabled {
+        return Err("MCP server is disabled");
+    }
+    if call.server != server.id
+        || (Servers {
+            servers: vec![server.clone()],
+        })
+        .validate()
+        .is_err()
+    {
+        return Err("Invalid MCP server configuration");
+    }
     if access.no_network || access.read_only() {
         return Err("MCP is disabled in read-only and no-network workspaces");
     }
@@ -409,6 +580,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     fn fixture(script: &str) -> Command {
         let mut command = Command::new("/usr/bin/python3");
         command.env_clear().args(["-u", "-c", script]);
@@ -526,6 +698,7 @@ else:
     #[test]
     fn config_defaults_validation_and_private_storage() {
         let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let path = tmp.path().join("mcp-servers.json");
         assert!(Servers::load(&path).unwrap().servers.is_empty());
         let doc: Servers = serde_json::from_value(
@@ -560,5 +733,178 @@ else:
             ..Default::default()
         };
         assert!(availability(tmp.path(), Path::new("/not-writable/test"), &no_net).is_some());
+    }
+
+    #[test]
+    fn configuration_revisions_confirmation_and_failure_preserve_previous_document() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("mcp.json");
+        let document: Servers =
+            serde_json::from_value(json!({"servers":[{"id":"one","command":"/bin/true"}]}))
+                .unwrap();
+        document.save(&path).unwrap();
+        let revision = document.revision().unwrap();
+        let empty = Servers::default();
+        assert!(empty.save_checked(&path, Some(&revision), &[]).is_err());
+        assert!(
+            empty
+                .save_checked(&path, Some("stale"), &["one".into()])
+                .is_err()
+        );
+        assert!(empty.save_checked(&path, None, &["one".into()]).is_err());
+        assert_eq!(Servers::load(&path).unwrap(), document);
+        fs::write(dir.path().join(".tmp-interrupted"), b"partial config").unwrap();
+        assert_eq!(Servers::load(&path).unwrap(), document);
+        let mut changed = document.clone();
+        changed.servers[0].enabled = true;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(changed.save_checked(&path, Some(&revision), &[]).is_err());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(Servers::load(&path).unwrap(), document);
+        empty
+            .save_checked(&path, Some(&revision), &["one".into()])
+            .unwrap();
+        assert_eq!(Servers::load(&path).unwrap(), empty);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn configuration_rejects_links_unsafe_permissions_and_traversal() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("mcp.json");
+        let sentinel = dir.path().join("sentinel");
+        fs::write(&sentinel, "unchanged").unwrap();
+        symlink(&sentinel, &path).unwrap();
+        assert!(Servers::default().save(&path).is_err());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "unchanged");
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&sentinel, &path).unwrap();
+        assert!(Servers::default().save(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        let linked_dir = dir.path().join("linked");
+        symlink(dir.path(), &linked_dir).unwrap();
+        assert!(Servers::load(&linked_dir.join("mcp.json")).is_err());
+        assert!(
+            Servers::default()
+                .save(&linked_dir.join("mcp.json"))
+                .is_err()
+        );
+        symlink(&sentinel, path.with_extension("lock")).unwrap_err();
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        symlink(&sentinel, path.with_extension("lock")).unwrap();
+        assert!(Servers::default().save(&path).is_err());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "unchanged");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Servers::default().save(&path).is_err());
+        for command in ["../bin/server", "/usr/bin/../bin/server", "/bin/echo\n"] {
+            let document: Servers =
+                serde_json::from_value(json!({"servers":[{"id":"one","command":command}]}))
+                    .unwrap();
+            assert!(document.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn simultaneous_configuration_edits_cannot_overwrite_a_newer_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("mcp.json");
+        let original: Servers =
+            serde_json::from_value(json!({"servers":[{"id":"one","command":"/bin/true"}]}))
+                .unwrap();
+        original.save(&path).unwrap();
+        let revision = original.revision().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let threads: Vec<_> = ["/bin/false", "/bin/echo"]
+            .into_iter()
+            .map(|command| {
+                let barrier = barrier.clone();
+                let path = path.clone();
+                let revision = revision.clone();
+                let mut document = original.clone();
+                document.servers[0].command = command.into();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    document.save_checked(&path, Some(&revision), &[]).is_ok()
+                })
+            })
+            .collect();
+        barrier.wait();
+        assert_eq!(
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|success| *success)
+                .count(),
+            1
+        );
+        assert_ne!(Servers::load(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn pinned_directory_cannot_follow_a_replaced_storage_path() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("storage");
+        fs::create_dir(&storage).unwrap();
+        fs::set_permissions(&storage, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = storage.join("mcp.json");
+        let document: Servers =
+            serde_json::from_value(json!({"servers":[{"id":"one","command":"/bin/true"}]}))
+                .unwrap();
+        document.save(&path).unwrap();
+        let dir = private_directory(&path).unwrap();
+        fs::rename(&storage, root.path().join("original")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &storage).unwrap();
+        assert_eq!(
+            Servers::load_from(&dir, std::ffi::OsStr::new("mcp.json")).unwrap(),
+            document
+        );
+        assert!(Servers::load(&path).is_err());
+        assert!(document.save(&path).is_err());
+        assert!(!outside.path().join("mcp.json").exists());
+    }
+
+    #[tokio::test]
+    async fn health_never_executes_and_disabled_servers_cannot_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("executed");
+        let executable = dir.path().join("server");
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let document: Servers = serde_json::from_value(
+            json!({"servers":[{"id":"fixture","command":executable,"enabled":true}]}),
+        )
+        .unwrap();
+        let result = health(
+            &document,
+            dir.path(),
+            Path::new("/private/mcp.json"),
+            &Default::default(),
+            true,
+        );
+        assert_eq!(result["executed"], false);
+        assert!(!marker.exists());
+        let mut server = document.servers[0].clone();
+        server.enabled = false;
+        assert_eq!(
+            run(
+                &server,
+                dir.path(),
+                &Default::default(),
+                &list(),
+                &Cancellation::default()
+            )
+            .await,
+            Err("MCP server is disabled")
+        );
+        assert!(!marker.exists());
     }
 }

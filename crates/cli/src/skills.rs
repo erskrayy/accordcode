@@ -9,6 +9,8 @@ use std::{
 const MAX_SKILL_BYTES: u64 = 128 * 1024;
 const MAX_SKILLS: usize = 256;
 
+pub(crate) mod management;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skill {
     pub name: String,

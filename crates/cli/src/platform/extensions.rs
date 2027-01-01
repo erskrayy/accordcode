@@ -91,15 +91,11 @@ fn view(
     let skills: Vec<_> = skills::discover(&platform.cwd, home)
         .into_iter()
         .map(|skill| {
-            let scope = if skill.path.starts_with(home.join(".accordcode/plugins")) {
-                "plugin"
-            } else if skill.path.starts_with(&platform.cwd) {
-                "workspace"
-            } else {
-                "user"
-            };
-            json!({"name":skill.name, "description":skill.description,
-                   "manual_only":skill.disable_model_invocation, "scope":scope})
+            let mut entry = skills::management::metadata(&platform.cwd, home, &skill);
+            entry["name"] = json!(skill.name);
+            entry["description"] = json!(skill.description);
+            entry["manual_only"] = json!(skill.disable_model_invocation);
+            entry
         })
         .collect();
     let commands: Vec<_> = commands::COMMANDS.iter()
@@ -143,6 +139,8 @@ struct PluginAction {
     action: String,
     name: Option<String>,
     source: Option<String>,
+    confirm: Option<String>,
+    revision: Option<String>,
 }
 
 pub(crate) async fn plugins(platform: &Platform, body: Value) -> Result<Value> {
@@ -159,6 +157,21 @@ pub(crate) async fn plugins(platform: &Platform, body: Value) -> Result<Value> {
         ));
     }
     let home = home()?;
+    if update.action == "uninstall" {
+        if update.source.is_some() {
+            return Err(bad_request());
+        }
+        let message = commands::desktop_plugin_remove(
+            &home,
+            update.name.as_deref().ok_or_else(bad_request)?,
+            update.confirm.as_deref().ok_or_else(bad_request)?,
+            update.revision.as_deref().ok_or_else(bad_request)?,
+        )?;
+        return Ok(json!({"message":message,"extensions":snapshot(platform)?}));
+    }
+    if update.confirm.is_some() || update.revision.is_some() {
+        return Err(bad_request());
+    }
     if update.action == "catalog" {
         return commands::desktop_catalog(home, update.source.as_deref().ok_or_else(bad_request)?)
             .await;
@@ -172,6 +185,11 @@ pub(crate) async fn plugins(platform: &Platform, body: Value) -> Result<Value> {
     )
     .await?;
     Ok(json!({"message":message, "extensions":snapshot(platform)?}))
+}
+
+pub(crate) fn remove_skill(platform: &Platform, body: Value) -> Result<Value> {
+    writable(platform)?;
+    skills::management::remove(&platform.cwd, &home()?, body)
 }
 
 #[derive(Deserialize)]

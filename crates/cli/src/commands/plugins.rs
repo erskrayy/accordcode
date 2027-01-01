@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Error, ErrorKind, Read, Write},
+    io::{self, Error, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -9,6 +9,7 @@ use super::{component_dirs, installed_plugins, plugin_body, plugin_subdir, valid
 use accordcode_domain::{AccordError, Result};
 use serde_json::{Value, json};
 
+mod lifecycle;
 pub(crate) mod marketplace;
 mod remote;
 
@@ -36,11 +37,32 @@ pub(crate) fn desktop_plugin_list(home: &Path) -> Vec<Value> {
         .into_iter()
         .map(|(name, path)| {
             let active = enabled(&path);
+            let revision = lifecycle::revision(&path).ok();
             let summary =
                 installed_summary(&name, path).unwrap_or_else(|_| "Metadata unavailable".into());
-            json!({"name": name, "enabled": active, "summary": summary})
+            json!({"name": name, "enabled": active, "summary": summary,
+                "removable":revision.is_some(), "revision":revision})
         })
         .collect()
+}
+
+pub(super) fn lifecycle_lock(home: &Path) -> io::Result<nix::fcntl::Flock<fs::File>> {
+    lifecycle::lock(home)
+}
+
+pub(crate) fn desktop_plugin_remove(
+    home: &Path,
+    name: &str,
+    confirmation: &str,
+    revision: &str,
+) -> Result<String> {
+    lifecycle::remove(home, name, confirmation, revision)
+        .map(|()| format!("Uninstalled {name}"))
+        .map_err(|_| {
+            AccordError::invalid(
+                "Plugin removal failed. Refresh and explicitly confirm the current plugin.",
+            )
+        })
 }
 
 /// Same vetted Markdown importer as the terminal. Desktop imports are disabled
@@ -132,15 +154,7 @@ async fn run(home: &Path, cwd: &Path, args: &str) -> io::Result<String> {
             Ok(rows.join("\n"))
         }
         "enable" | "disable" if valid_component(rest) => {
-            let (_, path) = installed_plugins(home)
-                .into_iter()
-                .find(|(name, _)| name == rest)
-                .ok_or_else(|| Error::other("Plugin not found. Use /plugins to list packages."))?;
-            if action == "disable" && enabled(&path) {
-                fs::create_dir(path.join(DISABLED))?;
-            } else if action == "enable" && !enabled(&path) {
-                fs::remove_dir(path.join(DISABLED))?;
-            }
+            lifecycle::toggle(home, rest, action == "enable")?;
             Ok(format!("{rest} {action}d"))
         }
         "browse" | "install" => {
@@ -409,19 +423,7 @@ fn catalog_entry(root: &Path, entry: &Value) -> Option<Entry> {
 }
 
 fn read_text(path: &Path, limit: u64) -> io::Result<Option<String>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if !meta.is_file() || meta.len() > limit {
-        return Ok(None);
-    }
-    let mut text = String::new();
-    fs::File::open(path)?
-        .take(limit + 1)
-        .read_to_string(&mut text)?;
-    Ok((text.len() as u64 <= limit).then_some(text))
+    lifecycle::read_file(path, limit)
 }
 
 // Flatten only components understood by the loader. Never copy a package tree.
@@ -533,34 +535,7 @@ fn install(home: &Path, name: &str, source: &Source, activate: bool) -> io::Resu
     if files.is_empty() {
         return Err(Error::other("No compatible Markdown components to install"));
     }
-    let mut dir = home.to_owned();
-    for part in [".accordcode", "plugins"] {
-        dir.push(part);
-        match fs::create_dir(&dir) {
-            Err(e)
-                if e.kind() == ErrorKind::AlreadyExists && fs::symlink_metadata(&dir)?.is_dir() => {
-            }
-            other => other?,
-        }
-    }
-    if fs::read_dir(&dir)?.take(128).count() >= 128 {
-        return Err(Error::other("Plugin directory limit reached (128 entries)"));
-    }
-    let package = dir.join(name);
-    fs::create_dir(&package).map_err(|e| match e.kind() {
-        ErrorKind::AlreadyExists => Error::other("Plugin already exists. Choose a different name."),
-        _ => e,
-    })?;
-    // Incomplete writes must never register instructions.
-    fs::create_dir(package.join(DISABLED))?;
-    for (relative, text) in &files {
-        let path = package.join(relative);
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::File::create_new(path)?.write_all(text.as_bytes())?;
-    }
-    if activate {
-        fs::remove_dir(package.join(DISABLED))?;
-    }
+    lifecycle::install(home, name, &files, activate)?;
     Ok(format!(
         "Installed {name} · Markdown only · {}",
         if activate { "enabled" } else { "disabled" }

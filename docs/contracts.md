@@ -192,3 +192,39 @@ Explicit deny rules win even if a path uses a different absolute/relative
 spelling. No stored allow rule may authorize a dangerous full-access action.
 Privilege-escalation commands are rejected before approval and shell children
 must have NoNewPrivs=1. The native vendor clients have their own permissions.
+
+## Extension and MCP management backend (0.0.1)
+
+These `/api/v1/desktop` endpoints require the owner/admin bearer token. Paired
+device tokens receive 403 and unauthenticated requests receive 401. Read-only
+mode rejects mutations; no-network mode rejects remote plugin browsing/imports
+and all MCP execution. Configuration and health reads never start a process.
+The domain ports and `CONTRACT_VERSION` remain unchanged.
+
+| Endpoint | Contract |
+| --- | --- |
+| `GET /extensions` | Plugin metadata includes `revision` and `removable`. Standalone skills include opaque `id`, `revision`, `removable`, `scope` (`user` or `workspace`) and relative `location` for a precise deletion review. Plugin-owned skills are not independently removable. |
+| `POST /extensions/plugins` | Existing `catalog`, `browse`, `install`, `enable`, `disable` actions remain. Desktop imports are disabled Markdown data; executable files, dependency scripts and hooks are never installed or run. `uninstall` requires `{action:"uninstall", name, confirm:name, revision}` from the current listing and rejects a source field. |
+| `POST /extensions/skills` | `{action:"delete", id, confirm:id, revision}` deletes the listed standalone `SKILL.md` under `.accordcode/skills` or `.agents/skills`. The directory and adjacent resources remain. Shared Claude Code/Codex files and plugin-owned skills cannot be removed through this endpoint. |
+| `GET /mcp` | Validated private configuration plus `revision`, `available`, `reason`, `read_only`, and a passive `health` snapshot bound to that revision. |
+| `PUT /mcp` | `{servers:[{id,command,args?,enabled?}], revision?, confirmed_removals?:[id]}`. Changing a nonempty document requires its current revision; removed IDs must exactly match explicit confirmations. An initial document or an unchanged document needs no revision. |
+| `DELETE /mcp/{id}` | `{confirm:id, revision}` removes configuration only; it never removes the executable. |
+| `GET /mcp/health` | Static overall and per-server status, including `executed:false` and configuration `revision`. This checks policy and executable availability, not protocol liveness. |
+| `POST /mcp/test` | `{id, confirm:id, revision}` explicitly runs bounded MCP initialization/tool discovery from the exact reviewed configuration. The server must be enabled and the workspace trusted; sandbox and access restrictions still apply. |
+
+Mutation payloads reject unknown fields. Invalid, stale, busy and unconfirmed
+requests return 400; storage failures return 500 with sanitized messages.
+Refresh metadata and request confirmation again after a stale revision.
+Concurrent mutations use filesystem locks; MCP edits additionally compare
+revisions under the lock to prevent lost updates. Plugin installations publish
+with an atomic rename; removal publishes a tombstone before cleanup. Interrupted
+owned staging/tombstone work is recovered on the next lifecycle mutation. Skill
+removal is one atomic unlink followed by directory sync, so restart sees either
+the original skill document or its absence. MCP persistence syncs a private
+temporary file, renames it atomically, and syncs its directory. A crash before
+rename retains the prior complete configuration.
+
+Removal and persistence pin directories and reject symlinks, multiply linked
+files and unsafe ownership/permissions. Revisions are opaque change detectors,
+not signatures or permission grants. Enabling imported Markdown does not grant
+tools permission to execute code.

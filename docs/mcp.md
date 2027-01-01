@@ -11,8 +11,8 @@ no API credentials, account cookies, custom endpoint variables, or user HOME.
 It receives only a minimal runtime environment; provider-specific login is not
 automatically forwarded.
 
-Save the configuration and click Test for an explicit initialize/tools/list
-exchange (including paginated catalogs). Enable the server to offer it to a
+Save and enable the configuration before Test for an explicit initialize/tools/list
+exchange (including paginated catalogs) in a trusted workspace. Enable the server to offer it to a
 trusted workspace's write-capable agent. Models may discover it via
 `mcp_list` and use its reported schema via `mcp_call`; all calls including
 discovery require one-time permission showing server ID and the exact requested
@@ -35,3 +35,11 @@ servers that require process reuse are not supported yet.
 Tests use local fixture stdio processes only. Production launch requires
 functional Bubblewrap; container hosts that block nested namespaces may report
 an unavailable transport.
+
+The owner-only backend exposes `GET /api/v1/desktop/mcp/health` for static
+inspection without launching anything. It reports executable/configuration and
+policy status, not protocol liveness. `GET /api/v1/desktop/mcp` returns a revision;
+include it when changing a nonempty configuration with `PUT`. Removing entries
+also requires `confirmed_removals` containing exactly those IDs, or use
+`DELETE /api/v1/desktop/mcp/{id}` with `{ "confirm": "id", "revision": "…" }`.
+Deletion changes configuration only and preserves the installed executable.
