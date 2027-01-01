@@ -946,13 +946,6 @@ impl Platform {
         };
         let turn = state.turn;
         let messages = state.history.clone();
-        if accordcode_gateway::is_official_deepseek_chat(&profile) {
-            hub.publish(json!({
-                "type": "notice",
-                "prompt_id": run_state.prompt_id,
-                "text": "DeepSeek live reasoning is shown when the exact provider stream is available. Exact in-memory replay is not saved. Older/restarted history uses non-thinking compatibility.",
-            }));
-        }
         let mut config = self.config.load_for(&self.cwd)?;
         // Existing hooks are launched outside the tool PID/privilege boundary.
         // Full access requires an explicit grant for nonroutine shell operations;

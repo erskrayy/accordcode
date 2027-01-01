@@ -885,120 +885,133 @@ pub async fn run(
         let mut tool_calls: std::collections::BTreeMap<u32, (String, String, String)> =
             std::collections::BTreeMap::new();
         let mut stream_error: Option<AccordError> = None;
-        let mut private_thinking_notice = false;
 
         let stream_result = loop {
             let (result, rejected) = transport
-                .stream_attempt_with_reasoning(&request, &cancellation, &mut deepseek_turn, &mut |event| {
-                    match event {
-                        StreamEvent::TextDelta { text: delta, .. } => {
-                            let now = Instant::now();
-                            if !delta.is_empty() {
-                                observed_first.get_or_insert(now);
-                            }
-                            text_rate.observe(&delta, now);
-                            if first_token.is_none() {
-                                first_token = Some(now);
-                            }
-                            last_token = Some(now);
-                            output_chars =
-                                output_chars.saturating_add(delta.chars().count() as u64);
-                            text.push_str(&delta);
-                            events(AgentEvent::TextDelta(delta))?;
-                        }
-                        StreamEvent::VendorReasoningDelta { text: delta } => {
-                            private_thinking_notice = true;
-                            let now = Instant::now();
-                            observed_first.get_or_insert(now);
-                            if first_token.is_none() { first_token = Some(now); }
-                            last_token = Some(now);
-                            reasoning_rate.observe(&delta, now);
-                            output_chars = output_chars.saturating_add(delta.chars().count() as u64);
-                            // Preview NEVER enters reasoning accumulator, session
-                            // log, normalized history or agent/scout results.
-                            events(AgentEvent::VendorReasoningDelta(delta))?;
-                        }
-                        StreamEvent::ReasoningDelta { text: delta, .. } => {
-                            let now = Instant::now();
-                            observed_first.get_or_insert(now);
-                            if first_token.is_none() { first_token=Some(now); }
-                            last_token=Some(now);
-                            if delta.is_empty() {
-                                // Gateway marker for private DeepSeek reasoning
-                                // activity. Never put raw traces in agent state.
-                                if !private_thinking_notice {
-                                    private_thinking_notice=true;
-                                    events(AgentEvent::Notice {text:"DeepSeek live reasoning is available when returned by the provider; exact replay remains private.".into(),tone:crate::tui_theme::Tone::Warning})?;
+                .stream_attempt_with_reasoning(
+                    &request,
+                    &cancellation,
+                    &mut deepseek_turn,
+                    &mut |event| {
+                        match event {
+                            StreamEvent::TextDelta { text: delta, .. } => {
+                                let now = Instant::now();
+                                if !delta.is_empty() {
+                                    observed_first.get_or_insert(now);
                                 }
-                            } else {
-                                reasoning_rate.observe(&delta, now);
-                                output_chars=output_chars.saturating_add(delta.chars().count() as u64);
-                                reasoning.push_str(&delta);
-                                events(AgentEvent::ReasoningDelta(delta))?;
+                                text_rate.observe(&delta, now);
+                                if first_token.is_none() {
+                                    first_token = Some(now);
+                                }
+                                last_token = Some(now);
+                                output_chars =
+                                    output_chars.saturating_add(delta.chars().count() as u64);
+                                text.push_str(&delta);
+                                events(AgentEvent::TextDelta(delta))?;
                             }
-                        }
-                        StreamEvent::ToolStart {
-                            block_index,
-                            id,
-                            name,
-                        } => {
-                            let now = Instant::now();
-                            observed_first.get_or_insert(now);
-                            if first_token.is_none() {
-                                first_token = Some(now);
-                            }
-                            last_token = Some(now);
-                            let entry = tool_calls
-                                .entry(block_index)
-                                .or_insert_with(|| (String::new(), String::new(), String::new()));
-                            if !entry.0.is_empty() || id.trim().is_empty() || name.trim().is_empty() {
-                                return Err(AccordError::invalid("Invalid or repeated tool start"));
-                            }
-                            entry.0 = id;
-                            entry.1 = name;
-                        }
-                        StreamEvent::ToolInputDelta {
-                            block_index,
-                            partial_json,
-                        } => {
-                            let now = Instant::now();
-                            if !partial_json.is_empty() {
+                            StreamEvent::VendorReasoningDelta { text: delta } => {
+                                let now = Instant::now();
                                 observed_first.get_or_insert(now);
+                                if first_token.is_none() {
+                                    first_token = Some(now);
+                                }
+                                last_token = Some(now);
+                                reasoning_rate.observe(&delta, now);
+                                output_chars =
+                                    output_chars.saturating_add(delta.chars().count() as u64);
+                                // Preview NEVER enters reasoning accumulator, session
+                                // log, normalized history or agent/scout results.
+                                events(AgentEvent::VendorReasoningDelta(delta))?;
                             }
-                            if first_token.is_none() {
-                                first_token = Some(now);
+                            StreamEvent::ReasoningDelta { text: delta, .. } => {
+                                let now = Instant::now();
+                                observed_first.get_or_insert(now);
+                                if first_token.is_none() {
+                                    first_token = Some(now);
+                                }
+                                last_token = Some(now);
+                                // Empty vendor-private activity markers update latency
+                                // but do not constitute a warning or stored thought.
+                                if !delta.is_empty() {
+                                    reasoning_rate.observe(&delta, now);
+                                    output_chars =
+                                        output_chars.saturating_add(delta.chars().count() as u64);
+                                    reasoning.push_str(&delta);
+                                    events(AgentEvent::ReasoningDelta(delta))?;
+                                }
                             }
-                            last_token = Some(now);
-                            let entry = tool_calls
-                                .entry(block_index)
-                                .or_insert_with(|| (String::new(), String::new(), String::new()));
-                            output_chars =
-                                output_chars.saturating_add(partial_json.chars().count() as u64);
-                            if ended.contains(&block_index) || entry.0.is_empty() {
-                                return Err(AccordError::invalid("Tool input outside active call"));
+                            StreamEvent::ToolStart {
+                                block_index,
+                                id,
+                                name,
+                            } => {
+                                let now = Instant::now();
+                                observed_first.get_or_insert(now);
+                                if first_token.is_none() {
+                                    first_token = Some(now);
+                                }
+                                last_token = Some(now);
+                                let entry = tool_calls.entry(block_index).or_insert_with(|| {
+                                    (String::new(), String::new(), String::new())
+                                });
+                                if !entry.0.is_empty()
+                                    || id.trim().is_empty()
+                                    || name.trim().is_empty()
+                                {
+                                    return Err(AccordError::invalid(
+                                        "Invalid or repeated tool start",
+                                    ));
+                                }
+                                entry.0 = id;
+                                entry.1 = name;
                             }
-                            entry.2.push_str(&partial_json);
-                        }
-                        StreamEvent::ToolEnd { block_index } => {
-                            if !tool_calls.contains_key(&block_index) || !ended.insert(block_index) {
-                                return Err(AccordError::invalid("Unexpected tool end"));
+                            StreamEvent::ToolInputDelta {
+                                block_index,
+                                partial_json,
+                            } => {
+                                let now = Instant::now();
+                                if !partial_json.is_empty() {
+                                    observed_first.get_or_insert(now);
+                                }
+                                if first_token.is_none() {
+                                    first_token = Some(now);
+                                }
+                                last_token = Some(now);
+                                let entry = tool_calls.entry(block_index).or_insert_with(|| {
+                                    (String::new(), String::new(), String::new())
+                                });
+                                output_chars = output_chars
+                                    .saturating_add(partial_json.chars().count() as u64);
+                                if ended.contains(&block_index) || entry.0.is_empty() {
+                                    return Err(AccordError::invalid(
+                                        "Tool input outside active call",
+                                    ));
+                                }
+                                entry.2.push_str(&partial_json);
+                            }
+                            StreamEvent::ToolEnd { block_index } => {
+                                if !tool_calls.contains_key(&block_index)
+                                    || !ended.insert(block_index)
+                                {
+                                    return Err(AccordError::invalid("Unexpected tool end"));
+                                }
+                            }
+                            StreamEvent::Usage(usage) => usage_from_gateway = Some(usage),
+                            StreamEvent::Finished(reason) => finish_reason = Some(reason),
+                            StreamEvent::Error(error) => {
+                                stream_error = Some(error.clone());
+                                return Err(error);
+                            }
+                            StreamEvent::Cancelled => {
+                                return Err(AccordError {
+                                    kind: ErrorKind::Cancelled,
+                                    message: "Operation cancelled".to_owned(),
+                                });
                             }
                         }
-                        StreamEvent::Usage(usage) => usage_from_gateway = Some(usage),
-                        StreamEvent::Finished(reason) => finish_reason = Some(reason),
-                        StreamEvent::Error(error) => {
-                            stream_error = Some(error.clone());
-                            return Err(error);
-                        }
-                        StreamEvent::Cancelled => {
-                            return Err(AccordError {
-                                kind: ErrorKind::Cancelled,
-                                message: "Operation cancelled".to_owned(),
-                            });
-                        }
-                    }
-                    Ok(())
-                })
+                        Ok(())
+                    },
+                )
                 .await;
 
             if !rejected
