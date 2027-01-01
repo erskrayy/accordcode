@@ -5,6 +5,7 @@
   "version": "0.0.1",
   "publisher": "accordcode-local",
   "private": true,
+  "license": "MIT",
   "engines": { "vscode": "^1.85.0" },
   "main": "./extension.js",
   "activationEvents": ["onCommand:accordcode.openChat"],

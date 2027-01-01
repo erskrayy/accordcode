@@ -2,6 +2,7 @@
   "name": "accordcode-sdk",
   "version": "0.0.1",
   "private": true,
+  "license": "MIT",
   "description": "TypeScript SDK for the AccordCode local HTTP API (not published).",
   "type": "module",
   "main": "./src/index.ts",
