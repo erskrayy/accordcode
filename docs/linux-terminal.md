@@ -33,9 +33,42 @@ OTP codes or private keys in tool arguments. The base sandbox remains required:
 Bubblewrap must be installed and working; no unsafe fallback is used. Linux
 util-linux's `script` executable is required for PTY mode.
 
+## Host SSH without sharing keys
+
+A trusted local Desktop workspace can use the dedicated `ssh_remote` tool in
+Confirm edits or Auto, even when the ordinary workspace shell intentionally
+does not have access to `~/.ssh` or `SSH_AUTH_SOCK`. Every action requires a
+separate one-time confirmation; remembered allow rules never authorize it.
+CLI users explicitly opt in with `--host-environment`. Paired devices,
+non-loopback host-environment servers, read-only / Plan, and no-network
+sessions cannot use it.
+
+1. `{"action":"list_aliases"}` asks permission to return only literal `Host`
+   names from the primary owned `~/.ssh/config`. It does not connect, resolve
+   wildcards, evaluate `Match`, recurse through `Include`, read identity files
+   or report config values. If an alias lives in an included/system config,
+   provide its name (not a key or password).
+2. `{"action":"run","host":"vps","command":"uptime"}` asks permission for
+   this exact destination and remote command, and launches the fixed host
+   OpenSSH executable with ordinary owner rights and no-new-privileges.
+   It uses the owner's existing trusted SSH configuration (which may run
+   user-configured ProxyCommand / Match helpers) and existing authentication.
+   It never grants access to the private key files or socket to the model's
+   workspace shell. A remote account's own permissions apply.
+3. Host-key checking is strict, unknown or changed keys fail closed; verify
+   the server in your trusted terminal first. The route is noninteractive:
+   unlock passphrase-protected keys in your existing SSH agent beforehand.
+   Do not copy private keys into a project, pass passwords in tool inputs, or
+   disable host verification. ForwardAgent, X11, tunnels, connection reuse,
+   local commands and remote TTY allocation are disabled for this route.
+
+Ordinary network-enabled shell and MCP sandboxes also mount public system CA
+stores read-only, including Arch's `/etc/ca-certificates/extracted` (targets
+of symlinks in `/etc/ssl/certs`). HTTPS verification is not weakened.
+
 ## Tool interface
 
-The existing `bash` tool remains the sole shell authorization boundary:
+The existing `bash` tool remains the workspace shell authorization boundary:
 
 - `{"command":"test -t 0 && printf 'ready\\n'"}`: default real PTY, merged stdout
   and stderr, streamed chunks. Use `tty:false` for noninteractive separate

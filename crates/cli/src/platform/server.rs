@@ -2675,6 +2675,11 @@ pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
         }
         index += 1;
     }
+    if (access.host_environment || access.desktop_environment) && !host.is_loopback() {
+        return Err(AccordError::invalid(
+            "Local desktop/host environment requires loopback server binding",
+        ));
+    }
     if access.full_access {
         if sandbox_explicit
             || access.no_network
@@ -2840,6 +2845,8 @@ mod full_access_launch_tests {
             vec!["--full-access", "--host=0.0.0.0"],
             vec!["--full-access", "--add-dir=/tmp/project"],
             vec!["--full-access=false"],
+            vec!["--desktop-environment", "--host=0.0.0.0"],
+            vec!["--host-environment", "--host=0.0.0.0"],
         ] {
             assert!(parse(&forbidden).is_err(), "{forbidden:?}");
         }

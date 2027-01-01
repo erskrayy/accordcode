@@ -7,6 +7,7 @@ mod config;
 mod connections;
 mod council_engine;
 mod file_search;
+mod host_ssh;
 mod lsp;
 mod mcp;
 mod memory;

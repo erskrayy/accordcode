@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 17] = [
+pub const TOOL_NAMES: [&str; 18] = [
     "lsp",
     "scout",
     "read_file",
@@ -25,6 +25,7 @@ pub const TOOL_NAMES: [&str; 17] = [
     "list",
     "grep",
     "bash",
+    "ssh_remote",
     "todo_write",
     "web_search",
     "web_fetch",
@@ -264,6 +265,18 @@ pub fn definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "ssh_remote".to_owned(),
+            description: "Local owner only: after one-time approval, list literal SSH aliases from the owner's trusted config (no connection), or run one noninteractive command on a selected SSH alias using the host OpenSSH client. Existing host config and authentication remain with the host client; never request, copy or reveal keys/passwords. Standard strict host-key verification; no forwarding, tunnelling or local shell access. Prefer this over searching the sandbox for SSH credentials.".to_owned(),
+            input_schema: json!({"type":"object","additionalProperties":false,
+                "properties":{"action":{"type":"string","enum":["list_aliases","run"]},
+                  "host":{"type":"string","minLength":1,"maxLength":253},
+                  "command":{"type":"string","minLength":1,"maxLength":8192},
+                  "timeout_ms":{"type":"integer","minimum":100,"maximum":600000}},
+                "required":["action"],
+                "oneOf":[{"properties":{"action":{"const":"list_aliases"}},"not":{"anyOf":[{"required":["host"]},{"required":["command"]},{"required":["timeout_ms"]}]}},
+                         {"properties":{"action":{"const":"run"}},"required":["host","command"]}]}),
+        },
+        ToolDefinition {
             name: "todo_write".to_owned(),
             description: "Replace the session todo list. Each item has content and status (pending, in_progress, completed).".to_owned(),
             input_schema: json!({
@@ -355,6 +368,14 @@ pub fn description_for(name: &str, input: &Value) -> String {
             input["job_id"].as_u64().unwrap_or_default()
         ),
         "bash" => input["command"].as_str().unwrap_or("").to_owned(),
+        "ssh_remote" if input["action"] == "list_aliases" => {
+            "List configured SSH host aliases only".into()
+        }
+        "ssh_remote" => format!(
+            "SSH to {}: {}",
+            input["host"].as_str().unwrap_or("?"),
+            input["command"].as_str().unwrap_or("?")
+        ),
         "todo_write" => {
             let count = input["todos"].as_array().map_or(0, Vec::len);
             format!("{count} items")
@@ -726,6 +747,7 @@ pub(crate) fn validate_data_tool(name: &str, input: &Value) -> Result<(), String
             | "todo_write"
             | "web_fetch"
             | "bash"
+            | "ssh_remote"
     ) {
         return Ok(());
     }
@@ -739,6 +761,9 @@ pub(crate) fn validate_data_tool(name: &str, input: &Value) -> Result<(), String
         return Err(format!(
             "Invalid arguments for {name}; follow its JSON schema and retry."
         ));
+    }
+    if name == "ssh_remote" {
+        crate::host_ssh::validate(input)?;
     }
     if name == "bash" {
         if input
@@ -795,7 +820,9 @@ pub async fn execute(
     if let Some(reason) = runtime.access.blocked(name) {
         return ToolOutcome::error(reason);
     }
-    if runtime.read_only && (is_write_tool(name) || name == "bash" || is_mcp_tool(name)) {
+    if runtime.read_only
+        && (is_write_tool(name) || matches!(name, "bash" | "ssh_remote") || is_mcp_tool(name))
+    {
         return ToolOutcome::error("Plan mode is read-only: this tool is disabled");
     }
     if let Err(error) = validate_data_tool(name, input) {
@@ -834,6 +861,9 @@ pub async fn execute(
             Err(error) => ToolOutcome::error(error),
         },
         "bash" => bash(runtime, input, cancellation).await,
+        "ssh_remote" => {
+            ToolOutcome::error("Host SSH requires an explicit one-time local-owner approval")
+        }
         "web_search" => web_search(input, cancellation).await,
         "web_fetch" => {
             match crate::web_fetch::fetch(input["url"].as_str().unwrap_or(""), cancellation).await {
@@ -1355,7 +1385,15 @@ impl ToolAccess {
     }
 
     pub fn blocked(&self, tool: &str) -> Option<&'static str> {
-        if is_mcp_tool(tool) && self.full_access {
+        if tool == "ssh_remote"
+            && (self.no_network
+                || self.read_only()
+                || !(self.desktop_environment || self.host_environment || self.full_access))
+        {
+            Some(
+                "Host SSH is local-owner only and disabled in paired, read-only and no-network sessions",
+            )
+        } else if is_mcp_tool(tool) && self.full_access {
             Some(
                 "MCP is disabled in full-access mode because its configuration is outside the workspace boundary",
             )

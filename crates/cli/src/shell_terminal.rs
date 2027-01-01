@@ -324,6 +324,20 @@ fn bind_ssh_config(cmd: &mut tokio::process::Command, snap: &shell_env::Snapshot
         }
     }
 }
+/// System CA bundles may be symlinks into distro-specific extracted stores
+/// (notably Arch/p11-kit). Only public system trust-store paths are mounted,
+/// read-only. Never mount a user's keyring or disable certificate checks.
+pub(crate) fn bind_network_trust(cmd: &mut tokio::process::Command) {
+    for path in [
+        "/etc/ssl/certs",
+        "/etc/ca-certificates/extracted",
+        "/etc/pki/ca-trust/extracted",
+        "/etc/pki/tls/certs",
+    ] {
+        cmd.args(["--ro-bind-try", path, path]);
+    }
+}
+
 async fn build_shell(
     root: &Path,
     access: &ToolAccess,
@@ -392,11 +406,11 @@ fn build_shell_from_snapshot(
                 "/etc/hosts",
                 "/etc/resolv.conf",
                 "/etc/nsswitch.conf",
-                "/etc/ssl/certs",
                 "/etc/ssh/ssh_config",
             ] {
                 cmd.args(["--ro-bind-try", path, path]);
             }
+            bind_network_trust(&mut cmd);
         }
     } else {
         cmd.args(["--ro-bind", "/", "/"]);
@@ -636,7 +650,7 @@ async fn shell_run(
     capture: Arc<Mutex<Capture>>,
     execution: ShellExecution<'_>,
 ) -> ToolOutcome {
-    let (mut input, routine) = match execution {
+    let (input, routine) = match execution {
         ShellExecution::Normal => (None, None),
         ShellExecution::Interactive(rx) => (Some(rx), None),
         ShellExecution::Routine(command) => (None, Some(command)),
@@ -660,7 +674,7 @@ async fn shell_run(
         .as_u64()
         .unwrap_or(if interactive { 1_800_000 } else { 30_000 })
         .clamp(100, if interactive { 1_800_000 } else { 600_000 });
-    let mut command = tokio::select! {
+    let command = tokio::select! {
         _ = wait_cancel(token) => return ToolOutcome::error("Command cancelled before launch"),
         result = async {
             if let Some(routine) = routine { build_routine_shell(root, routine) }
@@ -670,12 +684,44 @@ async fn shell_run(
             Err(e) => return ToolOutcome::error(e),
         }
     };
+    capture_process(command, tty, input, token, tx, capture, timeout_ms).await
+}
+
+/// Shared bounds/cancellation with the ordinary terminal, but the caller must
+/// construct an approved fixed-argv host command. No shell is introduced here.
+pub(crate) async fn run_approved_host_process(
+    command: tokio::process::Command,
+    token: &Cancellation,
+    output: Option<Sender>,
+    timeout_ms: u64,
+) -> ToolOutcome {
+    capture_process(
+        command,
+        false,
+        None,
+        token,
+        output,
+        Arc::new(Mutex::new(Capture::default())),
+        timeout_ms,
+    )
+    .await
+}
+
+async fn capture_process(
+    mut command: tokio::process::Command,
+    tty: bool,
+    mut input: Option<mpsc::Receiver<String>>,
+    token: &Cancellation,
+    tx: Option<Sender>,
+    capture: Arc<Mutex<Capture>>,
+    timeout_ms: u64,
+) -> ToolOutcome {
     if token.is_cancelled() {
         return ToolOutcome::error("Command cancelled before launch");
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => return ToolOutcome::error(format!("bash spawn failed: {e}")),
+        Err(e) => return ToolOutcome::error(format!("Command spawn failed: {e}")),
     };
     let mut group = Group(child.id());
     let mut stdout = child.stdout.take().expect("piped stdout");
@@ -1297,6 +1343,22 @@ mod tests {
         }
         let _ = agent.kill().await;
     }
+    #[test]
+    fn public_ca_mounts_include_arch_symlink_destination_read_only() {
+        let mut cmd = tokio::process::Command::new("/usr/bin/bwrap");
+        bind_network_trust(&mut cmd);
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        for path in [
+            "/etc/ssl/certs",
+            "/etc/ca-certificates/extracted",
+            "/etc/pki/ca-trust/extracted",
+            "/etc/pki/tls/certs",
+        ] {
+            assert!(args.windows(3).any(|w| w == ["--ro-bind-try", path, path]));
+        }
+        assert_eq!(args.len(), 12);
+    }
+
     #[test]
     fn fragmented_unicode_stays_on_its_own_stream() {
         let (tx, mut rx) = mpsc::unbounded_channel();

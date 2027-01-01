@@ -371,10 +371,10 @@ fn sandbox_command(
         "/etc/hosts",
         "/etc/resolv.conf",
         "/etc/nsswitch.conf",
-        "/etc/ssl/certs",
     ] {
         command.args(["--ro-bind-try", dir, dir]);
     }
+    crate::shell_terminal::bind_network_trust(&mut command);
     command.args(["--tmpfs", "/tmp", "--tmpfs", "/run"]);
     for dir in std::iter::once(root).chain(access.extra_dirs.iter().map(PathBuf::as_path)) {
         if !crate::tools::safe_workspace(dir)

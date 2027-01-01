@@ -47,7 +47,7 @@ impl PermissionPolicy {
             // SafeAuto requires a workspace-aware decision in check_permission.
             return true;
         }
-        if tools::is_mcp_tool(name) {
+        if tools::is_mcp_tool(name) || name == "ssh_remote" {
             return true;
         }
         if !(tools::is_write_tool(name) || name == "bash") {
@@ -561,6 +561,12 @@ fn effect_key(name: &str, input: &Value) -> Option<(String, Value)> {
     {
         return Some((name.into(), Value::String(command.into())));
     }
+    if name == "ssh_remote" && input["action"] == "run" {
+        return Some((
+            name.into(),
+            json!({"host": input["host"], "command": input["command"]}),
+        ));
+    }
     (tools::is_write_tool(name)
         || tools::is_mcp_tool(name)
         || (name == "bash" && input["action"] == "write"))
@@ -669,6 +675,11 @@ pub async fn run(
                 dir.display()
             ));
         }
+    }
+    if tool_enabled(&run, "ssh_remote") {
+        run.system.push_str("\nFor SSH requests in a local trusted workspace, use ssh_remote: list_aliases returns only configured literal aliases, then run one exact noninteractive command through the host SSH client after separate one-time approval. Do not search the shell sandbox or project for keys, SSH config, tokens or passwords; missing sandbox HOME/.ssh or SSH_AUTH_SOCK does not imply the host lacks working authentication. If strict host-key verification or authentication fails, ask the owner to verify/unlock through their own terminal. Never disable TLS/SSH verification or request copying a private key into the workspace.");
+    } else if runtime.access.sandbox.is_some() {
+        run.system.push_str("\nThe terminal has restricted host credentials. Missing ~/.ssh or SSH_AUTH_SOCK inside it is expected, not evidence that the owner's host keys are absent. Do not search the filesystem for secrets or ask to copy keys into the workspace. A local trusted Desktop workspace can use ssh_remote with explicit owner approval; CLI can opt in using --host-environment. Do not try to bypass the sandbox or disable TLS verification.");
     }
     if runtime.access.no_network {
         run.system
@@ -1311,7 +1322,7 @@ pub async fn run(
                     result
                 } else {
                     let mut description = tools::description_for(&name, &input);
-                    if name == "bash"
+                    if matches!(name.as_str(), "bash" | "ssh_remote")
                         && tools::is_destructive_command(input["command"].as_str().unwrap_or(""))
                     {
                         description.push_str(" · destructive command");
@@ -1483,6 +1494,19 @@ pub async fn run(
                                                     runtime.output.clone(),
                                                 )
                                                 .await
+                                            } else if name == "ssh_remote" {
+                                                if matches!(&grant, PermissionGrant::Approved) {
+                                                    crate::host_ssh::run(
+                                                        &runtime,
+                                                        &input,
+                                                        &cancellation,
+                                                    )
+                                                    .await
+                                                } else {
+                                                    tools::ToolOutcome::error(
+                                                        "Host SSH requires explicit one-time approval",
+                                                    )
+                                                }
                                             } else {
                                                 tools::execute(
                                                     &runtime,
@@ -1680,6 +1704,12 @@ fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
 
 fn tool_enabled(run: &AgentRun, name: &str) -> bool {
     tools::TOOL_NAMES.contains(&name)
+        && (name != "ssh_remote"
+            || (run.config.is_directory_trusted(&run.cwd)
+                && run
+                    .config_store
+                    .as_ref()
+                    .is_some_and(|store| store.access.blocked(name).is_none())))
         && (!tools::is_mcp_tool(name)
             || (run.config.is_directory_trusted(&run.cwd)
                 && run.config.mcp.servers.iter().any(|s| s.enabled)
@@ -1704,11 +1734,13 @@ fn tool_enabled(run: &AgentRun, name: &str) -> bool {
             .as_ref()
             .is_none_or(|allowed| allowed.iter().any(|allowed| allowed == name))
         && (!run.read_only
-            || !(tools::is_write_tool(name) || name == "bash" || tools::is_mcp_tool(name)))
+            || !(tools::is_write_tool(name)
+                || matches!(name, "bash" | "ssh_remote")
+                || tools::is_mcp_tool(name)))
 }
 
 fn unavailable_tool_message(name: &str, read_only: bool) -> String {
-    if read_only && (tools::is_write_tool(name) || name == "bash") {
+    if read_only && (tools::is_write_tool(name) || matches!(name, "bash" | "ssh_remote")) {
         format!(
             "Tool {name} is unavailable in read-only mode. Switch to Write or Auto mode to allow changes."
         )
@@ -1850,6 +1882,7 @@ async fn check_permission_decision(
     }
     let full_confirm = runtime.access.full_access;
     let one_time = full_confirm
+        || name == "ssh_remote"
         || (run.permission_policy == PermissionPolicy::ConfirmWrites
             && (name == "bash" || tools::is_write_tool(name)))
         || tools::is_mcp_tool(name)
@@ -1875,7 +1908,15 @@ async fn check_permission_decision(
     if !one_time && !run.permission_policy.needs_prompt(name, input) {
         return Ok(PermissionGrant::Approved);
     }
-    let description = if tools::is_mcp_tool(name) {
+    let description = if name == "ssh_remote" {
+        if input["action"] == "list_aliases" {
+            "One-time local-owner approval: read only literal Host aliases from your SSH configuration. No connection is made and no keys or config values are disclosed.".to_owned()
+        } else {
+            format!(
+                "One-time host SSH approval: use your normal SSH authentication and trusted local OpenSSH configuration to run the exact command below on the specified destination. The command can affect all resources accessible to the configured remote account (including admin rights if configured). Trusted local SSH config helpers may run; model-supplied local shell commands and agent forwarding are not allowed.\n{description}"
+            )
+        }
+    } else if tools::is_mcp_tool(name) {
         let Ok(call) = crate::mcp::parse_call(name, input) else {
             return Ok(PermissionGrant::Denied);
         };
@@ -2340,6 +2381,31 @@ mod tests {
         assert_eq!(history_split(&messages, 1), 0);
     }
     #[test]
+    fn recovered_host_ssh_effect_cannot_be_replayed_with_new_timeout() {
+        let input = json!({"action":"run","host":"vps","command":"touch changed"});
+        let mut messages = vec![Message {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "uncertain".into(),
+                name: "ssh_remote".into(),
+                input: input.clone(),
+            }],
+        }];
+        crate::session::close_incomplete_calls(&mut messages);
+        let keys = unresolved_effects(&messages);
+        assert!(keys.contains(&effect_key("ssh_remote", &json!({"action":"run","host":"vps","command":"touch changed","timeout_ms":8000})).unwrap()));
+        assert!(
+            !keys.contains(
+                &effect_key(
+                    "ssh_remote",
+                    &json!({"action":"run","host":"other","command":"touch changed"})
+                )
+                .unwrap()
+            )
+        );
+        assert!(effect_key("ssh_remote", &json!({"action":"list_aliases"})).is_none());
+    }
+    #[test]
     fn compact_keeps_tool_results_with_their_call() {
         let mut messages = vec![
             Message {
@@ -2494,6 +2560,95 @@ mod tests {
         let runtime = tool_runtime(&run);
         assert!(runtime.read_only && runtime.access.no_network);
         assert_eq!(runtime.access.extra_dirs, [tmp.path().join("shared")]);
+    }
+
+    #[tokio::test]
+    async fn host_ssh_always_prompts_and_is_hidden_in_remote_or_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("repo");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut store = ConfigStore::open(&tmp.path().join("private-storage")).unwrap();
+        store.access.sandbox = Some(tools::Sandbox::WorkspaceWrite);
+        store.access.desktop_environment = true;
+        let mut config = AppConfig::default();
+        config.trust_directory(&workspace);
+        config.permissions.allow.push("*".into());
+        let mut run = AgentRun {
+            fallback_model: None,
+            model: ModelRef {
+                connection_id: "test".to_owned().try_into().unwrap(),
+                model_id: "test".into(),
+            },
+            connection_id: "test".into(),
+            system: String::new(),
+            messages: vec![],
+            cwd: workspace,
+            role: "assistant".into(),
+            turn: 1,
+            read_only: false,
+            allowed_tools: None,
+            permission_policy: PermissionPolicy::Auto,
+            session: None,
+            config,
+            config_store: Some(Arc::new(store)),
+            todos: Default::default(),
+            budget: Arc::new(Mutex::new(Budget::empty())),
+            max_output_tokens: 4096,
+            timeout_ms: 1000,
+            max_iterations: 10,
+            temperature: None,
+        };
+        assert!(tool_enabled(&run, "ssh_remote"));
+        let input = json!({"action":"run","host":"vps","command":"uptime"});
+        let description = tools::description_for("ssh_remote", &input);
+        let cancel = Cancellation::default();
+        let mut prompts = 0;
+        for policy in [
+            PermissionPolicy::Auto,
+            PermissionPolicy::SafeAuto,
+            PermissionPolicy::ConfirmWrites,
+            PermissionPolicy::AllowAll,
+        ] {
+            run.permission_policy = policy;
+            assert!(
+                check_permission(
+                    &mut run,
+                    "fixture",
+                    "ssh_remote",
+                    &description,
+                    &input,
+                    &cancel,
+                    &mut |event| {
+                        if let AgentEvent::PermissionRequest {
+                            description,
+                            one_time,
+                            reply,
+                            ..
+                        } = event
+                        {
+                            prompts += 1;
+                            assert!(
+                                one_time
+                                    && description.contains("vps")
+                                    && description.contains("uptime")
+                            );
+                            reply.send(PermissionReply::AllowAlways).unwrap();
+                        }
+                        Ok(())
+                    }
+                )
+                .await
+                .unwrap()
+            );
+        }
+        assert_eq!(prompts, 4);
+        assert_eq!(run.config.permissions.allow, ["*"]);
+        run.read_only = true;
+        assert!(!tool_enabled(&run, "ssh_remote"));
+        run.read_only = false;
+        let store = Arc::get_mut(run.config_store.as_mut().unwrap()).unwrap();
+        store.access = store.access.restricted_for_remote_or_plan(false);
+        assert!(!tool_enabled(&run, "ssh_remote"));
     }
 
     #[tokio::test]
