@@ -22,7 +22,7 @@ for pass in 1 2; do
   if [ "$pass" = 1 ]; then first="$(readlink "$app/current")"; else test "$(readlink "$app/current")" = "$first"; fi
 done
 mkdir "$tmp/modified"
-cp "$archive" "$(dirname "$archive")"/linux-install-manifest.json{,.sig} "$tmp/modified/"
+cp "$archive" "$(dirname "$archive")"/linux-install-manifest-v2.json{,.sig} "$tmp/modified/"
 echo damaged >> "$tmp/modified/$(basename "$archive")"
 if bash scripts/install.sh --bundle "$tmp/modified/$(basename "$archive")"; then exit 1; fi
 test "$(readlink "$app/current")" = "$first"

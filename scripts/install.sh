@@ -3,7 +3,7 @@
 # This wrapper also supports a trusted checkout and bash -s from Fish.
 set -euo pipefail
 umask 077
-client_sha=0578b50b7c0b6f2f7021047ec5b73818fe2fef7e5d16160f606fd7542636ad85
+client_sha=3cb46345c426e0359fa40860c810723565f4a4040fb0b646dbbcacbed3173b6d
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 client="$work/release_client.py"

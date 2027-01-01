@@ -17,7 +17,7 @@ import release_client as client
 
 BUILD = 10021
 ARCH = os.uname().machine
-BUNDLE = "AccordCode-0.0.1-linux-" + ARCH + ".tar.gz"
+BUNDLE = "AccordCode-0.0.1-linux-" + ARCH + "-signed.tar.gz"
 CLI = "accordcode-0.0.1-" + client.host()
 
 

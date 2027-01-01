@@ -1,6 +1,6 @@
 # AccordCode release signing and recovery
 
-This branch is based on QA 10020, commit `335f8bc08c6c0bba44ddbf0fa22b5d5be0b4a3b2`. Version 0.0.1 stays unchanged. Build 10022 continues the unshipped signing candidate; 10021 remains the minimum accepted signed build. It has no production key, public release or tag. Decide the next unused build number against the owner's release ledger before signing. Keep `Cargo.toml` and the minimum accepted build in `desktop/release_client.py` consistent. Use a strictly increasing build and a nondecreasing stable version. Never reuse a build for different bytes.
+This branch is based on QA 10020, commit `335f8bc08c6c0bba44ddbf0fa22b5d5be0b4a3b2`. Version 0.0.1 stays unchanged. Build 10023 is the first intended signed distribution candidate; 10021 remains the minimum accepted format-compatible signed build. The existing v0.0.1 historical tag and legacy assets are preserved. Signed assets use independent v2 names to avoid breaking existing unsigned clients during migration. Decide the next unused build number against the owner's release ledger before signing. Keep `Cargo.toml` and the minimum accepted build in `desktop/release_client.py` consistent. Use a strictly increasing build and a nondecreasing stable version. Never reuse a build for different bytes.
 
 ## Establish owner trust
 
@@ -44,7 +44,7 @@ cargo test --workspace --locked --offline
 bash scripts/package-linux.sh dist/first
 bash scripts/package-linux.sh dist/second
 diff -qr dist/first dist/second
-(cd dist/first && sha256sum -c SHA256SUMS && sha256sum candidate.json)
+(cd dist/first && sha256sum -c SHA256SUMS-v2 && sha256sum candidate.json)
 ```
 
 Use new, empty output directories. The build uses tracked files at HEAD, frozen Cargo, the commit epoch, deterministic USTAR and gzip headers, fixed modes and compiler path remapping. The unsigned candidate includes the matched archive, standalone engine, pinned verifier, CycloneDX 1.5 inventory of the entire Cargo lock (including build, optional and test dependencies), in-toto statement using the SLSA provenance v1 predicate, checksums and candidate.json. Provenance is a builder statement covered by the signed file digests. It makes no claim of independent builder attestation or SLSA certification. Host GTK, Python, the Android guest and system libraries fall outside the Cargo inventory.
@@ -57,13 +57,13 @@ Independently review the commit and compare both outputs, including the standalo
 
 ```bash
 python3 -IB scripts/release.py sign "$dist" --approve "$approved" --key "$key" --days 14
-openssl dgst -sha256 -verify "$pub" -signature "$dist/linux-install-manifest.json.sig" "$dist/linux-install-manifest.json"
-(cd "$dist" && sha256sum -c SHA256SUMS)
+openssl dgst -sha256 -verify "$pub" -signature "$dist/linux-install-manifest-v2.json.sig" "$dist/linux-install-manifest-v2.json"
+(cd "$dist" && sha256sum -c SHA256SUMS-v2)
 ```
 
 The signer checks the checkout, signed subject list, file sizes and digests, lock inventory, source files inside the bundle and its matched CLI. It verifies its own signature against the compiled pins before writing any signed metadata. For reproducible signature bytes pass the same recorded `--issued UNIX_SECONDS` within the freshness window. Maximum lifetime is 31 days. Re-sign identical bytes before expiry. A changed artifact needs a new build.
 
-Keep all files listed in the signed manifest together with `linux-install-manifest.json`, `manifest.json`, `manifest-0.0.1.json` and their individual `.sig` files. CLI-only builds omit the Linux archive manifest. Keep candidate.json with the internal review records. CI only uploads unsigned candidates to workflow artifacts. Signing, release publication and tag management are separate owner actions. These tools perform no publishing.
+Keep all files listed in the signed manifest together with `linux-install-manifest-v2.json`, `manifest-v2.json`, `manifest-0.0.1-v2.json` and their individual `.sig` files. CLI-only builds omit the Linux archive manifest. Keep candidate.json with the internal review records. CI only uploads unsigned candidates to workflow artifacts. Signing, release publication and tag management are separate owner actions. These tools perform no publishing.
 
 ## Install, upgrade and recovery
 
@@ -71,13 +71,13 @@ Use a trusted copy of this exact pinned checkout or the full one-command bootstr
 
 ```bash
 bash scripts/install.sh
-bash scripts/install.sh --bundle "$dist/AccordCode-0.0.1-linux-x86_64.tar.gz"
+bash scripts/install.sh --bundle "$dist/AccordCode-0.0.1-linux-x86_64-signed.tar.gz"
 python3 -I -B "$HOME/.local/share/accordcode-app/current/desktop/release_client.py"
 ```
 
 These are alternative entry points. Supply the original archive and adjacent signed metadata for offline use. The trusted installer verifies before extraction. It never invokes an archive's shell scripts and rejects an unexpected bundled entry point. Do not execute install.sh from a downloaded archive before independent signature verification. Use `--cli-only` for a matched installation without a desktop, `--dir` and `--app-dir` to keep custom roots, and `--version 0.0.1` to constrain the version. For nondefault desktop entry directories use `--menu-dir`. Managed installations retain exact launcher locations in a local layout receipt; the desktop update command preserves them rather than creating duplicate copies. Legacy custom installs without a verifiable layout require their original paths to be supplied explicitly. Keep XDG paths and these options consistent across runs. Pacman installations should update with their package manager. Close the desktop and tray before reopening. The updater does not stop running processes.
 
-For a separate standalone CLI use `bash scripts/install.sh --manifest "$dist/manifest.json" --dir "$HOME/standalone-bin"`. A provisioned CLI supports `accordcode update --check --json` and `accordcode update --apply`, with optional `--manifest URL_OR_PATH`. This requires Python 3.11+ and OpenSSL 3. Remote mirrors use HTTPS. Loopback HTTP is allowed for controlled tests. Legacy unsigned clients must migrate using the new authenticated bootstrap. Do not rely on an old client to enforce signatures.
+For a separate standalone CLI use `bash scripts/install.sh --manifest "$dist/manifest-v2.json" --dir "$HOME/standalone-bin"`. A provisioned CLI supports `accordcode update --check --json` and `accordcode update --apply`, with optional `--manifest URL_OR_PATH`. This requires Python 3.11+ and OpenSSL 3. Remote mirrors use HTTPS. Loopback HTTP is allowed for controlled tests. Legacy unsigned clients must migrate using the new authenticated bootstrap. Do not rely on an old client to enforce signatures.
 
 The signed archive has an exact member list and expansion bounds. The installed version, build, revision and received hash must agree. Release numbers below the stored floor, version downgrades, expired releases, changed bytes for an accepted build and foreign targets are refused. A new machine has only the embedded floor and clock until it has installed a signed release. Keep a trustworthy clock. Local administrators, a compromised signing key, same-user code that can overwrite the verifier, deleted state and withholding a still-valid newer release are outside this protection.
 
@@ -125,8 +125,8 @@ cargo build --frozen -p accordcode
 for suite in test_install_desktop test_remote_installer test_package_linux test_update test_desktop_update test_device_scope; do
     python3 "tests/platform/$suite.py" -v
 done
-bash tests/platform/test_linux_bundle.sh "$dist/AccordCode-0.0.1-linux-x86_64.tar.gz"
-"$dist/accordcode-0.0.1-x86_64-unknown-linux-gnu" update --check --manifest "$dist/manifest.json" --json
+bash tests/platform/test_linux_bundle.sh "$dist/AccordCode-0.0.1-linux-x86_64-signed.tar.gz"
+"$dist/accordcode-0.0.1-x86_64-unknown-linux-gnu" update --check --manifest "$dist/manifest-v2.json" --json
 ```
 
 For the Android tests use the same SDK and JDK, and set JSON_JAR to an absolute path to the org.json 20250517 jar. The SDK test builds temporary development APKs and leaves the owner's APK and keystore alone.

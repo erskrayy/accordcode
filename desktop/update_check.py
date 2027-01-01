@@ -87,7 +87,7 @@ def check(binary, root=None):
     manifest = trust.signed(MANIFEST)
     latest = manifest["version"]
     latest_revision = manifest["revision"]
-    name = f"AccordCode-{latest}-linux-{platform.machine()}.tar.gz"
+    name = f"AccordCode-{latest}-linux-{platform.machine()}-signed.tar.gz"
     trust.require(name in manifest["artifacts"], "Missing desktop bundle")
     candidate = trust.record(manifest, name)
     receipt = trust.check_state(folder/"release.json", candidate)

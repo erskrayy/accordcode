@@ -17,7 +17,7 @@ import java.nio.charset.StandardCharsets;
 
 /** Read-only stable release metadata from the fixed official repository. No user authentication. */
 final class Updates {
-    private static final String[] PINS = {};
+    private static final String[] PINS = {"MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAjSmzGIQE0cdI8GIi2M/7wBj4+QiGrAw00988AmsO3r9iN+N8qju503nt8B1QUZ6l8EPHW5b+TpGNcgLlBMRzxCOi4WUi4aUHtlB9wL3lu4XPf2mwtDYJPVMZJ+bNhe1H7g4AqvQmHj/+rTVE0Ddo8RIgwlhwdvVAmvGByIf+8n6kXOT/W89Vhvrh2EVzYzYqZO+xGWE2p0ibbWNAaV0PYRNyfhB+cxGi8Fstu1r1EO6GqcsiwbXvl+MFxbT8mnNRszFCATPjeyn9NrrjIvy62kO+sfZYFZzXDvfvS3zI9nlVx0ILTWvtjKm0mIaOsTgSP3xiWUkADX+kCD1URZm+17j7HY7Zh+P2zHtJMhLfNcYDbhqavOKjtinfTL5LrdrWlGz8WUKWhopwb0RLIG9LJfHsVkSxQlx9AMy/ahCYvDrtrBeXi8cUGQg+JNdH4B4tJ27qk8mib/HLlgC5Z1UMh/0GXSpyw0KWpfshu/DB5dhPkW7uCUnJcbs1/B3Pqo5xAgMBAAE="};
     private static final String API="https://api.github.com/repos/erskrayy/accordcode/releases?per_page=20";
     private static final String REPO_PATH="/erskrayy/accordcode/releases/";
     static final class Release{

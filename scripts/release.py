@@ -123,8 +123,8 @@ def emit(dist, meta, epoch, tools, targets):
             "runDetails": {"builder": {"id": "https://github.com/erskrayy/accordcode/tree/" + meta["revision"] + "/scripts"}}}}
     (dist / "provenance.json").write_bytes(encoded(provenance))
     subjects.append("provenance.json")
-    (dist / "SHA256SUMS").write_bytes(checksums(dist, subjects))
-    subjects.append("SHA256SUMS")
+    (dist / client.RELEASE_SUMS).write_bytes(checksums(dist, subjects))
+    subjects.append(client.RELEASE_SUMS)
     candidate = meta | {"artifacts": {name: info(dist/name) for name in subjects}}
     client.validate(candidate | {"issued": epoch, "expires": epoch+86400}, now=epoch)
     (dist / "candidate.json").write_bytes(encoded(candidate))
@@ -192,7 +192,7 @@ def build(args):
             return
         subprocess.run(["cargo", "build", "--release", "--frozen", "--bin", "accordcode",
                         "--target-dir", tmp/"build"], cwd=source, env=env, check=True)
-        name = f"AccordCode-{v}-linux-{platform.machine()}"
+        name = f"AccordCode-{v}-linux-{platform.machine()}-signed"
         bundle = tmp / name
         bundle.mkdir()
         for rel in client.FIXED - {"revision", "accordcode"}:
@@ -238,18 +238,18 @@ def sign(args):
         check(info(dist/name) == entry, "Changed candidate file: " + name)
     check(client.digest(CLIENT) == files[CLIENT.name]["sha256"], "Wrong installer")
     check((dist/"release.cdx.json").read_bytes() == sbom(meta), "SBOM mismatch")
-    check((dist/"SHA256SUMS").read_bytes() == checksums(dist, files.keys() - {"SHA256SUMS"}), "Checksum mismatch")
+    check((dist/client.RELEASE_SUMS).read_bytes() == checksums(dist, files.keys() - {client.RELEASE_SUMS}), "Checksum mismatch")
     provenance = client.decode(client.read(dist/"provenance.json", 65536))
     definition = provenance["predicate"]["buildDefinition"]
     check(definition["externalParameters"] == meta and definition["internalParameters"]["sourceDateEpoch"] == epoch,
           "Wrong provenance")
     check(provenance["subject"] == [{"name": n, "digest": {"sha256": files[n]["sha256"]}}
-          for n in sorted(files.keys() - {"SHA256SUMS", "provenance.json"})], "Incorrect provenance subjects")
+          for n in sorted(files.keys() - {client.RELEASE_SUMS, "provenance.json"})], "Incorrect provenance subjects")
     v = meta["version"]
-    names = ["manifest.json", f"manifest-{v}.json"]
+    names = [client.CLI_MANIFEST, f"manifest-{v}-v2.json"]
     for name in files:
         if name.endswith(".tar.gz"):
-            arch = name[:-7].split("-")[-1]
+            arch = name[:-7].split("-")[-2]
             with tempfile.TemporaryDirectory() as tmp:
                 folder = client.unpack(dist/name, name[:-7], Path(tmp))
                 client.identity(folder, m, f"accordcode-{v}-{arch}-unknown-linux-gnu")

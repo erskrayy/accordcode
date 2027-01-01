@@ -25,17 +25,19 @@ import urllib.request
 import uuid
 
 # Base64 DER SubjectPublicKeyInfo. Only the owner changes these at build time.
-PINS = ()
+PINS = ('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAjSmzGIQE0cdI8GIi2M/7wBj4+QiGrAw00988AmsO3r9iN+N8qju503nt8B1QUZ6l8EPHW5b+TpGNcgLlBMRzxCOi4WUi4aUHtlB9wL3lu4XPf2mwtDYJPVMZJ+bNhe1H7g4AqvQmHj/+rTVE0Ddo8RIgwlhwdvVAmvGByIf+8n6kXOT/W89Vhvrh2EVzYzYqZO+xGWE2p0ibbWNAaV0PYRNyfhB+cxGi8Fstu1r1EO6GqcsiwbXvl+MFxbT8mnNRszFCATPjeyn9NrrjIvy62kO+sfZYFZzXDvfvS3zI9nlVx0ILTWvtjKm0mIaOsTgSP3xiWUkADX+kCD1URZm+17j7HY7Zh+P2zHtJMhLfNcYDbhqavOKjtinfTL5LrdrWlGz8WUKWhopwb0RLIG9LJfHsVkSxQlx9AMy/ahCYvDrtrBeXi8cUGQg+JNdH4B4tJ27qk8mib/HLlgC5Z1UMh/0GXSpyw0KWpfshu/DB5dhPkW7uCUnJcbs1/B3Pqo5xAgMBAAE=',)
 MIN_BUILD = 10021
 MIN_VERSION = "0.0.1"
 BASE = "https://github.com/erskrayy/accordcode/releases/latest/download"
-LINUX = "linux-install-manifest.json"
+LINUX = "linux-install-manifest-v2.json"
+CLI_MANIFEST = "manifest-v2.json"
+RELEASE_SUMS = "SHA256SUMS-v2"
 MAX_SIZE = 128 << 20
 FIXED = {"accordcode", "revision", "Cargo.toml", "desktop/desktop.py",
          "desktop/native_clients.py", "desktop/native_rpc.py", "desktop/update_check.py",
          "desktop/release_client.py", "assets/accordcode-logo.png", "assets/accordcode-logo.svg",
          "scripts/install.sh", "LICENSE"}
-EXTRAS = {"release_client.py", "release.cdx.json", "provenance.json", "SHA256SUMS"}
+EXTRAS = {"release_client.py", "release.cdx.json", "provenance.json", RELEASE_SUMS}
 REPO = "https://github.com/erskrayy/accordcode.git"
 BUNDLE_SHIM = (b'#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname -- "$0")"\n'
                b'exec bash scripts/install.sh --bundle "$PWD" "$@"\n')
@@ -118,7 +120,7 @@ def validate(m, now=None):
     require(type(files) is dict and EXTRAS < set(files) and len(files) <= 24, "Missing release artifacts")
     for name, info in files.items():
         require(name in EXTRAS or re.fullmatch(
-            rf"AccordCode-{re.escape(v)}-linux-(x86_64|aarch64)\.tar\.gz|accordcode-{re.escape(v)}-[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+){{2,4}}", name),
+            rf"AccordCode-{re.escape(v)}-linux-(x86_64|aarch64)-signed\.tar\.gz|accordcode-{re.escape(v)}-[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+){{2,4}}", name),
             "Invalid release artifact name")
         require(type(info) is dict and set(info) == {"sha256", "size"}
                 and type(info["size"]) is int and 0 < info["size"] <= MAX_SIZE
@@ -659,7 +661,7 @@ def matched(args, source):
             m = signed(source)
             v, rev = m["version"], m["revision"]
             require(not args.version or v == args.version, "Requested release version mismatch")
-            name = f"AccordCode-{v}-linux-{platform.machine()}.tar.gz"
+            name = f"AccordCode-{v}-linux-{platform.machine()}-signed.tar.gz"
             require(name in m["artifacts"], "No matching Linux release")
             candidate = record(m, name)
             check_state(app / ".high-water", candidate)
@@ -761,7 +763,7 @@ def main(cli=None):
         require(sum(x.split("=", 1)[0] == opt for x in sys.argv[1:]) <= 1, "Duplicate " + opt)
     require(os.getuid() != 0 or (cli and not args.apply), "Use a normal user account")
     if cli:
-        source = args.manifest or os.environ.get("ACCORDCODE_UPDATE_MANIFEST") or BASE + "/manifest.json"
+        source = args.manifest or os.environ.get("ACCORDCODE_UPDATE_MANIFEST") or BASE + "/" + CLI_MANIFEST
         args.running = exe
         args.check = not args.apply
     else:
@@ -787,7 +789,7 @@ def main(cli=None):
             source = args.manifest or os.environ.get("ACCORDCODE_UPDATE_MANIFEST")
             if args.base_url:
                 suffix = f"-{args.version}" if args.version else ""
-                source = args.base_url.rstrip("/") + f"/manifest{suffix}.json"
+                source = args.base_url.rstrip("/") + f"/manifest{suffix}-v2.json"
             args.binary = args.dir / "accordcode"
             args.check = args.json = False
             current, build, revision = MIN_VERSION, 0, ""

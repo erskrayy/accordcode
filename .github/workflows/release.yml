@@ -25,7 +25,7 @@ jobs:
           bash scripts/package-linux.sh dist
           bash scripts/package-linux.sh "$RUNNER_TEMP/second"
           diff -qr dist "$RUNNER_TEMP/second"
-          (cd dist && sha256sum -c SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS-v2)
       - name: Run signed installer tests with throwaway fixtures
         run: |
           sudo apt-get update
