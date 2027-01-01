@@ -32,6 +32,7 @@ from native_clients import ClientWindow
 from native_rpc import (read_bootstrap, stop_process, openrouter_request,
                         pending_oauth_id, parse_openrouter_begin, valid_oauth_code)
 from update_check import check as check_release_update, update_instructions
+from release_client import TrustNotProvisioned
 
 HOST_DIR = Path(__file__).resolve().parent
 PACKAGED_BIN = HOST_DIR.parent / "accordcode"
@@ -491,14 +492,14 @@ class Desktop:
             parent = next((w for w in self.windows if w.is_active()), next(reversed(self.windows)))
         self.checking_update = True
 
-        def show_result(result):
+        def show_result(result, failure=None):
             self.checking_update = False
             if parent not in self.windows:
                 window = next(iter(self.windows), None)
             else:
                 window = parent
             if result is None:
-                error(window, "Could not check for updates. Verify your Internet connection and try again.")
+                error(window, failure or "Update could not be verified. No changes were made.")
                 return False
             titles = {
                 "newer": "Update available", "current": "AccordCode is up to date",
@@ -527,7 +528,10 @@ class Desktop:
         def work():
             try:
                 result = check_release_update(BIN, HOST_DIR.parent)
-            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            except TrustNotProvisioned:
+                GLib.idle_add(show_result, None, "Signed release updates are not configured yet.")
+                return
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
                 result = None
             GLib.idle_add(show_result, result)
         threading.Thread(target=work, daemon=True).start()

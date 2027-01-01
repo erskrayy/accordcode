@@ -202,9 +202,7 @@ def build(args):
         shutil.copyfile(tmp/"build/release/accordcode", bundle/"accordcode")
         client.engine(bundle/"accordcode", v, meta)
         (bundle/"SHA256SUMS").write_bytes(checksums(bundle, client.FIXED))
-        (bundle/"install.sh").write_text(
-            '#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname -- "$0")"\n'
-            'exec bash scripts/install.sh --bundle "$PWD" "$@"\n')
+        (bundle/"install.sh").write_bytes(client.BUNDLE_SHIM)
         archive = name + ".tar.gz"
         package(bundle, out/archive, epoch)
         cli = f"accordcode-{v}-{client.host()}"

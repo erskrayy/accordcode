@@ -37,6 +37,17 @@ FIXED = {"accordcode", "revision", "Cargo.toml", "desktop/desktop.py",
          "scripts/install.sh", "LICENSE"}
 EXTRAS = {"release_client.py", "release.cdx.json", "provenance.json", "SHA256SUMS"}
 REPO = "https://github.com/erskrayy/accordcode.git"
+BUNDLE_SHIM = (b'#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname -- "$0")"\n'
+               b'exec bash scripts/install.sh --bundle "$PWD" "$@"\n')
+
+
+class TrustNotProvisioned(ValueError):
+    """Distribution trust has not been configured by the owner."""
+
+
+def require_pins():
+    if not PINS:
+        raise TrustNotProvisioned("Release signing keys not provisioned. Obtain an owner-pinned client.")
 
 
 def require(ok, message):
@@ -76,7 +87,7 @@ def decode(raw):
 
 
 def verify(raw, signature):
-    require(PINS, "Release signing keys not provisioned. Obtain an owner-pinned client.")
+    require_pins()
     require(0 < len(raw) <= 65536 and len(signature) == 384, "Invalid signed metadata size")
     with tempfile.TemporaryDirectory() as work:
         key, sig = Path(work) / "key", Path(work) / "signature"
@@ -159,7 +170,7 @@ def metadata(path, limit):
 
 
 def signed(source):
-    require(PINS, "Release signing keys not provisioned. Obtain an owner-pinned client.")
+    require_pins()
     raw = metadata(source, 65536)
     verify(raw, metadata(source + ".sig", 384))
     return validate(decode(raw))
@@ -299,6 +310,7 @@ def unpack(archive, root, work):
                     left -= len(block)
             require(data.read(-item.size % 512) == bytes(-item.size % 512), "Invalid tar padding")
     require(required <= seen, "Incomplete Linux bundle")
+    require(read(out / "install.sh", 4096) == BUNDLE_SHIM, "Unexpected bundle installer entry point")
     expected = "".join(f"{digest(out / rel)}  {rel}\n" for rel in sorted(FIXED))
     require(read(out / "SHA256SUMS", 4096) == expected.encode(), "Bundle member checksum mismatch")
     return out
@@ -344,6 +356,51 @@ def check_state(path, candidate):
         old = decode(read(path, 1024))
         monotonic(candidate, old)
         return old
+
+
+def install_layout(root):
+    """Read the exact launcher locations stored by a managed installation."""
+    root = Path(root).resolve()
+    path = root / "install-layout.json"
+    if not os.path.lexists(path):
+        return None
+    data = decode(read(path, 16384))
+    require(type(data) is dict and set(data) == {"schema", "app", "bin", "menu"}
+            and type(data["schema"]) is int and data["schema"] == 1, "Invalid installation layout")
+    layout = {}
+    for key in ("app", "bin", "menu"):
+        value = data[key]
+        require(isinstance(value, str) and not re.search(r"[\x00-\x1f\x7f]", value),
+                "Invalid installation path")
+        path = Path(value)
+        require(path.is_absolute() and path.resolve() == path, "Noncanonical installation path")
+        layout[key] = path
+    require(root.parent == layout["app"] / "releases", "Installation layout does not match this generation")
+    require(all(p != layout["app"] and layout["app"] not in p.parents
+                for p in (layout["bin"], layout["menu"])), "Launcher inside generation storage")
+    return layout
+
+
+def source_build(root):
+    """A local build number is a compatibility guard, not a signature."""
+    path = Path(root) / "source-build.json"
+    if not os.path.lexists(path):
+        return None
+    value = decode(read(path, 1024))
+    require(type(value) is dict and set(value) == {"version", "build", "revision"}
+            and type(value["build"]) is int and 0 <= value["build"] <= 2147483647
+            and isinstance(value["revision"], str) and re.fullmatch("[0-9a-f]{40}", value["revision"]),
+            "Invalid local build receipt")
+    version(value["version"])
+    return value
+
+
+def check_source_floor(root, candidate):
+    local = source_build(root)
+    if local:
+        require(version(candidate["version"]) >= version(local["version"])
+                and candidate["build"] >= local["build"], "Cannot downgrade installed local build")
+    return local
 
 
 def standalone(args, source, m, current, build, revision):
@@ -583,6 +640,12 @@ def matched(args, source):
             require(current.is_symlink() and current.resolve().parent == releases and current.is_dir(),
                     "Unmanaged current pointer")
         recover(app, paths)
+        layout = dict(app=app, bin=bindir, menu=menu)
+        previous_layout = install_layout(current) if current.is_dir() else None
+        require(previous_layout is None or previous_layout == layout,
+                "Use the existing installation's launcher directories")
+        require(not args.source or not ((app / ".high-water").exists() or (current / "release.json").exists()),
+                "Use separate --app-dir, --dir and --menu-dir for a development source install")
         if args.cli_only:
             require(not (current / "desktop/desktop.py").exists(), "Update CLI and desktop together")
             paths = {bindir / "accordcode": current / "accordcode"}
@@ -601,6 +664,7 @@ def matched(args, source):
             candidate = record(m, name)
             check_state(app / ".high-water", candidate)
             check_state(current / "release.json", candidate)
+            check_source_floor(current, candidate)
             if (current / "version").exists():
                 installed = read(current / "version", 64).decode().strip()
                 require(version(v) >= version(installed), "Cannot downgrade installed version")
@@ -621,6 +685,14 @@ def matched(args, source):
             shutil.copyfile(root / "accordcode", stage / "accordcode")
             (stage / "revision").write_text(rev + "\n")
             (stage / "version").write_text(v + "\n")
+            (stage / "install-layout.json").write_text(json.dumps(
+                {"schema": 1, **{key: str(path) for key, path in layout.items()}}, sort_keys=True))
+            if args.source:
+                workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+                build = workspace.get("metadata", {}).get("accordcode", {}).get("build", 0)
+                require(type(build) is int and 0 <= build <= 2147483647, "Invalid source build")
+                (stage / "source-build.json").write_text(json.dumps(
+                    {"version": v, "build": build, "revision": rev}, sort_keys=True))
             if m:
                 (stage / "release.json").write_text(json.dumps(candidate, sort_keys=True))
             engine(stage / "accordcode", v, m)
@@ -675,6 +747,7 @@ def main(cli=None):
         parser.add_argument("--dir", type=Path, default=Path(os.environ.get("ACCORDCODE_INSTALL_DIR", Path.home()/".local/bin")))
         parser.add_argument("--app-dir", type=Path, default=data / "accordcode-app")
         parser.add_argument("--version")
+        parser.add_argument("--menu-dir", type=Path, help="Desktop entry directory (preserve the existing path)")
         parser.add_argument("--cli-only", action="store_true")
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--bundle", type=Path, help="Local archive with adjacent signed manifest")
@@ -692,7 +765,7 @@ def main(cli=None):
         args.running = exe
         args.check = not args.apply
     else:
-        args.menu = (data / "applications").resolve()
+        args.menu = (args.menu_dir or data / "applications").expanduser().resolve()
         args.dir = args.dir.expanduser().resolve()
         args.app_dir = args.app_dir.expanduser().resolve()
         explicit = args.source or args.ref or args.release or args.bundle
@@ -719,6 +792,7 @@ def main(cli=None):
             args.check = args.json = False
             current, build, revision = MIN_VERSION, 0, ""
             require(not args.cli_only, "Standalone mode is already CLI only")
+            require(args.menu_dir is None, "--menu-dir applies to matched installations")
             require(source, "Pass --manifest or --base-url")
         if not hasattr(args, "binary"):
             require(sys.platform == "linux", "Linux required")

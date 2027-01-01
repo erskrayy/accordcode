@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -46,6 +47,8 @@ class Fixture(unittest.TestCase):
                 "android/app/src/main/java/su/accordcode/work/Updates.java"}:
             (repo/name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT/name, repo/name)
+        cargo = repo/"Cargo.toml"
+        cargo.write_text(re.sub(r"(?m)^build = [0-9]+$", f"build = {BUILD}", cargo.read_text()))
         cls.key = base/"test.key"
         keypair(cls.key)
         cls.tool = repo/"scripts/release.py"
@@ -65,7 +68,7 @@ import os,pathlib,sys
 if '--version' in sys.argv:
     print('cargo 1.99.1 (fixture)')
     sys.exit(0)
-assert '--frozen' in sys.argv and not pathlib.Path('stray').exists()
+assert ('--frozen' in sys.argv or ('--locked' in sys.argv and os.environ.get('ACCORD_QA_LOCAL_SOURCE') == '1')) and not pathlib.Path('stray').exists()
 out = pathlib.Path(sys.argv[sys.argv.index('--target-dir')+1])/'release/accordcode'
 out.parent.mkdir(parents=True,exist_ok=True)
 build,rev=os.environ['ACCORDCODE_BUILD'],os.environ['ACCORDCODE_REVISION']

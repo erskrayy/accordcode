@@ -87,6 +87,31 @@ class Remote(Fixture):
         self.install(source=output/client.LINUX)
         self.assertEqual((self.current/"revision").read_bytes(), (second/"revision").read_bytes())
 
+    def test_local_build_floor_and_signed_development_separation(self):
+        newer = self.root/"new-repo"
+        run("git", "clone", "-q", "--no-local", self.repo, newer, check=True)
+        cargo = newer/"Cargo.toml"
+        cargo.write_text(cargo.read_text().replace("build = 10021", "build = 10022"))
+        run("git", "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+            "commit", "-qam", "Local newer fixture", cwd=newer, check=True)
+        env = dict(self.env, PATH=self.buildenv["PATH"], ACCORD_QA_LOCAL_SOURCE="1")
+        result = run("bash", self.installer, "--source", newer, "--cli-only", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        original = self.current.resolve()
+        self.assertEqual(client.source_build(original)["build"], 10022)
+        refusal = self.install(success=False)
+        self.assertIn("downgrade installed local build", refusal.stderr)
+        self.assertEqual(self.current.resolve(), original)
+        # Separate signed installation may not be silently replaced by development source.
+        app, bin_dir, menu = self.root/"signed-app", self.root/"signed-bin", self.root/"signed-menu"
+        paths = ("--app-dir", app, "--dir", bin_dir, "--menu-dir", menu)
+        self.install(*paths)
+        before = (app/"current").resolve()
+        result = run("bash", self.installer, "--source", newer, "--cli-only", *paths, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("development source install", result.stderr)
+        self.assertEqual((app/"current").resolve(), before)
+
     def test_legacy_digest_only_cannot_enter_cli_through_environment(self):
         target = self.root/"bin"
         path = self.root/"legacy.json"
@@ -117,7 +142,7 @@ class Remote(Fixture):
         with tarfile.open(self.archive) as tar:
             rows = [(m, tar.extractfile(m).read() if m.isfile() else None) for m in tar]
         for kind in ("traversal", "absolute", "symlink", "hardlink", "fifo", "device", "duplicate", "pax",
-                     "oversize", "checksum", "missing", "extra", "inner-version", "tail"):
+                     "oversize", "checksum", "missing", "extra", "inner-version", "shim", "tail"):
             with self.subTest(kind=kind):
                 with tarfile.open(self.archive, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
                     for m, content in rows:
@@ -128,8 +153,10 @@ class Remote(Fixture):
                             content = b"f"*len(content)
                         if kind == "inner-version" and m.name.endswith("/Cargo.toml"):
                             content = content.replace(b"0.0.1", b"9.9.9")
+                        if kind == "shim" and m.name == root+"/install.sh":
+                            content = b"x"*len(content)
                         tar.addfile(item, None if content is None else io.BytesIO(content))
-                    if kind not in ("checksum", "missing", "inner-version", "tail"):
+                    if kind not in ("checksum", "missing", "inner-version", "shim", "tail"):
                         name = {"traversal": root+"/../../escape", "absolute": "/tmp/fake",
                                 "duplicate": root+"/revision"}.get(kind, root+"/extra")
                         item = tarfile.TarInfo(name)
@@ -149,6 +176,8 @@ class Remote(Fixture):
                 failed = self.install(success=False)
                 self.assertNotIn("Rollback", failed.stderr)
                 self.assertNotIn("Engine build", failed.stderr)
+                if kind == "shim":
+                    self.assertIn("Unexpected bundle installer entry point", failed.stderr)
                 self.assertEqual(old, self.current.resolve())
                 self.assertFalse((self.root/"escape").exists())
 
