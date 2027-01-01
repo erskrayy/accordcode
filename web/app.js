@@ -845,7 +845,8 @@
 
   function toolCategory(tool) {
     const name=String(tool.name||"").toLowerCase();
-    if (name==="bash" || name==="shell" || name==="terminal") return "command";
+    if (name==="bash" || name==="shell" || name==="terminal" ||
+      (name==="ssh_remote" && tool.input?.action==="run")) return "command";
     const path=typeof tool.input?.path==="string" ? tool.input.path : "";
     if (name==="skill" || (name==="read_file" && /(?:^|[\\/])skill\.md$/i.test(path))) return "skill";
     return "tool";
@@ -922,7 +923,11 @@
     const status = card.querySelector(".tool-status");
     const body = card.querySelector(".tool-body");
     const subtitle=card.querySelector(".tool-subtitle");
-    const detail=typeof tool.input?.path==="string" ? tool.input.path : typeof tool.input?.command==="string" ? tool.input.command : String(tool.description||"").split("\n")[0];
+    let detail=typeof tool.input?.path==="string" ? tool.input.path : typeof tool.input?.command==="string" ? tool.input.command : String(tool.description||"").split("\n")[0];
+    // An approved remote command must not look like a local shell action.
+    if(tool.name==="ssh_remote"&&tool.input?.action==="run"&&typeof tool.input.host==="string") {
+      detail=tool.input.host+(detail ? " · "+detail : "");
+    }
     subtitle.textContent=detail;subtitle.title=detail;
 
     const statuses={unconfirmed:"No recorded result",pending:"Approval required",cancelled:"Cancelled",running:"Running…",error:"Failed",done:"Done"};

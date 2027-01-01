@@ -86,7 +86,7 @@ def test(browser,width,height,touch=False):
     emit("text_delta",{"response_index":0,"text":"I will inspect the project."})
     tools=[
         ("a","bash",{"command":"ls -al /some/path/"+"nested/"*60},False),
-        ("b","bash",{"command":"cat example.txt"},False),
+        ("b","ssh_remote",{"action":"run","host":"vps-fixture","command":"uptime"},False),
         ("c","read_file",{"path":"/skills/fixture/SKILL.md"},False),
     ]
     emit("message_complete",{"response_index":0,"text":"I will inspect the project.","reasoning":"First thought",
@@ -110,6 +110,7 @@ def test(browser,width,height,touch=False):
     head.click()
     assert p.locator("[data-tool-id=a] .tool-body").inner_text().find("fixture output a")>=0
     assert p.locator("[data-tool-id=a] .tool-body").inner_text().find("nested/nested")>=0
+    assert p.locator("[data-tool-id=b] .tool-subtitle").text_content()=="vps-fixture · uptime"
     group.evaluate("e=>e.open=false")
     emit("reasoning_delta",{"response_index":1,"text":"Second thought"})
     emit("message_complete",{"response_index":1,"text":"Checking the final state.","reasoning":"Second thought",

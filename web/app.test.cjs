@@ -55,6 +55,8 @@ assert.equal(toolCategory({name:"bash",input:{command:"ls -la"}}),"command");
 assert.equal(toolCategory({name:"read_file",input:{path:"/skills/example/SKILL.md"}}),"skill");
 assert.equal(toolCategory({name:"read_file",input:{path:"notes/FakeSKILL.md"}}),"tool");
 assert.equal(toolCategory({name:"write_file",input:{path:"SKILL.md"}}),"tool");
+assert.equal(toolCategory({name:"ssh_remote",input:{action:"run",host:"vps",command:"uptime"}}),"command");
+assert.equal(toolCategory({name:"ssh_remote",input:{action:"list_aliases"}}),"tool");
 
 
 
