@@ -182,9 +182,76 @@ pub(crate) struct ToolCall {
     pub ended: bool,
 }
 
+struct UniqueObject;
+impl<'de> serde::Deserialize<'de> for UniqueObject {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_map(UniqueVisitor)?;
+        Ok(Self)
+    }
+}
+struct UniqueValue;
+impl<'de> serde::Deserialize<'de> for UniqueValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_any(UniqueVisitor)?;
+        Ok(Self)
+    }
+}
+struct UniqueVisitor;
+impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON with unique keys")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(
+        self,
+        mut map: M,
+    ) -> std::result::Result<(), M::Error> {
+        let mut keys = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(serde::de::Error::custom("Duplicate tool argument"));
+            }
+            map.next_value::<UniqueValue>()?;
+        }
+        Ok(())
+    }
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: S,
+    ) -> std::result::Result<(), S::Error> {
+        while seq.next_element::<UniqueValue>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+}
+
 impl ToolCall {
     pub fn start(&self, block_index: u32) -> Result<StreamEvent> {
-        if self.id.is_empty() || self.name.is_empty() {
+        if self.id.trim().is_empty()
+            || self.name.trim().is_empty()
+            || self
+                .id
+                .chars()
+                .chain(self.name.chars())
+                .any(char::is_control)
+        {
             return Err(invalid_stream());
         }
         Ok(StreamEvent::ToolStart {
@@ -213,12 +280,9 @@ impl ToolCall {
         if self.arguments.is_empty() {
             events.push(self.delta(block_index, "{}")?);
         }
-        if !serde_json::from_str::<Value>(&self.arguments)
-            .map_err(|_| invalid_stream())?
-            .is_object()
-        {
-            return Err(invalid_stream());
-        }
+        // serde_json::Value normally accepts duplicate keys (last wins).
+        // Never allow an ambiguous path, command or nested patch edit.
+        serde_json::from_str::<UniqueObject>(&self.arguments).map_err(|_| invalid_stream())?;
         self.ended = true;
         events.push(StreamEvent::ToolEnd { block_index });
         Ok(events)

@@ -65,6 +65,10 @@ impl Servers {
                 !valid_id(&s.id)
                     || !ids.insert(&s.id)
                     || !Path::new(&s.command).is_absolute()
+                    || crate::tools::requests_privilege_escalation(&s.command)
+                    || s.args
+                        .iter()
+                        .any(|a| crate::tools::requests_privilege_escalation(a))
                     || s.command.len() > 4096
                     || s.command.chars().any(char::is_control)
                     || s.args.len() > 32
@@ -179,6 +183,14 @@ fn sandbox_command(
     let exe = Path::new(&server.command)
         .canonicalize()
         .map_err(|_| "MCP executable not found")?;
+    if crate::tools::requests_privilege_escalation(&exe.to_string_lossy())
+        || server
+            .args
+            .iter()
+            .any(|arg| crate::tools::requests_privilege_escalation(arg))
+    {
+        return Err("Privilege escalation prohibited");
+    }
     let meta = exe.metadata().map_err(|_| "MCP executable not found")?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err("MCP executable is not executable");
@@ -285,7 +297,7 @@ async fn receive(
         if value.get("method").is_some() && value.get("id").is_none() {
             continue;
         }
-        if value["id"] != id || value.get("error").is_some() {
+        if value.get("method").is_some() || value["id"] != id || value.get("error").is_some() {
             return Err("MCP server rejected the request or returned an unexpected response");
         }
         return value

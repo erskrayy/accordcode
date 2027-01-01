@@ -552,6 +552,74 @@ fn tool_runtime(run: &AgentRun) -> ToolRuntime {
     }
 }
 
+// Do not rely on the model obeying the interruption message. A new provider
+// call ID does not make an identical command or edit safe to dispatch again.
+fn effect_key(name: &str, input: &Value) -> Option<(String, Value)> {
+    if name == "bash"
+        && let Some(command) = input["command"].as_str()
+    {
+        return Some((name.into(), Value::String(command.into())));
+    }
+    (tools::is_write_tool(name)
+        || tools::is_mcp_tool(name)
+        || (name == "bash" && input["action"] == "write"))
+        .then(|| (name.into(), input.clone()))
+}
+
+fn unresolved_effects(messages: &[Message]) -> std::collections::HashSet<(String, Value)> {
+    let mut effects = std::collections::HashSet::new();
+    let mut pending = std::collections::HashMap::new();
+    for message in messages {
+        if message.role == MessageRole::Assistant {
+            pending.clear();
+        }
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolUse { id, name, input } => {
+                    if let Some(key) = effect_key(name, input) {
+                        pending.insert(id, key);
+                    }
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error: true,
+                } if content == crate::session::UNKNOWN_RESULT => {
+                    if let Some(key) = pending.remove(tool_use_id) {
+                        effects.insert(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    effects
+}
+
+fn record_start(
+    run: &AgentRun,
+    id: &str,
+    name: &str,
+    input: &Value,
+    description: &str,
+    events: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
+) -> Result<()> {
+    if let Some(session) = &run.session {
+        session.append(&SessionEvent::ToolCall {
+            turn: run.turn,
+            id: id.into(),
+            name: name.into(),
+            input: input.clone(),
+        })?;
+    }
+    events(AgentEvent::ToolStart {
+        id: id.into(),
+        name: name.into(),
+        description: description.into(),
+        input: input.clone(),
+    })
+}
+
 pub async fn run(
     transport: &HttpModelTransport<SecretToolStore>,
     mut run: AgentRun,
@@ -627,6 +695,9 @@ pub async fn run(
         .len() as u64)
         .div_ceil(4);
     let mut messages = std::mem::take(&mut run.messages);
+    crate::session::close_incomplete_calls(&mut messages);
+    let mut uncertain = unresolved_effects(&messages);
+    let mut dispatched = std::collections::HashSet::new();
     // Provider-private reasoning receipts exist only on this run's stack.
     // They never enter SessionEvent, normalized messages, scout/council
     // results, tool inputs, or another agent invocation.
@@ -724,12 +795,12 @@ pub async fn run(
                     messages = keep.clone();
                     if let Some(session) = &run.session {
                         let todos = run.todos.lock().unwrap().clone();
-                        let _ = session.append(&SessionEvent::Compaction {
+                        session.append(&SessionEvent::Compaction {
                             turn: run.turn,
                             summary: summary.clone(),
                             messages: keep,
                             todos,
-                        });
+                        })?;
                     }
                 }
                 Err(error) => {
@@ -807,7 +878,8 @@ pub async fn run(
         let mut text_rate = crate::session::StreamRate::default();
         let mut reasoning_rate = crate::session::StreamRate::default();
         let mut usage_from_gateway: Option<Usage> = None;
-        let mut finish_reason = FinishReason::Stop;
+        let mut finish_reason = None;
+        let mut ended = std::collections::HashSet::new();
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut tool_calls: std::collections::BTreeMap<u32, (String, String, String)> =
@@ -879,6 +951,9 @@ pub async fn run(
                             let entry = tool_calls
                                 .entry(block_index)
                                 .or_insert_with(|| (String::new(), String::new(), String::new()));
+                            if !entry.0.is_empty() || id.trim().is_empty() || name.trim().is_empty() {
+                                return Err(AccordError::invalid("Invalid or repeated tool start"));
+                            }
                             entry.0 = id;
                             entry.1 = name;
                         }
@@ -899,11 +974,18 @@ pub async fn run(
                                 .or_insert_with(|| (String::new(), String::new(), String::new()));
                             output_chars =
                                 output_chars.saturating_add(partial_json.chars().count() as u64);
+                            if ended.contains(&block_index) || entry.0.is_empty() {
+                                return Err(AccordError::invalid("Tool input outside active call"));
+                            }
                             entry.2.push_str(&partial_json);
                         }
-                        StreamEvent::ToolEnd { .. } => {}
+                        StreamEvent::ToolEnd { block_index } => {
+                            if !tool_calls.contains_key(&block_index) || !ended.insert(block_index) {
+                                return Err(AccordError::invalid("Unexpected tool end"));
+                            }
+                        }
                         StreamEvent::Usage(usage) => usage_from_gateway = Some(usage),
-                        StreamEvent::Finished(reason) => finish_reason = reason,
+                        StreamEvent::Finished(reason) => finish_reason = Some(reason),
                         StreamEvent::Error(error) => {
                             stream_error = Some(error.clone());
                             return Err(error);
@@ -919,7 +1001,11 @@ pub async fn run(
                 })
                 .await;
 
-            if !rejected || cancellation.is_cancelled() {
+            if !rejected
+                || first_token.is_some()
+                || !tool_calls.is_empty()
+                || cancellation.is_cancelled()
+            {
                 break result;
             }
             let Some((id, window)) = run.fallback_model.take() else {
@@ -964,6 +1050,21 @@ pub async fn run(
             return Err(error.clone());
         }
 
+        if cancelled {
+            tool_calls.clear();
+        } else if !tool_calls.is_empty() {
+            let mut ids = std::collections::HashSet::new();
+            if !matches!(
+                finish_reason,
+                Some(FinishReason::ToolUse | FinishReason::Stop)
+            ) || ended.len() != tool_calls.len()
+                || tool_calls.values().any(|(id, _, _)| !ids.insert(id))
+            {
+                return Err(AccordError::invalid(
+                    "Incomplete or ambiguous tool batch. No tools executed.",
+                ));
+            }
+        }
         let estimated = usage_from_gateway.is_none();
         let usage = usage_from_gateway.unwrap_or_else(|| Usage {
             input_tokens: estimated_context,
@@ -1080,12 +1181,12 @@ pub async fn run(
             }
             messages.push(message.clone());
             if let Some(session) = &run.session {
-                let _ = session.append(&SessionEvent::AssistantMessage {
+                session.append(&SessionEvent::AssistantMessage {
                     turn: run.turn,
                     message: message.clone(),
                     reasoning: (!reasoning.is_empty()).then(|| reasoning.clone()),
                     interrupted: cancelled,
-                });
+                })?;
             }
             events(AgentEvent::MessageComplete {
                 message,
@@ -1105,221 +1206,300 @@ pub async fn run(
             break;
         }
         if calls.is_empty() {
-            let _ = finish_reason;
             break;
         } else {
             let mut needs_followup = false;
-            for (_, id, name, input, valid) in calls {
+            let mut waiting = std::collections::VecDeque::from(calls);
+            let mut ready = std::collections::VecDeque::new();
+            'batch: while !waiting.is_empty() || !ready.is_empty() {
+                if cancellation.is_cancelled() {
+                    interrupted = true;
+                    break;
+                }
+                if ready.is_empty() {
+                    let count = waiting
+                        .iter()
+                        .take(4)
+                        .take_while(|(_, _, name, input, valid)| {
+                            run.config.hooks.is_empty()
+                                && *valid
+                                && LOCAL_READS.contains(&name.as_str())
+                                && tool_enabled(&run, name)
+                                && !tools::is_image_path(input)
+                                && tools::validate_data_tool(name, input).is_ok()
+                        })
+                        .count();
+                    if count >= 2 {
+                        // No task can cross a write, hook, image limit or process
+                        // boundary. Authorize and journal each read in wire order.
+                        let mut jobs = tokio::task::JoinSet::new();
+                        for call in waiting.drain(..count) {
+                            if cancellation.is_cancelled() {
+                                interrupted = true;
+                                break 'batch;
+                            }
+                            let (_, id, name, input, _) = &call;
+                            let description = tools::description_for(name, input);
+                            let started = std::time::Instant::now();
+                            record_start(&run, id, name, input, &description, events)?;
+                            let grant = check_permission_decision(
+                                &mut run,
+                                id,
+                                name,
+                                &description,
+                                input,
+                                &cancellation,
+                                events,
+                            )
+                            .await?;
+                            let mut rt = runtime.clone();
+                            if matches!(grant, PermissionGrant::LocalProject) {
+                                rt.access = rt.access.restricted_for_remote_or_plan(false);
+                            }
+                            let token = cancellation.clone();
+                            let config = run.config.clone();
+                            let position = ready.len();
+                            let (name, input) = (name.clone(), input.clone());
+                            jobs.spawn(async move {
+                                let result = if grant.allowed() {
+                                    tools::execute(&rt, &name, &input, &token, &config).await
+                                } else {
+                                    tools::ToolOutcome::error(format!(
+                                        "Permission denied for tool {name}"
+                                    ))
+                                };
+                                (position, result)
+                            });
+                            ready.push_back((call, started, None));
+                        }
+                        while let Some(job) = jobs.join_next().await {
+                            let (position, result) =
+                                job.map_err(|_| AccordError::invalid("Read worker interrupted"))?;
+                            ready[position].2 = Some(result);
+                        }
+                    } else if let Some(call) = waiting.pop_front() {
+                        ready.push_back((call, std::time::Instant::now(), None));
+                    }
+                }
+                let Some(((_, id, name, input, valid), tool_started, completed)) =
+                    ready.pop_front()
+                else {
+                    break;
+                };
                 if cancellation.is_cancelled() {
                     interrupted = true;
                     break;
                 }
                 needs_followup = true;
-                let mut description = tools::description_for(&name, &input);
-                if name == "bash"
-                    && tools::is_destructive_command(input["command"].as_str().unwrap_or(""))
-                {
-                    description.push_str(" · destructive command");
-                }
-                let tool_started = std::time::Instant::now();
-                events(AgentEvent::ToolStart {
-                    id: id.clone(),
-                    name: name.clone(),
-                    description: description.clone(),
-                    input: input.clone(),
-                })?;
-                if let Some(session) = &run.session {
-                    let _ = session.append(&SessionEvent::ToolCall {
-                        turn: run.turn,
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                    });
-                }
-                let mut outcome = if !valid {
-                    tools::ToolOutcome {
-                        output: "Invalid tool arguments: expected a JSON object. Please retry with valid arguments.".to_owned(),
-                        is_error: true,
-                        diff: None,
-                        files_changed: Vec::new(), image: None,
-                    }
-                } else if !tools::TOOL_NAMES.contains(&name.as_str()) {
-                    tools::ToolOutcome {
-                        output: format!(
-                            "Unknown tool: {name}. Available tools: {}",
-                            tools::TOOL_NAMES.join(", ")
-                        ),
-                        is_error: true,
-                        diff: None,
-                        files_changed: Vec::new(),
-                        image: None,
-                    }
-                } else if let Err(error) = tools::validate_data_tool(&name, &input) {
-                    tools::ToolOutcome::error(error)
-                } else if name == "read_file"
-                    && tools::is_image_path(&input)
-                    && pending_images.len() >= 2
-                {
-                    tools::ToolOutcome::error(
-                        "Read at most two images per batch. Retry in the next step.",
-                    )
-                } else if !tool_enabled(&run, &name) {
-                    tools::ToolOutcome::error(
-                        runtime
-                            .access
-                            .blocked(&name)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| unavailable_tool_message(&name, run.read_only)),
-                    )
+                let key = effect_key(&name, &input);
+                let mut attempted = false;
+                let mut outcome = if let Some(result) = completed {
+                    result
                 } else {
-                    let grant = check_permission_decision(
-                        &mut run,
-                        &id,
-                        &name,
-                        &description,
-                        &input,
-                        &cancellation,
-                        events,
-                    )
-                    .await?;
-                    if cancellation.is_cancelled() {
-                        tools::ToolOutcome::error("Tool cancelled before execution")
-                    } else if !grant.allowed() {
+                    let mut description = tools::description_for(&name, &input);
+                    if name == "bash"
+                        && tools::is_destructive_command(input["command"].as_str().unwrap_or(""))
+                    {
+                        description.push_str(" · destructive command");
+                    }
+
+                    record_start(&run, &id, &name, &input, &description, events)?;
+                    if !valid {
+                        tools::ToolOutcome::error("Invalid tool arguments: expected a JSON object")
+                    } else if key
+                        .as_ref()
+                        .is_some_and(|k| uncertain.contains(k) || dispatched.contains(&id))
+                    {
+                        tools::ToolOutcome::error(
+                            "Possible replay blocked. Inspect the prior result and workspace before continuing.",
+                        )
+                    } else if !tools::TOOL_NAMES.contains(&name.as_str()) {
                         tools::ToolOutcome {
-                            output: format!("Permission denied for tool {name}"),
+                            output: format!(
+                                "Unknown tool: {name}. Available tools: {}",
+                                tools::TOOL_NAMES.join(", ")
+                            ),
                             is_error: true,
                             diff: None,
                             files_changed: Vec::new(),
                             image: None,
                         }
-                    } else {
-                        let hook_block = run_hooks(
-                            &run.config.hooks,
-                            "pre_tool",
-                            &name,
-                            &input,
-                            &run.cwd,
-                            cancellation.clone(),
+                    } else if let Err(error) = tools::validate_data_tool(&name, &input) {
+                        tools::ToolOutcome::error(error)
+                    } else if name == "read_file"
+                        && tools::is_image_path(&input)
+                        && pending_images.len() >= 2
+                    {
+                        tools::ToolOutcome::error(
+                            "Read at most two images per batch. Retry in the next step.",
                         )
-                        .await;
-                        match hook_block {
-                            Err(error) => tools::ToolOutcome {
-                                output: format!(
-                                    "Blocked by pre_tool hook: {}",
-                                    clean_text(&error.message)
-                                ),
+                    } else if !tool_enabled(&run, &name) {
+                        tools::ToolOutcome::error(
+                            runtime
+                                .access
+                                .blocked(&name)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| unavailable_tool_message(&name, run.read_only)),
+                        )
+                    } else {
+                        let grant = check_permission_decision(
+                            &mut run,
+                            &id,
+                            &name,
+                            &description,
+                            &input,
+                            &cancellation,
+                            events,
+                        )
+                        .await?;
+                        if cancellation.is_cancelled() {
+                            tools::ToolOutcome::error("Tool cancelled before execution")
+                        } else if !grant.allowed() {
+                            tools::ToolOutcome {
+                                output: format!("Permission denied for tool {name}"),
                                 is_error: true,
                                 diff: None,
                                 files_changed: Vec::new(),
                                 image: None,
-                            },
-                            Ok(()) if cancellation.is_cancelled() => {
-                                tools::ToolOutcome::error("Tool cancelled before execution")
                             }
-                            Ok(()) => {
-                                let outcome = if name == "scout" {
-                                    match scout_task(&input) {
-                                        Err(e) => tools::ToolOutcome::error(e.to_string()),
-                                        Ok(_) if scout_used => tools::ToolOutcome::error(
-                                            "Scout already used this turn",
-                                        ),
-                                        Ok(task) => {
-                                            scout_used = true;
-                                            run_scout(
-                                                transport,
-                                                &run,
-                                                task,
-                                                cancellation.clone(),
-                                                #[cfg(feature = "council")]
-                                                &mut total_metrics,
-                                                events,
-                                            )
-                                            .await
-                                        }
-                                    }
-                                } else if tools::is_mcp_tool(&name) {
-                                    match crate::mcp::parse_call(&name, &input) {
-                                        Ok(call) => {
-                                            if let Some(server) = run
-                                                .config
-                                                .mcp
-                                                .servers
-                                                .iter()
-                                                .find(|s| s.enabled && s.id == call.server)
-                                            {
-                                                match crate::mcp::run(
-                                                    server,
-                                                    &runtime.root,
-                                                    &runtime.access,
-                                                    &call,
-                                                    &cancellation,
+                        } else {
+                            if key.is_some() {
+                                dispatched.insert(id.clone());
+                                attempted = true;
+                            }
+                            if !LOCAL_READS.contains(&name.as_str()) {
+                                crate::background::before_effect()?;
+                            }
+                            let hook_block = run_hooks(
+                                &run.config.hooks,
+                                "pre_tool",
+                                &name,
+                                &input,
+                                &run.cwd,
+                                cancellation.clone(),
+                            )
+                            .await;
+                            match hook_block {
+                                Err(error) => tools::ToolOutcome {
+                                    output: format!(
+                                        "Blocked by pre_tool hook: {}",
+                                        clean_text(&error.message)
+                                    ),
+                                    is_error: true,
+                                    diff: None,
+                                    files_changed: Vec::new(),
+                                    image: None,
+                                },
+                                Ok(()) if cancellation.is_cancelled() => {
+                                    tools::ToolOutcome::error("Tool cancelled before execution")
+                                }
+                                Ok(()) => {
+                                    let outcome = if name == "scout" {
+                                        match scout_task(&input) {
+                                            Err(e) => tools::ToolOutcome::error(e.to_string()),
+                                            Ok(_) if scout_used => tools::ToolOutcome::error(
+                                                "Scout already used this turn",
+                                            ),
+                                            Ok(task) => {
+                                                scout_used = true;
+                                                run_scout(
+                                                    transport,
+                                                    &run,
+                                                    task,
+                                                    cancellation.clone(),
+                                                    #[cfg(feature = "council")]
+                                                    &mut total_metrics,
+                                                    events,
                                                 )
                                                 .await
-                                                {
-                                                    Ok(v) if v["isError"] == true => {
-                                                        tools::ToolOutcome::error(v.to_string())
-                                                    }
-                                                    Ok(v) => tools::ToolOutcome::ok(v.to_string()),
-                                                    Err(e) => tools::ToolOutcome::error(e),
-                                                }
-                                            } else {
-                                                tools::ToolOutcome::error(
-                                                    "MCP server disabled or not configured",
-                                                )
                                             }
                                         }
-                                        Err(e) => tools::ToolOutcome::error(e),
-                                    }
-                                } else {
-                                    let mut runtime = runtime.clone();
-                                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                                    runtime.output = Some(tx);
-                                    // Carry the exact permission decision into execution. A
-                                    // later classification failure can never fall back to a
-                                    // full shell without explicit approval.
-                                    if matches!(&grant, PermissionGrant::LocalProject) {
-                                        runtime.access =
-                                            runtime.access.restricted_for_remote_or_plan(false);
-                                    }
-                                    let execution = async {
-                                        if let PermissionGrant::Routine(command) = &grant {
-                                            crate::shell_terminal::run_routine(
-                                                &runtime.root,
-                                                command,
-                                                &cancellation,
-                                                runtime.output.clone(),
-                                            )
-                                            .await
-                                        } else {
-                                            tools::execute(
-                                                &runtime,
-                                                &name,
-                                                &input,
-                                                &cancellation,
-                                                &run.config,
-                                            )
-                                            .await
+                                    } else if tools::is_mcp_tool(&name) {
+                                        match crate::mcp::parse_call(&name, &input) {
+                                            Ok(call) => {
+                                                if let Some(server) = run
+                                                    .config
+                                                    .mcp
+                                                    .servers
+                                                    .iter()
+                                                    .find(|s| s.enabled && s.id == call.server)
+                                                {
+                                                    match crate::mcp::run(
+                                                        server,
+                                                        &runtime.root,
+                                                        &runtime.access,
+                                                        &call,
+                                                        &cancellation,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(v) if v["isError"] == true => {
+                                                            tools::ToolOutcome::error(v.to_string())
+                                                        }
+                                                        Ok(v) => {
+                                                            tools::ToolOutcome::ok(v.to_string())
+                                                        }
+                                                        Err(e) => tools::ToolOutcome::error(e),
+                                                    }
+                                                } else {
+                                                    tools::ToolOutcome::error(
+                                                        "MCP server disabled or not configured",
+                                                    )
+                                                }
+                                            }
+                                            Err(e) => tools::ToolOutcome::error(e),
+                                        }
+                                    } else {
+                                        let mut runtime = runtime.clone();
+                                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                                        runtime.output = Some(tx);
+                                        // Carry the exact permission decision into execution. A
+                                        // later classification failure can never fall back to a
+                                        // full shell without explicit approval.
+                                        if matches!(&grant, PermissionGrant::LocalProject) {
+                                            runtime.access =
+                                                runtime.access.restricted_for_remote_or_plan(false);
+                                        }
+                                        let execution = async {
+                                            if let PermissionGrant::Routine(command) = &grant {
+                                                crate::shell_terminal::run_routine(
+                                                    &runtime.root,
+                                                    command,
+                                                    &cancellation,
+                                                    runtime.output.clone(),
+                                                )
+                                                .await
+                                            } else {
+                                                tools::execute(
+                                                    &runtime,
+                                                    &name,
+                                                    &input,
+                                                    &cancellation,
+                                                    &run.config,
+                                                )
+                                                .await
+                                            }
+                                        };
+                                        tokio::pin!(execution);
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                Some((stream,text)) = rx.recv() => events(AgentEvent::ToolOutput { id: id.clone(), stream, text })?,
+                                                result = &mut execution => break result,
+                                            }
                                         }
                                     };
-                                    tokio::pin!(execution);
-                                    loop {
-                                        tokio::select! {
-                                            biased;
-                                            Some((stream,text)) = rx.recv() => events(AgentEvent::ToolOutput { id: id.clone(), stream, text })?,
-                                            result = &mut execution => break result,
-                                        }
-                                    }
-                                };
-                                let _ = run_hooks(
-                                    &run.config.hooks,
-                                    "post_tool",
-                                    &name,
-                                    &input,
-                                    &run.cwd,
-                                    Cancellation::default(),
-                                )
-                                .await;
-                                outcome
+                                    let _ = run_hooks(
+                                        &run.config.hooks,
+                                        "post_tool",
+                                        &name,
+                                        &input,
+                                        &run.cwd,
+                                        cancellation.clone(),
+                                    )
+                                    .await;
+                                    outcome
+                                }
                             }
                         }
                     }
@@ -1370,9 +1550,15 @@ pub async fn run(
                         }
                     }
                 }
+                if attempted
+                    && outcome.is_error
+                    && let Some(key) = key
+                {
+                    uncertain.insert(key);
+                }
                 outcome.output = bound_tool_output(outcome.output);
                 if let Some(session) = &run.session {
-                    let _ = session.append(&SessionEvent::ToolResult {
+                    session.append(&SessionEvent::ToolResult {
                         turn: run.turn,
                         id: id.clone(),
                         name: name.clone(),
@@ -1382,7 +1568,7 @@ pub async fn run(
                         duration_ms: Some(
                             tool_started.elapsed().as_millis().min(u64::MAX as u128) as u64
                         ),
-                    });
+                    })?;
                 }
                 let todos = run.todos.lock().unwrap().clone();
                 if name == "todo_write"
@@ -1650,6 +1836,8 @@ async fn check_permission_decision(
     }
     let full_confirm = runtime.access.full_access;
     let one_time = full_confirm
+        || (run.permission_policy == PermissionPolicy::ConfirmWrites
+            && (name == "bash" || tools::is_write_tool(name)))
         || tools::is_mcp_tool(name)
         || interactive_terminal
         || run.permission_policy == PermissionPolicy::SafeAuto;
@@ -1828,6 +2016,12 @@ async fn run_hooks(
         }
         let timeout = std::time::Duration::from_millis(hook.timeout_ms.clamp(100, 600_000));
         let lifecycle = matches!(event, "user_prompt_submit" | "stop");
+        if tools::requests_privilege_escalation(&hook.command) {
+            return Err(AccordError::invalid(
+                "Privilege escalation prohibited in hooks",
+            ));
+        }
+        crate::background::before_effect()?;
         let child = tokio::process::Command::new("bash")
             .arg("-lc")
             .arg(&hook.command)
@@ -1911,7 +2105,11 @@ fn hooks_match(matcher: &str, tool: &str) -> bool {
 }
 
 fn compact_split(messages: &[Message]) -> usize {
-    let mut split = messages.len().saturating_sub(6);
+    history_split(messages, 6)
+}
+
+pub(crate) fn history_split(messages: &[Message], keep: usize) -> usize {
+    let mut split = messages.len().saturating_sub(keep.max(1));
     // Keep tool calls with all their results, including parallel batches.
     while split > 0
         && messages[split]
@@ -2061,10 +2259,16 @@ fn deterministic_summary(messages: &[Message], todos: &Arc<Mutex<Vec<TodoItem>>>
 
 fn deterministic_compact(messages: &[Message]) -> Vec<Message> {
     let split = compact_split(messages);
+    if split == 0 {
+        return messages.to_vec();
+    }
     let mut result = Vec::new();
     let mut note = String::from("[Earlier conversation truncated due to context limit]\n");
     for message in &messages[..split] {
         for block in &message.content {
+            if note.len() >= 8192 {
+                break;
+            }
             if let ContentBlock::Text { text } = block {
                 note.push_str(&format!(
                     "{:?}: {}\n",
@@ -2097,6 +2301,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn recovered_command_is_blocked_even_with_new_timeout_or_id() {
+        let mut messages = vec![Message {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "old".into(),
+                name: "bash".into(),
+                input: json!({"command":"echo x >> file","tty":true}),
+            }],
+        }];
+        crate::session::close_incomplete_calls(&mut messages);
+        let keys = unresolved_effects(&messages);
+        assert!(
+            keys.contains(
+                &effect_key(
+                    "bash",
+                    &json!({"command":"echo x >> file","timeout_ms":8000})
+                )
+                .unwrap()
+            )
+        );
+        assert!(!keys.contains(&effect_key("bash", &json!({"command":"cat file"})).unwrap()));
+        assert_eq!(history_split(&messages, 1), 0);
+    }
     #[test]
     fn compact_keeps_tool_results_with_their_call() {
         let mut messages = vec![
@@ -2743,6 +2971,26 @@ mod tests {
             assert!(!result.allowed(), "{name} {input}");
         }
         assert_eq!(prompts, 10);
+        let racing = Cancellation::default();
+        let decision = check_permission_decision(
+            &mut run,
+            "late",
+            "bash",
+            "",
+            &json!({"command":"rm source.txt"}),
+            &racing,
+            &mut |event| {
+                let AgentEvent::PermissionRequest { reply, .. } = event else {
+                    unreachable!()
+                };
+                reply.send(PermissionReply::AllowAlways).unwrap();
+                racing.cancel();
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!decision.allowed());
         assert!(tools::validate_data_tool("bash", &json!({"command":"sudo id"})).is_err());
         assert_eq!(run.config.permissions.allow, ["*"]);
         run.config.permissions.deny.push("bash".into());

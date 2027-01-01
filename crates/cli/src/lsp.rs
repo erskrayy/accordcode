@@ -20,6 +20,9 @@ pub fn server() -> Option<PathBuf> {
 }
 
 pub async fn query(root: &Path, input: &Value, cancel: &Cancellation) -> Result<String, String> {
+    if cancel.is_cancelled() {
+        return Err("LSP cancelled".into());
+    }
     let exe = server().ok_or("Set ACCORDCODE_LSP to an absolute stdio server path")?;
     tokio::select! {
         result=tokio::time::timeout(Duration::from_secs(5),request(root,input,&exe))=>result.map_err(|_|"Language server timed out")?.map_err(|e|e.to_string()),
@@ -50,7 +53,10 @@ async fn receive(stream: &mut BufReader<impl AsyncRead + Unpin>) -> io::Result<V
         if let Some((key, value)) = line.split_once(':')
             && key.eq_ignore_ascii_case("Content-Length")
         {
-            len = value.trim().parse::<usize>().ok();
+            if len.is_some() {
+                return Err(invalid());
+            }
+            len = Some(value.trim().parse::<usize>().map_err(|_| invalid())?);
         }
     }
     let mut body = vec![0; len.filter(|n| *n <= 1024 * 1024).ok_or_else(invalid)?];
@@ -104,6 +110,9 @@ fn summary(root: &Path, items: &Value, diagnostics: bool) -> String {
 async fn request(root: &Path, input: &Value, exe: &Path) -> io::Result<String> {
     let invalid =
         || io::Error::other("Expected a workspace source file and valid LSP action/position");
+    if crate::tools::requests_privilege_escalation(&exe.canonicalize()?.to_string_lossy()) {
+        return Err(io::Error::other("Privilege escalation prohibited"));
+    }
     let path = root
         .join(input["path"].as_str().ok_or_else(invalid)?)
         .canonicalize()?;
@@ -190,6 +199,9 @@ async fn request(root: &Path, input: &Value, exe: &Path) -> io::Result<String> {
     let mut initialized = false;
     for _ in 0..128 {
         let msg = receive(&mut stream).await?;
+        if msg["jsonrpc"] != "2.0" || (msg.get("result").is_some() && msg.get("error").is_some()) {
+            return Err(io::Error::other("Invalid LSP response"));
+        }
         if msg.get("method").is_some() && msg.get("id").is_some() {
             send(&mut out,json!({"id":msg["id"],"error":{"code":-32601,"message":"Unsupported client request"}})).await?;
         } else if msg["id"] == 1 && !initialized {
@@ -227,6 +239,9 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn lsp_rejects_oversized_frames() {
+        let mut duplicate =
+            BufReader::new(&b"Content-Length: 9\r\nContent-Length: 2\r\n\r\n{}"[..]);
+        assert!(receive(&mut duplicate).await.is_err());
         let mut input = BufReader::new(&b"Content-Length: 100000000\r\n\r\n"[..]);
         assert!(
             receive(&mut input)

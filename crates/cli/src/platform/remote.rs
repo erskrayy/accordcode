@@ -199,6 +199,7 @@ fn write_token_file(path: &PathBuf, stored: &DeviceToken) -> Result<()> {
 
 fn http_client() -> Result<Client> {
     Client::builder()
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
         // SSE can legitimately run for minutes; timeout only on inactivity.
         .read_timeout(Duration::from_secs(30))
@@ -221,43 +222,41 @@ async fn request_json(
     if let Some(body) = body {
         request = request.json(body);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| AccordError::invalid(format!("Remote request failed: {error}")))?;
+    let mut response = request.send().await.map_err(|_| {
+        stream_error(
+            "Remote request interrupted. Outcome unknown. Check session state before retrying.",
+        )
+    })?;
     let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| AccordError::invalid("Cannot read remote response"))?;
-    let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        json!({
-            "error": {"kind": "invalid_response", "message": String::from_utf8_lossy(&bytes)}
-        })
-    });
     if !status.is_success() {
-        let message = value["error"]["message"]
-            .as_str()
-            .unwrap_or("Remote request failed");
-        let kind = value["error"]["kind"].as_str().unwrap_or("error");
+        let kind = match status {
+            StatusCode::NOT_FOUND => ErrorKind::NotFound,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => ErrorKind::Unsupported,
+            StatusCode::CONFLICT => ErrorKind::Cancelled,
+            StatusCode::BAD_GATEWAY => ErrorKind::Transport,
+            _ => ErrorKind::InvalidInput,
+        };
+        let reason = status.canonical_reason().unwrap_or("Remote request failed");
         return Err(AccordError {
-            kind: match (status, kind) {
-                (StatusCode::NOT_FOUND, _) => accordcode_domain::ErrorKind::NotFound,
-                (StatusCode::UNSUPPORTED_MEDIA_TYPE, _) => {
-                    accordcode_domain::ErrorKind::Unsupported
-                }
-                (StatusCode::CONFLICT, _) => accordcode_domain::ErrorKind::Cancelled,
-                (StatusCode::BAD_GATEWAY, _) => accordcode_domain::ErrorKind::Transport,
-                _ => accordcode_domain::ErrorKind::InvalidInput,
-            },
-            message: format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                crate::terminal::clean_text(message)
-            ),
+            kind,
+            message: format!("HTTP {}: {reason}", status.as_u16()),
         });
     }
-    Ok(value)
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        stream_error("Incomplete remote response. Check session state before retrying.")
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_EVENT_BYTES {
+            return Err(stream_error("Remote response exceeds 16 MiB"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if status == StatusCode::NO_CONTENT {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| {
+        stream_error("Invalid remote JSON response. Check session state before retrying.")
+    })
 }
 
 struct SseEvent {
@@ -268,7 +267,7 @@ struct SseEvent {
 
 const MAX_REMOTE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
-fn stream_error(message: &'static str) -> AccordError {
+fn stream_error(message: &str) -> AccordError {
     AccordError {
         kind: ErrorKind::Transport,
         message: message.to_owned(),
@@ -393,26 +392,20 @@ async fn read_sse_once(
         .map_err(|_| stream_error("Remote SSE connection failed"))?;
     let status = response.status();
     if !status.is_success() {
-        let bytes = response.bytes().await.unwrap_or_default();
-        let value: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        let message = value["error"]["message"]
-            .as_str()
-            .unwrap_or("SSE request failed");
-        let error = AccordError {
-            kind: accordcode_domain::ErrorKind::Transport,
-            message: format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                crate::terminal::clean_text(message)
-            ),
+        // A proxy can echo the Authorization header in an error body.
+        // Never buffer or display it. Retry only the read-only event stream.
+        let hint = match status.as_u16() {
+            401 | 403 => "device authorization rejected; check pairing",
+            404 => "session unavailable",
+            408 => "event stream timed out",
+            429 => "event stream rate limited",
+            _ => "event stream request failed",
         };
-        if status.is_client_error() {
-            return Err(AccordError {
-                kind: accordcode_domain::ErrorKind::InvalidInput,
-                message: error.message,
-            });
+        let message = format!("HTTP {}: {hint}", status.as_u16());
+        if status.is_client_error() && status.as_u16() != 408 {
+            return Err(AccordError::invalid(message));
         }
-        return Err(error);
+        return Err(stream_error(&message));
     }
     if !response
         .headers()
@@ -1052,18 +1045,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_errors_do_not_echo_authorization_or_retry_mutations() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Bearer fixture-private\"}}").await.unwrap();
+            drop(stream);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let err = request_json(
+            &http_client().unwrap(),
+            Method::POST,
+            &url,
+            Some("fixture-private"),
+            Some(&json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("503") && !err.message.contains("fixture-private"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn reconnect_resumes_from_last_event_id() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen_clone = seen.clone();
         let server = tokio::spawn(async move {
-            for connection in 0..2 {
+            for connection in 0..3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buffer = vec![0u8; 4096];
                 let read = stream.read(&mut buffer).await.unwrap();
                 let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                 seen_clone.lock().unwrap().push(request.clone());
+                if connection == 1 {
+                    stream
+                        .write_all(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 let body = if connection == 0 {
                     "id: 1\nevent: text_delta\ndata: {\"type\":\"text_delta\",\"text\":\"a\"}\n\n"
                 } else {
@@ -1099,7 +1128,7 @@ mod tests {
             vec![(1, "text_delta".to_owned()), (3, "finished".to_owned())]
         );
         let requests = seen.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert!(
             requests[1].contains("last-event-id: 1") || requests[1].contains("Last-Event-ID: 1")
         );

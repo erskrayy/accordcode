@@ -659,3 +659,31 @@ fn chat_tools_stream_before_finish_and_count_cache_writes() {
             .any(|e| matches!(e,StreamEvent::Usage(u) if u.cache_write_tokens==2))
     );
 }
+
+#[test]
+fn arguments_before_identity_and_nested_duplicates() {
+    for (arguments, valid) in [
+        (r#"{"path":"🌔","flags":[1,true,null,1.5,-1]}"#, true),
+        (r#"{"edits":[{"path":"a","p\u0061th":"b"}]}"#, false),
+        (r#"{"command":"one","command":"two"}"#, false),
+        ("[]", false),
+    ] {
+        let mut wire = String::new();
+        for call in [
+            json!({"index":4,"function":{"arguments":arguments}}),
+            json!({"index":4,"id":"exact_","function":{"name":"read_"}}),
+            json!({"index":4,"id":"7","function":{"name":"file"}}),
+        ] {
+            let frame = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]}}]});
+            wire.push_str(&format!("data: {frame}\n\n"));
+        }
+        wire.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+        let (events, result) = decode(FIXTURES[1].0, wire.as_bytes().chunks(1));
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            assert!(
+                matches!(&events[..],[StreamEvent::ToolStart{id,name,block_index:5},StreamEvent::ToolInputDelta{partial_json,..},StreamEvent::ToolEnd{..},StreamEvent::Finished(FinishReason::ToolUse)] if id=="exact_7" && name=="read_file" && partial_json==arguments)
+            );
+        }
+    }
+}

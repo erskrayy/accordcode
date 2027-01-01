@@ -636,16 +636,19 @@ impl Harnesses {
         let frame = validate_input(body)?;
         let terminal = self.terminal(id)?;
         if matches!(frame, Input::Cancel) {
-            let _ = terminal.cancel.send(true);
+            terminal.cancel.send_replace(true);
+            // Keep the launch slot occupied until the old PTY is reaped.
             lock(&terminal.data).frames.clear();
         } else {
-            if terminal.closed() {
+            let mut data = lock(&terminal.data);
+            if data.closed || *terminal.cancel.borrow() {
                 return Err(HarnessError::Missing);
             }
-            terminal
-                .input
-                .try_send(frame)
-                .map_err(|_| HarnessError::Busy)?;
+            terminal.input.try_send(frame).map_err(|e| match e {
+                mpsc::error::TrySendError::Closed(_) => HarnessError::Missing,
+                mpsc::error::TrySendError::Full(_) => HarnessError::Busy,
+            })?;
+            data.last_seen = Instant::now();
         }
         Ok(json!({"ok": true}))
     }
@@ -742,7 +745,6 @@ async fn terminal_task(
     mut cancel: watch::Receiver<bool>,
     mut inputs: mpsc::Receiver<Input>,
 ) {
-    let mut normal = false;
     let mut ready = false;
     let start = Instant::now();
     let (idle_limit, max_lifetime) = req.action.lifetime();
@@ -778,12 +780,14 @@ async fn terminal_task(
                     let valid = match &frame {
                         Frame::Ready { client, action } => !ready && *client == req.client && *action == req.action,
                         Frame::Output { data } => ready && data.len() <= 10924 && STANDARD.decode(data).is_ok_and(|b| !b.is_empty() && b.len() <= 8192),
-                        Frame::Exit { code } => *code <= 255,
+                        Frame::Exit { code } => ready && *code <= 255,
                     };
                     if !valid { break; }
                     if matches!(frame, Frame::Ready { .. }) { ready = true; }
-                    normal = matches!(frame, Frame::Exit { .. });
-                    lock(&t.data).frames.push_back(frame);
+                    let normal = matches!(frame, Frame::Exit { .. });
+                    let mut data=lock(&t.data);
+                    if data.closed || *cancel.borrow() {break;}
+                    data.frames.push_back(frame);
                     if normal { break; }
                 }
                 _ = sleep(Duration::from_millis(100)) => {}
@@ -807,7 +811,9 @@ async fn terminal_task(
     }
     {
         let mut d = lock(&t.data);
-        if !normal {
+        // Preserve already validated output for a reconnecting poller on EOF.
+        // Explicit cancellation still discards all private terminal data.
+        if *cancel.borrow() {
             d.frames.clear();
         }
         d.closed = true;
@@ -912,7 +918,7 @@ mod tests {
             .join(format!("1.2.3-{}", "a".repeat(64)));
         fs::create_dir_all(&generation).unwrap();
         let cli = generation.join("opencode");
-        fs::write(&cli, b"#!/bin/sh\ntest -t 0 && test -t 1 || exit 17\nprintf 'fixture-ready\\n'\nread -r input\nprintf 'got:%s\\n' \"$input\"\n").unwrap();
+        fs::write(&cli, b"#!/bin/sh\ntest -t 0 && test -t 1 || exit 17\nprintf 'fixture-ready\\n'\nread -r input\nstty size\nprintf 'got:%s\\n' \"$input\"\n").unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(generation.join("accordcode-receipt.json"), serde_json::to_vec(&json!({
             "client":"opencode", "version":"1.2.3", "sha256":"a".repeat(64), "provenance":"github_release_sha256"
@@ -989,6 +995,11 @@ mod tests {
         .await
         .unwrap();
         assert!(String::from_utf8_lossy(&received).contains("got:hello"));
+        assert!(String::from_utf8_lossy(&received).contains("35 100"));
+        assert!(
+            h.input(&id, json!({"type":"resize","rows":20,"cols":80}))
+                .is_err()
+        );
         h.shutdown().await;
     }
 

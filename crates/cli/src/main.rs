@@ -816,6 +816,13 @@ async fn launch_claude(storage: &Path, arguments: &[OsString]) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    // Set this before starting any worker, native adapter, hook or PTY.
+    // Inherited across fork/exec, including wrappers and indirect commands.
+    #[cfg(target_os = "linux")]
+    if nix::sys::prctl::set_no_new_privs().is_err() {
+        eprintln!("Cannot enforce ordinary-user execution (NoNewPrivs)");
+        return ExitCode::FAILURE;
+    }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments.first().is_some_and(|arg| arg == "providers") {
         return providers::command(&arguments[1..]).await;

@@ -313,10 +313,10 @@ impl Protocol for Claude {
         let mut out = Vec::new();
         let kind = frame["type"].as_str().ok_or(Failure::Protocol)?;
         let subtype = frame["subtype"].as_str().unwrap_or_default();
-        if let Some(id) = frame["session_id"].as_str()
-            && let Some(current) = &self.session
+        if let Some(id) = frame.get("session_id")
+            && let Some(current) = self.session.as_ref().or(self.turn.resume.as_ref())
             && frame["parent_tool_use_id"].is_null()
-            && current != id
+            && id != current
         {
             return Err(Failure::Protocol);
         }
@@ -611,6 +611,12 @@ mod tests {
             c.receive(json!({"type":"result","subtype":"success","is_error":false})),
             Err(Failure::Protocol)
         ));
+    }
+
+    #[test]
+    fn rejects_foreign_stream_before_init_on_resume() {
+        let mut c = client();
+        assert!(matches!(c.receive(json!({"type":"stream_event","session_id":"foreign","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"wrong"}}})),Err(Failure::Protocol)));
     }
 
     #[test]

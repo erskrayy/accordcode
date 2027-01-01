@@ -41,6 +41,26 @@ pub enum Failure {
     Cancelled,
 }
 
+// Keep the wire codes stable and never interpolate client stderr, RPC
+// bodies, command lines or credentials into human-facing diagnostics.
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported=>"The client does not support the requested operation or model.",
+            Self::InvalidInput=>"Invalid request. Check the model, session ID and approval ticket.",
+            Self::Protocol=>"Invalid or incomplete client frame. Check client compatibility and session state.",
+            Self::Authentication=>"Authorization required. Use the original client's sign-in flow or check the selected API connection.",
+            Self::Unavailable=>"Cannot launch the client. Check its installation and executable path.",
+            Self::Provider=>"The provider reported a failure. Check the session before retrying.",
+            Self::Disconnected=>"Connection lost. Inspect the existing session before sending another prompt.",
+            Self::Timeout=>"Client timed out. Tool effects may have occurred. Inspect the session before retrying.",
+            Self::PermissionDenied=>"The requested operation was denied.",
+            Self::Busy=>"The client is busy. Check for an active turn.",
+            Self::Cancelled=>"The turn was cancelled.",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolPhase {
@@ -172,6 +192,21 @@ pub(crate) fn safe_id(value: &str) -> bool {
 
 const MARKERS: &[&str] = &[
     "ghp_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "glpat-",
+    "xoxs-",
+    "xoxa-",
+    "api-key=",
+    "private_token",
+    "client_secret",
+    "cookie:",
+    "authorization=",
+    "password\":",
+    "token\":",
+    "api_key\":",
+    "api-key\":",
     "github_pat_",
     "gho_",
     "xoxb-",

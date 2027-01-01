@@ -1636,6 +1636,9 @@ fn apply_patch(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOutco
                         .write(!preview)
                         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
                         .open(path)?;
+                    if !preview {
+                        lock_edit(&file)?;
+                    }
                     let meta = file.metadata()?;
                     if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_WRITE_BYTES as u64 {
                         return Err(std::io::Error::other(
@@ -1739,6 +1742,15 @@ pub(crate) fn preview_change(runtime: &ToolRuntime, name: &str, input: &Value) -
     }
 }
 
+// Coordinate independent CLI processes editing the same inode. Never wait
+// while holding other patch locks. A conflict rejects the batch before writes.
+fn lock_edit(file: &fs::File) -> std::io::Result<()> {
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => std::io::Error::other("File busy with another edit"),
+        fs::TryLockError::Error(e) => e,
+    })
+}
+
 fn checked_write_text(path: &Path, before: Option<&str>, content: &str) -> std::io::Result<()> {
     use std::{
         io::{Read, Seek, Write},
@@ -1756,6 +1768,7 @@ fn checked_write_text(path: &Path, before: Option<&str>, content: &str) -> std::
     }
     let old = before.unwrap();
     let mut file = options.read(true).open(path)?;
+    lock_edit(&file)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_WRITE_BYTES as u64 {
         return Err(std::io::Error::other(
@@ -1937,7 +1950,23 @@ fn move_file_impl(runtime: &ToolRuntime, input: &Value, preview: bool) -> ToolOu
         if let Err(error) = create_parent(&to, "move_file") {
             return ToolOutcome::error(error);
         }
-        if let Err(error) = fs::rename(&from, &to) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let moved = if input["overwrite"] == true {
+            fs::rename(&from, &to)
+        } else {
+            use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
+            renameat2(
+                AT_FDCWD,
+                &from,
+                AT_FDCWD,
+                &to,
+                RenameFlags::RENAME_NOREPLACE,
+            )
+            .map_err(std::io::Error::from)
+        };
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let moved = fs::rename(&from, &to);
+        if let Err(error) = moved {
             return ToolOutcome::error(format!("move_file failed: {error}"));
         }
     }
@@ -2604,6 +2633,11 @@ mod tests {
         let dir = temp_dir("checked-write");
         let path = dir.join("x");
         fs::write(&path, "original").unwrap();
+        let concurrent = fs::File::open(&path).unwrap();
+        concurrent.try_lock().unwrap();
+        assert!(checked_write_text(&path, Some("original"), "raced").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        drop(concurrent);
         assert!(checked_write_text(&path, None, "new").is_err());
         assert!(checked_write_text(&path, Some("stale"), "new").is_err());
         let link = dir.join("link");

@@ -102,6 +102,11 @@ mod tests {
             "Bearer fixture",
             "ghp_fixture",
             "password=fixture",
+            "glpat-fixture",
+            "X-API-Key=fixture",
+            "client_secret=fixture",
+            "Cookie: fixture",
+            "token\": \"fixture\"",
         ] {
             for split in 0..=sensitive.len() {
                 let mut pieces = Vec::new();

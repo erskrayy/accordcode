@@ -35,6 +35,8 @@ public final class GuestRepairTest {
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_HARNESS_QA_SHA,target));
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_FINAL_QA_SHA,target));
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_DUO_QA_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_DUO_10018_SHA,target));
+        ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_DUO_10018_SHA,EngineUpgrade.PREVIOUS_DUO_10018_SHA,target));
         ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_DUO_QA_SHA,EngineUpgrade.PREVIOUS_DUO_QA_SHA,target));
         ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_FINAL_QA_SHA,EngineUpgrade.PREVIOUS_FINAL_QA_SHA,target));
         ok(GuestProtocol.failure(new JSONObject().put("code","port")).getMessage().contains("bootstrap port"));

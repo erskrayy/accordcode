@@ -93,6 +93,12 @@ impl Codex {
                     return Err(Failure::Protocol);
                 }
                 let model = result["model"].as_str();
+                if result
+                    .get("model")
+                    .is_some_and(|v| !v.is_null() && model.is_none())
+                {
+                    return Err(Failure::Protocol);
+                }
                 if let (Some(expected), Some(actual)) = (self.request.model.as_deref(), model)
                     && actual != expected
                 {
@@ -111,9 +117,14 @@ impl Codex {
                         model_choices: vec![],
                     }));
                 }
-                actions.push(Send(json!({"id":3,"method":"turn/start","params":{
-                    "threadId":id, "input":[{"type":"text","text":self.request.prompt}]
-                }})));
+                // Some clients omit the effective model on thread/resume.
+                // Keep the explicit selection on the actual turn as well.
+                let mut params =
+                    json!({"threadId":id,"input":[{"type":"text","text":self.request.prompt}]});
+                if let Some(model) = &self.request.model {
+                    params["model"] = json!(model);
+                }
+                actions.push(Send(json!({"id":3,"method":"turn/start","params":params})));
                 Ok(actions)
             }
             (Phase::Starting, Some(3)) => {
@@ -509,7 +520,7 @@ mod tests {
             .unwrap();
         assert!(
             matches!(actions.as_slice(), [Emit(Event::Session{id,resumed:true}),Send(v)]
-            if id=="th" && v["method"]=="turn/start" && v["params"]["input"][0]["text"]=="prompt on stdin")
+            if id=="th" && v["params"]["model"]=="m" && v["method"]=="turn/start" && v["params"]["input"][0]["text"]=="prompt on stdin")
         );
         c.receive(json!({"method":"turn/started","params":{"threadId":"th","turn":{"id":"t"}}}))
             .unwrap();

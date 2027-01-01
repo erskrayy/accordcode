@@ -149,6 +149,9 @@ async fn exchange(
     let mut actions = protocol.start()?;
     loop {
         for action in actions {
+            if controls.is_closed() {
+                return Err(Failure::Cancelled);
+            }
             match action {
                 Action::Send(value) => write(input, value).await?,
                 Action::CloseInput => {
@@ -206,6 +209,9 @@ pub(crate) async fn run(
     if !(1..=86_400_000).contains(&timeout_ms) {
         return Err(Failure::InvalidInput);
     }
+    if cancel.is_cancelled() || controls.is_closed() {
+        return Err(Failure::Cancelled);
+    }
     let resume = turn.resume.is_some();
     let (mut command, mut protocol) = launch(client, turn)?;
     output.send(Event::Status {
@@ -257,6 +263,7 @@ pub(crate) async fn run(
     match status {
         Ok(Ok(exit)) if !exit.success() => Err(Failure::Provider),
         Ok(Err(_)) => Err(Failure::Disconnected),
+        Err(_) => Err(Failure::Timeout),
         _ => Ok(()),
     }
 }

@@ -132,7 +132,13 @@ fn check_workspace(listener: TcpListener, cwd: &std::path::Path, cli: &impl Fn(&
         fs::write(cwd.join(path), "old = 0").unwrap();
     }
     let server = std::thread::spawn(move || {
-        let first = respond(&listener, call("read_file", json!({"path":notebook})));
+        let first = respond(
+            &listener,
+            json!({"tool_calls":[
+                {"id":"exact-10","index":1,"type":"function","function":{"name":"read_file","arguments":json!({"path":"a.py"}).to_string()}},
+                {"id":"exact-1","index":0,"type":"function","function":{"name":"read_file","arguments":json!({"path":notebook}).to_string()}}
+            ]}),
+        );
         let second = respond(
             &listener,
             call(
@@ -149,6 +155,8 @@ fn check_workspace(listener: TcpListener, cwd: &std::path::Path, cli: &impl Fn(&
     let output = cli(&[
         "--print",
         "check workspace",
+        "--output-format",
+        "stream-json",
         "--permission-mode",
         "auto",
         "--sandbox",
@@ -161,6 +169,20 @@ fn check_workspace(listener: TcpListener, cwd: &std::path::Path, cli: &impl Fn(&
         "bash",
     ]);
     assert!(output.contains("checked"));
+    let records = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|v| v["name"] == "read_file")
+        .map(|v| (v["type"].clone(), v["id"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        records,
+        ["tool_start", "tool_start", "tool_result", "tool_result"]
+            .into_iter()
+            .zip(["exact-1", "exact-10", "exact-1", "exact-10"])
+            .map(|(event, id)| (json!(event), json!(id)))
+            .collect::<Vec<_>>()
+    );
     let (first, second, third) = server.join().unwrap();
     #[cfg(target_os = "linux")]
     {
@@ -177,6 +199,16 @@ fn check_workspace(listener: TcpListener, cwd: &std::path::Path, cli: &impl Fn(&
     }
     let names = tools(&first);
     assert!(!names.contains(&"bash") && names.contains(&"lsp") && names.contains(&"apply_patch"));
+    let results = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["role"] == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["tool_call_id"], "exact-1");
+    assert_eq!(results[1]["tool_call_id"], "exact-10");
+    assert!(results[1]["content"].as_str().unwrap().contains("old = 0"));
     let view = second["messages"].to_string();
     assert!(
         view.contains("print(42)") && !view.contains("hidden output"),
@@ -235,8 +267,8 @@ send(method='textDocument/publishDiagnostics',params=dict(uri=doc['uri'],diagnos
     )
     .unwrap();
     fs::set_permissions(&lsp, fs::Permissions::from_mode(0o700)).unwrap();
-    let cli = |args: &[&str]| {
-        let out = Command::new("/usr/bin/timeout")
+    let invoke = |args: &[&str]| {
+        Command::new("/usr/bin/timeout")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", root)
@@ -264,7 +296,10 @@ send(method='textDocument/publishDiagnostics',params=dict(uri=doc['uri'],diagnos
             .arg(&storage)
             .current_dir(&cwd)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let cli = |args: &[&str]| {
+        let out = invoke(args);
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(
             out.status.success(),
@@ -319,6 +354,109 @@ send(method='textDocument/publishDiagnostics',params=dict(uri=doc['uri'],diagnos
     store.select_connection(&saved.profile.id).unwrap();
     check_workspace(listener.try_clone().unwrap(), &cwd, &cli);
     check_compaction(listener.try_clone().unwrap(), &storage, &cli);
+    for finish in ["length", "disconnect"] {
+        let provider = listener.try_clone().unwrap();
+        let mock = std::thread::spawn(move || {
+            let (mut stream, _) = receive(&provider);
+            let delta = call(
+                "write_file",
+                json!({"path":"unsafe.txt","content":"unexpected"}),
+            );
+            let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":if finish=="length"{"length"}else{"tool_calls"}}]});
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\n").unwrap();
+            if finish == "length" {
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            }
+        });
+        let result = invoke(&[
+            "--print",
+            "uncertain",
+            "--permission-mode",
+            "auto",
+            "--sandbox",
+            "workspace-write",
+        ]);
+        mock.join().unwrap();
+        assert!(!result.status.success() && result.status.code() != Some(124));
+        assert!(!cwd.join("unsafe.txt").exists());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    let config = storage.join("config.json");
+    fs::write(
+        &config,
+        r#"{"permissions":{"allow":["bash","write_file:blocked.txt"],"deny":[]}}"#,
+    )
+    .unwrap();
+    let provider = listener.try_clone().unwrap();
+    let mock = std::thread::spawn(move || {
+        respond(
+            &provider,
+            call(
+                "write_file",
+                json!({"path":"blocked.txt","content":"denied"}),
+            ),
+        );
+        let denied = respond(
+            &provider,
+            call("bash", json!({"command":"touch blocked.txt"})),
+        );
+        let shell = respond(&provider, json!({"content":"finished"}));
+        for req in [denied, shell] {
+            assert!(
+                req["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Permission denied")
+            );
+        }
+    });
+    cli(&["--print", "ask test", "--sandbox", "workspace-write"]);
+    mock.join().unwrap();
+    assert!(!cwd.join("blocked.txt").exists());
+    fs::remove_file(config).unwrap();
+    // Crash window: dispatch and effect survived, result record did not.
+    let provider = listener.try_clone().unwrap();
+    let mock = std::thread::spawn(move || {
+        for index in 0..2 {
+            let mut effect = call("bash", json!({"command":"printf x >> counter","tty":false}));
+            effect["tool_calls"][0]["id"] = json!(format!("command-{index}"));
+            let previous = respond(&provider, effect);
+            let result = respond(&provider, json!({"content":"finished"}));
+            if index == 1 {
+                assert!(previous["messages"].to_string().contains("Outcome unknown"));
+                assert!(
+                    result["messages"]
+                        .to_string()
+                        .contains("Possible replay blocked")
+                );
+            }
+        }
+    });
+    let args = [
+        "--print",
+        "check crash",
+        "--permission-mode",
+        "auto",
+        "--sandbox",
+        "workspace-write",
+        "--no-network",
+    ];
+    cli(&[args.as_slice(), &["--session-id", "crashfixture"]].concat());
+    assert_eq!(fs::read(cwd.join("counter")).unwrap(), b"x");
+    let path = storage.join("sessions/crashfixture.jsonl");
+    let log = fs::read_to_string(&path).unwrap();
+    let committed = log
+        .split_inclusive('\n')
+        .take_while(|line| serde_json::from_str::<Value>(line).unwrap()["type"] != "tool_result")
+        .collect::<String>();
+    assert!(committed.len() < log.len());
+    fs::write(&path, format!("{committed}{{\"type\":")).unwrap();
+    cli(&[args.as_slice(), &["--resume", "crashfixture"]].concat());
+    mock.join().unwrap();
+    assert_eq!(fs::read(cwd.join("counter")).unwrap(), b"x");
     let script = cwd.join("probe.py");
     let provider = listener.try_clone().unwrap();
     let server = std::thread::spawn(move || {
@@ -342,6 +480,8 @@ send(method='textDocument/publishDiagnostics',params=dict(uri=doc['uri'],diagnos
     let output = cli(&[
         "--print",
         "test real tools",
+        "--permission-mode",
+        "auto",
         "--output-format",
         "stream-json",
         "--sandbox",
@@ -417,6 +557,8 @@ send(method='textDocument/publishDiagnostics',params=dict(uri=doc['uri'],diagnos
             "--plain",
             "--arena",
             "test council",
+            "--permission-mode",
+            "auto",
             "--sandbox",
             "workspace-write",
             "--no-network",

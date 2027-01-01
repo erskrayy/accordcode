@@ -825,6 +825,48 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const UNKNOWN_RESULT: &str = "Interrupted. Outcome unknown. Do not retry this operation. Inspect current state and ask the user before further changes.";
+
+// Repair only the normalized view. Never synthesize a success or re-run a
+// call from the log. Scope IDs to one assistant batch (providers reuse IDs).
+pub(crate) fn close_incomplete_calls(history: &mut Vec<Message>) {
+    let mut pending = Vec::<String>::new();
+    let mut repaired = Vec::with_capacity(history.len());
+    fn close(pending: &mut Vec<String>, repaired: &mut Vec<Message>) {
+        for tool_use_id in pending.drain(..) {
+            repaired.push(Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id,
+                    is_error: true,
+                    content: UNKNOWN_RESULT.into(),
+                }],
+            });
+        }
+    }
+    for message in history.drain(..) {
+        if !message
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        {
+            close(&mut pending, &mut repaired);
+        }
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolUse { id, .. } => pending.push(id.clone()),
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    pending.retain(|id| id != tool_use_id)
+                }
+                _ => {}
+            }
+        }
+        repaired.push(message);
+    }
+    close(&mut pending, &mut repaired);
+    *history = repaired;
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     directory: PathBuf,
@@ -1005,6 +1047,7 @@ impl SessionStore {
         let path = self.path_for(id);
         let file = OpenOptions::new()
             .create_new(true)
+            .read(true)
             .append(true)
             .mode(0o600)
             .open(&path)
@@ -1041,6 +1084,7 @@ impl SessionStore {
             });
         }
         let file = OpenOptions::new()
+            .read(true)
             .append(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .mode(0o600)
@@ -1307,6 +1351,7 @@ impl SessionStore {
             };
             state.apply(&event);
         }
+        close_incomplete_calls(&mut state.history);
         Ok((log, state))
     }
 
@@ -1646,8 +1691,27 @@ impl SessionLog {
         let mut file = file
             .lock()
             .map_err(|_| storage_error("Session log lock failed"))?;
+        // A crash can leave a partial JSON line. Separate it from the next
+        // record without truncating the user's original bytes.
+        use std::os::unix::fs::FileExt;
+        let mut line = line;
+        let len = file
+            .metadata()
+            .map_err(|_| storage_error("Cannot inspect session"))?
+            .len();
+        if len > 0 {
+            let mut last = [0];
+            file.read_exact_at(&mut last, len - 1)
+                .map_err(|_| storage_error("Cannot check session tail"))?;
+            if last[0] != b'\n' {
+                line.insert(0, '\n');
+            }
+        }
+        line.push('\n');
+        if len.saturating_add(line.len() as u64) > MAX_SESSION_BYTES {
+            return Err(storage_error("Session exceeds storage limit"));
+        }
         file.write_all(line.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
             .and_then(|()| file.sync_data())
             .map_err(|_| storage_error("Cannot append session event"))
     }
@@ -2161,6 +2225,45 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_batch_repairs_only_missing_ids_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let log = store.create("crash", "/tmp/work", "conn", "model").unwrap();
+        log.append(&SessionEvent::AssistantMessage {
+            turn: 1,
+            reasoning: None,
+            interrupted: false,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: ["a-1", "a-10"]
+                    .map(|id| ContentBlock::ToolUse {
+                        id: id.into(),
+                        name: "bash".into(),
+                        input: serde_json::json!({"command":"echo probe"}),
+                    })
+                    .to_vec(),
+            },
+        })
+        .unwrap();
+        log.append(&SessionEvent::ToolResult {
+            turn: 1,
+            id: "a-1".into(),
+            name: "bash".into(),
+            output: "done".into(),
+            is_error: false,
+            diff: None,
+            duration_ms: None,
+        })
+        .unwrap();
+        drop(log);
+        let mut history = store.load("crash").unwrap().1.history;
+        close_incomplete_calls(&mut history);
+        assert_eq!(history.len(), 3);
+        assert!(
+            matches!(&history[2].content[0],ContentBlock::ToolResult{tool_use_id,is_error:true,content} if tool_use_id=="a-10" && content.contains("unknown"))
+        );
+    }
+    #[test]
     fn append_only_events_reload_export_fork_and_torn_tail() {
         let storage = temp_storage("events");
         let store = SessionStore::open(&storage).unwrap();
@@ -2227,6 +2330,13 @@ mod tests {
         assert!(store.directory.join(format!("{fork_id}.jsonl")).is_file());
         let (_, fork_state) = store.load(&fork_id).unwrap();
         assert_eq!(fork_state.history.len(), 2);
+        log.append(&SessionEvent::UserMessage {
+            turn: 2,
+            text: "after crash".into(),
+            timestamp: 101,
+        })
+        .unwrap();
+        assert_eq!(store.load("ses-test").unwrap().1.history.len(), 3);
     }
 
     #[test]

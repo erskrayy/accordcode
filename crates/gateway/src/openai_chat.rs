@@ -66,6 +66,10 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
 #[derive(Default)]
 pub(crate) struct Decoder {
     tools: Tools,
+    // A provider can send arguments before the first ID or name. Buffer those
+    // calls until finish, when fragmented metadata is unambiguous.
+    deferred: std::collections::HashSet<u32>,
+    argument_bytes: usize,
     reason: Option<FinishReason>,
     usage: Option<Usage>,
 }
@@ -224,7 +228,8 @@ impl Decoder {
                 }
                 let tool = self.tools.entry(tool_index).or_default();
                 // The first non-empty argument commits the fragmented id and name.
-                if !tool.arguments.is_empty()
+                if !self.deferred.contains(&tool_index)
+                    && !tool.arguments.is_empty()
                     && [&call["id"], &call["function"]["name"]]
                         .iter()
                         .any(|v| !v.is_null() && *v != "")
@@ -234,7 +239,10 @@ impl Decoder {
                 if let Some(id) = call.get("id").filter(|v| !v.is_null()) {
                     tool.id.push_str(id.as_str().ok_or_else(invalid_stream)?);
                 }
-                if let Some(function) = call.get("function") {
+                if let Some(function) = call.get("function").filter(|v| !v.is_null()) {
+                    if !function.is_object() {
+                        return Err(invalid_stream());
+                    }
                     if let Some(name) = function.get("name").filter(|v| !v.is_null()) {
                         tool.name
                             .push_str(name.as_str().ok_or_else(invalid_stream)?);
@@ -242,10 +250,22 @@ impl Decoder {
                     if let Some(arguments) = function.get("arguments").filter(|v| !v.is_null()) {
                         let fragment = arguments.as_str().ok_or_else(invalid_stream)?;
                         if !fragment.is_empty() {
-                            if tool.arguments.is_empty() {
-                                events.push(tool.start(tool_index + 1)?);
+                            self.argument_bytes =
+                                self.argument_bytes.saturating_add(fragment.len());
+                            if self.argument_bytes > 8 * 1024 * 1024 {
+                                return Err(invalid_stream());
                             }
-                            events.push(tool.delta(tool_index + 1, fragment)?);
+                            if tool.arguments.is_empty() {
+                                if tool.id.is_empty() || tool.name.is_empty() {
+                                    self.deferred.insert(tool_index);
+                                } else {
+                                    events.push(tool.start(tool_index + 1)?);
+                                }
+                            }
+                            let event = tool.delta(tool_index + 1, fragment)?;
+                            if !self.deferred.contains(&tool_index) {
+                                events.push(event);
+                            }
                         }
                     }
                 }
@@ -262,7 +282,13 @@ impl Decoder {
                     return Err(invalid_stream());
                 }
                 let block_index = tool_index + 1;
-                if tool.arguments.is_empty() {
+                if self.deferred.contains(&tool_index) {
+                    events.push(tool.start(block_index)?);
+                    events.push(StreamEvent::ToolInputDelta {
+                        block_index,
+                        partial_json: tool.arguments.clone(),
+                    });
+                } else if tool.arguments.is_empty() {
                     events.push(tool.start(block_index)?);
                 }
                 events.extend(tool.end(block_index)?);

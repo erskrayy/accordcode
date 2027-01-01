@@ -84,6 +84,11 @@ async fn serve(storage: Option<PathBuf>) -> Result<(), Failure> {
     std::thread::spawn(move || {
         let mut out = io::stdout().lock();
         while let Some(event) = rx.blocking_recv() {
+            if let Event::Error { code } = &event
+                && io::stderr().is_terminal()
+            {
+                eprintln!("AccordCode provider: {code}");
+            }
             if write(&mut out, event).is_err() {
                 token.cancel();
                 return;

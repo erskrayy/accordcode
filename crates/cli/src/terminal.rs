@@ -375,7 +375,7 @@ impl Repl {
             text: original.to_owned(),
             timestamp: unix_seconds(),
         };
-        let _ = self.session.append(&event);
+        self.session.append(&event)?;
         self.state.apply(&event);
         let extra = plan.then(|| {
             "Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()
@@ -432,16 +432,7 @@ impl Repl {
                     AgentEvent::PermissionRequest {
                         reply, description, ..
                     } => {
-                        let mut answer = String::new();
-                        if io::stdin().is_terminal() && format.is_none() {
-                            eprint!("{}\nAllow once? [y/N] ", clean_text(&description));
-                            io::stdin().read_line(&mut answer).map_err(io_failure)?;
-                        }
-                        let _ = reply.send(if answer.trim().eq_ignore_ascii_case("y") {
-                            PermissionReply::Allow
-                        } else {
-                            PermissionReply::Deny
-                        });
+                        let _ = reply.send(confirm_once(&description, format.is_none())?);
                     }
                     AgentEvent::ToolOutput { text, .. } if format.is_none() => {
                         eprint!("{}", clean_text(&text))
@@ -490,8 +481,7 @@ impl Repl {
                 message: "Response stopped.".to_owned(),
             });
         }
-        let messages = self.history.clone();
-        let remove = messages.len().saturating_sub(MAX_TURNS * 2);
+        let remove = agent::history_split(&self.history, MAX_TURNS * 2);
         if remove > 0 {
             self.history.drain(..remove);
         }
@@ -532,7 +522,7 @@ impl Repl {
             text: format!("[arena] {task}"),
             timestamp: unix_seconds(),
         };
-        let _ = self.session.append(&event);
+        self.session.append(&event)?;
         self.state.apply(&event);
         let request = CouncilRequest {
             task,
@@ -549,10 +539,16 @@ impl Repl {
             no_review,
             mode: if self.plan {
                 CouncilMode::Plan
+            } else if self.confirm {
+                CouncilMode::Write
             } else {
                 CouncilMode::Auto
             },
-            permission_policy: PermissionPolicy::AllowAll,
+            permission_policy: if self.confirm {
+                PermissionPolicy::ConfirmWrites
+            } else {
+                PermissionPolicy::Auto
+            },
         };
         let result = council_engine::run_council(&self.transport, request, &mut |event| {
             match event {
@@ -572,8 +568,10 @@ impl Repl {
                         println!("\n  ⚙ {name} {description}");
                     }
                     AgentEvent::Notice { text, .. } => eprintln!("\n{text}"),
-                    AgentEvent::PermissionRequest { reply, .. } => {
-                        let _ = reply.send(PermissionReply::Allow);
+                    AgentEvent::PermissionRequest {
+                        reply, description, ..
+                    } => {
+                        let _ = reply.send(confirm_once(&description, true)?);
                     }
                     _ => {}
                 },
@@ -1256,6 +1254,20 @@ async fn read_line() -> Result<Option<String>> {
     })
     .await
     .map_err(|_| AccordError::invalid("Terminal input stopped"))?
+}
+
+fn confirm_once(description: &str, interactive: bool) -> Result<PermissionReply> {
+    if !interactive || !io::stdin().is_terminal() {
+        return Ok(PermissionReply::Deny);
+    }
+    eprint!("{}\nAllow once? [y/N] ", clean_text(description));
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer).map_err(io_failure)?;
+    Ok(if answer.trim().eq_ignore_ascii_case("y") {
+        PermissionReply::Allow
+    } else {
+        PermissionReply::Deny
+    })
 }
 
 pub(crate) fn clean_text(text: &str) -> String {

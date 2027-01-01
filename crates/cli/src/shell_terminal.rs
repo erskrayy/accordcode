@@ -59,9 +59,24 @@ struct Capture {
     tail: Vec<u8>,
     total: u64,
     streamed: usize,
+    utf8: HashMap<&'static str, Vec<u8>>,
     file: Option<tempfile::NamedTempFile>,
     persisted: Option<PathBuf>,
     log_failed: bool,
+}
+// Retain only an incomplete final scalar. Malformed bytes are still
+// rendered lossily, and stdout cannot complete a stderr code point.
+fn complete_prefix(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while let Err(e) = std::str::from_utf8(&bytes[i..]) {
+        i += e.valid_up_to();
+        if let Some(len) = e.error_len() {
+            i += len;
+        } else {
+            return i;
+        }
+    }
+    bytes.len()
 }
 impl Capture {
     fn append(&mut self, stream: &'static str, bytes: &[u8], tx: Option<&Sender>) {
@@ -105,7 +120,16 @@ impl Capture {
             let n = bytes.len().min(CONTEXT_BYTES.saturating_sub(self.streamed));
             if n > 0 {
                 self.streamed += n;
-                let _ = tx.send((stream, String::from_utf8_lossy(&bytes[..n]).into_owned()));
+                let pending = self.utf8.entry(stream).or_default();
+                pending.extend_from_slice(&bytes[..n]);
+                let end = complete_prefix(pending);
+                if end > 0 {
+                    let _ = tx.send((
+                        stream,
+                        String::from_utf8_lossy(&pending[..end]).into_owned(),
+                    ));
+                    pending.drain(..end);
+                }
             }
         }
     }
@@ -292,6 +316,7 @@ fn bind_ssh_config(cmd: &mut tokio::process::Command, snap: &shell_env::Snapshot
             continue;
         };
         if meta.file_type().is_file()
+            && meta.mode() & 0o022 == 0
             && meta.uid() == getuid().as_raw()
             && path.canonicalize().as_deref().ok() == Some(&path)
         {
@@ -645,6 +670,9 @@ async fn shell_run(
             Err(e) => return ToolOutcome::error(e),
         }
     };
+    if token.is_cancelled() {
+        return ToolOutcome::error("Command cancelled before launch");
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => return ToolOutcome::error(format!("bash spawn failed: {e}")),
@@ -768,6 +796,7 @@ struct Session {
     scope: Scope,
     cancel: Cancellation,
     input: mpsc::Sender<String>,
+    line: Mutex<String>,
     capture: Arc<Mutex<Capture>>,
     result: Mutex<Option<(String, bool)>>,
     started: std::time::Instant,
@@ -831,6 +860,7 @@ pub(crate) async fn start(
         scope: scope.clone(),
         cancel: Cancellation::default(),
         input: tx,
+        line: Mutex::new(String::new()),
         capture: Arc::new(Mutex::new(Capture::default())),
         result: Mutex::new(None),
         started: std::time::Instant::now(),
@@ -896,7 +926,17 @@ pub(crate) async fn action(
             else {
                 return ToolOutcome::error("write requires 1–8192 bytes of terminal text");
             };
-            if crate::tools::requests_privilege_escalation(text) {
+            // Input can arrive one key at a time. Serialize admission and
+            // queueing so a split command is checked in delivery order.
+            let mut line = job.line.lock().unwrap();
+            let joined = format!("{line}{text}");
+            if token.is_cancelled() || job.cancel.is_cancelled() {
+                return ToolOutcome::error("Terminal input cancelled");
+            }
+            if joined.len() > 16384 {
+                return ToolOutcome::error("Terminal input line too long");
+            }
+            if crate::tools::requests_privilege_escalation(&joined) {
                 return ToolOutcome::error("Privilege escalation commands are prohibited");
             }
             if job.result.lock().unwrap().is_some() {
@@ -904,6 +944,11 @@ pub(crate) async fn action(
             }
             match job.input.try_send(text.to_owned()) {
                 Ok(()) => {
+                    *line = joined
+                        .rsplit(['\r', '\n'])
+                        .next()
+                        .unwrap_or_default()
+                        .into();
                     ToolOutcome::ok("Terminal input queued; use read or wait for actual output.")
                 }
                 Err(_) => ToolOutcome::error("Terminal input queue unavailable or full"),
@@ -917,12 +962,13 @@ pub(crate) async fn action(
             loop {
                 if let Some(tx) = &runtime.output {
                     let capture = job.capture.lock().unwrap();
-                    if capture.prefix.len() > streamed {
+                    let end = streamed + complete_prefix(&capture.prefix[streamed..]);
+                    if end > streamed {
                         let _ = tx.send((
                             "terminal",
-                            String::from_utf8_lossy(&capture.prefix[streamed..]).into_owned(),
+                            String::from_utf8_lossy(&capture.prefix[streamed..end]).into_owned(),
                         ));
-                        streamed = capture.prefix.len();
+                        streamed = end;
                     }
                 }
                 if let Some((text, failed)) = job.result.lock().unwrap().as_ref().cloned() {
@@ -948,6 +994,37 @@ pub(crate) async fn action(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn git_inspection_uses_real_repo_and_disables_fsmonitor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("HOME", root)
+                    .env("PATH", "/usr/bin")
+                    .current_dir(root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        git(&["init", "-q"]);
+        fs::write(root.join("tracked"), "before").unwrap();
+        git(&["add", "tracked"]);
+        git(&["config", "core.fsmonitor", "false"]);
+        fs::write(root.join("tracked"), "after").unwrap();
+        let command =
+            crate::routine::classify(root, &json!({"command":"git diff --name-only"})).unwrap();
+        let result = run_routine(root, &command, &Cancellation::default(), None).await;
+        assert!(
+            !result.is_error && result.output.contains("tracked"),
+            "{}",
+            result.output
+        );
+    }
     #[tokio::test]
     async fn real_pty_and_non_pty_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -1076,6 +1153,39 @@ mod tests {
             .unwrap()
             .parse::<u64>()
             .unwrap();
+        assert!(
+            action(
+                &rt,
+                &scope,
+                id,
+                &json!({"action":"write","text":"su"}),
+                &second_turn
+            )
+            .await
+            .is_error
+        );
+        assert!(
+            !action(
+                &rt,
+                &scope,
+                id,
+                &json!({"action":"write","text":"pkex"}),
+                &second_turn
+            )
+            .await
+            .is_error
+        );
+        assert!(
+            action(
+                &rt,
+                &scope,
+                id,
+                &json!({"action":"write","text":"ec id\n"}),
+                &second_turn
+            )
+            .await
+            .is_error
+        );
         let stopped = tokio::time::timeout(
             Duration::from_secs(3),
             action(&rt, &scope, id, &json!({"action":"cancel"}), &second_turn),
@@ -1186,6 +1296,25 @@ mod tests {
             );
         }
         let _ = agent.kill().await;
+    }
+    #[test]
+    fn fragmented_unicode_stays_on_its_own_stream() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut c = Capture::default();
+        for byte in "🦀中é".as_bytes() {
+            c.append("stdout", &[*byte], Some(&tx));
+            c.append("stderr", b"!", Some(&tx));
+        }
+        drop(tx);
+        let mut result = String::new();
+        while let Ok((stream, text)) = rx.try_recv() {
+            if stream == "stdout" {
+                result.push_str(&text)
+            } else {
+                assert_eq!(text, "!")
+            }
+        }
+        assert_eq!(result, "🦀中é");
     }
     #[test]
     fn quote_preserves_apostrophes() {

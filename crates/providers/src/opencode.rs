@@ -403,6 +403,13 @@ impl Protocol for OpenCode {
             .get("result")
             .filter(|r| r.is_object())
             .ok_or(Failure::Protocol)?;
+        if matches!(self.phase, Phase::Model | Phase::Prompt)
+            && result
+                .get("sessionId")
+                .is_some_and(|id| id != &self.session)
+        {
+            return Err(Failure::Protocol);
+        }
         match self.phase {
             Phase::Initialize => self.open(result),
             Phase::Session => self.configure(result),
@@ -441,9 +448,9 @@ fn model_option(result: &Value) -> Result<&Value, Failure> {
     result["configOptions"]
         .as_array()
         .and_then(|options| {
-            options
-                .iter()
-                .find(|o| o["id"] == "model" && o["type"] == "select")
+            let mut matching = options.iter().filter(|o| o["id"] == "model");
+            let option = matching.next()?;
+            (matching.next().is_none() && option["type"] == "select").then_some(option)
         })
         .ok_or(Failure::Unsupported)
 }
@@ -611,6 +618,20 @@ mod tests {
             assert!(matches!(client.receive(message).unwrap().as_slice(),
                 [Action::Emit(Event::Message{text})] if text=="answer"));
         }
+    }
+
+    #[test]
+    fn ambiguous_model_and_foreign_completion_are_rejected() {
+        let o = json!({"type":"select","id":"model","currentValue":"one"});
+        assert!(model_option(&json!({"configOptions":[o,o]})).is_err());
+        let mut c = running();
+        assert!(matches!(
+            c.receive(result(
+                Phase::Prompt as u64,
+                json!({"sessionId":"other","stopReason":"end_turn"})
+            )),
+            Err(Failure::Protocol)
+        ));
     }
 
     #[test]

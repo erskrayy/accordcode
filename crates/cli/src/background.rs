@@ -61,6 +61,8 @@ struct State {
     queue: VecDeque<String>,
     #[serde(default)]
     launch: Option<TaskLaunch>,
+    #[serde(default)]
+    effects_started: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -147,7 +149,9 @@ fn open(path: PathBuf) -> io::Result<File> {
 fn save(dir: &Path, state: &State) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut tmp, state)?;
+    tmp.as_file().sync_all()?;
     tmp.persist(dir.join("state"))?;
+    File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -207,10 +211,34 @@ pub async fn work(opts: LaunchOptions) -> Result<()> {
             status: "running".into(),
             current: opts.prompt.clone(),
             queue: VecDeque::new(),
+            effects_started: false,
             launch: Some(TaskLaunch::from_options(&opts)?),
         },
     )?;
     run_worker(&dir, &storage, opts, log).await
+}
+
+tokio::task_local! { static WORKER: PathBuf; }
+
+// A retry starts a fresh model session. Once a tool could have changed the
+// world, only advancing to a *different* queued prompt clears this barrier.
+pub fn before_effect() -> accordcode_domain::Result<()> {
+    WORKER
+        .try_with(|dir| {
+            update(dir, |state| {
+                if state.status != "running" {
+                    return Err("Task stopping".into());
+                }
+                state.effects_started = true;
+                Ok(())
+            })
+            .map_err(|_| {
+                accordcode_domain::AccordError::invalid(
+                    "Cannot record task dispatch or task stopping",
+                )
+            })
+        })
+        .unwrap_or(Ok(()))
 }
 
 async fn run_worker(dir: &Path, storage: &Path, opts: LaunchOptions, log: File) -> Result<()> {
@@ -219,7 +247,10 @@ async fn run_worker(dir: &Path, storage: &Path, opts: LaunchOptions, log: File) 
     dup2_stdout(&log)?;
     dup2_stderr(&log)?;
     let cancel = Cancellation::default();
-    let run = terminal::run_with_cancel(storage, opts, cancel.clone(), Some(dir));
+    let run = WORKER.scope(
+        dir.to_owned(),
+        terminal::run_with_cancel(storage, opts, cancel.clone(), Some(dir)),
+    );
     tokio::pin!(run);
     let result = loop {
         tokio::select! {
@@ -243,6 +274,7 @@ pub fn next(dir: &Path, failed: bool) -> Result<Option<String>> {
         } else if failed {
             state.status = "failed".into();
         } else {
+            state.effects_started = false;
             state.current = None;
             if let Some(prompt) = state.queue.pop_front() {
                 state.current = Some(prompt.clone());
@@ -271,6 +303,9 @@ pub fn resume(dir: &Path) -> Result<Option<ResumedTask>> {
     let prompt = update(dir, |state| {
         if !matches!(state.status.as_str(), "failed" | "interrupted" | "running") {
             return Err("Only failed or interrupted tasks can be resumed".into());
+        }
+        if state.effects_started {
+            return Err("Tool effects may already exist. Inspect task logs and workspace before starting a new task. Automatic replay disabled.".into());
         }
         state.status = "running".into();
         if let Some(prompt) = &state.current {
@@ -388,6 +423,7 @@ fn task_queue_and_worker_lifetime() -> Result<()> {
                 current: None,
                 queue: VecDeque::new(),
                 launch: None,
+                effects_started: false,
             },
         )
     };
@@ -425,6 +461,7 @@ fn failed_task_keeps_current_and_queued_prompts_for_resume() -> Result<()> {
             current: None,
             queue: VecDeque::new(),
             launch: None,
+            effects_started: false,
         },
     )?;
 
@@ -444,6 +481,32 @@ fn failed_task_keeps_current_and_queued_prompts_for_resume() -> Result<()> {
 }
 
 #[test]
+fn crash_after_dispatch_cannot_replay_or_consume_queue() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let alive = File::create_new(dir.join("alive"))?;
+    alive.lock()?;
+    File::create_new(dir.join("lock"))?;
+    save(
+        dir,
+        &State {
+            status: "running".into(),
+            current: Some("effect".into()),
+            queue: ["later".into()].into(),
+            launch: None,
+            effects_started: false,
+        },
+    )?;
+    WORKER.sync_scope(dir.to_owned(), before_effect).unwrap();
+    drop(alive);
+    assert!(resume(dir).is_err());
+    let saved = read_state(dir)?;
+    assert_eq!(saved.status, "interrupted");
+    assert_eq!(saved.queue, ["later"]);
+    Ok(())
+}
+
+#[test]
 fn interrupted_task_can_be_reopened_once() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
@@ -457,6 +520,7 @@ fn interrupted_task_can_be_reopened_once() -> Result<()> {
             current: Some("retry me".into()),
             queue: VecDeque::new(),
             launch: None,
+            effects_started: false,
         },
     )?;
     alive.unlock()?;
@@ -502,6 +566,7 @@ fn clean_tasks_removes_terminal_tasks_and_keeps_running_tasks() -> Result<()> {
                 current: None,
                 queue: VecDeque::new(),
                 launch: None,
+                effects_started: false,
             },
         )?;
     }
@@ -524,7 +589,7 @@ pub async fn manage(args: &[OsString]) -> Result<()> {
   attach ID      Follow the log; Ctrl+C requests cancellation
   queue ID TEXT  Add a message to a running task
   stop ID        Request cancellation
-  resume ID      Retry a failed or interrupted task in a fresh session; tool effects may repeat
+  resume ID      Retry a failed or interrupted task in a fresh session; blocked after possible tool effects
   clean          Permanently delete all completed, failed, interrupted and cancelled tasks, including logs and pending prompts");
         return Ok(());
     }

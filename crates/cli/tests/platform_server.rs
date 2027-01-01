@@ -474,7 +474,14 @@ fn server_health_auth_web_devices_and_limits() {
         // Existing current-workspace session still enforces admin-only operations.
         let path = format!("/api/v1/sessions/{id}/{route}");
         let (status, _) = request(port, "POST", &path, Some(device_token), Some(body));
-        assert_eq!(status, if route == "fork" { 403 } else { 400 }, "{route}");
+        // The disabled feature rejects an unknown mode at parse time. When
+        // enabled the same mode parses and reaches the admin-only check.
+        let expected = if route == "fork" || cfg!(feature = "council") {
+            403
+        } else {
+            400
+        };
+        assert_eq!(status, expected, "{route}");
         // An absent or foreign session is indistinguishable to a paired device.
         for unavailable in ["example", "other-project"] {
             let path = format!("/api/v1/sessions/{unavailable}/{route}");

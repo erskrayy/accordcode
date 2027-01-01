@@ -19,9 +19,10 @@ final class EngineUpgrade {
     static final String PREVIOUS_OAUTH_QA_SHA="74eca71b5a805aa3af4fc6f81491341aa1eb65866779590f00a6e8844e1cb8d6";
     static final String PREVIOUS_FINAL_QA_SHA="41870273a2f58662cd48ccffcb0cef09a66152e069ca5f9cbdd5f0f82b6bfce7";
     static final String PREVIOUS_DUO_QA_SHA="fc2ca6816f00a84a45789429194dfb6b4d32f973ba9b840e5392414dd097e2ae";
+    static final String PREVIOUS_DUO_10018_SHA="c3b0b07c6174f3ef8fc6b6808adf6c4c45b5d255433ba7613b29ba184b52ac13";
     static final String TARGET_VERSION="0.0.1";
     static boolean trustedPrevious(String oldHash,String targetHash){
-        return oldHash!=null&&targetHash!=null&&targetHash.matches("[0-9a-f]{64}")&&(oldHash.equals(targetHash)||oldHash.equals(PREVIOUS_SHA)||oldHash.equals(PREVIOUS_105_SHA)||oldHash.equals(PREVIOUS_107_SHA)||oldHash.equals(PREVIOUS_001_SHA)||oldHash.equals(PREVIOUS_HARNESS_QA_SHA)||oldHash.equals(PREVIOUS_REDESIGN_QA_SHA)||oldHash.equals(PREVIOUS_FULL_QA_SHA)||oldHash.equals(PREVIOUS_OAUTH_QA_SHA)||oldHash.equals(PREVIOUS_FINAL_QA_SHA)||oldHash.equals(PREVIOUS_DUO_QA_SHA));
+        return oldHash!=null&&targetHash!=null&&targetHash.matches("[0-9a-f]{64}")&&(oldHash.equals(targetHash)||oldHash.equals(PREVIOUS_SHA)||oldHash.equals(PREVIOUS_105_SHA)||oldHash.equals(PREVIOUS_107_SHA)||oldHash.equals(PREVIOUS_001_SHA)||oldHash.equals(PREVIOUS_HARNESS_QA_SHA)||oldHash.equals(PREVIOUS_REDESIGN_QA_SHA)||oldHash.equals(PREVIOUS_FULL_QA_SHA)||oldHash.equals(PREVIOUS_OAUTH_QA_SHA)||oldHash.equals(PREVIOUS_FINAL_QA_SHA)||oldHash.equals(PREVIOUS_DUO_QA_SHA)||oldHash.equals(PREVIOUS_DUO_10018_SHA));
     }
     static boolean needsSeedRebuild(String pending,String seeded,String target)throws IOException{
         if(pending!=null&&!trustedPrevious(pending,target))
