@@ -622,38 +622,76 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
 .app-shell .permission-box .permission-actions button.allow:hover { background: var(--ok); color: var(--permission-on-ok); }
 .app-shell .permission-box .permission-actions button.deny,
 .app-shell .permission-box .permission-actions button.deny:hover { background: var(--danger); color: var(--permission-on-danger); }
-/* Reasoning is secondary to the answer: a quiet neutral disclosure, not a
-   second brightly styled chat bubble. */
-.thinking { color: var(--muted); background: color-mix(in srgb,var(--panel-2) 64%,transparent); border: 1px solid color-mix(in srgb,var(--border) 60%,transparent); border-radius: 8px; padding: 7px 10px; margin: 5px 0 9px; max-width: 100%; }
-.thinking summary { display:flex; align-items:center; gap:7px; min-height:20px; font-size:12px; line-height:1.35; list-style:none; color:var(--muted); cursor:pointer; }
-.thinking summary::-webkit-details-marker { display:none; }
-.thinking summary::before { content:""; border:solid currentColor;border-width:0 1.5px 1.5px 0; width:6px;height:6px; transform:rotate(-45deg); margin-right:3px; flex:none; }
-.thinking[open] summary::before { transform:rotate(45deg); }
-.thinking-title { font-weight:550; }
-.thinking-rate { font-size:11px; margin-left:auto; font-variant-numeric:tabular-nums; opacity:.88; white-space:nowrap; }
+/* Transcript: calm inline status rows, with full details one click away. */
+.thinking { color:var(--muted); background:none; border:0; border-radius:0; padding:0; margin:4px 0 8px; max-width:100%; min-width:0; }
+.thinking summary,.tool-group-head,.turn-reasoning-info > summary {
+  display:flex; align-items:center; gap:7px; min-height:28px; padding:3px 4px; border-radius:5px;
+  font-size:12px; line-height:1.45; list-style:none; color:var(--muted); cursor:pointer; min-width:0;
+  transition:background-color .15s var(--ease),color .15s var(--ease);
+}
+.thinking summary::-webkit-details-marker,.tool-group-head::-webkit-details-marker,.turn-reasoning-info > summary::-webkit-details-marker { display:none; }
+.thinking summary::before,.tool-group-head::before,.turn-reasoning-info > summary::before {
+  content:""; border:solid currentColor; border-width:0 1.5px 1.5px 0; width:6px; height:6px;
+  transform:rotate(-45deg); margin-right:3px; flex:none; transition:transform .15s var(--ease);
+}
+.thinking[open] > summary::before,.turn-tool-group[open] > .tool-group-head::before,.turn-reasoning-info[open] > summary::before { transform:rotate(45deg); }
+.thinking summary:hover,.tool-group-head:hover,.turn-reasoning-info > summary:hover,.tool-head:hover { color:var(--text); background:var(--state-hover); }
+.thinking summary:focus-visible,.tool-group-head:focus-visible,.turn-reasoning-info > summary:focus-visible,.tool-head:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+.thinking-title { font-weight:550; white-space:nowrap; }
+.thinking-rate { font-size:11px; margin-left:auto; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .thinking-rate:empty { display:none; }
-.thinking pre { font-family:var(--font); font-size:12px; line-height:1.6; margin:8px 0 2px 10px; padding-left:11px; border-left:2px solid var(--border); overflow-wrap:anywhere; max-height:270px; overflow:auto; }
+.thinking pre { font-family:var(--font); font-size:12px; line-height:1.6; margin:5px 0 4px 11px; padding:2px 0 2px 11px; border-left:1px solid var(--border); overflow-wrap:anywhere; max-height:270px; overflow:auto; }
 .response-stats { color:var(--muted); font-size:11px; margin-top:8px; font-variant-numeric:tabular-nums; opacity:.88; }
+.turn-reasoning-info { color:var(--muted); margin:0 0 6px; min-width:0; }
+.turn-reasoning-info > .plain { font-size:12px; line-height:1.5; padding:2px 11px; overflow-wrap:anywhere; }
 
-/* A turn owns its actions. The answer is always the last, plain reading surface. */
+/* Consecutive tool calls become a single expandable activity row. Preserve
+   all individual card details and exact inputs/outputs inside that group. */
 .turn-response { max-width:var(--transcript-width); margin:0 auto 22px; min-width:0; }
-.turn-response .turn-thinking { margin:0 0 7px; }
-.turn-actions { display:grid; gap:5px; min-width:0; }
+.turn-response .turn-thinking { margin:0 0 3px; }
+.turn-actions { display:grid; gap:3px; min-width:0; }
 .turn-actions:empty { display:none; }
 .turn-actions .tool-event,.turn-actions .message { margin:0; width:100%; min-width:0; max-width:none; }
 .turn-actions .tool-event > .bubble { padding:0; }
-.turn-actions .tool-card { margin:0; border-radius:10px; background:var(--panel); }
-.turn-actions .tool-head { background:transparent; gap:7px; padding:6px 9px; min-height:32px; list-style:none; }
+.turn-tool-group { min-width:0; }
+.tool-group-head { font-size:calc(var(--size) - 1px); font-weight:500; }
+.tool-group-label { min-width:0; overflow-wrap:normal; }
+.turn-tool-group[data-failed=true] > .tool-group-head { color:var(--danger); }
+.tool-group-body { display:grid; gap:2px; margin:3px 0 6px 10px; padding-left:9px; border-left:1px solid var(--border); min-width:0; }
+.turn-actions .tool-card { margin:0; border:0; border-radius:5px; background:transparent; min-width:0; }
+.turn-actions .tool-head { background:transparent; gap:7px; padding:5px 6px; min-height:28px; border-radius:5px; list-style:none; min-width:0; }
 .tool-head::-webkit-details-marker { display:none; }
-.tool-head::before { content:''; width:6px; height:6px; margin:0 4px 0 2px; border:solid currentColor; border-width:1px 1px 0 0; transform:rotate(45deg); flex:none; color:var(--muted); }
+.tool-head::before { content:''; width:5px; height:5px; margin:0 4px 0 1px; border:solid currentColor; border-width:1px 1px 0 0; transform:rotate(45deg); flex:none; color:var(--muted); transition:transform .15s var(--ease); }
 .tool-card[open] > .tool-head::before { transform:rotate(135deg); }
-.tool-subtitle { color:var(--muted); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:12px var(--mono); }
-.tool-status { flex:none; margin-left:auto; }
-.turn-actions .tool-card[open] .tool-head { background:var(--panel-2); }
-.turn-actions .tool-body { padding:7px 10px; }
-.turn-actions .turn-work-note { background:var(--panel); color:var(--muted); padding:7px 10px; border-radius:6px; }
-.turn-work-note > summary { font-size:12px; }
-.turn-answer { margin:9px 0 0; max-width:none; }
+.tool-head > .tool-name { flex:0 0 auto; min-width:0; max-width:44%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; overflow-wrap:normal; font-weight:550; }
+.tool-subtitle { flex:1 1 0; color:var(--muted); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:12px var(--mono); }
+.turn-actions .tool-status { flex:0 1 auto; margin:0; padding:0; border:0; max-width:45%; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; font-weight:500; }
+.turn-actions .tool-card[open] .tool-head { background:var(--state-hover); }
+.turn-actions .tool-body { padding:5px 6px 7px; min-width:0; }
+.turn-actions .turn-work-note { color:var(--text); padding:3px 0; min-width:0; line-height:1.6; overflow-wrap:anywhere; }
+.turn-work-note p { margin:0 0 5px; }
+.turn-work-note p:last-child { margin-bottom:0; }
+.turn-work-note code { font:var(--code-size) var(--mono); background:var(--panel-2); padding:1px 4px; border-radius:4px; }
+.turn-work-note .code-block code { background:none; padding:0; }
+.turn-work-note li { margin:2px 0; }
+.turn-work-note h1,.turn-work-note h2,.turn-work-note h3 { font-size:1.05em; margin:7px 0 4px; }
+.turn-actions > .message.notice .role { display:none; }
+.turn-actions > .message.notice .bubble { color:var(--muted); background:none; border:0; padding:4px 0; font-size:12px; }
+.turn-actions > .message.error .bubble { background:none; padding:6px 10px; font-size:13px; }
+.turn-working { color:var(--muted); font-size:12px; line-height:1.5; padding:4px 2px; }
+.turn-working::before,.turn-thinking[data-active=true] > summary::after,.turn-tool-group[data-active=true] > .tool-group-head::after {
+  content:""; display:inline-block; flex:none; width:6px; height:6px; border-radius:50%;
+  background:var(--accent); margin-right:7px; vertical-align:1px;
+  animation:accord-transcript-pulse 1.35s ease-in-out infinite;
+}
+.turn-thinking[data-active=true] > summary::after,.turn-tool-group[data-active=true] > .tool-group-head::after { margin-left:3px; margin-right:0; }
+@keyframes accord-transcript-pulse { 50% { opacity:.45; } }
+:root[data-reduced-motion=true] :is(.turn-working::before,.turn-thinking[data-active=true] > summary::after,.turn-tool-group[data-active=true] > .tool-group-head::after) { animation:none; }
+@media (prefers-reduced-motion: reduce) {
+  .turn-working::before,.turn-thinking[data-active=true] > summary::after,.turn-tool-group[data-active=true] > .tool-group-head::after { animation:none; }
+  .thinking summary,.thinking summary::before,.tool-group-head,.tool-group-head::before,.tool-head::before,.turn-reasoning-info > summary { transition:none; }
+}
+.turn-answer { margin:7px 0 0; max-width:none; }
 .turn-answer > .bubble { padding:5px 0; }
 
 
@@ -916,7 +954,7 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
 :root[data-mobile-chat] #prompt-ticks { max-height:min(100%,55dvh); }
 :root[data-mobile-chat] .has-prompt-nav #chat-latest { inset-inline-end:54px; }
 :root[data-mobile-chat] #prompt-nav .prompt-tick { width:48px; height:48px; min-height:48px; padding-inline:8px; }
-:root[data-mobile-chat] #messages :is(.tool-head,.turn-work-note > summary,.turn-thinking > summary) { min-height:48px; }
+:root[data-mobile-chat] #messages :is(.tool-head,.tool-group-head,.turn-reasoning-info > summary,.turn-thinking > summary) { min-height:48px; }
 
 /* Protected settings confirmations keep exact multi-line targets readable. */
 .settings-confirm p { white-space: pre-wrap; overflow-wrap: anywhere; }

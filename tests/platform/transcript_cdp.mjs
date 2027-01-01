@@ -6,6 +6,7 @@ export async function transcriptSmoke(cdp,waitFor) {
  await cdp.evaluate(`window.origFetch=fetch.bind(window);
  window.fx={id:'prompt-fixture',seq:0,approved:0,complete:false,session:null,replay:false,events:[]};
  const fx=window.fx;
+ const noticeText='DeepSeek live reasoning is shown when the exact provider stream is available. Exact in-memory replay is not saved. Older/restarted history uses non-thinking compatibility.';
  const saved=[
   {role:'user',turn:1,content:'Inspect fixture'},
   {role:'assistant',turn:1,content:'I will inspect first.',reasoning:'First thought',tool_calls:[{id:'call-a',name:'write_file',input:{path:'example.py',content:'def main():\\n    print(\"Hello fixture\")'}},{id:'call-b',name:'write_file',input:{path:'example.py'}}]},
@@ -13,7 +14,8 @@ export async function transcriptSmoke(cdp,waitFor) {
   {role:'tool',turn:1,id:'call-b',name:'write_file',content:'fixture failure',is_error:true},
   {role:'assistant',turn:1,content:'',reasoning:'Second thought',tool_calls:[{id:'call-a',name:'bash',input:{command:'echo again'}}]},
   {role:'tool',turn:1,id:'call-a',name:'bash',content:'second execution',is_error:false},
-  {role:'assistant',turn:1,content:'Final fixture answer.',reasoning:'Final thought',tool_calls:[],metrics:{estimated:false,text_tokens_per_second:32,observed_ttft_ms:140,reasoning_chars_per_second:8}}
+  {role:'assistant',turn:1,content:'Final fixture answer.',reasoning:'Final thought',tool_calls:[],metrics:{estimated:false,text_tokens_per_second:32,observed_ttft_ms:140,reasoning_chars_per_second:8}},
+  {role:'notice',turn:1,content:noticeText}
  ];
  const emit=(type,body={})=>{
   const event='id: '+(++fx.seq)+'\\nevent: '+type+'\\ndata: '+JSON.stringify({type,prompt_id:fx.id,...body})+'\\n\\n';
@@ -29,6 +31,7 @@ export async function transcriptSmoke(cdp,waitFor) {
    return new Response(new ReadableStream({start(c){
       fx.stream=c;
       if(fx.cancelScenario){emit('tool_start',{response_index:0,id:'call-c',name:'bash',input:{command:'synthetic wait'}});return;}
+      emit('notice',{text:noticeText});
       emit('reasoning_delta',{response_index:0,text:'First thought'});
       emit('text_delta',{response_index:0,text:'I will inspect first.'});
       emit('message_complete',{response_index:0,text:'I will inspect first.',reasoning:'First thought',tool_calls:saved[1].tool_calls});
@@ -80,11 +83,11 @@ export async function transcriptSmoke(cdp,waitFor) {
  const cards=[...view.querySelectorAll('.tool-card')];
  const answer=view.querySelector('.turn-answer');
  const thinking=view.querySelector('.turn-thinking');
- return cards.map(c=>c.dataset.toolKey).join(',')==='0:call-a,0:call-b,1:call-a' && cards[2].querySelector('.tool-body').textContent.includes('second execution') && cards[2].querySelector('.tool-status').classList.contains('done') && cards[0].querySelector('.tool-status').classList.contains('done') && cards[1].querySelector('.tool-status').classList.contains('error') && cards[1].open && !thinking.open && thinking.textContent.includes('First thought') && thinking.textContent.includes('Second thought') && thinking.textContent.match(/First thought/g).length===1 && view.lastElementChild===answer && !document.querySelector('.permission-box') && view.querySelectorAll('.turn-work-note').length===1 && !answer.textContent.includes('I will inspect') && window.fx.approved===1;
+ return cards.map(c=>c.dataset.toolKey).join(',')==='0:call-a,0:call-b,1:call-a' && cards[2].querySelector('.tool-body').textContent.includes('second execution') && cards[2].querySelector('.tool-status').classList.contains('done') && cards[0].querySelector('.tool-status').classList.contains('done') && cards[1].querySelector('.tool-status').classList.contains('error') && cards[1].open && !thinking.open && thinking.textContent.includes('First thought') && thinking.textContent.includes('Second thought') && thinking.textContent.match(/First thought/g).length===1 && view.lastElementChild===answer && !document.querySelector('.permission-box') && view.querySelectorAll('.turn-work-note').length===1 && !answer.textContent.includes('I will inspect') && view.querySelectorAll('.turn-tool-group').length===1 && !view.querySelector('.turn-tool-group').open && view.querySelector('.tool-group-label').textContent==='Ran 1 command · 1 tool call · 1 failed' && view.querySelector('.turn-work-note').textContent.includes('I will inspect first.') && view.querySelector('.turn-reasoning-info').hidden && view.querySelector('.turn-working').hidden && window.fx.approved===1;
  })()`;
  if(!await cdp.evaluate(verify))throw Error("Live order, status or dedupe mismatch");
  await wait("real metric labels", "document.querySelector('.thinking-rate')?.textContent.includes('8.0') && document.querySelector('.response-stats')?.textContent.includes('32.0')");
- await cdp.evaluate("document.querySelector('[data-tool-id=call-a]').open=true; document.querySelector('#messages').scrollTop=0");
+ await cdp.evaluate("document.querySelector('.turn-tool-group').open=true; document.querySelector('[data-tool-id=call-a]').open=true; document.querySelector('#messages').scrollTop=0");
  await capture("transcript.png");
  await cdp.evaluate("document.querySelector('.session-item.active').click()");
  await wait("saved history",`document.querySelector('[data-turn-key=saved-1] .turn-answer .content')?.textContent==='Final fixture answer.'`);

@@ -48,6 +48,15 @@ assert.match(coloredDiff,/diff-hunk/); assert.match(coloredDiff,/diff-line add/)
 assert.match(renderToolDescription('Proposed change\n--- a/example.py\n+++ b/example.py\n+print("hi")'),/diff-line add/);
 assert.match(renderToolInput({name:'write_file',input:{path:'example.py',content:'def f(): pass'}}),/syn-keyword">def/);
 
+const { isReasoningNotice, toolCategory } = require("./app.js");
+assert.ok(isReasoningNotice("DeepSeek live reasoning is shown when the exact provider stream is available. Exact in-memory replay is not saved. Older/restarted history uses non-thinking compatibility."));
+assert.ok(!isReasoningNotice("DeepSeek provider failed to authenticate."));
+assert.equal(toolCategory({name:"bash",input:{command:"ls -la"}}),"command");
+assert.equal(toolCategory({name:"read_file",input:{path:"/skills/example/SKILL.md"}}),"skill");
+assert.equal(toolCategory({name:"read_file",input:{path:"notes/FakeSKILL.md"}}),"tool");
+assert.equal(toolCategory({name:"write_file",input:{path:"SKILL.md"}}),"tool");
+
+
 
 // Decode UTF-8 split in the middle of a character and never advance the cursor
 // past a torn SSE frame (a reconnect must ask for that event again).

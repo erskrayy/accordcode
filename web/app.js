@@ -161,7 +161,7 @@
       fields.push("TTFT " + (metric.observed_ttft_ms / 1000).toFixed(2) + "s");
     return fields.join(" · ");
   }
-  function decorateThinking(details, metric = null, liveRate = null) {
+  function decorateThinking(details, metric = null, liveRate = null, active = false) {
     const summary = details?.querySelector("summary");
     if (!summary) return;
     let title = summary.querySelector(".thinking-title");
@@ -170,7 +170,8 @@
       title.className = "thinking-title";
       summary.replaceChildren(title);
     }
-    title.textContent = t("Thinking");
+    title.textContent = t(active ? "Thinking" : "Thought");
+    details.dataset.active = String(active);
     let rate = summary.querySelector(".thinking-rate");
     if (!rate) {
       rate = document.createElement("span");
@@ -539,6 +540,24 @@
 
   }
 
+  // The provider announces reasoning replay support before starting a turn.
+  // This is metadata, not a tool failure or a second answer. Preserve it as a
+  // disclosure/tooltip without repeatedly inserting a large warning card.
+  function isReasoningNotice(text) {
+    return text === "DeepSeek live reasoning is shown when the exact provider stream is available. Exact in-memory replay is not saved. Older/restarted history uses non-thinking compatibility." ||
+      text === "DeepSeek live reasoning is available when returned by the provider; exact replay remains private.";
+  }
+  function turnNotice(view, message) {
+    if (message.role === "notice" && isReasoningNotice(message.content)) {
+      view.reasoningNotice = message.content;
+      view.reasoningInfo.lastElementChild.textContent = message.content;
+      view.thinking.title = message.content;
+      view.reasoningInfo.hidden = !!view.reasoningText;
+      return;
+    }
+    appendMessage(message,view.actions);
+  }
+
   // Each ordinary user turn owns one reasoning block, an ordered action list,
   // and a single answer slot at the end. Provider response indexes identify
   // completed iterations exactly, including SSE replay against saved history.
@@ -554,13 +573,21 @@
     const heading=document.createElement("summary");heading.textContent=t("Thinking");
     const reasoning=document.createElement("pre");
     thinking.append(heading,reasoning);
+    const reasoningInfo=document.createElement("details");
+    reasoningInfo.className="turn-reasoning-info";reasoningInfo.hidden=true;
+    const infoTitle=document.createElement("summary");infoTitle.textContent=t("Reasoning information");
+    const infoText=document.createElement("div");infoText.className="plain";
+    reasoningInfo.append(infoTitle,infoText);
     const actions=document.createElement("section");actions.className="turn-actions";
+    const working=document.createElement("div");working.className="turn-working";
+    working.textContent=t("Working…");working.hidden=true;
+    working.setAttribute("role","status");
     const answer=document.createElement("article");answer.className="message assistant turn-answer";answer.hidden=true;
     const bubble=document.createElement("div");bubble.className="bubble";
     const content=document.createElement("div");content.className="content";
     bubble.append(content);answer.append(bubble);
-    root.append(thinking,actions,answer);el.messages.append(root);
-    view={root,thinking,reasoning,actions,answer,content,parts:new Map(),calls:new Map(),next:0,metrics:null,notes:new Map()};
+    root.append(thinking,reasoningInfo,actions,working,answer);el.messages.append(root);
+    view={root,thinking,reasoning,reasoningInfo,working,actions,answer,content,parts:new Map(),calls:new Map(),next:0,metrics:null,notes:new Map(),active:false};
     turnViews.set(key,view);
     return view;
   }
@@ -586,9 +613,15 @@
     const reason=parts.map(part=>part.reasoning).filter(Boolean).join("\n\n");
     view.reasoningText=reason;
     view.reasoning.textContent=reason;view.thinking.hidden=!reason;
-    if (typeof decorateThinking==="function") decorateThinking(view.thinking,view.metrics,liveRate);
     const last=parts.at(-1);
     const final=last&&!last.action?last.text:"";
+    const thinkingNow=!!(view.active && last?.reasoning && !last.complete && !last.text);
+    view.reasoningInfo.hidden=!view.reasoningNotice || !!reason || view.active;
+    if (typeof decorateThinking==="function") decorateThinking(view.thinking,view.metrics,liveRate,thinkingNow);
+    // Keep progress meaningful. Running tools and live reasoning already have
+    // their own status; show a quiet Working line only between those stages.
+    const activeTool=[...view.calls.values()].some(tool=>tool.status==="running"||tool.status==="pending");
+    view.working.hidden=!view.active || thinkingNow || activeTool || !!final;
     renderAnswer(view, final);
     view.answer.hidden=!final;
     view.answer.toggleAttribute("data-partial",!!last?.interrupted);
@@ -602,10 +635,9 @@
   }
   function workNote(view,part) {
     if (!part.text||view.notes.has(part.index)) return;
-    const note=document.createElement("details");note.className="turn-work-note";
-    const title=document.createElement("summary");title.textContent=t("Working update");
+    const note=document.createElement("article");note.className="turn-work-note";
     const content=document.createElement("div");content.className="content";content.innerHTML=renderMarkdown(part.text);
-    note.append(title,content);view.actions.append(note);view.notes.set(part.index,note);
+    note.append(content);view.actions.append(note);view.notes.set(part.index,note);
   }
   function savedAssistant(view,message) {
     const part=responsePart(view,view.next++);
@@ -650,12 +682,15 @@
         savedTool(view,message);
       } else if (["notice","error"].includes(message.role)&&!councilTurns.has(message.turn)) {
         const view=turnView(running&&message.turn===turn?running.prompt_id:"saved-"+message.turn);
-        appendMessage(message,view.actions);
+        turnNotice(view,message);
       } else if (!(message.role==="assistant" && councilTurns.has(message.turn) && !message.content)) {
         appendMessage(message);
       }
     }
-    turnViews.forEach(view=>renderTurn(view));
+    turnViews.forEach((view,key)=>{
+      view.active=!!running&&key===running.prompt_id;
+      renderTurn(view);
+    });
     scrollToBottom();
   }
 
@@ -804,6 +839,56 @@
     el.messages.addEventListener(event, () => { promptNavTarget = null; }, {passive:true});
   }
 
+  function toolCategory(tool) {
+    const name=String(tool.name||"").toLowerCase();
+    if (name==="bash" || name==="shell" || name==="terminal") return "command";
+    const path=typeof tool.input?.path==="string" ? tool.input.path : "";
+    if (name==="skill" || (name==="read_file" && /(?:^|[\\/])skill\.md$/i.test(path))) return "skill";
+    return "tool";
+  }
+  function counted(label,plural,count) {
+    return t(count===1?label:plural).replace("{n}",String(count));
+  }
+  function updateToolGroup(group) {
+    if (!group) return;
+    const cards=[...group.querySelectorAll(".tool-card")];
+    const done=cards.filter(card=>card.dataset.status==="done");
+    const commands=done.filter(card=>card.dataset.category==="command").length;
+    const skills=done.filter(card=>card.dataset.category==="skill").length;
+    const others=done.length-commands-skills;
+    const failed=cards.filter(card=>card.dataset.status==="error").length;
+    const running=cards.filter(card=>card.dataset.status==="running").length;
+    const pending=cards.filter(card=>card.dataset.status==="pending").length;
+    const cancelled=cards.filter(card=>card.dataset.status==="cancelled").length;
+    const unconfirmed=cards.length-done.length-failed-running-pending-cancelled;
+    const parts=[];
+    if(commands)parts.push(counted("Ran {n} command","Ran {n} commands",commands));
+    if(skills)parts.push(counted("Explored {n} skill","Explored {n} skills",skills));
+    if(others)parts.push(counted("{n} tool call","{n} tool calls",others));
+    if(running)parts.push(t("Running…"));
+    if(pending)parts.push(t("Approval required"));
+    if(cancelled)parts.push(counted("{n} cancelled","{n} cancelled",cancelled));
+    if(unconfirmed)parts.push(counted("{n} unconfirmed","{n} unconfirmed",unconfirmed));
+    if(failed)parts.push(counted("{n} failed","{n} failed",failed));
+    group.querySelector(".tool-group-label").textContent=parts.join(" · ") || t("Tool calls");
+    group.dataset.active=String(!!running);
+    group.dataset.failed=String(!!failed);
+  }
+  function actionGroup(target) {
+    // Use one group for contiguous tool actions. A visible assistant update
+    // or meaningful notice separates groups, preserving the chronology.
+    let group=target.lastElementChild;
+    if(!group?.classList.contains("turn-tool-group")) {
+      group=document.createElement("details");group.className="turn-tool-group";
+      group.open=state.prefs.transcript==="verbose";
+      const head=document.createElement("summary");head.className="tool-group-head";
+      const label=document.createElement("span");label.className="tool-group-label";
+      const body=document.createElement("div");body.className="tool-group-body";
+      head.append(label);group.append(head,body);target.append(group);
+    }
+    return group.querySelector(".tool-group-body");
+  }
+
   function upsertToolCard(tool, target = el.messages) {
     let card = target.querySelector(`[data-tool-key="${CSS.escape(tool.key||tool.id)}"]`);
     if (!card) {
@@ -819,19 +904,25 @@
       card.className = "tool-card";
       card.dataset.toolId = tool.id;
       card.dataset.toolKey = tool.key||tool.id;
-      card.innerHTML = `<summary class="tool-head"><strong>${escapeHtml(tool.name || "tool")}</strong><span class="tool-subtitle"></span><span class="tool-status"></span></summary><div class="tool-body"></div>`;
+      card.innerHTML = `<summary class="tool-head"><strong class="tool-name">${escapeHtml(tool.name || "tool")}</strong><span class="tool-subtitle"></span><span class="tool-status"></span></summary><div class="tool-body"></div>`;
       bubble.appendChild(card);
       article.appendChild(role);
       article.appendChild(bubble);
-      target.appendChild(article);
+      const destination=target.classList.contains("turn-actions") ? actionGroup(target) : target;
+      destination.appendChild(article);
     }
+    const name=card.querySelector(".tool-name");
+    name.textContent=tool.name || "tool";name.title=name.textContent;
+    card.dataset.category=toolCategory(tool);
+    card.dataset.status=tool.status||"running";
     const status = card.querySelector(".tool-status");
     const body = card.querySelector(".tool-body");
     const subtitle=card.querySelector(".tool-subtitle");
     const detail=typeof tool.input?.path==="string" ? tool.input.path : typeof tool.input?.command==="string" ? tool.input.command : String(tool.description||"").split("\n")[0];
     subtitle.textContent=detail;subtitle.title=detail;
 
-    status.textContent = tool.status==="unconfirmed"?t("No recorded result"):tool.status==="pending"?t("Approval required"):tool.status==="cancelled"?t("Cancelled"):tool.status || "running";
+    const statuses={unconfirmed:"No recorded result",pending:"Approval required",cancelled:"Cancelled",running:"Running…",error:"Failed",done:"Done"};
+    status.textContent=t(statuses[tool.status||"running"]||tool.status);status.title=status.textContent;
     status.className = `tool-status ${tool.status || "running"}`;
     if (tool.status==="error") card.open=true;
     const currentDialog=card._permissionDialog?.isConnected ? card._permissionDialog : null;
@@ -897,6 +988,7 @@
       });
       box.showModal();
     }
+    updateToolGroup(card.closest(".turn-tool-group"));
     scrollToBottom();
     return card;
   }
@@ -1157,6 +1249,7 @@
       return;
     }
     const view=turnView(promptId);
+    view.active=type!=="finished";
     const target=view.actions;
     const callMap=view.calls;
     const keyFor=id=>{
@@ -1222,6 +1315,7 @@
       Object.assign(tool,{name:data.name,description:data.description,input:data.input,target});
       if(tool.status==="unconfirmed")tool.status="running";
       callMap.set(key,tool);upsertToolCard(tool,target);
+      renderTurn(view);
     } else if (type === "tool_output") {
       const tool=callMap.get(keyFor(data.id));
       if (tool?.status === "running") {
@@ -1234,6 +1328,7 @@
       const key=keyFor(data.id),tool=callMap.get(key)||{id:data.id,key,name:data.name,target};
       Object.assign(tool,{status:data.is_error?"error":"done",output:data.output,diff:data.diff,duration_ms:data.duration_ms,permission:null});
       callMap.set(key,tool);upsertToolCard(tool,tool.target||target);updateChanges();
+      renderTurn(view);
     } else if (type === "permission_request") {
       // New servers send an exact call ID. Old servers call tools serially;
       // only an unambiguous currently executing tool may be associated.
@@ -1265,7 +1360,8 @@
       }
     } else if (type === "notice") {
       if (data.text) state.currentMessages.push({ role: "notice", content: data.text });
-      appendMessage({ role: "notice", content: data.text || "" },view?.actions||el.messages);
+      turnNotice(view,{role:"notice",content:data.text||""});
+      renderTurn(view);
     } else if (type === "error") {
       if (data.message) {
         appendMessage({ role: "error", content: data.message },view?.actions||el.messages);
@@ -1306,6 +1402,7 @@
         }
       }
       if(view) {
+        view.active=false;
         const last=[...view.parts.values()].sort((a,b)=>a.index-b.index).at(-1);
         if(last&&(data.interrupted||data.ok===false))last.interrupted=true;
         if(data.interrupted) appendMessage({role:"notice",content:t("Generation cancelled.")},view.actions);
@@ -1420,8 +1517,9 @@
       el.appShell.classList.toggle('inspecting', prefs.show_environment && window.innerWidth >= 1060);
     }
     if (previous.transcript !== prefs.transcript) {
-      el.messages.querySelectorAll('.tool-card, .thinking').forEach(card => {
-        if (!card.querySelector('dialog')) card.open = prefs.transcript === 'verbose' || card.querySelector(".tool-status.error")!=null;
+      el.messages.querySelectorAll('.tool-card, .thinking, .turn-tool-group').forEach(card => {
+        if (!card.querySelector('dialog')) card.open = prefs.transcript === 'verbose' ||
+          (card.classList.contains("tool-card") && card.querySelector(".tool-status.error")!=null);
       });
     }
     if (!state.streaming) syncModes();
@@ -2183,6 +2281,6 @@
 
   // Exposed for lightweight Node-based unit checks without a browser.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { escapeHtml, highlightCode, renderCodeBlock, renderToolDescription, renderToolInput, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt, parseSseStream };
+    module.exports = { escapeHtml, highlightCode, renderCodeBlock, renderToolDescription, renderToolInput, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt, parseSseStream, isReasoningNotice, toolCategory };
   }
 })();
