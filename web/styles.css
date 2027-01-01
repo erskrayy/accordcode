@@ -697,22 +697,63 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
 
 .settings-card .pairing-code { display:block; font-size:24px; letter-spacing:.18em; font-weight:600; color:var(--text); padding:8px 0; user-select:all; overflow-wrap:anywhere; }
 
-#model-open, #mode-select { border: 1px solid var(--outline); border-radius: 8px; height: 30px; background-color: var(--panel); }
-#model-open { max-width: 100%; min-width: 0; gap: 7px; padding: 0 9px; }
-#model-open:hover, #model-menu button:hover { background: var(--state-hover); }
-#model-open svg { flex: none; }
-#model-provider, #model-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-#model-provider { max-width: 10em; }
-#model-provider:empty { display: none; }
-#model-name { color: var(--text); font-weight: 550; max-width: 16em; }
-#mode-select { padding-inline: 9px 20px; }
-#model-menu { border-color: var(--outline); border-radius: 12px; }
-#model-search { width: 100%; background: var(--bg); border: 1px solid var(--outline); padding: 8px; border-radius: 7px; }
-#model-results { padding: 6px 2px; }
-#model-results h3 { font-size: 11px; margin: 8px; color: var(--muted); }
-#model-results button { text-align: left; width: 100%; overflow-wrap: anywhere; padding: 8px; border-radius: 7px; }
-#model-results button[aria-pressed=true] { color: var(--selected-text); background: var(--selected); }
-#model-results button[aria-pressed=true]::after { content: "✓"; margin-left: auto; }
+/* Composer pickers share a quiet, compact menu instead of an OS-native
+   select beside a custom dropdown. Keep the semantic palette on all themes. */
+.options .composer-picker {
+  border:0; border-radius:6px; height:30px; min-width:0; max-width:100%;
+  gap:6px; padding:0 8px; background:var(--panel); color:var(--text); font-weight:550;
+}
+.options .composer-picker:hover:not(:disabled), .options .composer-picker[aria-expanded=true] {
+  background:var(--surface-high); color:var(--text);
+}
+.options .composer-picker:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.options .composer-picker:disabled { opacity:.62; }
+.options .composer-picker svg { flex:none; width:12px; height:12px; color:var(--muted); }
+.options .composer-picker[aria-expanded=true] svg { transform:rotate(180deg); color:var(--text); }
+#model-provider, #model-name, #mode-label { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+#model-provider { max-width:9em; color:var(--muted); font-weight:500; }
+#model-provider:empty { display:none; }
+#model-name { color:var(--text); font-weight:550; max-width:16em; }
+#mode-label { max-width:15em; }
+:root.android-app .composer .options .mode-control #mode-select { min-width:0; max-width:none; width:100%; height:100%; padding:0; }
+#mode-open { width:100%; justify-content:space-between; }
+.mode-control { position:relative; display:inline-flex; flex:none; }
+.mode-control #mode-select {
+  position:absolute; inset:0; width:100%; height:100%; min-width:0; max-width:none;
+  opacity:0; pointer-events:none; /* Retain native value/state for older host integrations. */
+}
+.composer-picker-menu {
+  border:1px solid var(--border); border-radius:9px; background:var(--panel-2);
+  padding:4px; box-shadow:0 8px 26px #0004; font-size:12px; overscroll-behavior:contain;
+}
+#model-search {
+  position:sticky; top:0; z-index:1; width:100%; background:var(--panel);
+  border:1px solid var(--border); padding:7px 8px; border-radius:6px; color:var(--text);
+}
+#model-search::placeholder { color:var(--muted); }
+#model-search:focus-visible { outline:1px solid var(--accent); outline-offset:-1px; }
+#model-results { padding:3px 0 0; color:var(--muted); }
+#model-results h3 { font-size:11px; font-weight:600; margin:9px 7px 3px; color:var(--muted); }
+.composer-picker-menu button {
+  display:grid; grid-template-columns:minmax(0,1fr) 16px; align-items:center;
+  gap:7px; text-align:left; width:100%; min-height:30px; color:var(--text);
+  overflow-wrap:anywhere; padding:6px 8px; border-radius:5px; font-weight:500;
+}
+.composer-picker-menu button::after { content:""; grid-column:2; justify-self:center; color:var(--accent); }
+.composer-picker-menu button[aria-pressed=true] { color:var(--text); background:var(--surface-high); font-weight:600; }
+.composer-picker-menu button[aria-pressed=true]::after { content:"✓"; font-size:14px; line-height:1; }
+.composer-picker-menu button:hover:not(:disabled) { background:var(--state-hover); color:var(--text); }
+.composer-picker-menu button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+@media(prefers-reduced-motion:no-preference) {
+  :root:not([data-reduced-motion=true]) .composer-picker-menu:is(:popover-open,.fallback-open) {
+    animation:picker-enter .12s var(--ease) both;
+  }
+  :root:not([data-reduced-motion=true]) .composer-picker svg {
+    transition:transform .12s var(--ease),color .12s var(--ease);
+  }
+  @keyframes picker-enter { from { opacity:0; transform:translateY(3px); } to { opacity:1; transform:none; } }
+}
+:root[data-reduced-motion=true] .composer-picker-menu { animation:none; }
 
 .connection-tools { display:flex; flex-wrap:wrap; gap:10px; margin-bottom:18px; }
 #settings-body .connection-tools a { max-width:100%; min-width:0; overflow-wrap:anywhere; background:var(--surface-high); color:var(--text); text-decoration:none; padding:9px 14px; border-radius:9px; font-weight:550; }
@@ -895,7 +936,6 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
 
 /* These additions stay out of both wide workspaces and native desktop windows.
    The Android host injects its existing Material palette/toolbar after load. */
-.mode-control { display:contents; }
 #mode-readout, #insert-line, #chat-latest { display:none; }
 :root[data-mobile-chat] #app-shell { height:var(--chat-visible-height,100dvh); }
 :root[data-mobile-chat] #app-shell .compose-area { max-height:none; }
@@ -928,17 +968,19 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
 :root[data-mobile-chat] #app-shell .options #attach { order:-4; }
 :root[data-mobile-chat] #app-shell .options #model-provider { display:none; }
 :root[data-mobile-chat] #app-shell .mode-control {
-  display:inline-grid; place-items:center; position:relative; flex:none; order:-2;
-  min-width:48px; height:48px; padding-inline:5px; border-radius:var(--radius);
+  display:inline-flex; position:relative; flex:none; order:-2;
+  min-width:48px; height:48px; border-radius:var(--radius);
 }
-:root[data-mobile-chat] #mode-readout { display:inline; font-size:12px; color:var(--mode); white-space:nowrap; }
-:root[data-mobile-chat] #mode-readout::after { content:" ▾"; font-size:10px; }
+:root[data-mobile-chat] #app-shell .options #mode-open {
+  min-width:48px; min-height:48px; height:48px; padding-inline:5px; gap:3px;
+  justify-content:center;
+}
+:root[data-mobile-chat] #mode-label { display:none; }
+:root[data-mobile-chat] #mode-readout { display:inline; font-size:12px; color:var(--text); white-space:nowrap; }
 :root[data-mobile-chat] #app-shell .options .mode-control #mode-select {
-  position:absolute; inset:0; width:100%; height:100%; min-width:0; max-width:none; opacity:0;
+  position:absolute; inset:0; width:100%; height:100%; min-width:0; max-width:none; opacity:0; pointer-events:none;
 }
-:root[data-mobile-chat] .mode-control:focus-within { outline:2px solid var(--accent); }
-:root[data-mobile-chat] .mode-control:has(select:disabled) { opacity:.55; }
-:root[data-mobile-chat] #model-menu button { min-height:48px; white-space:normal; overflow-wrap:anywhere; }
+:root[data-mobile-chat] :is(#model-menu,#mode-menu) button { min-height:48px; white-space:normal; overflow-wrap:anywhere; }
 :root[data-mobile-chat] #chat-latest:not([hidden]) {
   position:absolute; bottom:calc(100% + 4px); inset-inline-end:0; z-index:2;
   width:48px; height:48px; display:grid; place-items:center; border-radius:50%;
@@ -959,3 +1001,7 @@ kbd { background: var(--panel-2); border: 1px solid var(--outline); padding: 2px
 /* Protected settings confirmations keep exact multi-line targets readable. */
 .settings-confirm p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .settings-card .mcp-health { overflow-wrap: anywhere; }
+
+/* Narrow native desktop windows still use a mouse and keyboard. Keep menu
+   rows compact there without reducing any mobile/touch target. */
+:root:not([data-mobile-chat]) body.desktop .composer-picker-menu button { min-height:30px; }

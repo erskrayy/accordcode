@@ -170,20 +170,24 @@
           <button type="button" id="branch-open" data-ui hidden aria-label="Git branch" title="Git branch" popovertarget="branch-panel"></button>
           <div id="branch-panel" class="popup" popover></div>
           <span class="local"><svg viewBox="0 0 20 20"><path d="M4 5h12v9H4zM1 16h18"/></svg>Local</span>
-          <button type="button" id="model-open" popovertarget="model-menu" disabled>
+          <button type="button" id="model-open" class="composer-picker" popovertarget="model-menu" aria-haspopup="dialog" aria-controls="model-menu" aria-expanded="false" disabled>
             <span id="model-provider"></span><strong id="model-name"></strong>
             <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg>
           </button>
-          <div class="popup" id="model-menu" popover>
+          <div class="popup composer-picker-menu" id="model-menu" role="dialog" aria-label="Model" popover data-ui>
             <input id="model-search" type="search" autofocus data-ui placeholder="Search" aria-label="Search">
-            <div id="model-results"></div>
+            <div id="model-results" role="group" aria-label="Model" data-ui></div>
           </div>
           <select hidden id="model-select" aria-label="Model" title="Model"></select>
-          <span class="mode-control"><span id="mode-readout" aria-hidden="true"></span><select id="mode-select" aria-label="Mode" title="Mode">
+          <span class="mode-control"><button type="button" id="mode-open" class="composer-picker" popovertarget="mode-menu" aria-haspopup="dialog" aria-controls="mode-menu" aria-expanded="false" aria-label="Mode" data-ui>
+            <span id="mode-label"></span><span id="mode-readout" aria-hidden="true"></span>
+            <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg>
+          </button><select id="mode-select" aria-label="Mode" title="Mode" tabindex="-1" aria-hidden="true">
             <option value="plan">Plan · read only</option>
             <option value="write" selected>Confirm edits</option>
             <option value="auto">Auto · safe local edits</option>
           </select></span>
+          <div class="popup composer-picker-menu" id="mode-menu" role="dialog" aria-label="Mode" popover data-ui></div>
           <button type="button" id="context-open" aria-label="Context" data-ui popovertarget="context-panel"><span id="context-percent">—</span><svg class="context-ring" aria-hidden="true" viewBox="0 0 20 20"><circle class="context-ring-track" cx="10" cy="10" r="7"/><circle id="context-ring-fill" cx="10" cy="10" r="7" pathLength="100" transform="rotate(-90 10 10)" stroke-dasharray="0 100"/></svg></button>
           <div id="context-panel" class="popup" popover></div>
         </div>

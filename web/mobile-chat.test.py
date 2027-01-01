@@ -23,11 +23,15 @@ def check(ok, label):
     count += 1
     print("ok", count, label, flush=True)
 
-def start(browser, web, native, size, touch=True, desktop=False):
+def start(browser, web, native, size, touch=True, desktop=False, fallback=False,
+          full_access=False, role="admin", file_access=False):
     ctx = browser.new_context(viewport=dict(width=size[0],height=size[1]), is_mobile=touch, has_touch=touch,
                               reduced_motion="reduce", service_workers="block")
     page = ctx.new_page(); page.set_default_timeout(5000)
+    if fallback:
+        page.add_init_script("delete HTMLElement.prototype.showPopover; delete HTMLElement.prototype.hidePopover;")
     errors, posts = [], []
+    session = dict(SESSION)
     page.on("pageerror", lambda error: errors.append(str(error)))
     def route(req):
         path = urlsplit(req.request.url).path
@@ -39,12 +43,17 @@ def start(browser, web, native, size, touch=True, desktop=False):
                 body="\n;".join((web/name).read_text() for name in ("language.js","settings.js","app.js")))
         if path in ("/","/index.html","/styles.css","/language.js","/app.js","/settings.js"):
             return req.fulfill(path=web / ("index.html" if path == "/" else path[1:]))
-        values = {"/devices/me":{"role":"admin"}, "/desktop/preferences":{"username":"QA","preferences":PREFS},
-            "/desktop/workspace":{"workspace":"/fixture","full_access":False,"git":{"branch":"topic/"+"b"*60}},
+        values = {"/devices/me":{"role":role, "file_access":file_access}, "/desktop/preferences":{"username":"QA","preferences":PREFS},
+            "/desktop/workspace":{"workspace":"/fixture","full_access":full_access,"git":{"branch":"topic/"+"b"*60}},
             "/models":{"connections":[{"id":"c","name":"Fixture","active":True,"model_ids":[MODEL,"fixture/short"]}]},
-            "/sessions":{"sessions":[SESSION]}, "/sessions/fixture":{"id":"fixture","session":SESSION,"model":MODEL,
+            "/sessions":{"sessions":[session]}, "/sessions/fixture":{"id":"fixture","session":session,"model":session["model"],
                 "connection_id":"c","cwd":"/fixture","messages":HISTORY}, "/sessions/fixture/messages":{"prompt_id":"turn-qa"}}
         key = path.removeprefix("/api/v1")
+        if key == "/sessions/fixture/model" and req.request.method == "POST":
+            selected = req.request.post_data_json
+            posts.append(selected)
+            session.update(selected)
+            return req.fulfill(json={})
         if key == "/sessions/fixture/messages":
             posts.append(req.request.post_data_json)
         if key not in values:

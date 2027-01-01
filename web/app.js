@@ -403,7 +403,10 @@
     el.promptInput.readOnly = readOnly || state.pending;
     $("insert-line").disabled = el.promptInput.readOnly;
     el.newChat.disabled = locked;
-    $("model-open").disabled = el.modelSelect.disabled = el.modeSelect.disabled = locked || readOnly;
+    $("model-open").disabled = el.modelSelect.disabled = el.modeSelect.disabled = $("mode-open").disabled = locked || readOnly;
+    if (locked || readOnly) {
+      for (const id of ["model-menu", "mode-menu"]) { const popup = $(id); if (popupIsOpen(popup)) hidePopup(popup); }
+    }
     updateSendButton();
     if (locked || readOnly) hideSlash();
     el.sendBtn.hidden = state.streaming;
@@ -1552,6 +1555,74 @@
   const contextTrigger = $("context-open");
   const modelPopup = $("model-menu");
   const modelSearch = $("model-search");
+  const modePopup = $("mode-menu");
+  const modeTrigger = $("mode-open");
+  const modelTrigger = $("model-open");
+  function pickerRows(popup) { return [...popup.querySelectorAll("button:not(:disabled)")]; }
+  function focusPickerRow(popup, preferSelected = false) {
+    requestAnimationFrame(() => {
+      if (!popupIsOpen(popup)) return;
+      const rows = pickerRows(popup);
+      (preferSelected ? rows.find(row => row.getAttribute("aria-pressed") === "true") || rows[0] : rows[0])?.focus();
+    });
+  }
+  function pickerKeys(popup, trigger) {
+    popup.addEventListener("keydown", event => {
+      if (event.isComposing) return;
+      if (event.key === "Escape") {
+        event.preventDefault(); event.stopImmediatePropagation();
+        hidePopup(popup); trigger.focus({preventScroll:true}); return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+      // Home/End edit the search input; arrows navigate the results.
+      if ((event.key === "Home" || event.key === "End") && event.target === modelSearch) return;
+      const rows = pickerRows(popup); if (!rows.length) return;
+      let index = rows.indexOf(document.activeElement);
+      if (event.key === "Home") index = 0;
+      else if (event.key === "End") index = rows.length - 1;
+      else if (event.key === "ArrowDown") index = (index + 1) % rows.length;
+      else if (index < 0 && popup === modelPopup) index = rows.length - 1;
+      else if (popup === modelPopup && index === 0) {
+        event.preventDefault(); modelSearch.focus(); return;
+      } else index = (index - 1 + rows.length) % rows.length;
+      event.preventDefault(); rows[index]?.focus();
+    });
+  }
+  pickerKeys(modelPopup, modelTrigger);
+  pickerKeys(modePopup, modeTrigger);
+  function drawModes() {
+    const focused = modePopup.contains(document.activeElement) ? document.activeElement.dataset.modeValue : null;
+    modePopup.replaceChildren();
+    for (const option of el.modeSelect.options) {
+      // The select is deliberately retained as the single source of truth
+      // for permission restrictions and restored sessions.
+      if (option.hidden || option.disabled) continue;
+      const row = document.createElement("button");
+      row.type = "button";
+      row.textContent = option.textContent;
+      row.dataset.modeValue = option.value;
+      row.setAttribute("aria-pressed", String(option.selected));
+      const value = option.value;
+      row.onclick = () => {
+        if (!modeAvailable(value)) { drawModes(); return; }
+        hidePopup(modePopup);
+        el.modeSelect.value = value;
+        el.modeSelect.dispatchEvent(new Event("change"));
+        modeTrigger.focus({preventScroll:true});
+      };
+      modePopup.append(row);
+      if (focused === value) row.focus({preventScroll:true});
+    }
+  }
+  function openModes() {
+    drawModes();
+    positionPicker(modePopup, modeTrigger, 218);
+    focusPickerRow(modePopup, true);
+  }
+  modePopup.addEventListener("beforetoggle", event => {
+    modeTrigger.setAttribute("aria-expanded", String(event.newState === "open"));
+    if (event.newState === "open") openModes();
+  });
   function drawModels() {
     const results = $("model-results");
     const focused = results.contains(document.activeElement) ? document.activeElement.dataset.modelValue : null;
@@ -1566,6 +1637,8 @@
         const row = document.createElement("button");
         row.type = "button";
         row.textContent = option.textContent;
+        row.title = option.textContent;
+        row.disabled = option.disabled;
         row.setAttribute("aria-pressed", String(option.selected));
         const value = option.value;
         row.dataset.modelValue = value;
@@ -1576,6 +1649,7 @@
           const current = [...el.modelSelect.options].find(candidate => !candidate.disabled && candidate.value === value);
           if (!current) { drawModels(); return; }
           hidePopup(modelPopup);
+          modelTrigger.focus({preventScroll:true});
           if (current.selected) return;
           el.modelSelect.value = current.value;
           el.modelSelect.dispatchEvent(new Event("change"));
@@ -1588,32 +1662,40 @@
   }
   modelSearch.addEventListener("input", drawModels);
   modelSearch.addEventListener("keydown", event => {
-    if (event.key === "Enter" && !event.isComposing) $("model-results").querySelector("button")?.click();
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      $("model-results").querySelector("button:not(:disabled)")?.click();
+    }
   });
   function openModels() {
     modelSearch.value = "";
     drawModels();
-    positionPicker(modelPopup, $("model-open"));
+    positionPicker(modelPopup, modelTrigger, 304);
+    if (!hasPopovers) requestAnimationFrame(() => { if (popupIsOpen(modelPopup)) modelSearch.focus(); });
   }
   modelPopup.addEventListener("beforetoggle", event => {
+    modelTrigger.setAttribute("aria-expanded", String(event.newState === "open"));
     if (event.newState === "open") openModels();
   });
   function positionContextMenu() { positionPicker(contextPopup, contextTrigger); }
-  function positionPicker(popup, trigger) {
+  function positionPicker(popup, trigger, preferredWidth = 285) {
     const rect = trigger.getBoundingClientRect();
     // Visual viewport and layout viewport can differ when an IME overlays a
     // WebView. DOM rects and fixed offsets both use layout coordinates.
     const vv = mobileChat() && window.visualViewport?.scale === 1 ? window.visualViewport : null;
     const top = vv?.offsetTop || 0, bottom = vv ? top + vv.height : window.innerHeight;
     const left = vv?.offsetLeft || 0, right = vv ? left + vv.width : window.innerWidth;
-    const width = Math.min(285, right - left - 16);
+    const width = Math.max(0, Math.min(preferredWidth, right - left - 16));
     const above = rect.top - top > bottom - rect.bottom;
     popup.style.width = width + "px";
-    popup.style.left = Math.max(left + 8, Math.min(rect.right - width, right - width - 8)) + "px";
+    // Composer pickers open above their trigger in the usual dock position.
+    // Prefer a leading edge aligned to the chip, clamped to the viewport.
+    const alignedLeft = popup === modePopup || popup === modelPopup ? rect.left : rect.right - width;
+    popup.style.left = Math.max(left + 8, Math.min(alignedLeft, right - width - 8)) + "px";
     popup.style.right = "auto";
     popup.style.top = above ? "auto" : (rect.bottom + 8) + "px";
     popup.style.bottom = above ? (window.innerHeight - rect.top + 8) + "px" : "auto";
-    popup.style.maxHeight = Math.max(mobileChat() ? 0 : 80, (above ? rect.top - top : bottom - rect.bottom) - 16) + "px";
+    popup.style.maxHeight = Math.max(0, (above ? rect.top - top : bottom - rect.bottom) - 16) + "px";
   }
   contextPopup.addEventListener("beforetoggle", event => {
     if (event.newState === "open") positionContextMenu();
@@ -1669,7 +1751,7 @@
     }
   });
   if (typeof window !== "undefined") {
-    window.addEventListener("resize", () => { if (popupIsOpen(projectPopup)) positionProjectMenu(); if (popupIsOpen(contextPopup)) positionContextMenu(); if (popupIsOpen(modelPopup)) positionPicker(modelPopup, $("model-open")); });
+    window.addEventListener("resize", () => { if (popupIsOpen(projectPopup)) positionProjectMenu(); if (popupIsOpen(contextPopup)) positionContextMenu(); if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218); });
     // Old WebKit releases can render the application but lack the native top
     // layer. Keep account, project and other existing menus dismissible there.
     if (!hasPopovers) {
@@ -1684,6 +1766,7 @@
             if (popup === projectPopup) { projectMenuStatus(""); renderProjectMenu();positionProjectMenu(); }
             if (popup === contextPopup) positionContextMenu();
             if (popup === modelPopup) openModels();
+            if (popup === modePopup) openModes();
             popup.classList.add("fallback-open");
             button.setAttribute("aria-expanded", "true");
           }
@@ -1891,10 +1974,6 @@
     $("settings-open").click();
     document.querySelector(`#settings-nav [data-page="${key}"]`)?.click();
   }
-  function focusPicker(select) {
-    select.focus();
-    try { select.showPicker?.(); } catch { /* non-Chromium and virtual keyboards still get focus */ }
-  }
   function revealEnvironment() {
     el.appShell.classList.add("inspecting");
     $("details").setAttribute("aria-pressed", "true");
@@ -1922,7 +2001,7 @@
       ["/compact", "Compact history", () => exclusive(compactCurrentSession), state.admin && !!state.currentSession && !state.currentSession.council],
       ["/auto", "Auto · safe local edits", () => setMode("auto"), modeAvailable("auto")],
       ["/model", "Model", () => $("model-open").click(), !el.modelSelect.disabled],
-      ["/permissions", "Permissions", () => focusPicker(el.modeSelect), !el.modeSelect.disabled],
+      ["/permissions", "Permissions", () => { if (!popupIsOpen(modePopup)) modeTrigger.click(); }, !el.modeSelect.disabled],
       ["/context", "Context", () => { const popup = $("context-panel"); if (!popupIsOpen(popup)) document.querySelector('[popovertarget="context-panel"]').click(); }, true],
       ["/diff", "View diff", revealEnvironment, !!state.currentSession],
       ["/cost", "Cost", revealEnvironment, !!state.currentSession],
@@ -2035,11 +2114,15 @@
     const shortMode = el.modeSelect.value === "auto" ? (full ? "Auto · Full" : "Auto")
       : el.modeSelect.value === "write" ? (full ? "Ask · Full" : "Ask") : "Plan";
     $("mode-readout").textContent = t(shortMode);
+    $("mode-label").textContent = el.modeSelect.selectedOptions[0]?.textContent || t("Mode");
     el.modeSelect.title = full
       ? t("Full user access. Routine local reads and edits are automatic; destructive, sensitive, unknown and outside-project actions ask. sudo is blocked.")
       : el.modeSelect.value === "auto"
         ? t("Auto approves local reads and safe edits; other actions still ask.")
         : t("Mode");
+    modeTrigger.title = el.modeSelect.title;
+    modeTrigger.setAttribute("aria-label", t("Mode") + ": " + $("mode-label").textContent);
+    if (popupIsOpen(modePopup)) drawModes();
   }
 
   el.modeSelect.onchange = syncModes;
@@ -2220,7 +2303,7 @@
       root.style.setProperty("--chat-transcript-height", el.messages.clientHeight + "px");
       if (state.followOutput) el.messages.scrollTop = el.messages.scrollHeight;
       updateLatest();
-      if (popupIsOpen(modelPopup)) positionPicker(modelPopup, $("model-open"));
+      if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218);
       if (popupIsOpen(contextPopup)) positionContextMenu();
     }
     function queueFit() { if (!frame) frame = requestAnimationFrame(fitViewport); }
