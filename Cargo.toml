@@ -4,6 +4,7 @@ resolver = "3"
 
 [workspace.metadata.accordcode]
 release_epoch = 1
+build = 10021
 
 [workspace.package]
 version = "0.0.1"

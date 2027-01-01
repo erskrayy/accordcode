@@ -179,6 +179,14 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
                 println!("{}", usage());
                 return Ok(None);
             }
+            "--release-identity" => {
+                let (build, revision) = platform::update::identity();
+                println!(
+                    "AccordCode {} {build} {revision}",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(None);
+            }
             "--version" | "-V" => {
                 println!(
                     "accordcode {} (contract {CONTRACT_VERSION})",

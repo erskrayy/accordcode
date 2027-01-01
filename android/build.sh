@@ -13,6 +13,12 @@ done
 command -v javac >/dev/null
 command -v keytool >/dev/null
 command -v jar >/dev/null
+if [[ "${ACCORD_ANDROID_RELEASE:-0}" == 1 ]]; then
+  : "${ACCORD_ANDROID_SIGNING_KEYSTORE:?Owner keystore required}"
+  : "${ACCORD_ANDROID_SIGNING_ALIAS:?Existing signing alias required}"
+  : "${ACCORD_ANDROID_PREVIOUS_APK:?Previous verified APK required}"
+  : "${ACCORD_ANDROID_CERT_SHA256:?Pinned signing certificate required}"
+fi
 build="$PWD/build"
 mkdir -p "$build"
 tmp="$(mktemp -d "$build/.compile.XXXXXX")"
@@ -72,7 +78,9 @@ if [ -n "${ACCORD_ANDROID_SIGNING_KEYSTORE:-}" ]; then
     "$tools/apksigner" sign --ks "$ACCORD_ANDROID_SIGNING_KEYSTORE" --ks-key-alias "$ACCORD_ANDROID_SIGNING_ALIAS" \
       --ks-pass "file:$ACCORD_ANDROID_SIGNING_PASS_FILE" --key-pass "file:$tmp/key-password" --out "$tmp/signed.apk" "$tmp/aligned.apk"
   else
-    "$tools/apksigner" sign --ks "$ACCORD_ANDROID_SIGNING_KEYSTORE" --out "$tmp/signed.apk" "$tmp/aligned.apk"
+    alias_args=()
+    if [[ -n "${ACCORD_ANDROID_SIGNING_ALIAS:-}" ]]; then alias_args+=(--ks-key-alias "$ACCORD_ANDROID_SIGNING_ALIAS"); fi
+    "$tools/apksigner" sign --ks "$ACCORD_ANDROID_SIGNING_KEYSTORE" "${alias_args[@]}" --out "$tmp/signed.apk" "$tmp/aligned.apk"
   fi
 else
   key="$build/development.keystore"
@@ -84,6 +92,19 @@ else
 fi
 "$tools/apksigner" verify "$tmp/signed.apk"
 "$tools/zipalign" -c -p 4 "$tmp/signed.apk"
+if [[ "${ACCORD_ANDROID_RELEASE:-0}" == 1 ]]; then
+  python3 -I -B continuity.py --tools "$tools" --previous "$ACCORD_ANDROID_PREVIOUS_APK" \
+    --certificate-sha256 "$ACCORD_ANDROID_CERT_SHA256" "$tmp/signed.apk"
+fi
+if [[ -e "$build/AccordCode.apk" ]]; then
+  python3 -I -B - "$PWD" "$tools" "$build/AccordCode.apk" "$tmp/signed.apk" <<'PYCOMPARE'
+import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from continuity import continuity
+continuity(*map(Path,sys.argv[2:]),expected=None,allow_same=True)
+PYCOMPARE
+fi
 mv -f "$tmp/signed.apk" "$build/AccordCode.apk"
 echo "APK: $build/AccordCode.apk"
 sha256sum "$build/AccordCode.apk"

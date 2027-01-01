@@ -1,238 +1,264 @@
-"""Default curl installer regression: local fixture transport, no real account."""
+"""Signed install, adversarial archives, interrupted transactions and real HTTP ranges."""
+import copy
+import fcntl
 import hashlib
+import io
 import json
 import os
-import pathlib
+from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
-import tempfile
+import threading
+import time
 import unittest
-
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts/install.sh"
-NAME = "AccordCode-0.0.1-linux-x86_64.tar.gz"
-RAW = "https://raw.githubusercontent.com/erskrayy/accordcode/main/scripts/install.sh"
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+from release_fixture import Fixture, client, BUNDLE, CLI, ROOT, run
 
 
-def gtk_available():
-    return subprocess.run(["/usr/bin/python3", "-I", "-c",
-        "import gi; gi.require_version('Gtk','3.0'); gi.require_version('WebKit2','4.1'); "
-        "gi.require_version('AyatanaAppIndicator3','0.1'); from gi.repository import Gtk, WebKit2, AyatanaAppIndicator3"],
-        capture_output=True).returncode == 0
+class Remote(Fixture):
+    def test_no_unsigned_fallback_and_signature_before_download(self):
+        good = self.manifest.read_bytes()
+        self.assertNotEqual(run("bash", ROOT/"scripts/install.sh", "--bundle", self.archive,
+                                "--cli-only", env=self.env).returncode, 0)
+        self.manifest.write_bytes(good+b" ")
+        self.assertIn("signature", self.install(success=False).stderr)
+        self.resign(key=self.wrong)
+        self.assertIn("signature", self.install(success=False).stderr)
+        self.manifest.with_suffix(".json.sig").unlink()
+        self.install(success=False)
+        self.assertFalse(self.current.exists())
+        self.assertFalse((self.app/".downloads").exists())
 
+    def test_schema_duplicate_stale_future_and_identity(self):
+        now = int(time.time())
+        raw = self.manifest.read_bytes()
+        for change in [{"release_epoch": True}, {"schema": 1}, {"version": "0.0.0"}, {"build": 10020},
+                       {"version": "0.0.01"}, {"extra": "override"}, {"revision": "b"*40},
+                       {"build": 10022}, {"issued": now-1000, "expires": now-1},
+                       {"issued": now+86400}, {"expires": now+86400*40}]:
+            self.resign(json.dumps(self.data | change).encode())
+            self.install(success=False)
+        self.resign(b'{"build":987,'+raw[1:])
+        self.assertIn("Duplicate", self.install(success=False).stderr)
+        self.assertFalse(self.current.exists())
 
-class RemoteInstall(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = pathlib.Path(self.temp.name)
-        self.home = self.root / "home"
-        self.home.mkdir()
-        self.fixture = self.root / "fixture"
-        self.fixture.mkdir()
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        curl = self.bin / "curl"
-        curl.write_text("""#!/usr/bin/env python3
-import os,pathlib,shutil,sys
-args=sys.argv[1:]
-url=next(x for x in args if x.startswith('https://'))
-if url == 'https://raw.githubusercontent.com/erskrayy/accordcode/main/scripts/install.sh':
-    sys.stdout.buffer.write(pathlib.Path(os.environ['RAW_SCRIPT']).read_bytes())
-    raise SystemExit(0)
-if not url.startswith('https://github.com/erskrayy/accordcode/releases/latest/download/'):
-    raise SystemExit(9)
-if os.getenv('FAIL_FIXTURE'): raise SystemExit(22)
-src=pathlib.Path(os.environ['FIXTURE_DIR'])/url.rsplit('/',1)[1]
-shutil.copyfile(src,args[args.index('-o')+1])
-""")
-        curl.chmod(0o755)
-        # A default install may not invoke Cargo or Git.
-        for command in ("git", "cargo"):
-            p = self.bin / command
-            p.write_text("#!/bin/sh\nexit 99\n")
-            p.chmod(0o755)
-        self.env = dict(os.environ, HOME=str(self.home),
-                        XDG_DATA_HOME=str(self.home / ".local/share"),
-                        PATH=str(self.bin) + ":" + os.environ["PATH"],
-                        FIXTURE_DIR=str(self.fixture), RAW_SCRIPT=str(SCRIPT),
-                        ACCORDCODE_ALLOW_PARALLEL_INSTALL="1")
-        for key in ("ACCORDCODE_INSTALL_DIR", "ACCORDCODE_UPDATE_MANIFEST"):
-            self.env.pop(key, None)
-        self.current = self.home / ".local/share/accordcode-app/current"
-
-    def bundle(self, revision, invalid_member=False, omitted_checksum=None, duplicate_checksum=False,
-               wrong_inner_version=False):
-        base = self.root / NAME[:-7]
-        if base.exists():
-            shutil.rmtree(base)
-        base.mkdir()
-        shutil.copytree(ROOT / "desktop", base / "desktop", ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copytree(ROOT / "assets", base / "assets")
-        for folder in ("desktop", "assets"):
-            keep = {"desktop.py", "native_clients.py", "native_rpc.py", "update_check.py"} if folder == "desktop" else {"accordcode-logo.png", "accordcode-logo.svg"}
-            for p in (base / folder).iterdir():
-                if p.name not in keep:
-                    shutil.rmtree(p) if p.is_dir() else p.unlink()
-        (base / "scripts").mkdir()
-        shutil.copy2(SCRIPT, base / "scripts/install.sh")
-        (base / "Cargo.toml").write_text('[workspace.package]\nversion = "' +
-            ("9.9.9" if wrong_inner_version else "0.0.1") + '"\n')
-        (base / "revision").write_text(revision + "\n")
-        (base / "accordcode").write_text("#!/bin/sh\nprintf '%s\\n' 'accordcode 0.0.1 (contract 1)'\n")
-        (base / "accordcode").chmod(0o755)
-        lines = [hashlib.sha256(p.read_bytes()).hexdigest() + "  " + str(p.relative_to(base))
-                 for p in sorted(base.rglob("*")) if p.is_file()
-                 and str(p.relative_to(base)) != omitted_checksum]
-        if duplicate_checksum:
-            lines.append(lines[0])
-        (base / "SHA256SUMS").write_text("\n".join(lines) + "\n")
-        target = self.fixture / NAME
-        with tarfile.open(target, "w:gz") as tar:
-            tar.add(base, arcname=base.name)
-            if invalid_member:
-                p = self.root / "bad"
-                p.write_text("unsafe")
-                tar.add(p, arcname=base.name + "/../../escape")
-        m = {"schema": 1, "platform": "linux-x86_64", "version": "0.0.1",
-             "revision": revision, "file": NAME, "size": target.stat().st_size,
-             "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
-        (self.fixture / "linux-install-manifest.json").write_text(json.dumps(m))
-
-    def install(self, env=None, extra=(), desktop=False, raw=False, shell="bash"):
-        opts = [] if desktop else ["--cli-only"]
-        opts += list(extra)
-        command = ["bash", str(SCRIPT), *opts]
-        if raw:
-            # Exercise the documented raw script entry point, not just
-            # direct invocation. Shell parsing is identical for bash/fish.
-            import shlex
-            pipeline = "curl -fsSL " + RAW + " | bash -s -- " + " ".join(map(shlex.quote, opts))
-            command = [shell, "-c", pipeline]
-        return subprocess.run(command, env=env or self.env, capture_output=True, text=True)
-
-    def test_install_update_same_version_and_fail_closed(self):
-        self.bundle("a" * 40)
-        r = self.install()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    def test_repair_idempotent_path_and_floor(self):
+        self.install()
         first = self.current.resolve()
-        repeated = self.install(raw=True)
-        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+        self.install()
         self.assertEqual(self.current.resolve(), first)
-        self.assertEqual(len([p for p in first.parent.iterdir() if p.is_dir()]), 1)
-        config = self.home / ".local/share/accordcode/settings.json"
-        config.parent.mkdir(); config.write_text("my data")
-        self.bundle("b" * 40)
-        r = self.install()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (first/"accordcode").write_text("damaged")
+        self.install()
+        self.assertNotEqual(first, self.current.resolve())
+        active = self.current.resolve()
+        for flags in [("--version", "1.2.3"), ("--version", "0.0.1", "--version", "0.0.1"),
+                      ("--dir", str(active)), ("--dir",), ("--target", "x")]:
+            self.install(*flags, success=False)
+        self.data["revision"] = "e"*40
+        self.resign()
+        self.assertIn("Rollback", self.install(success=False).stderr)
+        self.assertEqual(active, self.current.resolve())
+
+    def test_signed_same_version_upgrade_then_replay_after_restore(self):
+        newer = self.root/"new-repo"
+        output = self.root/"new-candidate"
+        run("git", "clone", "-q", "--no-local", self.repo, newer, check=True)
+        cargo = newer/"Cargo.toml"
+        cargo.write_text(cargo.read_text().replace("build = 10021", "build = 10022"))
+        run("git", "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+            "commit", "-qam", "Next fixture build", cwd=newer, check=True)
+        run("bash", newer/"scripts/package-linux.sh", output, env=self.buildenv, check=True)
+        run(sys.executable, "-IB", newer/"scripts/release.py", "sign", output, "--key", self.key,
+            "--approve", client.digest(output/"candidate.json"), check=True)
+        self.install()
+        first = self.current.resolve()
+        self.install(source=output/client.LINUX)
         second = self.current.resolve()
         self.assertNotEqual(first, second)
-        self.assertTrue(first.exists())
-        self.assertEqual(config.read_text(), "my data")
-        self.assertNotEqual(self.install(dict(self.env, FAIL_FIXTURE="1")).returncode, 0)
+        self.assertEqual(json.loads((second/"release.json").read_bytes())["build"], 10022)
+        self.assertIn("Rollback", self.install(success=False).stderr)
         self.assertEqual(self.current.resolve(), second)
-        with (self.fixture / NAME).open("ab") as f: f.write(b"tamper")
-        self.assertNotEqual(self.install().returncode, 0)
-        self.assertEqual(self.current.resolve(), second)
-        self.bundle("c"*40, invalid_member=True)
-        self.assertNotEqual(self.install().returncode, 0)
-        self.assertEqual(self.current.resolve(), second)
-        self.assertFalse((self.root / "escape").exists())
-
-    def test_incomplete_checksums_and_wrong_manifest_fail_closed(self):
-        self.bundle("a" * 40)
-        r = self.install(raw=True)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        first = self.current.resolve()
-        for kwargs in ({"omitted_checksum": "desktop/desktop.py"}, {"duplicate_checksum": True},
-                       {"wrong_inner_version": True}):
-            self.bundle("b" * 40, **kwargs)
-            self.assertNotEqual(self.install(raw=True).returncode, 0, kwargs)
-            self.assertEqual(self.current.resolve(), first)
-        self.bundle("c" * 40)
-        manifest = self.fixture / "linux-install-manifest.json"
-        m = json.loads(manifest.read_text())
-        m["release_epoch"] = 0
-        manifest.write_text(json.dumps(m))
-        self.assertNotEqual(self.install().returncode, 0)
+        client.atomic(self.current, link=first)
+        self.assertIn("Rollback", self.install(success=False).stderr)
         self.assertEqual(self.current.resolve(), first)
-        self.bundle("c" * 40)
-        m = json.loads(manifest.read_text())
-        m["release_epoch"] = 1
-        manifest.write_text(json.dumps(m))
-        for opts in (("--version", "9.9.9"), ("--version", "0.0.1", "--version", "0.0.1"),
-                     ("--dir", str(first)), ("--dir",)):
-            self.assertNotEqual(self.install(extra=opts).returncode, 0, opts)
-            self.assertEqual(self.current.resolve(), first)
-        good = self.install(extra=("--version", "0.0.1"))
-        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
-        self.assertNotEqual(self.current.resolve(), first)
+        self.install(source=output/client.LINUX)
+        self.assertEqual((self.current/"revision").read_bytes(), (second/"revision").read_bytes())
 
-    def test_repair_damaged_generation(self):
-        self.bundle("a" * 40)
-        good = self.install()
-        self.assertEqual(good.returncode, 0, good.stderr)
+    def test_legacy_digest_only_cannot_enter_cli_through_environment(self):
+        target = self.root/"bin"
+        path = self.root/"legacy.json"
+        path.write_text(json.dumps({"release_epoch": 1, "version":"9.9.9",
+            "targets":{client.host():{"url":str(self.dist/CLI), "sha256":client.digest(self.dist/CLI),
+                                      "size":(self.dist/CLI).stat().st_size}}}))
+        result = run("bash", self.installer, "--dir", target,
+                     env=dict(self.env,ACCORDCODE_UPDATE_MANIFEST=str(path)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((target/"accordcode").exists())
+
+    def test_tamper_cannot_reach_extraction_or_execution(self):
+        self.install()
+        old = self.current.resolve()
+        obj = bytearray(self.archive.read_bytes())
+        obj[10] ^= 128
+        self.archive.write_bytes(obj)
+        self.assertIn("SHA-256", self.install(success=False).stderr)
+        self.assertEqual(self.current.resolve(), old)
+        self.archive.write_bytes(b"short")
+        self.install(success=False)
+        self.assertEqual(self.current.resolve(), old)
+
+    def test_signed_hostile_archives(self):
+        self.install()
+        old = self.current.resolve()
+        root = BUNDLE[:-7]
+        with tarfile.open(self.archive) as tar:
+            rows = [(m, tar.extractfile(m).read() if m.isfile() else None) for m in tar]
+        for kind in ("traversal", "absolute", "symlink", "hardlink", "fifo", "device", "duplicate", "pax",
+                     "oversize", "checksum", "missing", "extra", "inner-version", "tail"):
+            with self.subTest(kind=kind):
+                with tarfile.open(self.archive, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
+                    for m, content in rows:
+                        item = copy.copy(m)
+                        if kind == "missing" and m.name.endswith("/desktop.py"):
+                            continue
+                        if kind == "checksum" and m.name.endswith("/SHA256SUMS"):
+                            content = b"f"*len(content)
+                        if kind == "inner-version" and m.name.endswith("/Cargo.toml"):
+                            content = content.replace(b"0.0.1", b"9.9.9")
+                        tar.addfile(item, None if content is None else io.BytesIO(content))
+                    if kind not in ("checksum", "missing", "inner-version", "tail"):
+                        name = {"traversal": root+"/../../escape", "absolute": "/tmp/fake",
+                                "duplicate": root+"/revision"}.get(kind, root+"/extra")
+                        item = tarfile.TarInfo(name)
+                        item.type = {"symlink": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE, "fifo": tarfile.FIFOTYPE,
+                                     "device": tarfile.CHRTYPE, "pax": tarfile.XHDTYPE}.get(kind, tarfile.REGTYPE)
+                        if kind == "oversize":
+                            item.size = 512 << 20
+                        if kind in ("symlink", "hardlink"):
+                            item.linkname = "/tmp/fake"
+                        tar.addfile(item)
+                if kind == "tail":
+                    with self.archive.open("ab") as f:
+                        f.write(b"bad")
+                self.data["artifacts"][BUNDLE] = dict(size=self.archive.stat().st_size, sha256=client.digest(self.archive))
+                self.data["build"] += 1
+                self.resign()
+                failed = self.install(success=False)
+                self.assertNotIn("Rollback", failed.stderr)
+                self.assertNotIn("Engine build", failed.stderr)
+                self.assertEqual(old, self.current.resolve())
+                self.assertFalse((self.root/"escape").exists())
+
+    def test_lock_and_launcher_failure_rollback(self):
+        self.install()
+        old = self.current.resolve()
+        with client.locked(self.app):
+            self.install(success=False)
+        launcher = self.home/".local/bin/accordcode"
+        launcher.unlink()
+        launcher.write_text("previous launcher")
+        stage = self.app/"fixture"
+        stage.mkdir()
+        (stage/"accordcode").write_text("staged")
+        real = client.atomic
+        def fail(path, *args, **kwargs):
+            if path == self.current:
+                raise OSError("simulated failure before switch")
+            real(path, *args, **kwargs)
+        with mock.patch.object(client, "atomic", fail), self.assertRaises(OSError):
+            client.commit(self.app, stage, {launcher:self.current/"accordcode"})
+        self.assertEqual(launcher.read_text(), "previous launcher")
+        self.assertEqual(self.current.resolve(), old)
+        self.assertFalse((self.app/".transaction").exists())
+
+    def test_kill_between_launcher_and_switch(self):
+        self.install()
+        current = self.current.resolve()
+        launcher = self.home/".local/bin/accordcode"
+        launcher.unlink()
+        launcher.write_text("before kill")
+        code = """import os,sys,signal
+from pathlib import Path
+import release_client as client
+app,launcher=map(Path,sys.argv[1:])
+stage=app/"fixture"
+stage.mkdir()
+(stage/"accordcode").write_text("stage")
+real=client.atomic
+def die(path,*args,**kwargs):
+    if path == app/"current": os.kill(os.getpid(),signal.SIGKILL)
+    real(path,*args,**kwargs)
+client.atomic=die
+with client.locked(app):
+    client.commit(app,stage,{launcher:app/"current/accordcode"})
+"""
+        result = run(sys.executable, "-c", code, self.app, launcher, cwd=ROOT/"desktop")
+        self.assertEqual(result.returncode, -9, result.stderr)
+        self.assertTrue((self.app/".transaction").exists())
+        self.manifest.write_bytes(b"fail after recovery")
+        self.install(success=False)
+        self.assertEqual(launcher.read_text(), "before kill")
+        self.assertEqual(self.current.resolve(), current)
+        self.assertFalse((self.app/".transaction").exists())
+
+    def test_interrupted_download_resume_and_no_downgrade(self):
+        self.install()
+        old = self.current.resolve()
+        ranges = []
+        dist = self.dist
+        class Handler(BaseHTTPRequestHandler):
+            broken = True
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                body = (dist/self.path.lstrip("/")).read_bytes()
+                if self.path.endswith(".gz"):
+                    header = self.headers.get("Range")
+                    ranges.append(header)
+                    start = int(header[6:-1]) if header else 0
+                    self.send_response(206 if header else 200)
+                    if header:
+                        self.send_header("Content-Range", f"bytes {start}-{len(body)-1}/{len(body)}")
+                    self.send_header("Content-Length", str(len(body)-start))
+                    self.end_headers()
+                    self.wfile.write(body[start:start+300] if self.broken else body[start:])
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
+        with ThreadingHTTPServer(("127.0.0.1",0), Handler) as server:
+            threading.Thread(target=server.serve_forever,daemon=True).start()
+            url = f"http://127.0.0.1:{server.server_port}/{client.LINUX}"
+            self.install(source=url, success=False)
+            self.assertEqual(old, self.current.resolve())
+            self.assertEqual(ranges, [None,"bytes=300-","bytes=600-"])
+            Handler.broken = False
+            self.install(source=url)
+            self.assertEqual(ranges[-1], "bytes=900-")
+            self.assertEqual(old, self.current.resolve())
+            server.shutdown()
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish required")
+    def test_fish_pipe_and_verified_helper(self):
+        fake = self.root/"curl"
+        fake.write_text('#!/bin/sh\nfor last; do :; done\ncp "$HELPER" "$last"\n')
+        fake.chmod(0o700)
+        env = dict(self.env, HELPER=str(self.dist/"release_client.py"), SH=str(self.installer),
+                   BUNDLE=str(self.archive), PATH=str(self.root)+":"+self.env["PATH"])
+        result = run("fish", "-N", "-c", 'cat "$SH" | bash -s -- --bundle "$BUNDLE" --cli-only', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(run("/usr/bin/python3", "-I", "-c", "from gi.repository import WebKit2,AyatanaAppIndicator3").returncode==0,
+                         "GTK and WebKit required")
+    def test_desktop_pair_cannot_split(self):
+        self.install(desktop=True)
         first = self.current.resolve()
-        (first / "accordcode").write_text("damaged")
-        good = self.install()
-        self.assertEqual(good.returncode, 0, good.stderr)
-        self.assertNotEqual(self.current.resolve(), first)
-        self.assertIn("0.0.1", subprocess.check_output([str(self.home / ".local/bin/accordcode"), "--version"], text=True))
-
-    def test_standalone_legacy_atomic_install_and_invalid_urls(self):
-        target = "x86_64-unknown-linux-gnu"
-        binary = self.root / "artifact with spaces"
-        binary.write_bytes(b"fixture executable")
-        manifest = self.root / "standalone.json"
-        m = {"version": "0.0.1", "release_epoch": 1, "targets": {target: {
-            "url": str(binary), "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-            "size": binary.stat().st_size}}}
-        bindir = self.root / "standalone-bin"
-        def standalone(manifest_data):
-            manifest.write_text(json.dumps(manifest_data))
-            return subprocess.run(["bash", str(SCRIPT), "--manifest", str(manifest),
-                "--target", target, "--dir", str(bindir)], env=self.env,
-                capture_output=True, text=True)
-        result = standalone(m)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        installed = bindir / "accordcode"
-        self.assertEqual(installed.read_bytes(), binary.read_bytes())
-        for changes in ({"url": "http://localhost:dummy@example.invalid/artifact"},
-                        {"url": "https://user:pass@example.invalid/artifact"},
-                        {"sha256": "0" * 64}, {"size": True}, {"size": 1},
-                        {"url": str(binary) + "\nignored"}):
-            bad = json.loads(json.dumps(m))
-            bad["targets"][target].update(changes)
-            self.assertNotEqual(standalone(bad).returncode, 0, changes)
-            self.assertEqual(installed.read_bytes(), binary.read_bytes())
-            self.assertEqual(sorted(p.name for p in bindir.iterdir()), ["accordcode"])
-        before = installed.read_bytes()
-        binary.write_bytes(b"next executable")
-        m["targets"][target].update(sha256=hashlib.sha256(binary.read_bytes()).hexdigest(), size=binary.stat().st_size)
-        self.assertEqual(standalone(m).returncode, 0)
-        self.assertNotEqual(installed.read_bytes(), before)
-        self.assertEqual(installed.read_bytes(), binary.read_bytes())
-
-    @unittest.skipUnless(gtk_available(), "GTK/WebKit dependencies missing")
-    def test_documented_default_raw_desktop_install(self):
-        self.bundle("a" * 40)
-        result = self.install(raw=True, desktop=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        previous = self.current.resolve()
-        self.assertIn("a" * 40, subprocess.check_output(
-            [str(self.home / ".local/bin/accordcode-desktop"), "--version"], text=True))
-        self.bundle("b" * 40)
-        result = self.install(raw=True, desktop=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotEqual(self.current.resolve(), previous)
-        self.assertTrue(previous.is_dir())
-
-    @unittest.skipUnless(shutil.which("fish"), "Fish shell missing")
-    def test_raw_from_fish(self):
-        self.bundle("a" * 40)
-        result = self.install(raw=True, shell="fish")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.install(success=False)
+        self.assertEqual(first, self.current.resolve())
+        self.assertIn(self.rev, run(self.home/".local/bin/accordcode-desktop", "--version", env=self.env).stdout)
 
 
 if __name__ == "__main__":

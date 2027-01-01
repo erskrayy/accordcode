@@ -88,6 +88,9 @@ jobs:
       - name: Installer/update mock release tests
         run: |
           python3 tests/platform/test_update.py
+          python3 tests/platform/test_install_desktop.py
+          python3 tests/platform/test_desktop_update.py
+          python3 tests/platform/test_device_scope.py
           python3 tests/platform/test_remote_installer.py
           python3 tests/platform/test_package_linux.py
       - name: Native clients and graphical authorization fixtures

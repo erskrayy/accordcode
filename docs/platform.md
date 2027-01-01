@@ -230,25 +230,12 @@ tests/platform/test_remote.py`.
 
 ## 7. Installation and updates
 
-Install the matching Linux desktop and CLI together with `bash scripts/install.sh --source . --version 0.0.1` in a clean checkout. For a prebuilt Linux archive, extract it and run `bash install.sh`. Use the combined installer again to update both components. The standalone update command is for standalone CLI installations.
+Use the [signed installation, update and recovery guide](release-trust.md). The Linux installer, standalone Rust command and GTK host share one release client. Its pins are compiled into the CLI and distributed with the trusted bootstrap. The v2 manifest covers exact filenames, lengths and SHA-256 values. Legacy digest-only documents are rejected.
 
-- `accordcode update --manifest URL|PATH [--check|--apply] [--binary PATH]
-  [--target TRIPLE] [--json]`: JSON manifest with `release_epoch` set to 1, `version` and
-  `targets.<triple>.{url,sha256,size}`. Only HTTPS or loopback HTTP URLs
-  (local manifest paths allowed). SHA-256 and size are verified before an
-  atomic rename in the target directory; the old binary is kept until commit
-  and restored on failure; symlink/non-regular targets are refused; settings
-  and sessions are untouched.
-- `scripts/install.sh` (Linux/macOS) and `scripts/install.ps1` (Windows):
-  detect host triple, download manifest and binary, verify SHA-256/size,
-  install atomically with backup/rollback into `~/.local/bin` (or `--dir`,
-  `$LOCALAPPDATA\AccordCode\bin` on Windows). `scripts/build-release.sh`
-  produces per-target artifacts and manifests using the same schema.
-- CI: `.github/workflows/ci.yml` (fmt, clippy, workspace tests, web/extension
-  syntax, installer/update mock tests; SDK/ACP keyring tests documented as
-  opt-in) and `.github/workflows/release.yml` (matrix build + artifact
-  manifest only, no publishing). No releases were published and no real
-  installation was modified.
+- For matched updates use `bash scripts/install.sh` from an authenticated, owner-pinned checkout.
+- For independent standalone installs use `accordcode update --check --json` or `accordcode update --apply`. Optional flags include `--manifest URL_OR_PATH`, `--binary PATH` and `--target TRIPLE`.
+- For development use `bash scripts/install.sh --source . --version 0.0.1` from a clean trusted Git tree.
+- The release workflow compares two frozen builds. Its output is an unsigned candidate for independent owner review. No publishing or tag mutation takes place.
 
 ## Verification performed
 

@@ -1,5 +1,5 @@
 # AccordCode Work — Android 0.0.1
-> [Download AccordCode Agent 0.0.1](https://github.com/erskrayy/accordcode/releases/download/v0.0.1/AccordCode-Android-0.0.1.apk). Open the APK on your device to install alongside 1.x. Keep the old app and its data. There is no automatic migration.
+> This source targets the existing stable application ID. See [release signing and Android continuity](../docs/release-trust.md) before upgrading. Keep 1.x data and the separate harness QA installation intact.
 >
 > Standalone Linux: see [EMBEDDED-LINUX.md](EMBEDDED-LINUX.md). The instructions below describe the legacy 1.0.0 remote/manual-Termux launcher.
 
@@ -112,7 +112,7 @@ HTTPS, with no user token. Only a non-draft release with the exact official
 `AccordCode-Android-<version>.apk` asset, uploaded state and matching
 GitHub release/download paths is eligible. Tags such as `0.0.1`,
 `v0.0.1` and `android-v0.0.1` are recognized; only stable 0.0.x
-releases qualify. If no official Android APK is found or the network
+releases qualify. The APK digest and size must match a fresh owner-signed statement at the exact release path. The statement also binds the installed package, certificate, versionCode and build. A distribution without pinned keys cannot offer updates. If no official Android APK is found or the network
 check fails, the app reports that instead of assuming it is current.
 
 The user explicitly opens the verified release page in a browser and
@@ -138,8 +138,7 @@ verification are part of the build. The default APK uses a generated
 **development key** kept under the ignored build directory. Retain it if
 you want to install subsequent builds over this test copy. For publication or
 upgrades under your own trusted identity, provide your protected signing
-keystore via `ACCORD_ANDROID_SIGNING_KEYSTORE`; the signing tool will prompt
-for passwords. Never commit/share the key or passwords. No production signing
+keystore, alias, prior signed APK and independently verified certificate using the [release procedure](../docs/release-trust.md). Use `ACCORD_ANDROID_RELEASE=1` to enforce these requirements. Never commit/share the key or passwords. No production signing
 is performed here.
 
 Install onto an authorized connected Android test device:

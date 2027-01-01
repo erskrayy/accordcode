@@ -6,17 +6,16 @@ For Arch Linux, install the dependencies first,
 including an unlocked Secret Service implementation. For example:
 
 ```sh
-sudo pacman -S --needed curl bubblewrap ripgrep util-linux python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator libsecret
+sudo pacman -S --needed curl openssl bubblewrap ripgrep util-linux python python-gobject gtk3 webkit2gtk-4.1 libayatana-appindicator libsecret
 ```
 
-Update as your regular user. The desktop and CLI have to be updated together;
-`cargo install` alone only replaces the terminal executable.
+A normal user can update both components from an authenticated checkout with owner-pinned public keys. The unprovisioned source checkout deliberately rejects distribution installs. See the [owner procedure and bootstrap command](../docs/release-trust.md). Bash and Fish can both run the command below.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/erskrayy/accordcode/main/scripts/install.sh | bash
+bash scripts/install.sh
 ```
 
-The official published prebuilt bundle is downloaded and verified; no local Rust build is needed. The command works from Bash or Fish (the installer itself runs in Bash). Python 3.11+ is required for verification.
+Python 3.11+ and OpenSSL 3 verify signed releases. Use the complete digest-pinned command from the owner when installing without Git. Rerun after interruption to resume a transfer.
 Existing launchers are backed up
 on migration. New launches use one generation selected by an atomic
 `current` pointer in `${XDG_DATA_HOME:-$HOME/.local/share}/accordcode-app`.

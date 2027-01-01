@@ -1,84 +1,41 @@
-name: Release build (artifacts only)
+name: Reproducible candidate (no publication)
 
 on:
   workflow_dispatch:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
   contents: read
 
-# Never publish or mutate a tag/release from CI. A manual QA build may be
-# dispatched on a branch; a release tag must match the committed version.
 jobs:
   build:
-    name: Matched Linux desktop + CLI
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@v2
-      - name: Validate release identity
-        shell: bash
+          persist-credentials: false
+      - name: Fetch locked inputs
         run: |
-          python3 - <<'PY'
-          import os, pathlib, re, tomllib
-          workspace = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]
-          version = workspace["package"]["version"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-              raise SystemExit("Invalid release version")
-          if workspace["metadata"]["accordcode"]["release_epoch"] != 1:
-              raise SystemExit("Unknown release epoch")
-          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != "v" + version:
-              raise SystemExit("Release tag does not match Cargo.toml")
-          PY
-      - name: Package verified matched bundle
-        run: bash scripts/package-linux.sh dist
-      - name: Install Linux desktop test dependencies
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo fetch --locked
+      - name: Build candidates in independent directories
+        run: |
+          bash scripts/package-linux.sh dist
+          bash scripts/package-linux.sh "$RUNNER_TEMP/second"
+          diff -qr dist "$RUNNER_TEMP/second"
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Run signed installer tests with throwaway fixtures
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-ayatanaappindicator3-0.1
-      - name: Test bundle and transactional installer
-        run: bash tests/platform/test_linux_bundle.sh dist/AccordCode-*-linux-x86_64.tar.gz
-      - name: Preserve standalone CLI compatibility artifact
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, tarfile
-          dist = pathlib.Path("dist")
-          release = json.loads((dist / "linux-install-manifest.json").read_text())
-          archive = dist / release["file"]
-          with archive.open("rb") as f:
-              if hashlib.file_digest(f, "sha256").hexdigest() != release["sha256"]:
-                  raise SystemExit("Linux bundle checksum mismatch")
-          version = release["version"]
-          target = "x86_64-unknown-linux-gnu"
-          binary = dist / f"accordcode-{version}-{target}"
-          root = archive.name.removesuffix(".tar.gz")
-          with tarfile.open(archive, "r:gz") as t:
-              with t.extractfile(root + "/accordcode") as src:
-                  binary.write_bytes(src.read())
-          binary.chmod(0o755)
-          # Only a release-tag run emits a manifest advertising a real tag
-          # URL. Branch dispatch artifacts are QA candidates, not releases.
-          if os.environ["GITHUB_REF_TYPE"] == "tag":
-              data = {
-                  "release_epoch": 1, "version": version, "notes": "",
-                  "targets": {target: {
-                      "url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{binary.name}",
-                      "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-                      "size": binary.stat().st_size,
-                  }},
-              }
-              payload = json.dumps(data, indent=2) + "\n"
-              (dist / "manifest.json").write_text(payload)
-              (dist / f"manifest-{version}.json").write_text(payload)
-          PY
-      - uses: actions/upload-artifact@v4
+          sudo apt-get install -y fish python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-ayatanaappindicator3-0.1
+          python3 tests/platform/test_package_linux.py
+          python3 tests/platform/test_remote_installer.py
+          python3 tests/platform/test_desktop_update.py
+          ACCORDCODE_BIN="$PWD/dist/accordcode-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-x86_64-unknown-linux-gnu" python3 tests/platform/test_update.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: accordcode-linux-x86_64
+          name: accordcode-linux-unsigned-candidate
           path: dist/*
           if-no-files-found: error

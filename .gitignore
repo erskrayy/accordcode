@@ -18,3 +18,9 @@
 
 __pycache__/
 *.pyc
+/dist/
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.pk8

@@ -1458,37 +1458,52 @@ public final class MainActivity extends Activity {
         if(manual)Toast.makeText(this,"Checking official Android releases…",Toast.LENGTH_SHORT).show();
         updateWorker.execute(()->{
             Updates.Release latest=null; boolean success=false;
-            try{latest=Updates.findLatest();success=true;}catch(Exception ignored){}
+            try{
+                int flags=android.os.Build.VERSION.SDK_INT>=28?PackageManager.GET_SIGNING_CERTIFICATES:PackageManager.GET_SIGNATURES;
+                android.content.pm.PackageInfo info=getPackageManager().getPackageInfo(getPackageName(),flags);
+                android.content.pm.Signature[] signers=android.os.Build.VERSION.SDK_INT>=28?
+                    info.signingInfo.getApkContentsSigners():info.signatures;
+                if(signers==null||signers.length!=1)throw new IOException("Ambiguous installed signer");
+                long code=android.os.Build.VERSION.SDK_INT>=28?info.getLongVersionCode():info.versionCode;
+                latest=Updates.findLatest(getPackageName(),Updates.fingerprint(signers[0].toByteArray()),code,info.versionName);
+                success=true;
+            }catch(Exception ignored){}
             final Updates.Release release=latest;final boolean verified=success;
             runOnUiThread(()->{
                 if(isFinishing()||isDestroyed())return;
                 updateChecking=false;boolean showDialog=updateManualRequested;updateManualRequested=false;
                 ReleaseVersion installed=ReleaseVersion.parse(appVersion());
                 if(verified)prefs.edit().putLong("last_update_check_ms",System.currentTimeMillis()).apply();
-                if(verified)availableUpdate=(release!=null&&installed!=null&&release.version.compareTo(installed)>0)?release:null;
+                availableUpdate=verified&&release!=null&&installed!=null&&release.code>installedCode()?release:null;
                 if(showDialog){
                     if(!verified)new AlertDialog.Builder(this).setTitle("Update check unavailable")
-                        .setMessage("Could not verify official GitHub release metadata. Installed Android app: "+appVersion()+". The Linux engine is updated separately.")
+                        .setMessage("No verified release metadata for this channel. Installed Android app: "+appVersion()+". The Linux engine is updated separately.")
                         .setPositiveButton("Close",null).show();
                     else showUpdateResult(release);
                 }else if(verified&&availableUpdate!=null&&browser==null&&!busy)setStatus("Android update available: "+availableUpdate.tag+". Open settings to review.",BLUE);
             });
         });
     }
+    private long installedCode(){
+        try{
+            android.content.pm.PackageInfo info=getPackageManager().getPackageInfo(getPackageName(),0);
+            return android.os.Build.VERSION.SDK_INT>=28?info.getLongVersionCode():info.versionCode;
+        }catch(Exception e){return Long.MAX_VALUE;}
+    }
     private void showUpdateResult(Updates.Release release){
         ReleaseVersion installed=ReleaseVersion.parse(appVersion());
-        boolean newer=release!=null&&installed!=null&&release.version.compareTo(installed)>0;
+        boolean newer=release!=null&&installed!=null&&release.code>installedCode();
         String message="Installed Android app: "+appVersion()+"\nLinux engine updates separately.\n\n";
         if(release==null)message+="No official Android APK was found in the recent GitHub releases. This is not an up-to-date result.";
         else if(installed==null)message+="Official Android release: "+release.tag+". Installed version could not be compared.";
         else message+=(newer?"Update available: ":"Newest official Android APK: ")+release.tag+"\n"+release.asset+
-            (release.digest.isEmpty()?"":"\nGitHub asset digest: "+release.digest)+
+            (release.digest.isEmpty()?"":"\nSigned APK digest: "+release.digest)+
             (newer?"\n\nYour browser will open the official release page. Android verifies the APK signature when updating. Nothing is installed automatically.":"");
         boolean localActive=vm.busy||vm.ready||vm.stopping;
         if(release!=null&&localActive)message+="\n\nStop local Linux before installing an APK update so Android cannot interrupt writes to its virtual disk.";
         AlertDialog.Builder dialog=new AlertDialog.Builder(this).setTitle(newer?"Android update available":"Android update check")
             .setMessage(message).setNegativeButton("Close",null);
-        if(release!=null)dialog.setPositiveButton(localActive?"Stop Linux first":"Open official release",(d,w)->{
+        if(newer)dialog.setPositiveButton(localActive?"Stop Linux first":"Open official release",(d,w)->{
             // Recheck state in case Linux started after the dialog opened.
             if(vm.busy||vm.ready||vm.stopping){
                 if(vm.stopping){Toast.makeText(this,"Linux is stopping. Check updates again when it has stopped.",Toast.LENGTH_LONG).show();return;}
