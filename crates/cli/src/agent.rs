@@ -218,7 +218,8 @@ pub fn system_prompt(cwd: &str, extra: Option<&str>, trusted: bool) -> String {
          Run focused tests first and expand when needed. Preserve failures and complete the user's task.\n\
          Use apply_patch for coordinated exact replacements across files. Use edit_file for targeted search-replace changes; use write_file only for new files or intentional full rewrites, and delete_file/move_file for removing or renaming files.\n\
          Use list to inspect directory structure and todo_write to track a concise task list.\n\
-         Tool calls must follow the provided JSON schemas. Continue working until the task is complete, then answer clearly."
+         Tool calls must follow the provided JSON schemas. Continue working until the task is complete, then answer clearly.\n\
+         Give short, natural progress updates only at meaningful transitions. The interface already shows tool activity; do not restate every command. Lead the final answer with the concrete result or blocker, use concise Markdown when helpful, and include only relevant diagnostics or next steps. Never ask the user to paste passwords, private keys or tokens into chat or put them in the project; use a supported, explicitly approved credential mechanism instead."
     );
     if trusted {
         append_local_instructions(&mut system, cwd);
