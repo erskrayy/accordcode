@@ -711,7 +711,8 @@
       if (message.diff) bubble.insertAdjacentHTML("beforeend", renderDiff(message.diff));
     } else {
       if (message.reasoning) {
-        bubble.insertAdjacentHTML("beforeend", `<details class="thinking" ${state.prefs.transcript === 'verbose' ? 'open' : ''}><summary>${t('Thinking')}</summary><pre>${escapeHtml(message.reasoning)}</pre></details>`);
+        bubble.insertAdjacentHTML("beforeend", `<details class="thinking" ${state.prefs.transcript === 'verbose' ? 'open' : ''}><summary>${t('Thought')}</summary><pre>${escapeHtml(message.reasoning)}</pre></details>`);
+        decorateThinking(bubble.querySelector(".thinking"),message.metrics,null,false);
       }
       bubble.insertAdjacentHTML("beforeend", `<div class="content">${renderMarkdown(message.content || "")}</div>`);
     }
@@ -1176,6 +1177,12 @@
   function offerReconnect(sessionId, delivery = null) {
     if (!state.token || state.currentSession?.id !== sessionId) return;
     state.disconnected = {id: sessionId, delivery};
+    const view=turnViews.get(state.currentPrompt);
+    if(view) {
+      // The server might still be running, but no live progress is confirmed.
+      view.active=false;renderTurn(view);
+      view.actions.querySelectorAll(".turn-tool-group").forEach(group=>group.dataset.active="false");
+    }
     state.currentPrompt = null;
     el.messages.querySelectorAll(".permission-box").forEach(box => box.remove());
     setBusy(false);
@@ -1202,6 +1209,10 @@
     state.streamAbort = controller;
     if(state.promptFailure?.sessionId!==sessionId||state.promptFailure?.promptId!==promptId)state.promptFailure=null;
     state.currentPrompt = promptId;
+    // Show an understated progress line immediately, even when the provider
+    // has not yet supplied a first token or any reasoning stream.
+    const view=turnView(promptId);
+    view.active=true;renderTurn(view);
     try {
       for (let attempt = 0; attempt < 5 && !finished; attempt++) {
         if (attempt) {

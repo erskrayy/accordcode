@@ -11,7 +11,7 @@ from playwright.sync_api import sync_playwright
 WEB = Path(__file__).resolve().parent
 ORIGIN = "http://accordcode.test"
 SESSION = {"id":"fixture","cwd":"/fixture","model":"fixture","connection_id":"c","first_message":"Local fixture"}
-PREFS = {"theme":"dark","language":"en","send_enter":True,"show_environment":False,"default_mode":"write","transcript":"compact"}
+PREFS = {"theme":"dark","language":"en","send_enter":True,"show_environment":False,"default_mode":"write","transcript":"normal"}
 NOTICE = "DeepSeek live reasoning is shown when the exact provider stream is available. Exact in-memory replay is not saved. Older/restarted history uses non-thinking compatibility."
 
 
@@ -21,6 +21,7 @@ def start(browser, width, height, touch=False):
     page = ctx.new_page()
     page.set_default_timeout(5000)
     errors = []
+    prefs=dict(PREFS)
     page.on("pageerror",lambda error: errors.append(str(error)))
     def route(req):
         path=urlsplit(req.request.url).path
@@ -31,7 +32,9 @@ def start(browser, width, height, touch=False):
                 body="\n;".join((WEB/name).read_text() for name in ("language.js","settings.js","app.js")))
         if path in ("/","/index.html","/styles.css","/language.js","/settings.js"):
             return req.fulfill(path=WEB/("index.html" if path=="/" else path[1:]))
-        values={"/devices/me":{"role":"admin"}, "/desktop/preferences":{"username":"QA","preferences":PREFS},
+        if path=="/api/v1/desktop/preferences" and req.request.method=="PUT":
+            prefs.update(req.request.post_data_json)
+        values={"/devices/me":{"role":"admin"}, "/desktop/preferences":{"username":"QA","preferences":prefs},
             "/desktop/workspace":{"workspace":"/fixture","full_access":False,"git":{"branch":"main"}},
             "/models":{"connections":[{"id":"c","name":"Fixture","active":True,"model_ids":["fixture"]}]},
             "/sessions":{"sessions":[SESSION]},"/sessions/fixture":{"id":"fixture","session":SESSION,"model":"fixture",
@@ -74,6 +77,7 @@ def start(browser, width, height, touch=False):
 def test(browser,width,height,touch=False):
     ctx,p,errors=start(browser,width,height,touch)
     emit=lambda typ,body: p.evaluate("([t,b])=>fixtureEvent(t,b)",[typ,body])
+    p.wait_for_function("document.querySelector('.turn-working')&&!document.querySelector('.turn-working').hidden")
     emit("notice",{"text":NOTICE})
     emit("reasoning_delta",{"response_index":0,"text":"First thought","reasoning_chars_per_second":7})
     p.wait_for_function("document.querySelector('.thinking-title')?.textContent==='Thinking'")
@@ -125,6 +129,19 @@ def test(browser,width,height,touch=False):
     assert p.locator(".turn-thinking pre").text_content()=="First thought\n\nSecond thought"
     assert p.evaluate("document.querySelector('.turn-response').lastElementChild.classList.contains('turn-answer')")
     assert p.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    if width>1000:
+        # Preference changes must expand/collapse already-rendered groups,
+        # not only cards created by future tool calls.
+        for mode,opened in [("verbose",True),("focus",False),("normal",False)]:
+            p.evaluate("document.querySelector('#settings-direct').click()")
+            p.locator("#settings-nav [data-page=appearance]").click()
+            p.locator("[name=transcript]").select_option(mode)
+            p.locator("#settings-save").click()
+            p.wait_for_function("!document.querySelector('#settings').open")
+            assert all((value is not None)==opened for value in p.locator(".turn-tool-group").evaluate_all("groups=>groups.map(g=>g.getAttribute('open'))"))
+            assert all((value is not None)==(opened or index==3) for index,value in enumerate(
+                p.locator(".tool-card").evaluate_all("cards=>cards.map(c=>c.getAttribute('open'))")))
+            assert p.locator(".tool-group-label").nth(1).inner_text()=="1 failed"
     assert not errors,errors
     evidence=os.environ.get("TRANSCRIPT_SCREENSHOTS")
     if evidence:
