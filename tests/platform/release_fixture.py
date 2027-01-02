@@ -56,6 +56,17 @@ class Fixture(unittest.TestCase):
         cls.wrong = base/"wrong.key"
         keypair(cls.wrong)
         run(sys.executable, "-IB", cls.tool, "pin", cls.key.with_suffix(".pub"), check=True)
+        # This fixture publishes its own signed client over the fake HTTP
+        # transport. Mirror the post-publication bootstrap pin update, without
+        # changing the real published client's hash in the source checkout.
+        wrapper = cls.installer.read_text()
+        wrapper, count = re.subn(r"(?m)^remote_client_sha=[a-f0-9]{64}$",
+                                "remote_client_sha=" + client.digest(repo/"desktop/release_client.py"),
+                                wrapper)
+        if count != 1:
+            raise AssertionError("Missing or ambiguous mock published-client pin")
+        cls.installer.write_text(wrapper)
+
         for args in (["init", "-q"], ["config", "user.name", "Fixture"], ["config", "user.email", "test@example.invalid"],
                      ["add", "."], ["commit", "-qm", "immutable fixture"]):
             run("git", *args, cwd=repo, check=True)
