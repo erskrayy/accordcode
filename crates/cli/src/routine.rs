@@ -469,6 +469,37 @@ pub(crate) struct RoutineBuild {
     pub(crate) report_exit: bool,
 }
 
+/// Auto shell safety comes from the disposable process/filesystem boundary,
+/// not a list of command names. Preserve full Bash syntax, including pipelines,
+/// compound commands, substitutions and here-documents. Approval is necessary
+/// only for a different (host-impacting or interactive) execution boundary.
+pub(crate) fn isolated_shell_request(input: &Value) -> bool {
+    input.as_object().is_some_and(|fields| {
+        fields.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "command"
+                    | "timeout_ms"
+                    | "tty"
+                    | "background"
+                    | "interactive"
+                    | "request_approval"
+            )
+        }) && ["background", "interactive", "tty", "request_approval"]
+            .iter()
+            .all(|k| input.get(*k).is_none() || input[*k].is_boolean())
+            && input["request_approval"] != true
+            && input["interactive"] != true
+            && input["command"].as_str().is_some_and(|cmd| {
+                !cmd.trim().is_empty()
+                    && cmd.len() <= 65_536
+                    && !crate::tools::requests_privilege_escalation(cmd)
+            })
+    })
+}
+
+/// The old Cargo-specific parser is only a best-effort output-format
+/// optimization; it no longer participates in permission decisions.
 pub(crate) fn classify_build(root: &Path, input: &Value) -> Option<RoutineBuild> {
     if input.as_object()?.keys().any(|k| {
         !matches!(
@@ -608,6 +639,33 @@ mod build_tests {
         assert!(absolute_owned_root(base.join(".ssh/private").to_str().unwrap()).is_none());
         assert!(absolute_owned_root("/etc/passwd").is_none());
         assert!(absolute_owned_root("/proc/self/environ").is_none());
+    }
+
+    #[test]
+    fn generic_isolated_shell_is_shape_checked_not_command_allowlisted() {
+        for cmd in [
+            "ls target/debug/deps 2>/dev/null | head; echo ---; cargo test --locked --no-run",
+            "echo hi && python3 -c 'print(1)'",
+            "find src -type f | xargs wc -l",
+            "python3 - <<'PY'\nprint('fixture')\nPY",
+            "rm -rf project",
+            "cargo test --locked 2>&1 | tail -25; echo \"EXIT:${PIPESTATUS[0]}\"",
+        ] {
+            assert!(
+                isolated_shell_request(&json!({"command":cmd,"background":true})),
+                "{cmd}"
+            );
+        }
+        for request in [
+            json!({"command":"sudo id"}),
+            json!({"command":"bash -c 'sudo true'"}),
+            json!({"command":"ls","request_approval":true}),
+            json!({"command":"ls","interactive":true}),
+            json!({"command":"ls","job_id":12}),
+            json!({"command":""}),
+        ] {
+            assert!(!isolated_shell_request(&request), "{request}");
+        }
     }
 
     #[test]

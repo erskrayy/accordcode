@@ -2626,7 +2626,7 @@
     $("mode-label").textContent = el.modeSelect.selectedOptions[0]?.textContent || t("Mode");
     el.modeSelect.title = el.modeSelect.value === "auto"
       ? (full || state.workspaceInfo?.local_desktop_auto
-        ? t("Auto: local files and routine tests. Destructive, sensitive and unknown actions ask.")
+        ? t("Auto: local files and isolated shell. Real destructive, sensitive or host actions ask.")
         : t("Auto works inside the selected workspace."))
       : t("Mode");
     modeTrigger.title = el.modeSelect.title;

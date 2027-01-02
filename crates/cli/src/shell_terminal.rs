@@ -555,9 +555,61 @@ fn build_shell_from_snapshot(
     Ok(cmd)
 }
 
-/// Automatic test/build runs cannot mutate the host project or access the
+/// Automatic shell runs cannot mutate the host project or access the
 /// network. Cargo's cache and toolchain are visible only through known,
 /// private-owner, read-only or disposable overlays; credentials are not mounted.
+/// Keep only compiler-generated Cargo artifacts between isolated invocations.
+/// The real project target is never mounted writable: this private, per-project
+/// cache is a separate directory and cannot touch the user's source tree.
+fn automatic_cargo_target(home: &Path, root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let project_target = root.join("target");
+    match fs::symlink_metadata(&project_target) {
+        Ok(meta)
+            if !meta.is_dir()
+                || meta.file_type().is_symlink()
+                || project_target.canonicalize().ok()? != project_target =>
+        {
+            return None;
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+        _ => {}
+    }
+    let digest = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        root.as_os_str().as_encoded_bytes(),
+    );
+    let key: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let mut path = home.to_path_buf();
+    for component in [".cache", "accordcode", "auto-target", &key] {
+        path.push(component);
+        if path.starts_with(root) {
+            return None;
+        }
+        if !path.exists() {
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return None;
+            }
+        }
+        let info = fs::symlink_metadata(&path).ok()?;
+        if !info.is_dir()
+            || info.file_type().is_symlink()
+            || info.uid() != getuid().as_raw()
+            || info.mode() & 0o022 != 0
+            || path.canonicalize().ok()? != path
+        {
+            return None;
+        }
+        // Never bind a pre-existing, nonprivate cache root as writable.
+        if component != ".cache" && component != "accordcode" && info.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    Some(path)
+}
+
 fn build_auto_build_shell(
     root: &Path,
     access: &ToolAccess,
@@ -572,8 +624,10 @@ fn build_auto_build_shell(
     {
         return Err("Invalid automatic build sandbox".into());
     }
-    let plan = crate::routine::classify_build(root, &serde_json::json!({"command":command}))
-        .ok_or("Automatic build no longer matches the approved routine; request approval again")?;
+    if !crate::routine::isolated_shell_request(&serde_json::json!({"command":command})) {
+        return Err("Invalid or elevated automatic shell command".into());
+    }
+    let plan = crate::routine::classify_build(root, &serde_json::json!({"command":command}));
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|p| p.canonicalize().ok());
@@ -581,7 +635,7 @@ fn build_auto_build_shell(
         .as_ref()
         .is_some_and(|p| root == p || p.starts_with(root))
     {
-        return Err("Select the project folder instead of building from the home root".into());
+        return Err("Select the project folder for isolated shell commands, or use structured absolute-path file tools for ordinary home files".into());
     }
     let owned = |name: &str| -> Option<PathBuf> {
         let path = home.as_ref()?.join(name);
@@ -595,7 +649,7 @@ fn build_auto_build_shell(
     cmd.env_clear()
         .env("HOME", "/tmp")
         .env("LANG", "C.UTF-8")
-        .env("PATH", "/tmp/accordcode-bin:/usr/bin:/bin")
+        .env("PATH", "/tmp/accordcode-bin:/usr/local/bin:/usr/bin:/bin")
         .env("CARGO_HOME", "/tmp/accordcode-cargo")
         .env("CARGO_NET_OFFLINE", "true")
         .env("RUSTUP_HOME", "/tmp/accordcode-rustup")
@@ -628,6 +682,15 @@ fn build_auto_build_shell(
         "/tmp/accordcode-rustup",
     ]);
     let mut cargo = "/usr/bin/cargo";
+    if let Some(bin) = owned(".local/bin").filter(|p| p.is_dir()) {
+        cmd.arg("--ro-bind")
+            .arg(bin)
+            .arg("/tmp/accordcode-local-bin");
+        cmd.env(
+            "PATH",
+            "/tmp/accordcode-bin:/tmp/accordcode-local-bin:/usr/local/bin:/usr/bin:/bin",
+        );
+    }
     if let Some(bin) = owned(".cargo/bin")
         && bin.is_dir()
         && bin.join("cargo").is_file()
@@ -665,26 +728,48 @@ fn build_auto_build_shell(
         .arg(root)
         .arg("--chdir")
         .arg(root);
-    let argv = plan
-        .args
-        .iter()
-        .map(|arg| quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut body =
-        format!("printf '[Auto: isolated offline build; changes discarded]\n'; {cargo} {argv}");
-    if let Some(lines) = plan.tail {
-        body.push_str(&format!(
-            " 2>&1 | /usr/bin/tail -n {lines}; code=${{PIPESTATUS[0]}}"
-        ));
-        if plan.report_exit {
-            body.push_str("; printf 'EXIT:%s\n' \"$code\"");
+    if root.join("Cargo.toml").is_file()
+        && let Some(cache) = home
+            .as_deref()
+            .and_then(|h| automatic_cargo_target(h, root))
+    {
+        // Only generated build outputs survive; edits/deletions in the source
+        // overlay never do. No existing host target or arbitrary path is bound.
+        let target = root.join("target");
+        cmd.arg("--bind")
+            .arg(cache)
+            .arg(&target)
+            .env("CARGO_TARGET_DIR", target);
+    }
+    let mut body = String::from(
+        "printf '[Auto: isolated offline shell; shell changes discarded. Use file tools for persistent edits.]\n'; ",
+    );
+    if let Some(plan) = plan {
+        // Preserve the Cargo status for the existing recognized tail form.
+        let argv = plan
+            .args
+            .iter()
+            .map(|arg| quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        body.push_str(&format!("{cargo} {argv}"));
+        if let Some(lines) = plan.tail {
+            body.push_str(&format!(
+                " 2>&1 | /usr/bin/tail -n {lines}; code=${{PIPESTATUS[0]}}"
+            ));
+            if plan.report_exit {
+                body.push_str("; printf 'EXIT:%s\n' \"$code\"");
+            }
+            body.push_str("; exit \"$code\"");
         }
-        body.push_str("; exit \"$code\"");
+    } else {
+        // Do not parse or reconstruct arbitrary shell. All operators run only
+        // inside the same enforced, offline, discard-on-exit mount namespace.
+        body.push_str(command);
     }
     cmd.args(["--", "/bin/bash", "--noprofile", "--norc", "-c",
         r#"/usr/bin/grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || exit 126; exec /bin/bash --noprofile --norc -c "$1""#,
-        "accordcode-isolated-build", &body]);
+        "accordcode-isolated-shell", &body]);
     cmd.current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1520,7 +1605,14 @@ mod tests {
             ]));
         assert!(args.contains(&std::ffi::OsStr::new("--unshare-all")));
         assert!(!args.contains(&std::ffi::OsStr::new("--share-net")));
-        assert!(!args.contains(&std::ffi::OsStr::new("--bind")));
+        for mount in args.windows(3).filter(|w| w[0] == "--bind") {
+            assert!(
+                mount[1]
+                    .to_string_lossy()
+                    .contains("/.cache/accordcode/auto-target/")
+            );
+            assert_eq!(mount[2], root.join("target").as_os_str());
+        }
         assert!(
             args.last()
                 .unwrap()
@@ -1532,7 +1624,72 @@ mod tests {
                 .get_envs()
                 .any(|(key, _)| key == "SSH_AUTH_SOCK")
         );
-        assert!(build_auto_build_shell(&root, &access, "cargo test; rm -rf .").is_err());
+        let compound =
+            "ls target/debug/deps 2>/dev/null | head; echo ---; cargo test --locked --no-run";
+        let cmd = build_auto_build_shell(&root, &access, compound).unwrap();
+        assert!(
+            cmd.as_std()
+                .get_args()
+                .last()
+                .unwrap()
+                .to_string_lossy()
+                .contains(compound)
+        );
+        let destructive = build_auto_build_shell(&root, &access, "cargo test; rm -rf .").unwrap();
+        assert!(
+            destructive
+                .as_std()
+                .get_args()
+                .any(|a| a == "--tmp-overlay")
+        );
+        assert!(build_auto_build_shell(&root, &access, "sudo rm -rf /").is_err());
+    }
+
+    #[tokio::test]
+    async fn isolated_compound_shell_preserves_real_source_when_overlay_supported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let file = root.join("source.txt");
+        fs::write(&file, "original\n").unwrap();
+        let access = ToolAccess {
+            sandbox: Some(crate::tools::Sandbox::WorkspaceWrite),
+            no_network: true,
+            auto_build: true,
+            ..Default::default()
+        };
+        // Probe the same enforced sandbox without weakening it on runners
+        // that do not support nested namespaces or writable overlay mounts.
+        let mut probe = build_auto_build_shell(&root, &access, "true").unwrap();
+        let probe = probe.output().await.unwrap();
+        if !probe.status.success() {
+            let err = String::from_utf8_lossy(&probe.stderr);
+            if err.contains("bwrap:")
+                && (err.contains("Operation not permitted")
+                    || err.contains("Permission denied")
+                    || err.contains("Unknown option")
+                    || err.contains("not supported")
+                    || err.contains("Invalid argument"))
+            {
+                eprintln!("SKIP: executor lacks isolated overlay support: {err}");
+                return;
+            }
+            panic!("Sandbox probe failed: {err}");
+        }
+        let mut cmd = build_auto_build_shell(
+            &root,
+            &access,
+            "ls | head; echo ---; printf changed > source.txt; cat source.txt",
+        )
+        .unwrap();
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("---") && stdout.contains("changed"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
     }
 
     #[test]

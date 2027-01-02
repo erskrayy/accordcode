@@ -42,13 +42,16 @@ Opening a folder does not grant trust to its local instructions.
 **Auto** is a single local Desktop mode. Its ordinary structured file tools can
 work in the current project, the user's home, and other owned non-system
 directories without opening a new workspace or restarting the application.
-Sensitive paths, deletion, moves, overwrites, arbitrary shell/network actions
-still ask for exact one-time owner consent; elevated commands are prohibited.
-Recognized Cargo build/test/check commands (including background tests and
-limited tail/exit-status reporting) run offline in a disposable Bubblewrap
-overlay, so automatic tests cannot destroy the actual project. If cached
-dependencies are missing or an overlay is unavailable, the agent can request
-an exact approved retry with `request_approval:true`. No silent fallback.
+All ordinary noninteractive Bash scripts, including compound commands,
+pipelines, substitutions, here-documents and background jobs, run automatically
+in an offline disposable Bubblewrap workspace overlay. There is no shell
+command-name allowlist. Shell writes to original files are discarded; use the
+structured create/edit tools for persistent source changes. Cargo artifacts
+can survive in a separate private per-project cache instead of exposing the
+real project target to writes. Elevation remains prohibited. Sensitive or
+destructive real-file operations and explicit host/network execution require
+one-time approval; the agent requests an intentional host retry with
+`request_approval:true`. No silent host fallback.
 
 The historical `--full-access` launch remains available only for legacy
 full-access histories and inherits one consent across folders for that app
