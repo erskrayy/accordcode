@@ -586,12 +586,11 @@ fn automatic_cargo_target(home: &Path, root: &Path) -> Option<PathBuf> {
         if path.starts_with(root) {
             return None;
         }
-        if !path.exists() {
-            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
-                && e.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return None;
-            }
+        if !path.exists()
+            && let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return None;
         }
         let info = fs::symlink_metadata(&path).ok()?;
         if !info.is_dir()
