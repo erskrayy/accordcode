@@ -172,8 +172,8 @@ def main():
             evaluate("document.querySelector('#project-open').click(); const input=document.querySelector('#prompt-input'); input.focus(); input.value='/'; input.dispatchEvent(new Event('input')); true")
             expect("!document.querySelector('#slash-menu').hidden && document.querySelector('#slash-menu').textContent.includes('/permissions') && !document.querySelector('#slash-menu').textContent.includes('/council')")
             capture("native-slash.png")
-            expect("document.querySelector('#mode-select').value === 'write' && !document.querySelector('#review, [value=council], [value=council-write]')")
-            print("NATIVE_UI_OK: marketplace, saved skill, profile, 10+ settings pages, workspace menu, slash commands, Confirm edits")
+            expect("document.querySelector('#mode-select').value === 'auto' && !document.querySelector('#review, [value=council], [value=council-write]')")
+            print("NATIVE_UI_OK: marketplace, saved skill, profile, 10+ settings pages, workspace menu, slash commands, one local Auto")
         finally:
             app.stop()
             for window in list(app.windows): window.destroy()
