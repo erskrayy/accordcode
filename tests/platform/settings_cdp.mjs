@@ -50,12 +50,10 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await cdp.evaluate("document.querySelector('#sidebar-resize').dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true}))");
 
   await cdp.evaluate("document.querySelector('#profile').click()");
-  await wait("profile opens account menu","document.querySelector('#account-menu').matches(':popover-open')");
-  await wait("actual settings is the first profile action","document.querySelector('#account-menu button').id === 'settings-open'");
+  await wait("opens settings directly","document.querySelector('#settings').open && document.querySelector('#profile').classList.contains('direct-settings')");
   await capture("account-menu");
-  await cdp.evaluate("document.querySelector('#settings-open').click()");
   await wait("settings open","document.getElementById('settings').open");
-  await wait("settings has actual tabs","['work','appearance','agent','usage','connections','mcp','plugins','skills','hooks','trust','help'].every(page=>document.querySelector('#settings-nav [data-page='+page+']'))");
+  await wait("settings has actual tabs","['work','appearance','agent','usage','connections','mcp','plugins','skills','commands','hooks','trust','help'].every(page=>document.querySelector('#settings-nav [data-page='+page+']'))");
   await capture("settings");
   await cdp.evaluate("document.querySelector('#settings-close').click()");
   await wait("no duplicate sidebar settings button","!document.querySelector('#settings-direct')");
@@ -69,7 +67,7 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await capture("project-menu");
   await cdp.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:',',ctrlKey:true,bubbles:true}))");
   await wait("shortcut closes menu and opens preferences","document.getElementById('settings').open && !document.querySelector('#project-menu').matches(':popover-open')");
-  await wait("Git branch loaded","document.querySelector('#branch-open').textContent==='desktop-fixture' && !document.querySelector('#branch-open').hidden");
+  await wait("Git branch loaded","document.querySelector('#branch-open .git-branch-name')?.textContent==='desktop-fixture' && !document.querySelector('#branch-open').hidden");
   await page("connections");
   await wait("default connection and model", "document.querySelector('.connection-card strong small')?.textContent === 'Default' && document.querySelector('.connection-card code')?.textContent === 'mock-model'");
   await wait("desktop provider links resolve only to native actions", "JSON.stringify([...document.querySelectorAll('.connection-tools a')].map(a=>a.getAttribute('href')))===JSON.stringify(['accordcode://connections/chatgpt','accordcode://connections/new','accordcode://connections/oauth','accordcode://clients'])");
@@ -135,7 +133,7 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await click("Cancel");
   await click("Save MCP configuration");
   await click("Confirm");
-  await wait("disabled MCP persisted","document.querySelector('#settings-body .settings-result')?.textContent.includes('saved') && document.querySelector('#settings-body input[type=checkbox]')?.checked===false");
+  await wait("disabled MCP persisted","document.querySelector('#settings-body .settings-result')?.textContent.includes('saved') && [...document.querySelectorAll('#settings-body button')].some(b=>b.textContent==='Enable server')");
   await wait("passive MCP health displayed", "document.querySelector('.mcp-health')?.textContent==='Saved configuration: Disabled'");
   await text("Arguments (JSON array)", '["--help"]');
   await click("Save MCP configuration");
@@ -160,7 +158,9 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await page("usage");
   await wait("usage counters loaded","document.querySelectorAll('#settings-body .usage-summary section').length>=8");
   await page("skills");
-  await wait("terminal commands loaded","document.querySelector('#settings-body')?.textContent.includes('/skills')");
+  await wait("skills only","!!document.querySelector('.skill-library') && !document.querySelector('#settings-body')?.textContent.includes('Terminal commands')");
+  await page("commands");
+  await wait("terminal commands reference compact","document.querySelector('.builtin-command-reference')?.textContent.includes('/skills') && !document.querySelector('.builtin-command-reference').open");
   await page("hooks");
   await wait("hooks metadata loaded","document.querySelector('#settings-body')?.textContent.includes('No hooks configured')");
   await page("plugins");

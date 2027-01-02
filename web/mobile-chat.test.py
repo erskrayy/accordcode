@@ -24,7 +24,7 @@ def check(ok, label):
     print("ok", count, label, flush=True)
 
 def start(browser, web, native, size, touch=True, desktop=False, fallback=False,
-          full_access=False, role="admin", file_access=False, context_detail=None):
+          full_access=False, role="admin", file_access=False, context_detail=None, plan=False):
     ctx = browser.new_context(viewport=dict(width=size[0],height=size[1]), is_mobile=touch, has_touch=touch,
                               reduced_motion="reduce", service_workers="block")
     page = ctx.new_page(); page.set_default_timeout(5000)
@@ -32,6 +32,7 @@ def start(browser, web, native, size, touch=True, desktop=False, fallback=False,
         page.add_init_script("delete HTMLElement.prototype.showPopover; delete HTMLElement.prototype.hidePopover;")
     errors, posts = [], []
     session = dict(SESSION)
+    if plan: session["model"]="gpt-6.2-sol"
     page.on("pageerror", lambda error: errors.append(str(error)))
     def route(req):
         path = urlsplit(req.request.url).path
@@ -49,6 +50,8 @@ def start(browser, web, native, size, touch=True, desktop=False, fallback=False,
             "/sessions":{"sessions":[session]}, "/sessions/fixture":{"id":"fixture","session":session,"model":session["model"],
                 "connection_id":"c","cwd":"/fixture","messages":HISTORY,"context":context_detail or {}}, "/sessions/fixture/messages":{"prompt_id":"turn-qa"}}
         key = path.removeprefix("/api/v1")
+        if plan:
+            values["/models"] = {"connections":[{"id":"c","name":"ChatGPT","active":True,"signed_in":True,"auth_kind":"chatgpt_plan","model_ids":["gpt-6.2-sol"],"models":[{"id":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","reasoning_efforts":["auto","low","medium","high","xhigh","max"]}]}],"reasoning_default":"medium"}
         if key == "/sessions/fixture/model" and req.request.method == "POST":
             selected = req.request.post_data_json
             posts.append(selected)
@@ -68,7 +71,7 @@ def start(browser, web, native, size, touch=True, desktop=False, fallback=False,
           return Promise.resolve(new Response(new ReadableStream({start(c) {
             window.fixtureEvent = (type, text) => c.enqueue(new TextEncoder().encode(
               "id: " + (++n) + "\\nevent: " + type + "\\ndata: " + JSON.stringify({
-                type, prompt_id:"turn-qa", response_index:0, text}) + "\\n\\n"));
+                type, prompt_id:"turn-qa", response_index:0, ...(typeof text === "object" && text !== null ? text : {text})}) + "\\n\\n"));
           }}), {headers:{"Content-Type":"text/event-stream"}}));
         }
         return orig.call(this,url,options);

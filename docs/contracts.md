@@ -19,7 +19,7 @@ Rust: edition 2024, объявленный MSRV 1.89 из-за стандарт�
 | Auth | ApiKey(SecretRef), non_exhaustive. Вход OpenRouter сохраняет выданный API-ключ. Токены нативных клиентов в Auth не попадают. |
 | SecretValue | Zeroizing<Vec<u8>> без Serialize/Deserialize/Clone, Debug всегда REDACTED, доступ только через expose. Очистка принадлежащего буфера при Drop — best effort; внешние копии/дампы/память ОС не покрыты. Реальные ключи по-прежнему требуют отдельной приёмки OS vault и ввода. |
 | ModelRef | connection_id + model_id; validate отклоняет пустую модель. Два подключения одного провайдера остаются разными. |
-| NormalizedRequest | model, optional system, messages, tools, limits(max_output_tokens, timeout_ms), optional temperature, reasoning_effort (auto по умолчанию; low/medium/high). Auto не отправляет параметры reasoning. Явные уровни разрешены адаптерами OpenAI только на официальном https://api.openai.com endpoint для o3/o3-mini/o4-mini/gpt-5/gpt-5-mini/gpt-5-nano; остальные модели, сторонние endpoint и текущий Anthropic adapter применяют Auto без неподдерживаемых параметров. Это консервативный список адаптера, а не утверждение о возможностях произвольного совместимого endpoint. Message: User/Assistant + Text/ToolUse/ToolResult. ToolDefinition содержит JSON schema. |
+| NormalizedRequest | model, optional system, messages, tools, limits(max_output_tokens, timeout_ms), optional temperature, reasoning_effort (auto по умолчанию; low/medium/high/xhigh/max). Auto не отправляет параметры reasoning. Явные уровни разрешены адаптерами OpenAI только на официальном https://api.openai.com endpoint для o3/o3-mini/o4-mini/gpt-5/gpt-5-mini/gpt-5-nano (low/medium/high), а также документированных GPT-6 Responses моделей (включая GPT-6.1/6.2 Sol, low–max); остальные модели, сторонние endpoint и текущий Anthropic adapter применяют Auto без неподдерживаемых параметров. Это консервативный список адаптера, а не утверждение о возможностях произвольного совместимого endpoint. Message: User/Assistant + Text/ToolUse/ToolResult. ToolDefinition содержит JSON schema. |
 | StreamEvent | TextDelta, ToolStart, ToolInputDelta, ToolEnd по block_index; Usage, Finished, Error, Cancelled. Накапливать partial_json в порядке событий, разбирать итоговый tool JSON после ToolEnd. |
 
 `NormalizedRequest::validate` обязателен до любых I/O; serde сам проверяет ID, enum и структуру JSON. `connections::validate_profile` вызывается при сохранении и загрузке: непустое имя без control chars, как минимум один непустой ручной model_id, абсолютный HTTPS или loopback HTTP URL без credentials/query/fragment/whitespace/backslash. Enum протокола и профиля независимы; проверка поддерживаемых пар выполняется в gateway при исполнении. Никаких секретов в ID, metadata, prompt, argv, error.message или логах. `AccordError` содержит безопасное сообщение и ErrorKind; connections заменяет сырые ошибки backend статическими сообщениями.
@@ -207,10 +207,12 @@ The domain ports and `CONTRACT_VERSION` remain unchanged.
 | `POST /extensions/plugins` | Existing `catalog`, `browse`, `install`, `enable`, `disable` actions remain. Desktop imports are disabled Markdown data; executable files, dependency scripts and hooks are never installed or run. `uninstall` requires `{action:"uninstall", name, confirm:name, revision}` from the current listing and rejects a source field. |
 | `POST /extensions/skills` | `{action:"delete", id, confirm:id, revision}` deletes the listed standalone `SKILL.md` under `.accordcode/skills` or `.agents/skills`. The directory and adjacent resources remain. Shared Claude Code/Codex files and plugin-owned skills cannot be removed through this endpoint. |
 | `GET /mcp` | Validated private configuration plus `revision`, `available`, `reason`, `read_only`, and a passive `health` snapshot bound to that revision. |
-| `PUT /mcp` | `{servers:[{id,command,args?,enabled?}], revision?, confirmed_removals?:[id]}`. Changing a nonempty document requires its current revision; removed IDs must exactly match explicit confirmations. An initial document or an unchanged document needs no revision. |
+| `PUT /mcp` | `{servers:[{id,command,args?,url?,bearer_ref?,enabled?}], revision?, confirmed_removals?:[id]}`. Changing a nonempty document requires its current revision; removed IDs must exactly match explicit confirmations. An initial document or an unchanged document needs no revision. New/edited servers are saved disabled; authentication markers may only be changed by the native secure boundary. Bound credentials and pending cleanup prevent endpoint/ID change or removal until cleared. |
 | `DELETE /mcp/{id}` | `{confirm:id, revision}` removes configuration only; it never removes the executable. |
-| `GET /mcp/health` | Static overall and per-server status, including `executed:false` and configuration `revision`. This checks policy and executable availability, not protocol liveness. |
-| `POST /mcp/test` | `{id, confirm:id, revision}` explicitly runs bounded MCP initialization/tool discovery from the exact reviewed configuration. The server must be enabled and the workspace trusted; sandbox and access restrictions still apply. |
+| `GET /mcp/health` | Static overall and per-server status, including `executed:false` and configuration `revision`. This checks policy and local executable/HTTP configuration availability, not protocol liveness. |
+| `POST /mcp/import-preview` | `{format:"claude" or "codex", text}` previews supported disabled candidates, never executes or writes configuration. |
+| `POST /mcp/test/{request_id}/cancel` | Requests cancellation of a specific active admin test. |
+| `POST /mcp/test` | `{id, confirm:id, revision, request_id?}` explicitly runs bounded MCP initialization/tool/resource/prompt discovery from the exact reviewed configuration. The server must be enabled and the workspace trusted; sandbox and access restrictions still apply. |
 
 Mutation payloads reject unknown fields. Invalid, stale, busy and unconfirmed
 requests return 400; storage failures return 500 with sanitized messages.
@@ -351,3 +353,27 @@ native host. Results are untrusted webpage data, not authorization. A
 navigation success means navigation started, not a loaded page. Click uses
 the latest snapshot once and revalidates it against the current DOM before
 dispatch. Unknown-outcome mutating actions are not automatically replayed.
+
+#### Native Linux desktop notifications
+`/api/v1/desktop/preferences` includes `agent_notifications` (false),
+`notification_sound` (false) and `notification_volume` (integer 0–100,
+default 70). Existing files and PUT payloads without these keys use defaults.
+`GET /api/v1/desktop/notification-status` is limited to the owning local
+desktop administrator (not a remote paired device): it returns
+`{"attention":["prompt-<opaque id>"],"completed":["prompt-<opaque id>"]}`,
+each bounded to 128 IDs. Attention includes actual unresolved approval/question
+requests. Completion includes successful, noninterrupted runs only. No user
+messages or tool details are returned. This endpoint is not a model tool.
+
+## MCP Streamable HTTP extension
+The private desktop MCP contract additionally accepts an HTTPS/loopback HTTP
+`url` with empty command/arguments, optional `bearer_ref` (OS keyring reference,
+not a token), and disabled-first review for all new/changed MCP servers.
+`mcp_list` discovers tools/resources/prompts; `mcp_call` accepts optional
+`kind` (`tool`, `resource` or `prompt`). The existing one-time consent,
+revision/removal contracts remain intact. Local-admin import preview
+(`POST /desktop/mcp/import-preview`, format and text) returns disabled drafts;
+confirmed tests may supply `request_id` for cancellation
+(`POST /desktop/mcp/test/{id}/cancel`). See [MCP](mcp.md) for security and limits.
+
+Native Linux authentication uses `accordcode://mcp-auth/ID?revision=SHA256` from a user gesture in the trusted main WebView only. Local `accordcode mcp-auth ACTION STORAGE WORKSPACE ID REVISION` handles bearer/OAuth secure storage, status, explicit refresh/revoke/remove and inactive cleanup; token values use stdin, never API or argv. All native mutations use the same pinned private-directory descriptor/lock as standard MCP configuration, including cleanup journal and generation binding. There are no credential-value HTTP routes; WebView updates cannot attach or transplant auth refs. Details and strict OAuth compatibility policy in `docs/mcp.md`.

@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop"))
-from desktop import Desktop, GLib, Gtk
+from desktop import workspace_view, Desktop, GLib, Gtk
 
 storage, work = map(Path, sys.argv[1:])
 app = Desktop(SimpleNamespace(storage=storage, sandbox="workspace-write"))
@@ -35,7 +35,7 @@ def expect(condition):
 try:
     app.new(work)
     window = next(iter(app.windows))
-    view = window.get_child()
+    view = workspace_view(window)
     expect("document.querySelector('#model-select option')?.textContent === 'mock-model'")
     assert "dummy-web-key" not in evaluate("document.documentElement.outerHTML")
     evaluate("""document.querySelector('#prompt-input').value = 'Hello native';
@@ -70,11 +70,11 @@ try:
     app.open_recent(second, "resume", session_id)
     reopened = list(app.windows)[-1]
     assert len(app.windows) == 3 and app.windows[reopened] == work
-    assert "resume=" + session_id in reopened.get_child().get_uri()
-    view = reopened.get_child()
+    assert "resume=" + session_id in workspace_view(reopened).get_uri()
+    view = workspace_view(reopened)
     expect(f"document.querySelector('.session-item.active')?.dataset.id === '{session_id}' && !location.hash")
     expect("document.querySelector('#mode-select').value === 'write' && document.body.innerText.includes('Mock reply: Resume this task')")
-    view = window.get_child()
+    view = workspace_view(window)
     reopened.destroy()
     del app.windows[reopened]
     assert len(app.windows) == 2

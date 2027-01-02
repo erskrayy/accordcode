@@ -315,6 +315,12 @@ pub struct SaveOutcome {
     pub cleanup_pending: bool,
 }
 
+#[derive(Debug)]
+pub struct DeleteOutcome {
+    pub cleanup_pending: bool,
+    pub active_connection: Option<ConnectionId>,
+}
+
 pub struct ConnectionLease<S: SecretStore> {
     inner: Arc<Inner<S>>,
     overrides: BTreeMap<String, ModelMetadata>,
@@ -1093,6 +1099,46 @@ impl<S: SecretStore> FileConnectionStore<S> {
         self.persist(&mut state, next)
     }
 
+    /// Settings import may reorder an already configured model on the active
+    /// API-key connection. This updates metadata only: no keyring access,
+    /// cleanup, network request, new model, endpoint or authentication change.
+    pub fn prefer_existing_active_model(
+        &self,
+        expected: &ConnectionProfile,
+        model: &str,
+    ) -> Result<()> {
+        if !matches!(expected.auth, Auth::ApiKey(_)) {
+            return Err(AccordError::invalid(
+                "Only existing API connection defaults can be imported",
+            ));
+        }
+        let (mut state, _lock) = self.locked_state()?;
+        if state.document.selected_connection.as_ref() != Some(&expected.id) {
+            return Err(storage_error(
+                "Active connection changed; preview settings again",
+            ));
+        }
+        let mut next = state.document.clone();
+        let profile = next
+            .connections
+            .iter_mut()
+            .find(|p| *p == expected)
+            .ok_or_else(|| storage_error("Connection changed; preview settings again"))?;
+        let index = profile
+            .model_ids
+            .iter()
+            .position(|id| id == model)
+            .ok_or_else(|| {
+                AccordError::invalid("Model is not configured in the active connection")
+            })?;
+        if index != 0 {
+            let model = profile.model_ids.remove(index);
+            profile.model_ids.insert(0, model);
+            self.persist(&mut state, next)?;
+        }
+        Ok(())
+    }
+
     pub fn create(
         &self,
         name: String,
@@ -1350,33 +1396,33 @@ impl<S: SecretStore> FileConnectionStore<S> {
 
 include!("plan_store.rs");
 
-impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
-    fn list(&self) -> Result<Vec<ConnectionProfile>> {
-        let (state, _lock) = self.locked_state()?;
-        Ok(state.document.connections.clone())
+impl<S: SecretStore> FileConnectionStore<S> {
+    /// Remove exactly the reviewed API profile under the same authoritative
+    /// lock as ordinary deletion; report deferred keyring cleanup separately.
+    /// Session histories are independent of this metadata operation.
+    pub fn delete_if_current(&self, expected: &ConnectionProfile) -> Result<DeleteOutcome> {
+        self.remove_connection(&expected.id, Some(expected))
     }
 
-    fn get(&self, connection_id: &ConnectionId) -> Result<Option<ConnectionProfile>> {
-        let (state, _lock) = self.locked_state()?;
-        Ok(state
-            .document
-            .connections
-            .iter()
-            .find(|profile| &profile.id == connection_id)
-            .cloned())
-    }
-
-    fn put(&self, profile: &ConnectionProfile) -> Result<()> {
-        if self.save(profile, None)?.cleanup_pending {
-            return Err(storage_error(
-                "Connection saved; secret cleanup remains pending",
+    fn remove_connection(
+        &self,
+        connection_id: &ConnectionId,
+        expected: Option<&ConnectionProfile>,
+    ) -> Result<DeleteOutcome> {
+        let (mut state, _lock) = self.locked_state()?;
+        if let Some(expected) = expected
+            && (expected.id != *connection_id
+                || state
+                    .document
+                    .connections
+                    .iter()
+                    .find(|p| &p.id == connection_id)
+                    != Some(expected))
+        {
+            return Err(AccordError::invalid(
+                "Connection changed or was removed; refresh and review again",
             ));
         }
-        Ok(())
-    }
-
-    fn delete(&self, connection_id: &ConnectionId) -> Result<()> {
-        let (mut state, _lock) = self.locked_state()?;
         self.ensure_no_active_connection_lease(connection_id)?;
         if state.active.contains_key(connection_id) {
             return Err(AccordError::invalid(
@@ -1403,8 +1449,47 @@ impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
             }
             self.persist(&mut state, next)?;
         }
-        self.clean_pending(&mut state)
-            .map_err(|_| storage_error("Connection deleted; secure-store cleanup remains pending; retry_cleanup is required"))
+        let cleanup_pending = self.clean_pending(&mut state).is_err();
+        Ok(DeleteOutcome {
+            cleanup_pending,
+            active_connection: state.document.selected_connection.clone(),
+        })
+    }
+}
+
+impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
+    fn list(&self) -> Result<Vec<ConnectionProfile>> {
+        let (state, _lock) = self.locked_state()?;
+        Ok(state.document.connections.clone())
+    }
+
+    fn get(&self, connection_id: &ConnectionId) -> Result<Option<ConnectionProfile>> {
+        let (state, _lock) = self.locked_state()?;
+        Ok(state
+            .document
+            .connections
+            .iter()
+            .find(|profile| &profile.id == connection_id)
+            .cloned())
+    }
+
+    fn put(&self, profile: &ConnectionProfile) -> Result<()> {
+        if self.save(profile, None)?.cleanup_pending {
+            return Err(storage_error(
+                "Connection saved; secret cleanup remains pending",
+            ));
+        }
+        Ok(())
+    }
+
+    fn delete(&self, connection_id: &ConnectionId) -> Result<()> {
+        let removed = self.remove_connection(connection_id, None)?;
+        if removed.cleanup_pending {
+            return Err(storage_error(
+                "Connection deleted; secure-store cleanup remains pending; retry_cleanup is required",
+            ));
+        }
+        Ok(())
     }
 }
 

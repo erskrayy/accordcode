@@ -2,7 +2,7 @@
 import json
 import secrets
 
-from gi.repository import Gio, GLib, Gtk, WebKit2
+from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
 from browser_support import PublicProxy, origin, public_url, safe_display_url, shareable, redact_text
 
 WORLD = "accord-isolated-browser"
@@ -90,6 +90,45 @@ CLICK = r"""
 """
 
 
+# Native browser chrome follows the workspace palette, not the public page.
+# Keep the scoped rules separate from website content and other GTK dialogs.
+_dock_provider = None
+def dock_theme(widget, theme):
+    global _dock_provider
+    context = widget.get_style_context()
+    for name in ("dark", "dim", "light", "glass", "midnight", "oled"):
+        context.remove_class("accord-dock-"+name)
+    theme = theme if theme in ("dark", "dim", "light", "glass", "midnight", "oled") else "dark"
+    context.add_class("accord-dock-"+theme)
+    if _dock_provider is None:
+        provider=Gtk.CssProvider()
+        palettes={
+            "dark":("#191c20","#22262b","#2b3138","#e4e8ec","#a2aab4","#253b50","#cbe5ff"),
+            "dim":("#2b3036","#343a42","#3e4650","#e4e8ec","#a2aab4","#344e69","#cbe5ff"),
+            "light":("#ffffff","#e7ebf0","#dce3eb","#17212b","#5d6874","#d4e6f7","#204f79"),
+            "glass":("#13151a","#1b1e25","#242933","#e9ebf1","#a0a5b1","#1c314b","#c7e3ff"),
+            "midnight":("#142034","#1a293e","#233751","#e5edf9","#a4b4c8","#24466a","#d8ecff"),
+            "oled":("#0c0e11","#15181d","#22262c","#f0f1f3","#a9afb9","#172b41","#d3eaff"),
+        }
+        rules=[".accord-dock-layout > separator {background-color:#343b43;background-image:none;border:none;min-width:4px;} .accord-dock-layout > separator:hover {background-color:#9bcbff;}"]
+        for name,(bg,field,hover,text,muted,selected,selected_text) in palettes.items():
+            c=".accord-dock-"+name
+            rules.append(f"""
+            {c} {{background-color:{bg};color:{text};font-size:13px;}}
+            {c} label {{color:{text};}}
+            {c} .accord-muted,{c} .accord-section-title {{color:{muted};font-size:12px;}}
+            {c} button,{c} entry {{background-color:{field};color:{text};border:none;box-shadow:none;background-image:none;border-radius:6px;}}
+            {c} button:hover {{background-color:{hover};}}
+            {c} button:checked {{background-color:{selected};color:{selected_text};}}
+            {c} button:checked label {{color:{selected_text};}}
+            {c} button:focus,{c} entry:focus {{box-shadow:inset 0 0 0 1px #9bcbff;}}
+            """)
+        provider.load_from_data("".join(rules).encode())
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),provider,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION+1)
+        _dock_provider=provider
+
+
+
 class BrowserPanel:
     def __init__(self, parent, on_destroy=lambda: None):
         self.parent = parent
@@ -115,39 +154,48 @@ class BrowserPanel:
         except Exception:
             self.proxy.stop()
             raise
-        self.window = Gtk.Window(title="AccordCode · Browser", transient_for=parent, destroy_with_parent=True)
-        self.window.set_default_size(1100, 740)
-        self.window.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
-        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, margin=7)
+        # The public WebView stays a separate widget/context, not an iframe
+        # inside the privileged chat origin. Embed only its GTK container.
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.widget.set_size_request(300, -1)
+        dock_theme(self.widget, "dark")
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, margin=6)
+        title = Gtk.Label(label="Browser", xalign=0, hexpand=True)
+        title.get_style_context().add_class("accord-section-title")
+        self.share = Gtk.ToggleButton(label="Share with AI")
+        self.share.set_tooltip_text("Share limited visible text with the assistant. Each navigation/click still needs explicit confirmation. No passwords, input fields or cookies.")
+        self.share.connect("toggled", self._share_changed)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        close.set_tooltip_text("Close browser · restore workspace inspector")
+        close.connect("clicked", lambda *_: self.close())
+        header.pack_start(title, True, True, 0)
+        header.pack_end(close, False, False, 0)
+        header.pack_end(self.share, False, False, 0)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, margin=6)
         self.back = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
         self.forward = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON)
         self.reload = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
-        self.address = Gtk.Entry(placeholder_text="https://example.com", hexpand=True)
+        self.address = Gtk.Entry(placeholder_text="https://example.com", hexpand=True, width_chars=8, max_width_chars=24)
         self.address.set_max_length(4096)
-        go = Gtk.Button(label="Open")
+        go = Gtk.Button.new_from_icon_name("go-jump-symbolic", Gtk.IconSize.BUTTON)
         for item, hint in ((self.back, "Back"), (self.forward, "Forward"), (self.reload, "Reload"),
                            (go, "Open public HTTPS URL")):
             item.set_tooltip_text(hint)
         for item in (self.back, self.forward, self.reload, self.address, go):
             toolbar.pack_start(item, item is self.address, item is self.address, 0)
-        self.share = Gtk.ToggleButton(label="Share this page with assistant")
-        self.share.set_tooltip_text("Allow the assistant to read limited visible text. Each navigation/click still needs explicit confirmation. No passwords, input fields or cookies.")
-        self.share.connect("toggled", self._share_changed)
-        toolbar.pack_end(self.share, False, False, 0)
         self.status = Gtk.Label(label="Private browser · public HTTPS only · assistant access off", xalign=0, margin=6)
         self.status.set_ellipsize(3)
-        top.pack_start(toolbar, False, False, 0)
-        top.pack_start(self.status, False, False, 0)
-        top.pack_start(self.view, True, True, 0)
-        self.window.add(top)
-        self.window.connect("destroy", self.destroy)
+        self.status.get_style_context().add_class("accord-muted")
+        self.widget.pack_start(header, False, False, 0)
+        self.widget.pack_start(toolbar, False, False, 0)
+        self.widget.pack_start(self.status, False, False, 0)
+        self.widget.pack_start(self.view, True, True, 0)
+        self.widget.connect("destroy", self.destroy)
         self.address.connect("activate", lambda *_: self.manual_navigate())
         go.connect("clicked", lambda *_: self.manual_navigate())
         self.back.connect("clicked", lambda *_: self.manual_history("back"))
         self.forward.connect("clicked", lambda *_: self.manual_history("forward"))
         self.reload.connect("clicked", lambda *_: self.manual_history("reload"))
-        self.window.connect("key-press-event", self._key)
         settings = self.view.get_settings()
         for prop, value in {
             "enable-developer-extras": False, "enable-html5-database": False,
@@ -180,7 +228,6 @@ class BrowserPanel:
         self.approved_navigation = False
         self.dialog = None
         self.active_request = None
-        self.window.show_all()
         self.share.set_sensitive(False)
         self._buttons()
 
@@ -199,21 +246,21 @@ class BrowserPanel:
         dialog.close()
         return True
 
-    def _key(self, _window, event):
-        from gi.repository import Gdk
-        if event.state & Gdk.ModifierType.CONTROL_MASK:
-            if event.keyval in (Gdk.KEY_l, Gdk.KEY_L):
-                self.address.grab_focus()
-                self.address.select_region(0, -1)
-                return True
-            if event.keyval in (Gdk.KEY_w, Gdk.KEY_W):
-                self.window.close()
-                return True
-        return False
+    def set_theme(self, theme):
+        if not self.closed:
+            dock_theme(self.widget,theme)
 
     def present(self):
         if not self.closed:
-            self.window.present()
+            self.parent.present()
+            self.widget.show_all()
+
+    def visible(self):
+        return not self.closed and self.parent.get_visible() and self.widget.get_mapped()
+
+    def close(self):
+        if not self.closed:
+            self.widget.destroy()
 
     def destroy(self, *_):
         if self.closed:
@@ -362,7 +409,7 @@ class BrowserPanel:
 
     def _allowed(self, request):
         uri = self.view.get_uri() or ""
-        return (request.alive() and not self.closed and self.window.get_visible() and
+        return (request.alive() and self.visible() and
                 self.share.get_active() and self.shared_origin is not None and
                 shareable(uri) and origin(uri)==self.shared_origin and not self.view.is_loading())
 
@@ -396,7 +443,7 @@ class BrowserPanel:
             self._error(request, "Browser operation cancelled")
             return
         dialog = Gtk.MessageDialog(
-            transient_for=self.window, modal=True, destroy_with_parent=True,
+            transient_for=self.parent, modal=True, destroy_with_parent=True,
             message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE, text=title,
         )
         dialog.format_secondary_text(detail)

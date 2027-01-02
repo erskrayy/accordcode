@@ -99,8 +99,8 @@ impl ToolOutcome {
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         crate::native_browser::definition(),
-        ToolDefinition { name:"mcp_list".into(), description:"List tools offered by an explicitly configured local MCP server. Launch requires one-time approval.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["server"],"properties":{"server":{"type":"string"}}}) },
-        ToolDefinition { name:"mcp_call".into(), description:"Call an MCP tool using its discovered name and input schema. Every launch and operation requires one-time approval.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["server","tool"],"properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}}}) },
+        ToolDefinition { name:"mcp_list".into(), description:"Discover tools, resources and prompts offered by a configured MCP server. Every connection requires one-time approval.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["server"],"properties":{"server":{"type":"string"}}}) },
+        ToolDefinition { name:"mcp_call".into(), description:"Call a discovered MCP tool, read a resource URI, or retrieve a prompt. Every operation requires one-time approval.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["server","tool"],"properties":{"server":{"type":"string"},"tool":{"type":"string"},"kind":{"type":"string","enum":["tool","resource","prompt"]},"arguments":{"type":"object"}}}) },
 
         ToolDefinition {
             name: "lsp".into(),
@@ -909,7 +909,7 @@ pub async fn execute(
     }
     if matches!(
         name,
-        "read_files" | "file_outline" | "file_stat" | "git_inspect"
+        "read_file" | "read_files" | "file_outline" | "file_stat" | "git_inspect"
     ) && (config.project_denies(name)
         || config.project_denies("read_file")
         || config.permissions.deny.iter().any(|rule| {
@@ -924,6 +924,15 @@ pub async fn execute(
             let runtime = runtime.clone();
             let name = name.to_owned();
             let deny = config.permissions.deny.clone();
+            // A trusted workspace already authorizes discovery of local skills.
+            // The exception is for read_file only, never read_path/shell/writes.
+            let skill_home = if name == "read_file" && config.is_directory_trusted(&runtime.root) {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            } else {
+                None
+            };
             let input = input.clone();
             let cancellation = cancellation.clone();
             tokio::task::spawn_blocking(move || {
@@ -931,7 +940,7 @@ pub async fn execute(
                     return ToolOutcome::error("Tool cancelled before execution");
                 }
                 match name.as_str() {
-                    "read_file" => read_file(&runtime, &input),
+                    "read_file" => read_file_with_skills(&runtime, &input, skill_home.as_deref()),
                     "read_files" => {
                         crate::workspace_tools::read_files(&runtime, &input, &cancellation)
                     }
@@ -1251,6 +1260,22 @@ pub(crate) fn is_image_path(input: &Value) -> bool {
                 .iter()
                 .any(|suffix| ext.eq_ignore_ascii_case(suffix))
         })
+}
+
+fn read_file_with_skills(runtime: &ToolRuntime, input: &Value, home: Option<&Path>) -> ToolOutcome {
+    // Do not change the generic resolver or give arbitrary paths read access.
+    // The safe discovery read returns bytes from the exact selected manifest,
+    // rather than authorizing a path to be reopened with weaker semantics.
+    let raw = input["path"].as_str().unwrap_or("");
+    if let Some(home) = home
+        && runtime.access.sandbox.is_some()
+        && runtime.read_path(raw).is_err()
+        && let Some(text) =
+            crate::skills::read_discovered_manifest(&runtime.root, home, Path::new(raw))
+    {
+        return line_range(input, raw, " (discovered skill manifest)", &text);
+    }
+    read_file(runtime, input)
 }
 
 fn read_file(runtime: &ToolRuntime, input: &Value) -> ToolOutcome {
@@ -2631,6 +2656,229 @@ mod tests {
             todos: Arc::new(Mutex::new(Vec::new())),
             read_only: false,
         }
+    }
+
+    #[test]
+    fn discovered_skill_manifest_is_exact_and_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".agents/skills/task-observer");
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("SKILL.md");
+        let text = "---\nname: task-observer\ndescription: Fixture\n---\nreviewed instructions\n";
+        fs::write(&manifest, text).unwrap();
+        let sibling = dir.join("secret.txt");
+        fs::write(&sibling, "private data").unwrap();
+        let mut rt = runtime(root.path());
+        rt.access.sandbox = Some(Sandbox::WorkspaceWrite);
+        let input = json!({"path":manifest,"start_line":5,"end_line":5});
+        let approved = read_file_with_skills(&rt, &input, Some(home.path()));
+        assert!(!approved.is_error && approved.output.contains("reviewed instructions"));
+        assert!(read_file_with_skills(&rt, &input, None).is_error);
+        assert!(read_file_with_skills(&rt, &json!({"path":sibling}), Some(home.path())).is_error);
+        assert!(rt.read_path(manifest.to_str().unwrap()).is_err());
+        assert!(writable_path(&rt, manifest.to_str().unwrap(), "edit_file").is_err());
+        let shadow = root.path().join(".agents/skills/task-observer");
+        fs::create_dir_all(&shadow).unwrap();
+        fs::write(shadow.join("SKILL.md"), text).unwrap();
+        assert!(read_file_with_skills(&rt, &input, Some(home.path())).is_error);
+        fs::remove_dir_all(&shadow).unwrap();
+        fs::write(
+            &manifest,
+            text.replace(
+                "description: Fixture",
+                "description: Fixture\ndisable-model-invocation: true",
+            ),
+        )
+        .unwrap();
+        assert!(read_file_with_skills(&rt, &input, Some(home.path())).is_error);
+        fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(&sibling, &manifest).unwrap();
+        assert!(read_file_with_skills(&rt, &input, Some(home.path())).is_error);
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&sibling, text).unwrap();
+        fs::hard_link(&sibling, &manifest).unwrap();
+        assert!(read_file_with_skills(&rt, &input, Some(home.path())).is_error);
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, text).unwrap();
+        let alias = home.path().join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        assert!(
+            read_file_with_skills(
+                &rt,
+                &json!({"path":alias.join("SKILL.md")}),
+                Some(home.path())
+            )
+            .is_error
+        );
+        fs::write(&manifest, "x".repeat(128 * 1024 + 1)).unwrap();
+        assert!(read_file_with_skills(&rt, &input, Some(home.path())).is_error);
+    }
+
+    #[tokio::test]
+    async fn read_file_denials_are_enforced_at_execution_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let mut rt = runtime(root.path());
+        rt.access.sandbox = Some(Sandbox::WorkspaceWrite);
+        fs::write(root.path().join("hidden.txt"), "private").unwrap();
+        let mut config = AppConfig::default();
+        config.permissions.deny.push("read_file:*hidden.txt".into());
+        let outcome = execute(
+            &rt,
+            "read_file",
+            &json!({"path":"hidden.txt"}),
+            &Cancellation::default(),
+            &config,
+        )
+        .await;
+        assert!(outcome.is_error && !outcome.output.contains("private"));
+        let storage = tempfile::tempdir().unwrap();
+        let store = crate::config::ConfigStore::open(storage.path()).unwrap();
+        fs::create_dir(root.path().join(".accordcode")).unwrap();
+        fs::write(
+            root.path().join(".accordcode/config.local.json"),
+            r#"{"deny_tools":["read_file"]}"#,
+        )
+        .unwrap();
+        let config = store.trust_and_load(root.path()).unwrap();
+        let outcome = execute(
+            &rt,
+            "read_file",
+            &json!({"path":"hidden.txt"}),
+            &Cancellation::default(),
+            &config,
+        )
+        .await;
+        assert!(outcome.is_error && !outcome.output.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn discovered_skill_dispatcher_trust_test() {
+        // Child process avoids changing HOME in the parallel Rust tests. The
+        // real tool dispatcher sees exactly the synthetic user skill root.
+        const FIXTURE: &str = "ACCORDCODE_SKILL_DISPATCH_TEST";
+        let Some(fixture) = std::env::var_os(FIXTURE) else {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir(&home).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("tools::tests::discovered_skill_dispatcher_trust_test")
+                .arg("--nocapture")
+                .env(FIXTURE, tmp.path())
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "child test did not run"
+            );
+            return;
+        };
+        let fixture = PathBuf::from(fixture);
+        let home = fixture.join("home");
+        let work = fixture.join("workspace");
+        fs::create_dir(&work).unwrap();
+        let dir = home.join(".agents/skills/task-observer");
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("SKILL.md");
+        let sibling = dir.join("private.txt");
+        fs::write(
+            &manifest,
+            "---\nname: task-observer\ndescription: read task\n---\nTASK-FIXTURE-INSTRUCTIONS\n",
+        )
+        .unwrap();
+        fs::write(&sibling, "SECRET-FIXTURE").unwrap();
+        let dir2 = home.join(".agents/skills/token-conservation");
+        fs::create_dir_all(&dir2).unwrap();
+        let token = dir2.join("SKILL.md");
+        fs::write(&token,"---\nname: token-conservation\ndescription: save tokens\n---\nTOKEN-FIXTURE-INSTRUCTIONS\n").unwrap();
+        let mut rt = runtime(&work);
+        rt.access.sandbox = Some(Sandbox::WorkspaceWrite);
+        let input = json!({"path":manifest});
+        let cancel = Cancellation::default();
+        let mut config = AppConfig::default();
+        assert!(
+            execute(&rt, "read_file", &input, &cancel, &config)
+                .await
+                .is_error
+        );
+        assert!(
+            !crate::agent::system_prompt(work.to_str().unwrap(), None, false)
+                .contains("task-observer")
+        );
+        assert!(config.trust_directory(&work));
+        let system = crate::agent::system_prompt(work.to_str().unwrap(), None, true);
+        assert!(
+            system.contains(manifest.to_str().unwrap()) && system.contains(token.to_str().unwrap())
+        );
+        for (path, expected) in [
+            (&manifest, "TASK-FIXTURE-INSTRUCTIONS"),
+            (&token, "TOKEN-FIXTURE-INSTRUCTIONS"),
+        ] {
+            let result = execute(&rt, "read_file", &json!({"path":path}), &cancel, &config).await;
+            assert!(
+                !result.is_error && result.output.contains(expected),
+                "{}",
+                result.output
+            );
+        }
+        let outcome = execute(&rt, "read_file", &json!({"path":sibling}), &cancel, &config).await;
+        assert!(outcome.is_error && !outcome.output.contains("SECRET-FIXTURE"));
+        assert!(rt.read_path(manifest.to_str().unwrap()).is_err());
+        assert!(
+            execute(
+                &rt,
+                "write_file",
+                &json!({"path":manifest,"content":"changed","overwrite":true}),
+                &cancel,
+                &config
+            )
+            .await
+            .is_error
+        );
+        assert!(
+            fs::read_to_string(&manifest)
+                .unwrap()
+                .contains("TASK-FIXTURE-INSTRUCTIONS")
+        );
+        assert!(
+            execute(
+                &rt,
+                "read_files",
+                &json!({"files":[{"path":manifest}]}),
+                &cancel,
+                &config
+            )
+            .await
+            .is_error
+        );
+        rt.access.sandbox = Some(Sandbox::ReadOnly);
+        assert!(
+            !execute(&rt, "read_file", &input, &cancel, &config)
+                .await
+                .is_error
+        );
+        config
+            .permissions
+            .deny
+            .push(format!("read_file:{}", manifest.display()));
+        assert!(
+            execute(&rt, "read_file", &input, &cancel, &config)
+                .await
+                .is_error
+        );
+        assert!(
+            !execute(&rt, "read_file", &json!({"path":token}), &cancel, &config)
+                .await
+                .is_error
+        );
     }
 
     #[tokio::test]

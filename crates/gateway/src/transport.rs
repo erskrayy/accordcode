@@ -28,6 +28,192 @@ pub(crate) fn failure(message: &'static str) -> AccordError {
     }
 }
 
+const PLAN_ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+fn plan_non_sse_error(media_type: &str, body: Option<&[u8]>) -> AccordError {
+    if media_type.eq_ignore_ascii_case("application/json")
+        || media_type.eq_ignore_ascii_case("application/problem+json")
+    {
+        if let Some(value) = body
+            .filter(|bytes| bytes.len() <= PLAN_ERROR_BODY_LIMIT)
+            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        {
+            let code = value
+                .pointer("/error/code")
+                .or_else(|| value.pointer("/response/error/code"))
+                .or_else(|| value.get("code"))
+                .and_then(Value::as_str);
+            if code.is_some_and(|code| {
+                matches!(
+                    code,
+                    "subscription_sharing_usage_limit_exceeded"
+                        | "subscription_sharing_usage_unavailable"
+                        | "subscription_sharing_user_unavailable"
+                        | "subscription_sharing_invalid_user"
+                        | "subscription_sharing_user_not_eligible"
+                        | "subscription_sharing_route_not_supported"
+                        | "chatpass_v2_scope_not_authorized"
+                        | "chatpass_v2_invalid_authorization_context"
+                        | "subscription_sharing_unsupported_capability"
+                )
+            }) {
+                return crate::probe::plan_stream_error(code);
+            }
+        }
+        return failure(
+            "ChatGPT plan returned JSON instead of its requested event stream (HTTP success). No response or tool call was accepted. No automatic replay or account fallback.",
+        );
+    }
+    if media_type.eq_ignore_ascii_case("text/html") {
+        return failure(
+            "ChatGPT plan returned an HTML page instead of an event stream. Check the connection or service status. No automatic replay.",
+        );
+    }
+    if media_type.is_empty() {
+        return failure(
+            "ChatGPT plan response had no Content-Type; the event stream could not be verified. No automatic replay.",
+        );
+    }
+    failure(
+        "ChatGPT plan returned an unexpected media type instead of an event stream. No automatic replay.",
+    )
+}
+
+/// Permit a missing MIME header only on a successful response from the fixed
+/// plan endpoint, and only after verifying a genuine Responses opening event.
+/// Never treat an empty response, HTML, JSON error, or arbitrary text as SSE.
+fn plan_headerless_opening(frame: &Frame) -> Result<()> {
+    let value = parse(frame)?;
+    let kind = text(&value, "type")?;
+    if !frame.event.is_empty() && frame.event != kind {
+        return Err(invalid_stream());
+    }
+    match kind {
+        "error" | "response.failed" => Ok(()), // normal decoder classifies error; no execution
+        "response.created" | "response.in_progress" | "response.queued"
+            if value
+                .pointer("/response/id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+                && value
+                    .pointer("/response/status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| matches!(status, "in_progress" | "queued")) =>
+        {
+            Ok(())
+        }
+        _ => Err(failure(
+            "ChatGPT plan HTTP 200 without Content-Type did not contain a valid opening Responses event. No automatic replay.",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod plan_media_tests {
+    use super::*;
+
+    #[test]
+    fn account_preview_wait_is_bounded_and_distinguishes_header_timeout() {
+        let start = tokio::time::Instant::now();
+        assert_eq!(first_token_budget(true), Duration::from_secs(90));
+        assert_eq!(first_token_budget(false), Duration::from_secs(30));
+        assert_eq!(
+            response_headers_deadline(
+                start + Duration::from_secs(180),
+                start + first_token_budget(true)
+            ),
+            (
+                start + Duration::from_secs(90),
+                "Provider response headers timed out before streaming"
+            )
+        );
+        assert_eq!(
+            response_headers_deadline(
+                start + Duration::from_secs(10),
+                start + first_token_budget(true)
+            ),
+            (start + Duration::from_secs(10), "Model request timed out")
+        );
+    }
+
+    #[test]
+    fn headerless_stream_requires_genuine_opening_and_rejects_mismatched_event() {
+        let event = |name: &str, data: &str| Frame {
+            event: name.into(),
+            data: data.into(),
+        };
+        assert!(plan_headerless_opening(&event("response.created",r#"{"type":"response.created","response":{"id":"resp_test","status":"in_progress"}}"#)).is_ok());
+        assert!(
+            plan_headerless_opening(&event(
+                "",
+                r#"{"type":"error","code":"subscription_sharing_usage_limit_exceeded"}"#
+            ))
+            .is_ok()
+        );
+        assert!(
+            plan_headerless_opening(&event("response.created", r#"{"type":"response.created"}"#))
+                .is_err()
+        );
+        assert!(
+            plan_headerless_opening(&event(
+                "response.created",
+                r#"{"type":"response.output_item.added"}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            plan_headerless_opening(&event("", r#"{"type":"response.output_item.added"}"#))
+                .is_err()
+        );
+        assert!(plan_headerless_opening(&event("", "<html>not an event</html>")).is_err());
+    }
+
+    #[test]
+    fn known_json_error_codes_are_classified_without_echoing_body() {
+        let error = plan_non_sse_error("application/json", Some(br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private secret"}}"#));
+        assert!(error.message.contains("429"));
+        assert!(!error.message.contains("private secret"));
+        let error = plan_non_sse_error(
+            "application/json",
+            Some(br#"{"error":{"code":"subscription_sharing_unsupported_capability"}}"#),
+        );
+        assert!(error.message.contains("400"));
+    }
+
+    #[test]
+    fn unknown_json_codes_and_mime_values_are_not_returned() {
+        let error = plan_non_sse_error(
+            "application/json",
+            Some(br#"{"error":{"code":"private-secret"}}"#),
+        );
+        assert!(error.message.contains("JSON instead"));
+        assert!(!error.message.contains("private-secret"));
+        assert!(
+            plan_non_sse_error("text/html", None)
+                .message
+                .contains("HTML")
+        );
+        assert!(
+            plan_non_sse_error("", None)
+                .message
+                .contains("no Content-Type")
+        );
+        assert!(
+            !plan_non_sse_error("private-secret", None)
+                .message
+                .contains("private-secret")
+        );
+        assert!(
+            plan_non_sse_error(
+                "application/json",
+                Some(&vec![0; PLAN_ERROR_BODY_LIMIT + 1])
+            )
+            .message
+            .contains("JSON instead")
+        );
+    }
+}
+
 /// Classify connection failures without returning reqwest's raw URL or source text.
 pub(crate) fn network_failure_detail(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
@@ -403,6 +589,26 @@ async fn controlled_until<T>(
     }
 }
 
+fn first_token_budget(plan: bool) -> Duration {
+    // Reasoning and queueing in the account-backed preview can take longer
+    // than generic API providers. The absolute request deadline still wins.
+    Duration::from_secs(if plan { 90 } else { 30 })
+}
+
+fn response_headers_deadline(
+    request_deadline: tokio::time::Instant,
+    response_deadline: tokio::time::Instant,
+) -> (tokio::time::Instant, &'static str) {
+    if request_deadline <= response_deadline {
+        (request_deadline, "Model request timed out")
+    } else {
+        (
+            response_deadline,
+            "Provider response headers timed out before streaming",
+        )
+    }
+}
+
 fn stream_read_deadline(
     request_deadline: tokio::time::Instant,
     first_token_deadline: tokio::time::Instant,
@@ -581,8 +787,8 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             .map_err(|_| AccordError::invalid("Invalid API credential"))?;
         authorization.set_sensitive(true);
         let mut attempt = 0;
-        let first_token_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let initial_limit = stream_read_deadline(deadline, first_token_deadline, None);
+        let first_token_deadline = tokio::time::Instant::now() + first_token_budget(plan);
+        let initial_limit = response_headers_deadline(deadline, first_token_deadline);
         let mut response = loop {
             cancellation.check()?;
             if attempt > 0 {
@@ -690,11 +896,50 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
-        if !content_type
+        let media_type = content_type
             .split(';')
             .next()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
-        {
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let status = response.status();
+        let mut headerless_plan =
+            plan && status == StatusCode::OK && !response.headers().contains_key("content-type");
+        if plan && status == StatusCode::NO_CONTENT {
+            return Err(failure(
+                "ChatGPT plan returned HTTP 204 No Content; no model response was provided. No automatic replay or account fallback.",
+            ));
+        }
+        if !media_type.eq_ignore_ascii_case("text/event-stream") && !headerless_plan {
+            if plan {
+                let mut bytes = Zeroizing::new(Vec::new());
+                if media_type.eq_ignore_ascii_case("application/json")
+                    || media_type.eq_ignore_ascii_case("application/problem+json")
+                {
+                    loop {
+                        let chunk = controlled_until(
+                            async {
+                                response.chunk().await.map_err(|_| failure("Could not read ChatGPT plan diagnostic response; no automatic replay"))
+                            },
+                            cancellation,
+                            stream_read_deadline(deadline, first_token_deadline, None),
+                        ).await?;
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        if chunk.len() > PLAN_ERROR_BODY_LIMIT.saturating_sub(bytes.len()) {
+                            bytes.zeroize();
+                            break;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                }
+                let mut error = plan_non_sse_error(&media_type, Some(&bytes));
+                error
+                    .message
+                    .push_str(&format!(" Actual HTTP status: {}.", status.as_u16()));
+                return Err(error);
+            }
             return Err(failure("Expected a provider SSE response"));
         }
         let mut guard = Guard::default();
@@ -705,6 +950,7 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             Decoder::new(profile.protocol)
         };
         let mut idle_deadline = None;
+        let mut opening_bytes = 0usize;
         loop {
             let read_limit = stream_read_deadline(deadline, first_token_deadline, idle_deadline);
             let chunk = controlled_until(
@@ -718,11 +964,28 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             )
             .await?;
             let Some(chunk) = chunk else {
+                if headerless_plan {
+                    return Err(failure(
+                        "ChatGPT plan HTTP 200 without Content-Type ended before a valid opening event; no model response was provided. No automatic replay.",
+                    ));
+                }
                 sse.eof()?;
                 return Err(invalid_stream());
             };
+            if headerless_plan {
+                opening_bytes = opening_bytes.saturating_add(chunk.len());
+                if opening_bytes > PLAN_ERROR_BODY_LIMIT {
+                    return Err(failure(
+                        "ChatGPT plan HTTP 200 without Content-Type exceeded the opening event verification limit. No automatic replay.",
+                    ));
+                }
+            }
             for frame in sse.push(&chunk) {
                 let mut frame = frame?;
+                if headerless_plan {
+                    plan_headerless_opening(&frame)?;
+                    headerless_plan = false;
+                }
                 let decoded = decoder.push_with_replay(&frame, replay.as_deref_mut());
                 // Best-effort wipe of the joined raw SSE frame in the private
                 // replay path, including malformed frames. HTTP/parser buffers

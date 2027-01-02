@@ -47,7 +47,7 @@ Endpoints (all under `/api/v1`, versioned; full schema at
 | PATCH | `/sessions/{id}` | rename, pin, archive or restore (admin); accepts any of `{"name":"Build","pinned":true,"archived":false}`; `name:null` resets title |
 | GET | `/sessions/{id}/messages` | message history |
 | POST | `/sessions/{id}/fork` | copy an idle session (admin) -> 201 |
-| POST | `/sessions/{id}/messages` | send prompt (`text` up to 32 KiB UTF-8, `mode`, `model`, `connection_id`, `budget`) -> 202 |
+| POST | `/sessions/{id}/messages` | send prompt (`text` up to 32 KiB UTF-8, `mode`, `model`, `connection_id`, `budget`, optional `reasoning_effort` supported by selected model) -> 202 |
 | GET | `/sessions/{id}/events` | SSE stream (`since=N` or `Last-Event-ID`) |
 | POST | `/sessions/{id}/cancel` | cancel active generation |
 | GET | `/sessions/{id}/tools` | tool states, permission rules, sandbox limits |
@@ -292,3 +292,42 @@ selects the created profile and returns 201 with ID/name/active and cleanup
 status. Credentials are never returned or placed in connection metadata.
 Paired devices cannot create connections. The Android native UI submits the
 masked field directly to its trusted authenticated loopback engine, not the WebView.
+
+### Execution-only workspace broker
+
+Run `accordcode serve --execution-only --cwd /path/to/workspace --storage /private/engine-state`
+on the local guest. The process exposes no web chat, session, model or provider
+routes. Existing data on disk is retained without migration or deletion; the
+owner explicitly trusts the selected workspace through the established
+`POST /desktop/workspace {"trust":true}` flow. Ordinary remote servers also
+expose the authenticated broker to administrators and devices with explicit
+workspace file consent. Management, pairing and health remain separate.
+
+All broker paths below use `/api/v1` and existing workspace bearer authentication.
+
+- `GET /execution/capabilities`: workspace, actual tool schemas, available flag
+  and unavailable reason.
+- `POST /execution/prepare` with `{"name":"read_file","input":{"path":"README.md"}}`
+  returns `operation_id`, exact human-readable `description`, and
+  `requires_confirmation`. No tool executes at prepare.
+- `POST /execution/{id}/run` with `{"approve":true}` dispatches that immutable
+  operation exactly once and returns `output`, `is_error`, `diff`,
+  `files_changed`. Mutations, shell and MCP always require explicit per-operation
+  owner confirmation; nonmutating file reads may be approved by the client only
+  when `requires_confirmation` is false.
+- `POST /execution/{id}/cancel` with `{}` denies a pending operation or cancels
+  an active one. IDs expire after 120 seconds before dispatch and cannot be
+  replayed, transferred to another caller, or used after relevant workspace
+  policy, selected mutation target or configured MCP server changes.
+
+Only workspace files, Git inspection, one-shot shell and configured MCP are
+available. Host paths/credential environment, extra directory grants, full
+access, interactive/background shell, browser, provider and Scout tools are
+not exposed. Shell is always sandboxed with no network (120 seconds maximum);
+if Bubblewrap cannot create the required namespace, it fails closed.
+MCP uses the original configured server, separate consent for every list/call,
+and respects the daemon's network/readonly policy. Shell and broad traversal
+are conservatively unavailable when saved deny rules could be bypassed.
+Direct protected credential paths, symlinks, and hardlinked files are rejected.
+Do not place provider secrets in project files or commands; an explicitly
+approved shell command can read project files within its sandbox.

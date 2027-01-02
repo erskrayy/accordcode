@@ -169,6 +169,33 @@ fn server_health_auth_web_devices_and_limits() {
         .0,
         200
     );
+    for theme in ["glass", "midnight", "oled", "dark", "system"] {
+        appearance["theme"] = theme.into();
+        let (status, body) = request(
+            port,
+            "PUT",
+            prefs,
+            Some(token),
+            Some(&appearance.to_string()),
+        );
+        assert_eq!(status, 200, "{body}");
+        let stored: serde_json::Value =
+            serde_json::from_str(&request(port, "GET", prefs, Some(token), None).1).unwrap();
+        assert_eq!(stored["preferences"]["theme"], theme);
+    }
+    appearance["theme"] = "invalid-theme".into();
+    assert_eq!(
+        request(
+            port,
+            "PUT",
+            prefs,
+            Some(token),
+            Some(&appearance.to_string())
+        )
+        .0,
+        400
+    );
+    appearance["theme"] = "system".into();
     appearance["code_font_size"] = 99.into();
     assert_eq!(
         request(
@@ -322,6 +349,20 @@ fn server_health_auth_web_devices_and_limits() {
     assert_eq!(
         list("/api/v1/sessions?archived=true")["sessions"][0]["id"],
         id
+    );
+    let (status, body) = request(
+        port,
+        "POST",
+        &format!("{path}/messages"),
+        Some(token),
+        Some(r#"{"text":"test","reasoning_effort":"invalid"}"#),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Invalid reasoning_effort"), "{body}");
+    assert!(
+        list("/api/v1/models")["reasoning_default"]
+            .as_str()
+            .is_some()
     );
     let (status, body) = request(
         port,

@@ -80,7 +80,7 @@ await new Promise((resolve, reject) => {
 const cdp = new Cdp(ws);
 await cdp.send("Page.enable");
 await cdp.send("Runtime.enable");
-const desktop = ["--settings-only","--transcript-only"].includes(process.argv[5]) && process.argv[7];
+const desktop = ["--settings-only","--transcript-only","--mcp-only"].includes(process.argv[5]) && process.argv[7];
 await cdp.send("Page.navigate", { url: `${baseUrl}/#token=${token}${desktop ? "&desktop=1&workspace="+encodeURIComponent(process.argv[7]) : ""}` });
 
 // Token gate boots into the app and loads models/sessions from the API.
@@ -94,6 +94,7 @@ const leaked = await cdp.evaluate("document.documentElement.outerHTML");
 assert(!leaked.includes(token), "token must not remain in DOM");
 assert(!leaked.includes("dummy-web-key"), "provider key must never reach the browser");
 
+if(process.argv[5]==="--mcp-only") {const {mcpSmoke}=await import("./mcp_cdp.mjs");await mcpSmoke(cdp,waitFor,process.argv[6]);ws.close();process.exit(0);}
 if (process.argv[5] === "--settings-only") {
   const {settingsSmoke} = await import("./settings_cdp.mjs");
   await settingsSmoke(cdp,waitFor,process.argv[6]);
@@ -201,8 +202,8 @@ await waitFor(cdp, 'empty draft in previous task', `document.querySelector('.ses
 await cdp.evaluate(`document.querySelector('[data-id="${sessionId}"].session-item').click()`);
 await waitFor(cdp, 'restored draft', `document.querySelector('#prompt-input').value === 'New task'`);
 await cdp.evaluate(`document.querySelector('#profile').click()`);
-await waitFor(cdp, 'profile menu', `document.querySelector('#settings-open').offsetWidth > 0`);
-await cdp.evaluate(`document.querySelector('#settings-open').click()`);
+await waitFor(cdp, 'settings or profile menu', `document.querySelector('#settings').open || document.querySelector('#settings-open').offsetWidth > 0`);
+await cdp.evaluate(`if(!document.querySelector('#settings').open)document.querySelector('#settings-open').click()`);
 await waitFor(cdp, 'work settings', `document.querySelector('#settings').open && !document.querySelector('[name=default_mode]')`);
 await cdp.evaluate(`document.querySelector('#settings-nav [data-page=appearance]').click()`);
 await cdp.evaluate(`for (const [key,value] of [['language','ru'],['theme','light']]) { const input = document.querySelector('[name='+key+']'); input.value=value; input.dispatchEvent(new Event('change')); } document.querySelector('#settings-save').click()`);

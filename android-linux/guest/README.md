@@ -193,3 +193,24 @@ The host verifies both against the immutable APK assets before giving an old
 or repaired service the per-boot credentials on a repair/migration path.
 The pending engine/bootstrap marker makes interruption during host seed
 replacement retryable without accepting the stale script.
+
+## Unified native chat execution broker
+
+The Android native chat owns provider inference, drafts, and conversation
+history. The embedded Linux guest starts the engine in `serve
+--execution-only` mode, retaining the existing app-private engine storage,
+workspace and keyring. It does not expose a parallel provider/chat session
+API. Legacy guest sessions and saved connections are preserved on disk; the
+native broker does not silently migrate or delete them.
+
+The authenticated readiness check confirms the local execution capabilities
+endpoint and exact guest workspace, but never changes workspace trust.
+The owner must explicitly trust the selected workspace before tools are
+available. Operations are bounded and one-use; file mutation, shell and
+MCP actions require exact confirmation. File/Git/ordinary shell stay
+within the selected workspace, shell network remains disabled. The older
+full-access boot preference is not applied in execution-only mode. Enabled
+owner-configured MCP uses its existing separately confirmed transport;
+no server is started by boot or capabilities discovery. Health and native
+harness/configuration management remain available. No provider inference
+occurs in this mode.

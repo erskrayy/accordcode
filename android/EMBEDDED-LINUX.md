@@ -86,8 +86,8 @@ license/source obligations described in `android/native-qemu`.
 Android 1.0.3 (versionCode 10004) shows actual QEMU boot, Debian guest startup,
 offline package validation/installation and engine startup as separate phases,
 with elapsed time. Structured guest progress replaces boot-only milestones.
-Setup fails after 15 minutes without a guest/boot signal or at the hard
-90-minute cap rather than leaving a static installation message indefinitely.
+This historical release used a 15-minute guest inactivity and 90-minute total
+limit. Current limits are documented below.
 Keep the app open if possible; while initial setup is active in the foreground
 the screen stays awake, and a timed partial wake lock prevents CPU suspension
 for setup (released at Ready, Stop or failure). Ordinary established VM
@@ -214,8 +214,23 @@ provides both logs; they stay app-private until the user explicitly copies.
 New boots replace the previous logs. The application never persists or
 copies arbitrary post-boot stdout, credential-channel JSON, provider logs,
 command-line/boot arguments or keyring secrets.
-The old 15-minute no-activity and 90-minute hard budgets remain; only new
-recognized milestones or validated guest phase messages advance the watchdog.
+Current startup budgets are monotonic: initial setup 35 minutes total,
+established guest 12 minutes total, including at most 20 / 8 minutes in the
+guest handshake, respectively. Host stages have independent budgets (15 minutes
+for each download stage, 6 minutes for seed verification/assembly, 5 minutes
+for disk preparation, 90 seconds for QEMU socket/recovery, 3 minutes for
+handshake/engine startup, 2 minutes for authenticated health). Guest inactivity
+is limited to 4 minutes, or 6 during dpkg configuration; repeated phase/percent
+heartbeats do not renew it. Timeout preserves disk and verified cache, and the
+worker shuts down its QEMU instance before allowing another attempt. If the OS
+will not release the process, Android Force stop (not Clear storage) is offered.
+
+Auto-start is available from the visible app only, defaulting on after an
+explicit installation has become authenticated and ready. It respects a saved
+opt-out and requires an installed, previously authenticated guest. It is not a
+device-boot trigger; failed runs require explicit retry. The native chat remains
+independent of Linux startup. Stop Linux also disables automatic restart until
+the user enables it again.
 
 Fresh NoCloud bootcmd now queues local provisioning after the guest user
 creation stage instead of pulling in cloud-final/network-online solely for

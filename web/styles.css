@@ -3,6 +3,9 @@
 :root{color-scheme:dark;--size:13px;--radius:10px;--font:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;--mono:ui-monospace,"DejaVu Sans Mono",monospace;--bg:#111315;--chrome:#171a1d;--panel:#191c20;--panel-2:#22262b;--surface-high:#2b3138;--border:#343b43;--divider:#343b43;--text:#e4e8ec;--muted:#a2aab4;--accent:#9bcbff;--accent-text:#10283f;--selected:#253b50;--selected-text:#cbe5ff;--state-hover:#303943;--state-press:#3c4651;--mode:var(--accent);--danger:#ffb4ab;--ok:#8bd5ac;--code-bg:#111315;--code-text:var(--text);--outline:var(--divider);--ease:cubic-bezier(.2,0,0,1);--transcript-width:740px;--compose-width:740px;--code-size:13px;--top-height:34px}
 :root[data-theme=dim]{--bg:#22262b;--chrome:#2b3036;--panel:#2b3036;--panel-2:#343a42;--surface-high:#3e4650;--selected:#344e69;--selected-text:#cbe5ff;--border:#48515b;--divider:#48515b;--state-hover:#414b57;--state-press:#4b5764}
 :root[data-theme=light]{color-scheme:light;--bg:#f6f8fa;--chrome:#f6f8fa;--panel:#ffffff;--panel-2:#e7ebf0;--surface-high:#dce3eb;--border:#d2d8df;--divider:#d2d8df;--text:#17212b;--muted:#5d6874;--accent:#265e90;--accent-text:#fff;--selected:#d4e6f7;--selected-text:#204f79;--state-hover:#e3eaf2;--state-press:#d4dee8;--danger:#ad2924;--ok:#266c42;--code-bg:#e7ebf0}
+:root[data-theme=glass]{--bg:#090a0d;--chrome:#111216;--panel:#13151a;--panel-2:#1b1e25;--surface-high:#242933;--border:#2a2e37;--divider:#20242c;--text:#e9ebf1;--muted:#a0a5b1;--selected:#1c314b;--selected-text:#c7e3ff;--state-hover:#232934;--state-press:#313a49;--code-bg:#0d0f13}
+:root[data-theme=midnight]{--bg:#0b111c;--chrome:#101b2c;--panel:#142034;--panel-2:#1a293e;--surface-high:#233751;--border:#2e425a;--divider:#26384d;--text:#e5edf9;--muted:#a4b4c8;--selected:#24466a;--selected-text:#d8ecff;--state-hover:#233c58;--state-press:#304d6c;--code-bg:#0d1624}
+:root[data-theme=oled]{--bg:#000;--chrome:#08090b;--panel:#0c0e11;--panel-2:#15181d;--surface-high:#22262c;--border:#2b3038;--divider:#1d2127;--text:#f0f1f3;--muted:#a9afb9;--selected:#172b41;--selected-text:#d3eaff;--state-hover:#20252d;--state-press:#2d3440;--code-bg:#050608}
 :root[data-high-contrast=true]{--text:#fff;--muted:#ccc;--border:#888;--divider:#696969;--outline:var(--border);--accent:#fff;--selected:#484848;--selected-text:#fff}
 :root[data-theme=light][data-high-contrast=true]{--text:#000;--muted:#333;--accent:#000;--selected:#c7c7c7;--selected-text:#000}
 :root[data-transcript-width=narrow]{--transcript-width:620px;--compose-width:620px}:root[data-transcript-width=wide]{--transcript-width:1060px;--compose-width:1060px}
@@ -324,6 +327,21 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .turn-actions .tool-status { flex:0 1 auto; margin:0; padding:0; border:0; max-width:45%; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; font-weight:500; }
 .turn-actions .tool-card[open] .tool-head { background:var(--state-hover); }
 .turn-actions .tool-body { padding:5px 6px 7px; min-width:0; }
+/* Confirmed task plan; one compact checklist per response, independent of tool grouping. */
+.turn-plan { min-width:0; display:grid; gap:7px; padding:10px 12px; margin:4px 0 7px; color:var(--text); background:var(--panel); border-radius:9px; }
+.turn-plan > header { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; }
+.turn-plan > header strong { font-size:calc(var(--size) - 1px); font-weight:650; }
+.turn-plan-count,.turn-plan-empty { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; margin:0; }
+.turn-plan-list { display:grid; gap:5px; padding:0; margin:0; list-style:none; min-width:0; }
+.turn-plan-item { display:grid; grid-template-columns:16px minmax(0,1fr); align-items:start; gap:9px; min-width:0; line-height:1.55; }
+.turn-plan-task { min-width:0; overflow-wrap:anywhere; white-space:pre-wrap; font-size:var(--size); }
+.turn-plan-icon { width:14px; height:14px; box-sizing:border-box; border:1.5px solid var(--muted); border-radius:50%; margin-top:3px; position:relative; }
+.turn-plan-item[data-status=in_progress] .turn-plan-icon { border-color:var(--accent); color:var(--accent); }
+.turn-plan-item[data-status=in_progress] .turn-plan-icon::after { content:""; position:absolute; inset:3px; border-radius:50%; background:currentColor; }
+.turn-plan-item[data-status=completed] .turn-plan-icon { border-color:var(--ok); background:var(--ok); color:var(--bg); }
+.turn-plan-item[data-status=completed] .turn-plan-icon::after { content:""; position:absolute; width:4px; height:7px; left:3px; top:0; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); }
+.turn-plan-item[data-status=completed] .turn-plan-task { color:var(--muted); }
+.turn-plan [hidden] { display:none !important; }
 .turn-actions .turn-work-note { color:var(--text); padding:3px 0; min-width:0; line-height:1.6; overflow-wrap:anywhere; }
 .turn-work-note p { margin:0 0 5px; }
 .turn-work-note p:last-child { margin-bottom:0; }
@@ -396,6 +414,10 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .connection-card code { color:var(--text); }
 .connection-card label { margin-right:auto; }
 #settings-body .connection-card select { max-width:100%; }
+#settings-body .connection-card .connection-delete { margin-inline-start:auto; width:36px; height:36px; min-width:36px; padding:0; display:inline-grid; place-items:center; color:var(--muted); background:transparent; border-color:transparent; }
+#settings-body .connection-card .connection-delete svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.55; stroke-linecap:round; stroke-linejoin:round; pointer-events:none; }
+#settings-body .connection-card .connection-delete:hover { color:var(--danger); background:color-mix(in srgb,var(--danger) 10%,var(--panel)); }
+#settings-body .connection-card .connection-delete:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .connection-card output:empty { display:none; }
 
 .market-sources { display:flex; flex-wrap:wrap; gap:5px; margin:12px 0; }
@@ -543,21 +565,26 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 /* Desktop input surface and separate low-noise toolbar; Android retains native targets. */
 #composer-project{display:none}
 @media(min-width:761px){
-  body.desktop .composer{position:relative;background:transparent;border:0;padding:0;gap:6px}
-  body.desktop .composer:focus-within{border-color:transparent}
-  body.desktop .composer textarea{background:var(--surface-high);border:1px solid transparent;border-radius:13px;padding:8px 47px 8px 12px;min-height:44px}
-  body.desktop .composer textarea:focus{border-color:var(--border)}
-  body.desktop .composer-actions{position:absolute;right:8px;top:7px;z-index:1}
-  body.desktop .options{padding:0 1px;gap:3px}
+  body.desktop .composer{position:relative;background:var(--surface-high);border:1px solid transparent;border-radius:19px;padding:8px 9px 5px;gap:5px}
+  body.desktop .composer:focus-within{border-color:var(--border)}
+  body.desktop .composer textarea{background:transparent;border:0;border-radius:0;padding:4px 3px 6px;min-height:43px}
+  body.desktop .composer textarea:focus{border:0}
+  body.desktop .composer-actions{position:static;order:7;z-index:1}
+  body.desktop .options{padding:0;gap:4px}
   body.desktop .options #composer-project:not([hidden]){display:inline-flex;align-items:center;gap:5px;height:29px;min-width:0;max-width:145px;color:var(--muted);padding:3px 6px;border-radius:6px}
   body.desktop .options #composer-project span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   body.desktop .options #composer-project svg{width:15px;height:15px;flex:none}
   body.desktop .options #composer-project:hover{background:var(--panel-2);color:var(--text)}
-  body.desktop .options .mode-control{order:3}
-  body.desktop .options #model-open{order:2}
-  body.desktop .options #context-open{order:4}
-  body.desktop .options #voice-input{order:1}
-  body.desktop .composer-spacer{order:1}
+  body.desktop .options #add-open{order:0}
+  body.desktop .options #composer-project{order:1}
+  body.desktop .options .mode-control{order:2}
+  body.desktop .composer-spacer{order:3}
+  body.desktop .options #model-open{order:4}
+  body.desktop .options #reasoning-open{order:5}
+  body.desktop .options #context-open{order:5}
+  body.desktop .options #voice-input{order:6;color:var(--text)}
+  body.desktop .options #voice-input:hover{background:var(--panel)}
+  body.desktop .composer-actions button{border-radius:50%;width:30px;height:30px;min-height:30px}
 }
 .inspector-section-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
 .inspector-section-head button{width:24px;height:24px;padding:3px;justify-content:center;color:var(--muted)}
@@ -565,3 +592,207 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 @media(min-width:761px){body.desktop .composer-actions #stop-btn{background:var(--panel);color:var(--text);border-radius:8px}body.desktop .composer-actions #stop-btn:hover{background:var(--state-hover)}}
 #environment .inspector-git-open{display:flex;width:100%;justify-content:flex-start;padding:6px 7px;background:var(--panel-2);color:var(--text);margin:1px 0 7px;font-size:12px}
 #environment .inspector-git-open:hover{background:var(--surface-high)}
+
+/* Transient generation feedback overlays the transcript without changing its layout. */
+.retry-toast[hidden]{display:none!important}.retry-toast{position:absolute;z-index:6;left:0;right:0;bottom:calc(100% + 9px);display:flex;align-items:center;gap:10px;padding:9px 10px 9px 13px;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:12px;box-shadow:0 5px 18px #0005;font-size:12px;max-height:28dvh;overflow:auto;animation:retry-in .15s ease-out}.retry-toast span{flex:1;min-width:0;overflow-wrap:anywhere;white-space:normal}.retry-toast button{flex:none;padding:5px 10px;min-height:29px;font-size:12px;background:var(--surface-high);border-radius:7px}.retry-toast #retry-toast-close{background:transparent;font-size:19px;line-height:1;padding:2px 6px;color:var(--muted)}.retry-toast #retry-toast-action{color:var(--accent);font-weight:600}.retry-toast button:hover{background:var(--state-hover)}
+@keyframes retry-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:reduce){.retry-toast{animation:none}}
+#environment #chatgpt-plan-status:not([hidden]){padding:4px 0;gap:4px 10px;font-size:12px}
+.options #reasoning-open{flex:0 1 auto;min-width:0;max-width:118px}
+#reasoning-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+@media(max-width:760px){.options #reasoning-open{max-width:82px;min-width:38px}.retry-toast{bottom:calc(100% + 6px)}}
+@media(pointer:coarse){.retry-toast button{min-height:48px;min-width:48px}.options #reasoning-open{min-height:48px;min-width:48px}}
+@media(max-width:430px) and (pointer:coarse){
+  :root[data-mobile-chat] .composer .options:has(#reasoning-open:not([hidden])){flex-wrap:wrap}
+}
+
+/* Browser uses a separate native right pane, so the web inspector must not
+   consume a second column or overlap the writing surface. */
+/* Native browser settings actions; selection reflects host-confirmed state. */
+.browser-settings-choices { display:flex; flex-wrap:wrap; gap:7px; padding:8px; align-items:center; }
+#settings-body .browser-settings-action { display:inline-flex; min-height:36px; align-items:center; text-decoration:none; padding:7px 12px; color:var(--text); border-radius:8px; background:var(--surface-high); }
+#settings-body .browser-settings-action[aria-pressed=true] { color:var(--selected-text); background:var(--selected); box-shadow:inset 0 0 0 1px var(--accent); }
+#settings-body .browser-settings-action:hover { background:var(--state-hover); }
+#settings-body .browser-settings-action:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+body.native-browser-docked #environment{display:none!important}
+body.native-browser-docked .app-shell.inspecting .main{grid-template-columns:minmax(0,1fr)}
+body.native-browser-docked #browser-open{background:var(--selected);color:var(--selected-text)}
+body.native-browser-docked #details{background:transparent;color:var(--muted)}
+
+/* Icon-only connection launch actions: accessible labels and native routes. */
+#settings-body .provider-icons{gap:7px;align-items:center;margin-bottom:16px}
+#settings-body .provider-icons a.provider-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:42px;height:42px;min-height:42px;padding:0;border-radius:9px;background:var(--panel-2);color:var(--text);box-shadow:none}
+#settings-body .provider-icons a.provider-icon:hover{background:var(--surface-high);box-shadow:none}
+#settings-body .provider-icons a.provider-icon:focus-visible{outline:2px solid var(--accent)}
+#settings-body .provider-icons .provider-icon svg{width:24px;height:24px}
+.builtin-command-reference{padding:10px 0;color:var(--muted)}
+.builtin-command-reference summary{padding:6px 0;cursor:pointer}
+.builtin-command-reference>div{display:grid;grid-template-columns:104px minmax(0,1fr);gap:10px;padding:5px 0;font-size:12px}
+
+#settings-body .provider-icon .provider-brand-logo{fill:currentColor;stroke:none}
+#settings-body .provider-icon.provider-api{position:relative}
+#settings-body .provider-icon.provider-api .provider-brand-logo{width:21px;height:21px;margin:-2px 2px 0 0}
+#settings-body .provider-api-badge{position:absolute;right:3px;bottom:2px;display:grid;place-items:center;width:13px;height:13px;background:var(--panel-2);border-radius:4px;color:var(--muted)}
+#settings-body .provider-icon:hover .provider-api-badge{background:var(--surface-high)}
+#settings-body .provider-icon .provider-api-badge svg{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1.6}
+
+/* Copy controls are always visible in a code block's header, including touch. */
+.code-block .code-lang{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 8px 3px 10px;min-height:29px}
+.code-block .code-lang>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.code-block .code-copy{display:inline-flex;align-items:center;justify-content:center;flex:none;width:24px;height:24px;min-height:24px;padding:0;border:0;border-radius:5px;color:var(--muted);background:transparent}
+.code-block .code-copy:hover{background:var(--surface-high);color:var(--text)}
+.code-block .code-copy svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.55}
+.code-block .code-copy[data-copy-state=copied]{color:var(--ok)}
+.code-block .code-copy[data-copy-state=failed]{color:var(--danger)}
+@media(pointer:coarse){.code-block .code-copy{min-width:48px;min-height:48px}}
+
+/* A second, darker glass design; the original Dark palette remains unchanged. */
+:root[data-theme=glass] body.desktop .composer,
+:root[data-theme=glass] body.desktop .popup{
+  background-color:rgba(25,27,34,.91);
+  background-image:linear-gradient(145deg,rgba(255,255,255,.038),transparent 58%);
+  border:1px solid rgba(151,168,198,.17);
+  box-shadow:inset 0 1px 0 rgba(248,250,255,.05),0 8px 26px rgba(0,0,0,.24);
+}
+:root[data-theme=glass] body.desktop .composer{border-radius:20px}
+:root[data-theme=glass] body.desktop #new-chat{
+  background:linear-gradient(145deg,rgba(255,255,255,.06),rgba(255,255,255,.015));
+  border:1px solid rgba(150,160,185,.13);border-radius:8px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.045)
+}
+:root[data-theme=glass] body.desktop #settings{
+  background:rgba(12,13,16,.96);border:1px solid rgba(151,168,198,.13);
+  box-shadow:0 20px 70px #0009,inset 0 1px 0 #ffffff09;
+}
+@supports(backdrop-filter:blur(12px)){
+  :root[data-theme=glass]:not([data-high-contrast=true]) body.desktop :is(.composer,.popup,#settings){backdrop-filter:blur(12px)}
+}
+@media(prefers-reduced-transparency:reduce){
+  :root[data-theme=glass] body.desktop :is(.composer,.popup,#settings){backdrop-filter:none;background:var(--panel-2)}
+}
+:root[data-high-contrast=true] body.desktop :is(.composer,.popup,#settings){backdrop-filter:none}
+:root[data-theme=glass][data-high-contrast=true] body.desktop :is(.composer,.popup,#settings){background:var(--panel-2);border-color:var(--border)}
+/* Desktop settings: direct footer, no pretend account; grouped navigation and readable rows. */
+body.desktop #profile.direct-settings{color:var(--muted);gap:8px;padding:4px 8px;min-height:32px;justify-content:flex-start}
+body.desktop #profile.direct-settings svg{width:16px;height:16px;color:var(--muted)}
+body.desktop #profile.direct-settings:hover{color:var(--text);background:var(--panel-2)}
+body.desktop #profile.direct-settings #username{font-size:12px}
+body.desktop:has(#profile.direct-settings) .app-shell:not(.collapsed) .topbar #settings-fallback:not([hidden]){display:none}
+.settings-nav-heading{display:none}
+#settings .setting-info{display:flex;flex-direction:column;min-width:0;gap:4px}
+#settings .setting-info .setting-description{font-size:12px;line-height:1.35;color:var(--muted);font-weight:400;max-width:52ch}
+#settings-body .settings-native-action{flex:none;padding:7px 12px;color:var(--text);background:var(--panel-2);text-decoration:none;border-radius:20px;font-size:12px}
+#settings-body .settings-native-action:hover{background:var(--state-hover)}
+@media(min-width:900px){
+ body.desktop:not(.android-native) #settings{width:min(1120px,94vw);height:min(880px,92dvh);max-height:92dvh;border-radius:18px}
+ body.desktop:not(.android-native) #settings > header{min-height:45px;padding:7px 24px}
+ body.desktop:not(.android-native) #settings .settings-layout{grid-template-columns:220px minmax(0,1fr)}
+ body.desktop:not(.android-native) #settings .settings-navigation{background:var(--panel);padding:9px 10px 12px 14px;border-radius:0 12px 12px 0}
+ body.desktop:not(.android-native) #settings-nav .settings-nav-heading{display:block;color:var(--muted);font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;margin:12px 6px 3px}
+ body.desktop:not(.android-native) #settings-nav .settings-nav-heading:first-child{margin-top:5px}
+ body.desktop:not(.android-native) #settings-nav button{min-height:31px;padding:5px 8px;border-radius:7px;line-height:1.3}
+ body.desktop:not(.android-native) #settings #settings-body{padding:18px 34px 28px}
+ body.desktop:not(.android-native) #settings-body > h2{margin-bottom:20px;font-size:19px}
+ body.desktop:not(.android-native) #settings-body .setting-group-title{color:var(--text);font-size:13px;font-weight:600;margin:0 0 8px 2px}
+ body.desktop:not(.android-native) #settings-body .setting-group{border-radius:12px;border-color:var(--divider);margin-bottom:22px}
+ body.desktop:not(.android-native) #settings-body .setting-group > .setting-row{min-height:56px;padding:11px 14px;align-items:center}
+ body.desktop:not(.android-native) #settings-body .setting-row .setting-title{font-size:13px}
+}
+
+/* Native desktop notification controls */
+#settings-body .notification-volume-control {display:flex;align-items:center;gap:8px;min-width:94px}
+#settings-body .notification-volume-control input[type=range] {width:clamp(70px,12vw,145px);min-width:64px;accent-color:var(--accent);margin:0;cursor:pointer}
+#settings-body .notification-volume-control input[type=range]:disabled {opacity:.45;cursor:not-allowed}
+#settings-body .notification-volume-value {min-width:3.1ch;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}
+
+/* Centered, uncluttered desktop home. Original pixels and older theme
+   palettes remain intact; mobile layout and touch targets are unchanged. */
+.home-greeting,.app-shell .session-more{display:none}
+@media(min-width:761px) and (min-height:520px) and (pointer:fine){
+  :root:not(.android-app) body.desktop .app-shell:not(.active-chat) .messages:empty{
+    flex:0 0 0;padding:0;min-height:0;overflow:hidden;
+  }
+  :root:not(.android-app) body.desktop .app-shell:not(.active-chat) .task-intro{
+    flex:1 1 0;min-height:0;margin:0;padding:26px 18px 34px;
+  }
+  :root:not(.android-app) body.desktop .task-intro .intro-body{
+    min-width:0;flex-direction:column;gap:14px;text-align:center;
+  }
+  :root:not(.android-app) body.desktop .task-intro .work-mascot{
+    width:82px;height:68px;max-width:100%;
+  }
+  :root:not(.android-app) body.desktop .home-greeting{
+    display:block;margin:0;font-size:clamp(17px,2vw,24px);font-weight:500;
+    letter-spacing:-.025em;line-height:1.28;color:var(--text);overflow-wrap:anywhere;
+  }
+  body.desktop .welcome-tail{margin-bottom:10px}
+  body.desktop .resume-section h2{padding:0 8px;font-size:11px}
+  body.desktop .resume-section button{color:var(--muted);padding:4px 8px;min-height:25px;height:25px;border-radius:6px}
+  body.desktop .resume-section button:hover{color:var(--text)}
+}
+/* In OLED/Glass the sidebar is a quiet shelf instead of a separate slab.
+   All task rows remain available with an explicit reveal and full search. */
+@media(min-width:761px) and (pointer:fine){
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .sidebar{
+    border-right-color:transparent;padding-inline:9px;gap:2px;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .sidebar-footer{
+    border-top-color:transparent;padding-top:5px;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .topbar{border-bottom-color:transparent}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop #new-chat{
+    background:var(--panel-2);border:1px solid var(--divider);border-radius:8px;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop #new-chat:hover{background:var(--state-hover)}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .session-list>.project{font-weight:500}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .session-list .project{font-weight:500;color:var(--muted)}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .session-list .session-item{
+    color:var(--muted);min-height:27px;padding-block:5px;margin:0;border-radius:7px;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .session-list .session-item:hover{color:var(--text)}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .session-list .session-item.active{color:var(--selected-text)}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .session-list details:not(.show-all-tasks)>.session-item.overflow-recent{display:none}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .session-list .session-more{
+    display:flex;width:100%;justify-content:flex-start;padding:4px 8px 4px 20px;
+    color:var(--muted);font-size:11px;min-height:25px;
+  }
+}
+/* Layered desktop input in the two modern themes. The old Dark variant and
+   the small/touch layout retain their original toolbar. No duplicate project
+   controls: on the empty home the real project button moves visually up. */
+@media(min-width:761px) and (pointer:fine){
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer{
+    background:var(--panel-2);border:1px solid var(--divider);
+    border-radius:20px;padding:8px 10px 6px;gap:3px;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer:focus-within{
+    border-color:var(--border);
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer textarea{
+    padding:5px 5px 9px;min-height:44px;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #model-open{order:1}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #reasoning-open{order:2}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #context-open{order:3}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options .composer-spacer{order:4;min-width:0}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options .mode-control{order:5}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #composer-project{order:5}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #voice-input{order:6}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .app-shell:not(.active-chat) .composer:has(#composer-project:not([hidden])){
+    padding-top:40px;
+    background:linear-gradient(to bottom,var(--panel) 0 32px,var(--panel-2) 32px);
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .app-shell:not(.active-chat) .options #composer-project:not([hidden]){
+    position:absolute;top:3px;left:11px;max-width:calc(100% - 22px);height:27px;min-height:27px;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .app-shell:not(.active-chat) .composer:has(#composer-project:not([hidden]))::before{
+    content:"";position:absolute;top:32px;left:0;right:0;height:1px;background:var(--divider);pointer-events:none;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-actions #send-btn:not(:disabled){
+    background:var(--text);color:var(--bg);
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-actions #send-btn:not(:disabled):hover{
+    background:var(--accent);color:var(--accent-text);
+  }
+  :root[data-high-contrast=true]:is([data-theme=oled],[data-theme=glass]) body.desktop :is(.sidebar,.topbar){border-color:var(--divider)}
+}

@@ -50,7 +50,7 @@ javac -d "$tmp" "$src/StartupPrefs.java" tests/StartupPrefsTest.java
 java -cp "$tmp" su.accordcode.work.StartupPrefsTest
 
 # Keep the ARM QEMU machine/serial/diagnostics tests free of Android SDK dependencies.
-javac -cp "$tmp" -d "$tmp" "$src/VmBootConfig.java" "$src/BootDiagnostics.java" tests/VmBootConfigTest.java tests/BootDiagnosticsTest.java
+javac -cp "$tmp" -d "$tmp" "$src/VmBootConfig.java" "$src/LinuxFailure.java" "$src/BootDiagnostics.java" tests/VmBootConfigTest.java tests/BootDiagnosticsTest.java
 java -cp "$tmp" su.accordcode.work.VmBootConfigTest
 java -cp "$tmp" su.accordcode.work.BootDiagnosticsTest "$tmp"
 
@@ -79,3 +79,9 @@ javac -cp "$tmp" -d "$tmp" "$src/OpenRouterPolicy.java" tests/OpenRouterPolicyTe
 java -cp "$tmp" su.accordcode.work.OpenRouterPolicyTest
 java -cp "$tmp" su.accordcode.work.HarnessJobsTest "$tmp"
 java -cp "$tmp" su.accordcode.work.SeedSupportHashTest
+
+# Monotonic per-stage startup deadline and authorized auto-start.
+javac -cp "$tmp" -d "$tmp" "$src/LinuxFailure.java" "$src/LinuxBootBudget.java" tests/LinuxBootBudgetTest.java
+java -cp "$tmp" su.accordcode.work.LinuxBootBudgetTest
+javac -d "$tmp" "$src/PhoneChatUiPolicy.java" tests/PhoneChatUiPolicyTest.java
+java -cp "$tmp" su.accordcode.work.PhoneChatUiPolicyTest

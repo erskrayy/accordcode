@@ -18,7 +18,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, GLib, Gtk, Pango, WebKit2
+from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, Gio, GLib, Gtk, Pango, WebKit2
 try:
     gi.require_version("GLibUnix", "2.0")
     from gi.repository import GLibUnix
@@ -32,10 +32,15 @@ from native_clients import ClientWindow, native_class, native_primary, native_se
 from native_rpc import (read_bootstrap, stop_process, openrouter_request,
                         pending_oauth_id, parse_openrouter_begin, valid_oauth_code,
                         plan_profile_id, parse_chatgpt_begin, chatgpt_request, discover_connection_models,
-                        VoiceSession, voice_event_script, VOICE_SETUP, install_voice_model)
+                        VoiceSession, voice_event_script, VOICE_SETUP, install_voice_model,
+                        NotificationTracker, notification_snapshot, notification_capabilities,
+                        play_notification_sound, open_notification_settings,
+                        mcp_native_command, discover_mcp_oauth, discover_mcp_issuer,
+                        McpOAuthAttempt, McpAuthError)
 from update_check import check as check_release_update, update_instructions
 from release_client import TrustNotProvisioned
-from browser_support import BrowserEndpoint
+from browser_support import (BrowserEndpoint, browser_link_target, save_browser_link_target, public_url,
+                             browser_link_script, clicked_link_url)
 from browser_panel import BrowserPanel
 
 HOST_DIR = Path(__file__).resolve().parent
@@ -43,6 +48,12 @@ PACKAGED_BIN = HOST_DIR.parent / "accordcode"
 BIN = os.environ.get("ACCORDCODE_BIN", str(PACKAGED_BIN))
 DATA = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share"))
 ICON = Path(__file__).resolve().parent.parent / "assets/accordcode-logo.png"
+
+
+def workspace_view(window):
+    """Return only the privileged workspace view, never the isolated browser."""
+    child = window.get_child()
+    return child.get_child1() if isinstance(child, Gtk.Paned) else child
 
 
 def error(parent, message):
@@ -111,7 +122,16 @@ def endpoint_origin(value):
     return url.scheme, url.hostname.lower(), url.port or (443 if url.scheme == "https" else 80)
 
 
-def settings(parent, origin, token, open_clients=None, new=False, on_changed=None):
+# Fixed official endpoints only; a preset is a form convenience, not OAuth.
+# User enters their own key in the native password field and explicitly saves.
+API_PRESETS = {
+    "gemini": ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "open_ai_chat_completions", "https://aistudio.google.com/apikey"),
+    "anthropic": ("Claude API", "https://api.anthropic.com/v1", "anthropic_messages", "https://platform.claude.com/settings/keys"),
+    "openai": ("OpenAI API", "https://api.openai.com/v1", "open_ai_responses", "https://platform.openai.com/api-keys"),
+    "deepseek": ("DeepSeek", "https://api.deepseek.com/chat/completions", "open_ai_chat_completions", "https://platform.deepseek.com/api_keys"),
+}
+
+def settings(parent, origin, token, open_clients=None, new=False, on_changed=None, preset=None):
     try:
         profiles = connection_request(origin, token)
     except (OSError, ValueError, HTTPException):
@@ -457,6 +477,14 @@ def settings(parent, origin, token, open_clients=None, new=False, on_changed=Non
     if new or not profiles.get("active_connection") or not profile.set_active_id(profiles["active_connection"]):
         profile.set_active(0)
     select(profile)
+    if new and preset in API_PRESETS:
+        suggested_name, suggested_endpoint, suggested_protocol, key_url = API_PRESETS[preset]
+        name.set_text(suggested_name)
+        endpoint.set_text(suggested_endpoint)
+        protocol.set_active_id(suggested_protocol)
+        key_link = Gtk.LinkButton(uri=key_url,label="Get API key")
+        key_link.set_tooltip_text(key_url)
+        credential_body.pack_start(key_link,False,False,0)
     dialog.show_all()
     response = Gtk.ResponseType.CANCEL
     try:
@@ -481,7 +509,7 @@ def settings(parent, origin, token, open_clients=None, new=False, on_changed=Non
                 if on_changed is not None:
                     on_changed()
                 else:
-                    parent.get_child().evaluate_javascript(
+                    workspace_view(parent).evaluate_javascript(
                         'window.dispatchEvent(new Event("accordcode:connections-changed"))',
                         -1, None, None, None, None, None)
                 break
@@ -505,8 +533,13 @@ class Desktop:
         self.client_windows = {}
         self.browsers = {}
         self.browser_endpoints = {}
+        self.browser_link_target = browser_link_target(self.args.storage)
         self.voice_sessions = {}
         self.voice_setup_active = False
+        self.notification_tracker = NotificationTracker()
+        self.notification_poll_busy = False
+        self.notification_stopping = False
+        self.notification_timer = GLib.timeout_add_seconds(3, self.poll_notifications)
         self.checking_update = False
         self.oauth_busy = False
         self.tray = Indicator.Indicator.new("accordcode", str(ICON) if ICON.exists() else "accordcode",
@@ -522,6 +555,87 @@ class Desktop:
         menu.show_all()
         self.tray.set_menu(menu)
         self.tray.set_status(Indicator.IndicatorStatus.ACTIVE)
+
+    def _notification_focused(self):
+        # A visible, focused native child/dialog counts as using AccordCode too.
+        return any(window.get_visible() and window.is_active() for window in Gtk.Window.list_toplevels())
+
+    def poll_notifications(self):
+        if self.notification_stopping:
+            return False
+        if self.notification_poll_busy:
+            return True
+        live = [(folder, proc, origin, token) for folder, (proc, origin, token, _context)
+                in self.servers.items() if proc.poll() is None]
+        keys = {(folder, proc.pid) for folder, proc, _origin, _token in live}
+        self.notification_tracker.forget_missing(keys)
+        if not live:
+            return True
+        self.notification_poll_busy = True
+        def worker():
+            results = []
+            for folder, proc, origin, token in live:
+                try:
+                    results.append((folder, proc, notification_snapshot(origin, token)))
+                except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                    # An older engine, no native endpoint or lost server is not a task event.
+                    continue
+            GLib.idle_add(self._notification_poll_complete, results)
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _notification_poll_complete(self, results):
+        self.notification_poll_busy = False
+        if self.notification_stopping:
+            return False
+        focused = self._notification_focused()
+        for folder, proc, snapshot in results:
+            if folder not in self.servers or self.servers[folder][0] is not proc or proc.poll() is not None:
+                continue
+            notice = self.notification_tracker.observe((folder, proc.pid), snapshot, focused)
+            if notice is not None and not focused:
+                self._send_notification(notice)
+        return False
+
+    def _send_notification(self, notice):
+        # Do not autolaunch a bus/daemon. The session's existing freedesktop
+        # service gets only fixed UI strings, no IDs, task text or code.
+        if self.notification_stopping or self._notification_focused() or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            return False
+        def bus_ready(_obj, result, *_):
+            if self.notification_stopping or self._notification_focused():
+                return
+            try:
+                connection = Gio.bus_get_finish(result)
+                arguments = GLib.Variant("(susssasa{sv}i)", (
+                    "AccordCode", 0, "accordcode", notice["title"], notice["body"], [],
+                    {"suppress-sound": GLib.Variant("b", True),
+                     "desktop-entry": GLib.Variant("s", "accordcode")}, 5000))
+                def delivered(conn, reply, *_):
+                    try:
+                        conn.call_finish(reply)
+                    except (GLib.Error,ValueError):
+                        return
+                    if (notice["sound"] and notice["volume"] and
+                            not self.notification_stopping and not self._notification_focused()):
+                        threading.Thread(target=play_notification_sound,
+                                         args=(notice["kind"],notice["volume"]),daemon=True).start()
+                connection.call("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                "org.freedesktop.Notifications", "Notify", arguments,
+                                GLib.VariantType.new("(u)"), Gio.DBusCallFlags.NO_AUTO_START,
+                                1800, None, delivered, None)
+            except (GLib.Error, ValueError, TypeError):
+                return
+        try:
+            Gio.bus_get(Gio.BusType.SESSION, None, bus_ready, None)
+        except (GLib.Error, ValueError, TypeError):
+            pass
+        return False
+
+    def system_notification_settings(self, window):
+        if window in self.windows and not open_notification_settings():
+            error(window, "System notification settings are not available in this desktop environment.")
+        return False
 
     def choose(self, parent=None):
         if parent is None and self.windows:
@@ -681,7 +795,7 @@ class Desktop:
             old_endpoint.stop()
         old_browser = self.browsers.pop(folder, None)
         if old_browser is not None:
-            old_browser.window.destroy()
+            old_browser.close()
         endpoint = None
         try:
             endpoint = BrowserEndpoint(
@@ -748,9 +862,19 @@ class Desktop:
         self.windows[window] = folder
         window.set_default_size(1260, 760)
         view = WebKit2.WebView.new_with_context(context)
+        window._accord_browser_link_nonce=os.urandom(16).hex()
         view.get_user_content_manager().add_script(WebKit2.UserScript.new(
-            "window.__accordcodeNativeVoice = true;", WebKit2.UserContentInjectedFrames.TOP_FRAME,
+            "window.__accordcodeNativeVoice = true;window.__accordcodeNativeNotifications="
+            + json.dumps(notification_capabilities()) + ";window.__accordcodeNativeBrowserSettings="
+            + json.dumps({"link_target":self.browser_link_target,"open":False}) + ";"
+            + browser_link_script(window._accord_browser_link_nonce), WebKit2.UserContentInjectedFrames.TOP_FRAME,
             WebKit2.UserScriptInjectionTime.START, None, None))
+        view.connect("load-changed", lambda _, event:
+                     self._sync_browser_dock(window, True) if event == WebKit2.LoadEvent.FINISHED
+                     and self.browsers.get(folder) is not None
+                     and self.browsers[folder].parent is window else None)
+        view.connect("load-changed", lambda _, event: self._sync_browser_settings(window)
+                     if event == WebKit2.LoadEvent.FINISHED else None)
         view.connect("load-changed", lambda _, event: self.cancel_voice(window, False)
                      if event == WebKit2.LoadEvent.STARTED else None)
         window.connect("focus-out-event", lambda *_: self.cancel_voice(window) or False)
@@ -759,14 +883,18 @@ class Desktop:
         view.connect("decide-policy", self.policy, window, origin)
         window.connect("key-press-event", self.shortcut)
         window.connect("delete-event", self.close)
-        window.add(view)
+        dock = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        dock.set_wide_handle(True)
+        native_class(dock, "accord-dock-layout")
+        dock.pack1(view, resize=True, shrink=True)
+        window.add(dock)
         window.show_all()
         fragment = f"token={token}&desktop=1&workspace={quote(str(folder))}"
         if resume:
             fragment += "&resume=" + quote(resume)
         view.load_uri(f"{origin}/#{fragment}")
 
-    def connection_settings(self, window, new=False):
+    def connection_settings(self, window, new=False, preset=None):
         if window not in self.windows:
             return
         proc, origin, token, _ = self.servers[self.windows[window]]
@@ -774,24 +902,159 @@ class Desktop:
             error(window, "The local workspace is not running.")
             return
         settings(window, origin, token, None if new else lambda: self.clients(window),
-                 new=new, on_changed=self.connections_changed)
+                 new=new, on_changed=self.connections_changed, preset=preset)
+
+    def _sync_browser_settings(self, window):
+        if window not in self.windows or window.in_destruction():
+            return
+        view = workspace_view(window)
+        if view is None:
+            return
+        panel = self.browsers.get(self.windows.get(window))
+        state = {"link_target":self.browser_link_target,"open":bool(panel is not None and not panel.closed and panel.parent is window)}
+        script = ('window.__accordcodeNativeBrowserSettings=' + json.dumps(state) + ';'
+                  'window.dispatchEvent(new CustomEvent("accordcode:browser-settings",{detail:window.__accordcodeNativeBrowserSettings}));')
+        view.evaluate_javascript(script, -1, None, None, None, None, None)
+
+    def set_browser_link_target(self, window, target):
+        if window not in self.windows or not window.get_visible():
+            return False
+        try:
+            save_browser_link_target(self.args.storage, target)
+            self.browser_link_target = target
+        except (OSError,ValueError,TypeError):
+            error(window,"Could not save browser preferences. Check private application storage.")
+        for item in tuple(self.windows):
+            self._sync_browser_settings(item)
+        return False
+
+    def show_browser(self, window):
+        if window in self.windows and window.get_visible():
+            try:
+                self._browser_for(self.windows[window],window)
+            except Exception:
+                error(window,"Cannot open the isolated browser. Check WebKitGTK support.")
+        return False
+
+    def reset_browser(self, window):
+        if window not in self.windows or not window.get_visible():
+            return False
+        folder = self.windows[window]
+        panel = self.browsers.get(folder)
+        if panel is not None and not panel.closed and panel.parent is not window:
+            error(window,"The browser belongs to another window. Reset its session from that window.")
+            return False
+        dialog=Gtk.MessageDialog(transient_for=window,modal=True, destroy_with_parent=True,
+            message_type=Gtk.MessageType.QUESTION,buttons=Gtk.ButtonsType.NONE,text="Clear browser session?")
+        dialog.format_secondary_text("Close the current isolated page, clear temporary browser data and sharing, cancel any pending browser action, and open a fresh empty browser. Your system browser, workspace and conversations are unaffected.")
+        dialog.add_buttons("Cancel",Gtk.ResponseType.CANCEL,"Clear and reopen",Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        style_native(dialog)
+        response=dialog.run();dialog.destroy()
+        if response==Gtk.ResponseType.OK and window in self.windows:
+            # Recheck ownership after the modal; a different window must never
+            # have its browser torn down by this action.
+            panel=self.browsers.get(folder)
+            if panel is not None and not panel.closed:
+                if panel.parent is not window:
+                    return False
+                panel.close()
+            self.show_browser(window)
+            self._sync_browser_settings(window)
+        return False
+
+    def open_clicked_public_link(self, window, raw):
+        if window not in self.windows or not window.get_visible():
+            return False
+        try:
+            uri=public_url(raw)  # same strict HTTPS URL parser; never pass a custom scheme to the host
+        except (ValueError,TypeError):
+            error(window,"Only public HTTPS links are supported. Local addresses and custom schemes are blocked.")
+            return False
+        if self.browser_link_target=="embedded":
+            try:
+                panel=self._browser_for(self.windows[window],window)
+                panel.address.set_text(uri)
+                panel.manual_navigate()  # manual navigation always revokes sharing
+            except Exception:
+                error(window,"Cannot open the isolated browser.")
+        else:
+            try:
+                if not Gtk.show_uri_on_window(window,uri,Gdk.CURRENT_TIME):
+                    raise ValueError("System browser unavailable")
+            except (GLib.Error,ValueError):
+                error(window,"Could not open the system browser.")
+        return False
+
+    def _sync_browser_dock(self, window, opened, inspect=False):
+        if window not in self.windows or window.in_destruction():
+            return
+        view = workspace_view(window)
+        if view is None:
+            return
+        script = ('window.dispatchEvent(new CustomEvent("accordcode:browser-dock",'
+                  '{"detail":' + json.dumps({"open": opened, "inspect": inspect}) + '}))')
+        if opened:
+            panel = self.browsers.get(self.windows.get(window))
+            def theme_ready(widget, result, *_):
+                if panel is None or panel.closed or panel.parent is not window:
+                    return
+                try:
+                    panel.set_theme(widget.evaluate_javascript_finish(result).to_string())
+                except (GLib.Error, ValueError, TypeError):
+                    pass
+            script += '; document.documentElement.dataset.theme || "dark"'
+            view.evaluate_javascript(script, -1, None, None, None, theme_ready, None)
+        else:
+            view.evaluate_javascript(script, -1, None, None, None, None, None)
+        self._sync_browser_settings(window)
 
     def _browser_for(self, folder, parent):
         panel = self.browsers.get(folder)
         if panel is not None and not panel.closed:
+            # One ephemeral browser per exact workspace. Do not silently move
+            # its public page or sharing grant into another window.
             panel.present()
             return panel
+        dock = parent.get_child()
+        if not isinstance(dock, Gtk.Paned):
+            raise RuntimeError("Browser dock unavailable")
         def removed():
             if self.browsers.get(folder) is panel:
                 self.browsers.pop(folder, None)
+            self._sync_browser_dock(parent, False)
+            if parent in self.windows and not parent.in_destruction():
+                view = workspace_view(parent)
+                if view is not None:
+                    view.grab_focus()
         panel = BrowserPanel(parent, removed)
-        style_native(panel.window)
+        style_native(panel.widget)
         self.browsers[folder] = panel
+        dock.pack2(panel.widget, resize=False, shrink=True)
+        width = dock.get_allocated_width()
+        if width < 50:
+            width = parent.get_size()[0]
+        # Roomier than the Changes inspector for web pages. The divider is
+        # draggable, and the same chat WebView retains sessions and drafts.
+        dock.set_position(max(320, width - min(680, max(340, int(width * .43)))))
+        self._sync_browser_dock(parent, True)
+        panel.present()
         return panel
+
+    def close_browser(self, window, inspect=False):
+        panel = self.browsers.get(self.windows.get(window))
+        if panel is not None and panel.parent is window:
+            panel.close()
+        if inspect:
+            self._sync_browser_dock(window, False, True)
+        return False
 
     def open_browser(self, window):
         if window not in self.windows or not window.get_visible():
             return False
+        panel = self.browsers.get(self.windows[window])
+        if panel is not None and not panel.closed and panel.parent is window:
+            return self.close_browser(window)
         try:
             self._browser_for(self.windows[window], window)
         except Exception:
@@ -802,7 +1065,10 @@ class Desktop:
         if self.windows:
             window = next((w for w in self.windows if w.is_active()), next(reversed(self.windows)))
             window.present()
-            self.open_browser(window)
+            try:
+                self._browser_for(self.windows[window], window)
+            except Exception:
+                error(window, "Cannot open the isolated browser. Check WebKitGTK support.")
 
     def dispatch_browser(self, folder, request):
         if not request.alive():
@@ -818,7 +1084,7 @@ class Desktop:
         try:
             if (panel is None or panel.closed) and request.value["action"] == "navigate":
                 panel = self._browser_for(folder, next((w for w in windows if w.is_active()), windows[-1]))
-            if panel is None or panel.closed:
+            if panel is None or panel.closed or panel.parent not in windows or not panel.visible():
                 request.finish({"ok": False, "error": "Open the visible AccordCode browser first"})
                 return False
             panel.dispatch(request)
@@ -832,13 +1098,16 @@ class Desktop:
             window.present()
             self.clients(window)
 
-    def clients(self, window):
+    def clients(self, window, selected=None):
         if window not in self.windows:
             return
         if window in self.client_windows:
-            self.client_windows[window].present()
+            panel = self.client_windows[window]
+            if selected and not panel.turn:
+                panel.combo.set_active_id(selected)
+            panel.present()
             return
-        panel = ClientWindow(window, BIN, self.args.storage, self.windows[window], self.args.sandbox)
+        panel = ClientWindow(window, BIN, self.args.storage, self.windows[window], self.args.sandbox, selected=selected)
         self.client_windows[window] = panel
         panel.connect("destroy", lambda *_: self.client_windows.pop(window, None))
 
@@ -927,7 +1196,7 @@ class Desktop:
         # All windows share the connection store. Keep each session's model;
         # the Web UI refreshes its catalog without selecting for the user.
         for window in list(self.windows):
-            view = window.get_child()
+            view = workspace_view(window)
             if view is not None:
                 view.evaluate_javascript(
                     'window.dispatchEvent(new Event("accordcode:connections-changed"))',
@@ -1319,7 +1588,7 @@ class Desktop:
 
     @staticmethod
     def open_settings(window):
-        window.get_child().evaluate_javascript(
+        workspace_view(window).evaluate_javascript(
             'document.getElementById("settings-open")?.click()', -1, None, None,
             None, None, None)
 
@@ -1333,7 +1602,7 @@ class Desktop:
 
     def voice_event(self, window, detail):
         if window in self.windows:
-            view = window.get_child()
+            view = workspace_view(window)
             if view is not None:
                 view.evaluate_javascript(voice_event_script(detail), -1, None, None, None, None, None)
         return False
@@ -1350,9 +1619,8 @@ class Desktop:
         content = dialog.get_content_area()
         content.set_border_width(18)
         content.set_spacing(12)
-        note = Gtk.Label(label="Voice runs locally. Install PulseAudio utilities (parec and pactl) "
-                              "or PipeWire-Pulse, plus whisper-cli from whisper.cpp. "
-                              "Download the verified multilingual base model once. No audio is uploaded.",
+        note = Gtk.Label(label="The local speech model is missing or could not be verified. "
+                              "Download the multilingual base model once. No audio is uploaded.",
                          xalign=0, wrap=True, selectable=True)
         note.set_max_width_chars(55)
         content.add(note)
@@ -1425,6 +1693,142 @@ class Desktop:
         request.deny()
         return True
 
+    def _mcp_task(self, parent, title, function, cancellable=True):
+        """Run blocking network/keyring work off GTK. Cancellation never commits stale work."""
+        dialog=Gtk.Dialog(title=title, transient_for=parent, modal=True);style_native(dialog)
+        label=Gtk.Label(label="Working…");label.set_margin_top(18);label.set_margin_bottom(18);label.set_margin_start(24);label.set_margin_end(24)
+        dialog.get_content_area().pack_start(label,True,True,0)
+        cancel=threading.Event();state={"done":False}
+        if cancellable:dialog.add_button("Cancel",Gtk.ResponseType.CANCEL)
+        # Avoid closing a keyring write halfway through the commit.
+        dialog.set_deletable(cancellable)
+        def finish(result=None,problem=None):
+            state.update(done=True,result=result,problem=problem);dialog.response(Gtk.ResponseType.OK);return False
+        def work():
+            try:result=function(cancel)
+            except McpAuthError as exc:GLib.idle_add(finish,None,str(exc))
+            except Exception:GLib.idle_add(finish,None,"MCP authentication failed. No credential details were logged.")
+            else:GLib.idle_add(finish,result,None)
+        dialog.show_all();threading.Thread(target=work,daemon=True).start()
+        while not state["done"]:
+            response=dialog.run()
+            if not state["done"] and cancellable:
+                cancel.set();label.set_text("Cancelling…");dialog.set_response_sensitive(Gtk.ResponseType.CANCEL,False);dialog.set_deletable(False)
+        dialog.destroy()
+        if state.get("problem"):raise McpAuthError(state["problem"])
+        if cancel.is_set():
+            if isinstance(state.get("result"),McpOAuthAttempt):state["result"].close()
+            raise McpAuthError("MCP OAuth cancelled.")
+        return state.get("result")
+
+    def _mcp_confirm(self,parent,title,detail,action):
+        dialog=Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.QUESTION,buttons=Gtk.ButtonsType.NONE,text=title)
+        style_native(dialog);dialog.format_secondary_text(detail);dialog.add_button("Cancel",Gtk.ResponseType.CANCEL);dialog.add_button(action,Gtk.ResponseType.OK);dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        accepted=dialog.run()==Gtk.ResponseType.OK;dialog.destroy();return accepted
+
+    def _mcp_notify_change(self):
+        for window in list(self.windows):
+            view=workspace_view(window)
+            if view:view.evaluate_javascript('window.dispatchEvent(new Event("accordcode:mcp-changed"))',-1,None,None,None,None,None)
+
+    def open_mcp_auth(self,window,server_id,expected_revision):
+        if window not in self.windows or getattr(self,"mcp_auth_busy",False):return False
+        folder=self.windows[window]
+        if self.args.sandbox!="workspace-write" or self.full_grants.get(folder,False):
+            error(window,"Open a restricted write workspace to manage MCP authentication.");return False
+        self.mcp_auth_busy=True
+        def call(action,revision='-',payload=None):return mcp_native_command(BIN,self.args.storage,folder,server_id,action,revision,payload)
+        def task(title,fn,cancellable=True):return self._mcp_task(window,title,fn,cancellable)
+        try:
+            status=task("Read MCP authentication status",lambda _:call('status'),False)
+            if status['revision']!=expected_revision:raise McpAuthError("MCP configuration changed; refresh Settings and review again.")
+            while window in self.windows:
+                endpoint=status['endpoint'];revision=status['revision']
+                dialog=Gtk.Dialog(title="MCP authentication",transient_for=window,modal=True);style_native(dialog)
+                content=dialog.get_content_area();content.set_spacing(12);content.set_border_width(18)
+                title=Gtk.Label(label=server_id);title.set_xalign(0);title.get_style_context().add_class('title');content.pack_start(title,False,False,0)
+                detail=Gtk.Label(label=endpoint);detail.set_line_wrap(True);detail.set_selectable(True);detail.set_xalign(0);content.pack_start(detail,False,False,0)
+                state={'none':'No credential configured','legacy':'Legacy reference: re-enter to bind securely','ready':'Credential available in OS keyring','expired':'OAuth credential expired: sign in again','unavailable':'Credential missing or keyring unavailable'}.get(status['state'],'Unknown credential state')
+                label=Gtk.Label(label=state);label.set_xalign(0);content.pack_start(label,False,False,0)
+                if status.get('expires_at'):
+                    expiry=Gtk.Label(label='Expires: '+time.strftime('%Y-%m-%d %H:%M',time.localtime(status['expires_at'])));expiry.set_xalign(0);content.pack_start(expiry,False,False,0)
+                note=Gtk.Label(label="Credentials stay in the OS keyring. Changes disable this server until you enable it separately.");note.set_line_wrap(True);note.set_xalign(0);content.pack_start(note,False,False,0)
+                dialog.add_button("Close",Gtk.ResponseType.CANCEL);dialog.add_button("Set / rotate bearer",101)
+                oauth=dialog.add_button("OAuth sign in",102);oauth.set_sensitive(bool(status.get('trusted')))
+                if status['state']!='none':dialog.add_button("Remove locally",103)
+                if status.get('revocable') and status.get('trusted'):dialog.add_button("Revoke and remove",104)
+                if status.get('refreshable') and status.get('trusted'):dialog.add_button("Refresh OAuth",105)
+                if status.get('cleanup_pending'):dialog.add_button("Clean inactive entries",106)
+                dialog.set_default_response(Gtk.ResponseType.CANCEL);dialog.show_all();response=dialog.run();dialog.destroy()
+                if response not in (101,102,103,104,105,106):break
+                try:
+                    if response==101:
+                        entry_dialog=Gtk.Dialog(title="Set bearer credential",transient_for=window,modal=True);style_native(entry_dialog);box=entry_dialog.get_content_area();box.set_border_width(14);box.set_spacing(10)
+                        text=Gtk.Label(label="Enter the token for this exact server and endpoint:\n"+endpoint);text.set_line_wrap(True);box.pack_start(text,False,False,0)
+                        entry=Gtk.Entry();entry.set_visibility(False);entry.set_input_purpose(Gtk.InputPurpose.PASSWORD);entry.set_activates_default(True);entry.set_max_length(6144);box.pack_start(entry,False,False,0)
+                        entry_dialog.add_button("Cancel",Gtk.ResponseType.CANCEL);entry_dialog.add_button("Store securely",Gtk.ResponseType.OK);entry_dialog.set_default_response(Gtk.ResponseType.CANCEL);entry_dialog.show_all();entry.grab_focus();answer=entry_dialog.run();secret=entry.get_text() if answer==Gtk.ResponseType.OK else None;entry.set_text('');entry_dialog.destroy()
+                        if secret is None:continue
+                        try:status=task("Store credential in OS keyring",lambda _:call('bearer',revision,secret),False)
+                        finally:secret=None
+                    elif response==105:
+                        if not self._mcp_confirm(window,"Refresh OAuth credential?",endpoint+"\nAn explicit refresh request will be sent to the bound issuer. The server will stay disabled until enabled separately.","Refresh"):continue
+                        status=task("Refresh OAuth credential",lambda _:call('refresh',revision),False)
+                    elif response==106:
+                        if not self._mcp_confirm(window,"Clean inactive MCP keyring entries?","Only orphaned entries from prior credential changes will be removed. Active credentials will not be deleted.","Clean"):continue
+                        status=task("Clean inactive credential entries",lambda _:call('cleanup',revision),False)
+                    elif response in (103,104):
+                        remote=response==104
+                        if not self._mcp_confirm(window,"Revoke and remove MCP authentication?" if remote else "Remove local MCP authentication?",endpoint+"\n"+("The issuer will receive token revocation requests. The server will be disabled." if remote else "This deletes the local association. It does not revoke the remote grant."),"Revoke and remove" if remote else "Remove locally"):continue
+                        status=task("Revoke and remove" if remote else "Remove credential",lambda _:call('revoke' if remote else 'remove',revision),False)
+                    elif response==102:
+                        if not self._mcp_confirm(window,"Discover MCP OAuth?",endpoint+"\nNo server tool will run. Discover the advertised authorization server over HTTPS.","Discover"):continue
+                        task("Verify saved MCP configuration",lambda _:call('authorize',revision),False)
+                        resource=task("Discover protected resource",lambda cancel:discover_mcp_oauth(endpoint,cancel))
+                        choose=Gtk.Dialog(title="Select OAuth issuer",transient_for=window,modal=True);style_native(choose);box=choose.get_content_area();box.set_border_width(14);box.set_spacing(8)
+                        label=Gtk.Label(label="Select the advertised authorization server. Verify its identity before continuing.");label.set_line_wrap(True);box.pack_start(label,False,False,0)
+                        combo=Gtk.ComboBoxText();[combo.append_text(v) for v in resource['issuers']];combo.set_active(0);box.pack_start(combo,False,False,0)
+                        choose.add_button("Cancel",Gtk.ResponseType.CANCEL);choose.add_button("Continue",Gtk.ResponseType.OK);choose.set_default_response(Gtk.ResponseType.CANCEL);choose.show_all();answer=choose.run();issuer=combo.get_active_text();choose.destroy()
+                        if answer!=Gtk.ResponseType.OK:continue
+                        discovery=task("Discover authorization metadata",lambda cancel:discover_mcp_issuer(resource,issuer,cancel))
+                        registration=Gtk.Dialog(title="OAuth public client and scopes",transient_for=window,modal=True);style_native(registration);box=registration.get_content_area();box.set_border_width(14);box.set_spacing(8)
+                        info=Gtk.Label(label="Issuer: "+issuer+"\nResource: "+endpoint);info.set_line_wrap(True);info.set_xalign(0);box.pack_start(info,False,False,0)
+                        info=Gtk.Label(label="Use your own registered public-client ID or owner-published Client ID Metadata Document URL. Leave empty only to explicitly register a new AccordCode Desktop client.");info.set_line_wrap(True);box.pack_start(info,False,False,0)
+                        client=Gtk.Entry();client.set_placeholder_text("Registered public-client ID / HTTPS metadata URL");client.set_max_length(1024);box.pack_start(client,False,False,0)
+                        redirect_path='/mcp/oauth/callback/'+__import__('hashlib').sha256(issuer.encode()).hexdigest()[:16]
+                        redirect_note=Gtk.Label(label="Register a native loopback redirect with dynamic port: http://127.0.0.1"+redirect_path);redirect_note.set_line_wrap(True);redirect_note.set_selectable(True);box.pack_start(redirect_note,False,False,0)
+                        scopes=Gtk.Entry();scopes.set_text(' '.join(discovery['required_scopes']));scopes.set_placeholder_text("Optional space-separated scopes");box.pack_start(scopes,False,False,0)
+                        scope_note=Gtk.Label(label="Advertised scopes: "+(', '.join(discovery['scopes']) or 'none')+"\nRequired: "+(', '.join(discovery['required_scopes']) or 'none'));scope_note.set_line_wrap(True);box.pack_start(scope_note,False,False,0)
+                        registration.add_button("Cancel",Gtk.ResponseType.CANCEL);registration.add_button("Prepare authorization",Gtk.ResponseType.OK);registration.set_default_response(Gtk.ResponseType.CANCEL);registration.show_all();answer=registration.run();client_id=client.get_text().strip();requested=scopes.get_text().split();registration.destroy()
+                        if answer!=Gtk.ResponseType.OK:continue
+                        if not client_id and not self._mcp_confirm(window,"Register a new public AccordCode client?",issuer+"\nThis sends only public client metadata and the exact loopback redirect. It does not access an account.","Register"):continue
+                        # Recheck revision/trust before any registration/browser action.
+                        task("Verify saved MCP configuration",lambda _:call('authorize',revision),False)
+                        attempt=task("Prepare OAuth authorization",lambda cancel:McpOAuthAttempt(discovery,client_id,requested,cancel))
+                        try:
+                            if not self._mcp_confirm(window,"Open the authorization browser?",issuer+"\nResource: "+endpoint+"\nClient: "+attempt.client_id+"\nScopes: "+(' '.join(requested) or 'provider default')+"\nChoose the account and approve only the requested access in your browser.","Open browser"):continue
+                            task("Verify saved MCP configuration",lambda _:call('authorize',revision),False)
+                            browser_url=task("Verify browser authorization destination",lambda cancel:attempt.validate_browser_destination(cancel))
+                            Gtk.show_uri_on_window(window,browser_url,Gdk.CURRENT_TIME)
+                            credential=task("Waiting for OAuth consent and callback",lambda cancel:attempt.finish(cancel))
+                            # The Rust keyring commit verifies the exact saved revision again.
+                            try:status=task("Store OAuth credential securely",lambda _:call('oauth',revision,credential),False)
+                            finally:credential.clear()
+                        finally:attempt.close()
+                    cleanup=status.get('cleanup_pending')
+                    if status.get('legacy_detached'):error(window,"The legacy unbound reference is detached. Its old keyring entry was not deleted because it may be shared; review it separately in the OS keyring.")
+                    self._mcp_notify_change()
+                    if cleanup:error(window,"The configuration is saved, but inactive keyring entries remain. Use Clean inactive entries to retry.")
+                    status=task("Read MCP authentication status",lambda _:call('status'),False)
+                except McpAuthError as exc:
+                    message=str(exc)
+                    if response==102 and "cancelled" in message.lower():message+=" No credential was stored. If you already granted access in the browser, review or revoke that grant at the issuer."
+                    error(window,message);self._mcp_notify_change();status=task("Refresh MCP authentication status",lambda _:call('status'),False)
+                except Exception:
+                    error(window,"MCP OAuth could not open or complete the native authorization flow.");self._mcp_notify_change();status=task("Refresh MCP authentication status",lambda _:call('status'),False)
+        except McpAuthError as exc:error(window,str(exc))
+        finally:self.mcp_auth_busy=False
+        return False
+
     def policy(self, view, decision, kind, window, origin):
         if kind == WebKit2.PolicyDecisionType.RESPONSE:
             return False
@@ -1434,6 +1838,34 @@ class Desktop:
             return False
         decision.ignore()
         if action.is_user_gesture():
+            # Settings and ordinary public links originate only in the trusted
+            # workspace WebView, by an actual user click. The isolated public
+            # WebView has its own policy and never reaches this handler.
+            workspace_origin = (view.get_uri() or "").startswith(origin + "/")
+            if workspace_origin:
+                if uri.rstrip("/") == "accordcode://notifications/settings":
+                    GLib.idle_add(self.system_notification_settings, window)
+                    return True
+                preference = re.fullmatch(r"accordcode://browser/preferences/(system|embedded)/?",uri)
+                if preference:
+                    GLib.idle_add(self.set_browser_link_target, window, preference[1])
+                    return True
+                if uri.rstrip("/")=="accordcode://browser/open":
+                    GLib.idle_add(self.show_browser,window)
+                    return True
+                if uri.rstrip("/")=="accordcode://browser/reset":
+                    GLib.idle_add(self.reset_browser,window)
+                    return True
+                clicked=clicked_link_url(uri,getattr(window,"_accord_browser_link_nonce",None))
+                if clicked is not None:
+                    GLib.idle_add(self.open_clicked_public_link,window,clicked)
+                    return True
+                # Direct external navigation stays denied. WebKit's privileged
+                # evaluate_javascript can otherwise report a synthetic click as
+                # a user gesture; only the trusted DOM capture bridge qualifies.
+            auth = re.fullmatch(r"accordcode://mcp-auth/([a-zA-Z0-9_][a-zA-Z0-9_-]{0,79})\?revision=([0-9a-f]{64})", uri)
+            if auth and kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and (view.get_uri() or "").startswith(origin + "/"):
+                GLib.idle_add(self.open_mcp_auth,window,*auth.groups());return True
             voice = re.fullmatch(r"accordcode://voice/(start|stop|cancel)/?", uri)
             if voice and kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and (view.get_uri() or "").startswith(origin + "/"):
                 GLib.idle_add(self.voice_action, window, voice[1])
@@ -1446,6 +1878,14 @@ class Desktop:
             if account:
                 callback = self.open_chatgpt if account[1] == "reauth" else self.signout_chatgpt
                 GLib.idle_add(callback, window, account[2])
+                return True
+            preset = re.fullmatch(r"accordcode://connections/new/([a-z]+)", uri.rstrip("/"))
+            if preset and preset[1] in API_PRESETS:
+                GLib.idle_add(self.connection_settings, window, True, preset[1])
+                return True
+            native_client = re.fullmatch(r"accordcode://clients/(claude|codex|opencode)", uri.rstrip("/"))
+            if native_client:
+                GLib.idle_add(self.clients,window,native_client[1])
                 return True
             actions = {"accordcode://quit": Gtk.main_quit,
                        "accordcode://minimize": window.iconify,
@@ -1461,6 +1901,7 @@ class Desktop:
                        "accordcode://connections": lambda: self.connection_settings(window),
                        "accordcode://clients": lambda: self.clients(window),
                        "accordcode://browser": lambda: self.open_browser(window),
+                       "accordcode://browser/close": lambda: self.close_browser(window, True),
                        "accordcode://project": lambda: self.choose(window)}
             callback = actions.get(uri.rstrip("/"))
             if callback:
@@ -1468,22 +1909,56 @@ class Desktop:
         return True
 
     def shortcut(self, window, event):
-        if event.state & Gdk.ModifierType.CONTROL_MASK:
-            action = {Gdk.KEY_N: lambda: self.new(self.windows[window]), Gdk.KEY_o: lambda: self.choose(window),
-                      Gdk.KEY_w: window.close, Gdk.KEY_q: Gtk.main_quit,
-                      Gdk.KEY_b: lambda: self.open_browser(window),
-                      Gdk.KEY_B: lambda: self.open_browser(window),
-                      Gdk.KEY_comma: lambda: self.open_settings(window)}.get(event.keyval)
-            if action:
-                action()
+        modifiers = Gdk.ModifierType
+        masked = event.state & (modifiers.CONTROL_MASK | modifiers.SHIFT_MASK |
+                                modifiers.MOD1_MASK | modifiers.SUPER_MASK | modifiers.META_MASK)
+        ctrl = modifiers.CONTROL_MASK
+        shift = modifiers.SHIFT_MASK
+        key = event.keyval
+        lower = Gdk.keyval_to_lower(key)
+        # Native commands are exact chords; never consume AltGr or unrelated
+        # Ctrl+Shift variants such as Ctrl+Shift+B. GTK/WebKit handles text input.
+        if masked == ctrl | shift and lower == Gdk.KEY_n:
+            self.new(self.windows[window])
+            return True
+        zoom_in = key in (Gdk.KEY_plus, Gdk.KEY_KP_Add) or (key == Gdk.KEY_equal and masked == ctrl)
+        if (masked == ctrl and (zoom_in or key in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract, Gdk.KEY_0, Gdk.KEY_KP_0))) or (
+                masked == ctrl | shift and key == Gdk.KEY_plus):
+            view = workspace_view(window)
+            if view is not None:
+                if key in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                    level = 1.0
+                else:
+                    level = max(.7, min(1.5, round(view.get_zoom_level() + (.1 if zoom_in else -.1), 2)))
+                view.set_zoom_level(level)
                 return True
+            return False
+        if masked != ctrl:
+            return False
+        panel = self.browsers.get(self.windows.get(window))
+        if panel is not None and not panel.closed and panel.parent is window:
+            if lower == Gdk.KEY_l:
+                panel.address.grab_focus()
+                panel.address.select_region(0, -1)
+                return True
+            focus = window.get_focus()
+            if lower == Gdk.KEY_w and focus is not None and focus.is_ancestor(panel.widget):
+                panel.close()
+                return True
+        action = {Gdk.KEY_o: lambda: self.choose(window),
+                  Gdk.KEY_w: window.close, Gdk.KEY_q: Gtk.main_quit,
+                  Gdk.KEY_b: lambda: self.open_browser(window),
+                  Gdk.KEY_comma: lambda: self.open_settings(window)}.get(lower)
+        if action:
+            action()
+            return True
         return False
 
     def close(self, window, event):
         self.cancel_voice(window)
         panel = self.browsers.get(self.windows.get(window))
         if panel is not None and panel.parent is window:
-            panel.window.destroy()
+            panel.close()
         if len(self.windows) == 1:
             window.hide()
             return True
@@ -1500,8 +1975,12 @@ class Desktop:
         return False
 
     def stop(self):
+        self.notification_stopping = True
+        if self.notification_timer:
+            GLib.source_remove(self.notification_timer)
+            self.notification_timer = None
         for panel in list(self.browsers.values()):
-            panel.window.destroy()
+            panel.close()
         for endpoint in list(self.browser_endpoints.values()):
             endpoint.stop()
         self.browser_endpoints.clear()

@@ -5,6 +5,8 @@
   const state = {
     token: sessionStorage.getItem(TOKEN_KEY) || "",
     connections: [],
+    reasoningDefault: "auto",
+    reasoningSelections: new Map(),
     sessions: [],
     currentSession: null,
     currentMessages: [],
@@ -21,6 +23,7 @@
     planSelectionLost: false,
     disconnected: null,
     expandedProjects: new Map(),
+    expandedTaskGroups: new Set(),
     followOutput: true,
     drafts: new Map(),
     prefs: {default_mode: "write", show_environment: true, send_enter: true},
@@ -133,10 +136,71 @@
     }
     return output + escapeHtml(text.slice(offset));
   }
+  const COPY_GLYPH = '<svg aria-hidden="true" viewBox="0 0 20 20"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M13 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h1"/></svg>';
+  const COPIED_GLYPH = '<svg aria-hidden="true" viewBox="0 0 20 20"><path d="m4 10 4 4 8-8"/></svg>';
+  const COPY_ERROR_GLYPH = '<svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>';
   function renderCodeBlock(code, language, label = "") {
-    const title = label || String(language || "").trim();
-    return `<div class="code-block">${title ? `<div class="code-lang">${escapeHtml(title)}</div>` : ""}<pre class="code-text"><code>${highlightCode(String(code ?? "").replace(/\n$/, ""), language)}</code></pre></div>`;
+    const title = label || String(language || "").trim() || t("Code");
+    const copyLabel = escapeHtml(t("Copy code"));
+    return `<div class="code-block"><div class="code-lang"><span>${escapeHtml(title)}</span><button type="button" class="code-copy" aria-label="${copyLabel}" title="${copyLabel}">${COPY_GLYPH}</button></div><pre class="code-text"><code>${highlightCode(String(code ?? "").replace(/\n$/, ""), language)}</code></pre></div>`;
   }
+  async function copyDisplayedCode(button) {
+    // textContent retrieves the literal rendered code, including whitespace
+    // and angle brackets, never the language, syntax HTML or a tool action.
+    const code = button.closest(".code-block")?.querySelector(".code-text > code");
+    if (!code) return;
+    const value = code.textContent;
+    let copied = false;
+    try {
+      // Prefer the synchronous, user-gesture-bound clipboard operation on
+      // native WebKitGTK. Preserve the active control and current selection.
+      const active = document.activeElement;
+      const selection = document.getSelection?.();
+      const ranges = selection ? Array.from({length:selection.rangeCount}, (_,i)=>selection.getRangeAt(i).cloneRange()) : [];
+      const field = document.createElement("textarea");
+      field.value = value;
+      field.readOnly = true;
+      field.setAttribute("aria-hidden","true");
+      field.style.cssText="position:fixed;inset:auto auto 0 -9999px;opacity:0;pointer-events:none";
+      document.body.append(field);
+      try {
+        field.focus({preventScroll:true});
+        field.select();
+        copied = document.execCommand?.("copy") === true;
+      } finally {
+        field.remove();
+        if (active?.isConnected) active.focus({preventScroll:true});
+        if (selection && ranges.length) {
+          selection.removeAllRanges();
+          for (const range of ranges) selection.addRange(range);
+        }
+      }
+    } catch (_) {}
+    if (!copied) {
+      try {
+        if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(value); copied=true; }
+      } catch (_) {}
+    }
+    if (!button.isConnected) return;
+    const status = copied ? t("Copied") : t("Copy failed");
+    button.dataset.copyState = copied ? "copied" : "failed";
+    button.title = status;
+    button.setAttribute("aria-label",status);
+    button.innerHTML = copied ? COPIED_GLYPH : COPY_ERROR_GLYPH;
+    clearTimeout(button._copyTimer);
+    button._copyTimer = setTimeout(()=>{
+      if (!button.isConnected) return;
+      delete button.dataset.copyState;
+      button.title=t("Copy code");button.setAttribute("aria-label",t("Copy code"));
+      button.innerHTML=COPY_GLYPH;
+    },1500);
+  }
+  document.addEventListener("click", event => {
+    const button = event.target.closest?.(".code-copy");
+    if (!button || !button.closest("#messages")) return;
+    event.preventDefault();
+    copyDisplayedCode(button);
+  });
   function renderToolDescription(description, includeDiff = true) {
     let text = String(description || "");
     const split = text.search(/(?:^|\n)--- [^\n]+\n\+\+\+ /);
@@ -164,20 +228,20 @@
 
   const measured = n => typeof n === "number" && Number.isFinite(n) && n >= 0;
   const countValue = n => Number.isSafeInteger(n) && n >= 0;
-  const exactRate = n => Number.isInteger(n) ? n.toFixed(1) : String(n);
+  const compactRate = n => n.toFixed(1);
   function responseStatsText(metric) {
     if (!metric) return "";
     const fields = [];
     // Compact summary: preserve measured quantities without displaying protocol jargon.
     if (!metric.estimated && measured(metric.text_tokens_per_second))
-      fields.push(exactRate(metric.text_tokens_per_second) + " " + t("tok/s"));
+      fields.push(compactRate(metric.text_tokens_per_second) + " " + t("tok/s"));
     else if (!metric.estimated && measured(metric.tps))
-      fields.push(exactRate(metric.tps) + " " + t("tok/s"));
+      fields.push(compactRate(metric.tps) + " " + t("tok/s"));
     else if (measured(metric.local_chars_per_second))
-      fields.push(exactRate(metric.local_chars_per_second) + " " + t("chars/s"));
+      fields.push(compactRate(metric.local_chars_per_second) + " " + t("chars/s"));
     if (countValue(metric.request_elapsed_ms))
       fields.push(metric.request_elapsed_ms < 1000 ? metric.request_elapsed_ms + " " + t("ms") :
-        String(metric.request_elapsed_ms / 1000) + " " + t("s"));
+        (metric.request_elapsed_ms / 1000).toFixed(1) + " " + t("s"));
     if (!fields.length && countValue(metric.local_output_chars))
       fields.push(formatTokens(metric.local_output_chars) + " " + t("characters"));
     return fields.join(" · ");
@@ -200,8 +264,8 @@
       summary.append(rate);
     }
     const velocity = Number.isFinite(liveRate) ? liveRate : metric?.reasoning_chars_per_second;
-    rate.textContent = measured(velocity) ? exactRate(velocity) + " " + t("chars/s") : "";
-    rate.title = t("Observed reasoning character rate from the streamed text, not a token estimate.");
+    rate.textContent = measured(velocity) ? compactRate(velocity) + " " + t("chars/s") : "";
+    rate.title = t("Observed reasoning character rate from the streamed text, not a token estimate.") + (measured(velocity) ? " " + String(velocity) + " " + t("chars/s") : "");
   }
   function appendResponseStats(container, metric) {
     if (!container) return;
@@ -213,7 +277,9 @@
       ["local_output_chars","Local output characters"],["request_elapsed_ms","Request duration (ms)"],["observed_ttft_ms","First response delay (ms)"],["decode_ms","Decode time (ms)"]]) {
       if (countValue(metric?.[key]) && (!metric.estimated || key.startsWith("local_") || key.endsWith("_ms"))) fields.push([t(label),formatTokens(metric[key])]);
     }
-    if (measured(metric?.local_chars_per_second)) fields.push([t("Local output speed"),exactRate(metric.local_chars_per_second)+" "+t("chars/s")]);
+    if (!metric?.estimated && measured(metric?.text_tokens_per_second)) fields.push([t("Measured output token rate"),String(metric.text_tokens_per_second)+" "+t("tok/s")]);
+    else if (!metric?.estimated && measured(metric?.tps)) fields.push([t("Average output token rate over the request"),String(metric.tps)+" "+t("tok/s")]);
+    if (measured(metric?.local_chars_per_second)) fields.push([t("Local output speed"),String(metric.local_chars_per_second)+" "+t("chars/s")]);
     if (measured(metric?.calculated_cost_usd) && !metric.estimated) fields.push([t("Calculated cost"),formatUsd(metric.calculated_cost_usd)]);
     const label = responseStatsText(metric) || (fields.length ? t("Measurements") : "");
     if (!label) { stats?.remove(); return; }
@@ -421,8 +487,9 @@
     $("insert-line").disabled = $("inspector-add-source").disabled = el.promptInput.readOnly;
     el.newChat.disabled = locked;
     $("model-open").disabled = el.modelSelect.disabled = el.modeSelect.disabled = $("mode-open").disabled = locked || readOnly;
+    $("reasoning-open").disabled=$("reasoning-select").disabled=locked||readOnly;
     if (locked || readOnly) {
-      for (const id of ["model-menu", "mode-menu"]) { const popup = $(id); if (popupIsOpen(popup)) hidePopup(popup); }
+      for (const id of ["model-menu", "mode-menu", "reasoning-menu"]) { const popup = $(id); if (popupIsOpen(popup)) hidePopup(popup); }
     }
     updateSendButton();
     if (el.promptInput.readOnly) hideSlash();
@@ -506,7 +573,38 @@
       });
       group.appendChild(label);
       el.sessionList.appendChild(group);
-      sessions.forEach(session => renderSession(session, group));
+      // Keep every task available to search and navigation. In the new dark
+      // desktop themes, show six recent rows plus pinned, selected and draft
+      // tasks initially; the explicit expander reveals the complete group.
+      let hiddenCount = 0;
+      const expanded = state.expandedTaskGroups.has(path);
+      group.classList.toggle("show-all-tasks", expanded);
+      sessions.forEach((session, index) => {
+        const button = renderSession(session, group);
+        if (!query && !state.archivedView && index >= 6 && !session.pinned &&
+            session.id !== state.currentSession?.id && !state.drafts.get(session.id)?.text?.trim()) {
+          button.classList.add("overflow-recent");
+          hiddenCount++;
+        }
+      });
+      if (hiddenCount) {
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "session-more";
+        const sync = () => {
+          const open = state.expandedTaskGroups.has(path);
+          group.classList.toggle("show-all-tasks", open);
+          more.setAttribute("aria-expanded", String(open));
+          more.textContent = open ? t("Show less") : t("Show more") + " " + hiddenCount;
+        };
+        more.onclick = () => {
+          if (state.expandedTaskGroups.has(path)) state.expandedTaskGroups.delete(path);
+          else state.expandedTaskGroups.add(path);
+          sync();
+        };
+        sync();
+        group.append(more);
+      }
     }
   }
 
@@ -535,11 +633,11 @@
         navigate(session);
       });
       group.appendChild(button);
+      return button;
   }
 
   function renderModels() {
     const previous = el.modelSelect.value;
-    const previousWasPlan = el.modelSelect.selectedOptions[0]?.parentNode.dataset.authKind === "chatgpt_plan";
     el.modelSelect.innerHTML = "";
     let count = 0;
     for (const connection of state.connections) {
@@ -581,14 +679,15 @@
     if (!state.currentSession) {
       const options = [...el.modelSelect.options];
       const retained = options.find(o => o.value && o.value === previous);
-      if (previousWasPlan && !retained) state.planSelectionLost = true;
+      // Disappearing choices (including API-key deletion) never switch to a different account.
+      if (previous && !retained) state.planSelectionLost = true;
       if (retained) {
         el.modelSelect.value = retained.value;
         state.planSelectionLost = false;
       } else {
         const preferred = !state.planSelectionLost && options.find(o => o.parentNode.dataset.active === "true");
         if (preferred) el.modelSelect.value = preferred.value;
-        else if (state.planSelectionLost || options[0]?.parentNode.dataset.authKind === "chatgpt_plan") {
+        else if (count) {
           const missing = new Option(t("Choose an account and model"), "", true, true);
           missing.disabled = true;
           el.modelSelect.add(missing);
@@ -604,7 +703,9 @@
     if (plan && !planStatus) {
       planStatus = document.createElement("div");
       planStatus.id = "chatgpt-plan-status";
-      el.composer.after(planStatus);
+      if (document.body.classList.contains("desktop") && !document.body.classList.contains("android-native")) {
+        $("inspector-usage").after(planStatus);
+      } else el.composer.after(planStatus);
     }
     if (planStatus) {
       planStatus.hidden = !plan;
@@ -621,12 +722,39 @@
         }
       }
     }
+    drawReasoning(active,selected);
     $("model-name").textContent = el.modelSelect.selectedOptions[0]?.textContent || t("Model");
     $("model-open").title = el.modelSelect.title = el.connectionSummary.textContent;
     // Connection refreshes can occur while the popup is open (window focus
     // or a native settings save). Never leave rows bound to detached options.
     if (typeof window !== "undefined" && popupIsOpen(modelPopup)) drawModels();
 
+  }
+
+  const EFFORT_NAMES={auto:"Auto",low:"Low",medium:"Medium",high:"High",xhigh:"Extra high",max:"Max"};
+  function drawReasoning(connection,selected) {
+    const field=$("reasoning-select");
+    const metadata=connection?.models?.find(m=>m.id===selected?.model);
+    const allowed=(metadata?.reasoning_efforts || []).filter(value=>Object.hasOwn(EFFORT_NAMES,value));
+    const trigger=$("reasoning-open");
+    const popup=$("reasoning-menu");
+    if (popupIsOpen(popup)) hidePopup(popup);
+    field.replaceChildren();
+    trigger.hidden=allowed.length<2;
+    if(trigger.hidden)return;
+    const key=el.modelSelect.value;
+    for(const value of allowed)field.add(new Option(t(EFFORT_NAMES[value]),value));
+    const preferred=state.reasoningSelections.get(key) || state.reasoningDefault;
+    field.value=allowed.includes(preferred)?preferred:allowed.includes("auto")?"auto":allowed[0];
+    trigger.disabled=field.disabled=state.streaming||state.pending||!!state.currentSession?.archived||!!state.disconnected||!!state.currentSession?.council;
+    function updateLabel() {
+      const label=field.selectedOptions[0]?.textContent || t("Reasoning effort");
+      $("reasoning-label").textContent=label;
+      trigger.title=t("Reasoning effort")+": "+label;
+      trigger.setAttribute("aria-label",trigger.title);
+    }
+    field.onchange=()=>{state.reasoningSelections.set(key,field.value);updateLabel();};
+    updateLabel();
   }
 
   // The provider announces reasoning replay support before starting a turn.
@@ -981,8 +1109,113 @@
     return group.querySelector(".tool-group-body");
   }
 
+  // todo_write is a replacement, not a series of inferred task changes. Only
+  // confirmed results may publish its exact structured input as a checklist.
+  const PLAN_STATUS = {pending:"Pending",in_progress:"In progress",completed:"Completed"};
+  function confirmedPlan(tool) {
+    if(tool.name!=="todo_write" || tool.status!=="done" || typeof tool.output!=="string") return null;
+    if(!Array.isArray(tool.input?.todos)||tool.input.todos.length>64)return null;
+    const items=[];
+    for(const item of tool.input.todos) {
+      if(typeof item?.content!=="string"||!Object.hasOwn(PLAN_STATUS,item.status))return null;
+      // Match Rust str::trim (Unicode White_Space), not Markdown or HTML.
+      const content=item.content.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,"");
+      if(!content||[...content].length>512)return null;
+      items.push({content,status:item.status});
+    }
+    const expected=items.length?"Todo list updated:\n"+items.map(item=>
+      `[${item.status==="completed"?"x":item.status==="in_progress"?"~":" "}${item.status}] ${item.content}`).join("\n"):"Todo list cleared.";
+    if(tool.output!==expected) {
+      // The backend can bound very large output previews. Keep the exact
+      // input only when the successful bounded output has matching ends.
+      const marker=tool.output.match(/\n\[Output truncated; (?:complete private log: [^\n]+|full log could not be saved)\]\n/);
+      if(!marker||marker.index===0||!expected.startsWith(tool.output.slice(0,marker.index))||
+        !expected.endsWith(tool.output.slice(marker.index+marker[0].length))) return null;
+    }
+    return items;
+  }
+  function latestPlan(view) {
+    let latest=null,best=-1;
+    // Saved assistant calls retain their wire order. SSE replays can repeat
+    // earlier results; choose by response index, then the original call order.
+    for(const tool of view.calls.values()) {
+      const items=confirmedPlan(tool);
+      if(items===null)continue;
+      const index=Number(String(tool.key||"").split(":",1)[0]);
+      const rank=Number.isSafeInteger(index)&&index>=0?index:0;
+      if(rank>=best){best=rank;latest=items;}
+    }
+    return latest;
+  }
+  function renderPlan(view) {
+    const items=latestPlan(view);
+    if(items===null)return null;
+    if(!view.plan) {
+      const root=document.createElement("section");root.className="turn-plan";root.setAttribute("role","region");
+      const head=document.createElement("header");
+      const title=document.createElement("strong");
+      const count=document.createElement("span");count.className="turn-plan-count";count.setAttribute("role","status");
+      head.append(title,count);
+      const list=document.createElement("ol");list.className="turn-plan-list";
+      const empty=document.createElement("p");empty.className="turn-plan-empty";
+      root.append(head,list,empty);view.actions.append(root);
+      view.plan={root,title,count,list,empty,rows:new Map()};
+    }
+    const plan=view.plan;
+    plan.root.setAttribute("aria-label",t("Plan checklist"));plan.title.textContent=t("Plan");
+    plan.list.setAttribute("aria-label",t("Plan tasks"));
+    const completed=items.filter(item=>item.status==="completed").length;
+    const countText=t("{n} of {total} completed").replace("{n}",String(completed)).replace("{total}",String(items.length));
+    if(plan.count.textContent!==countText)plan.count.textContent=countText;
+    plan.count.hidden=!items.length;
+    plan.empty.hidden=!!items.length;plan.empty.textContent=t("Plan cleared");plan.list.hidden=!items.length;
+    // The tool has no item IDs: exact content + occurrence is a stable key,
+    // even for duplicate descriptions or a reorder. Never infer completion.
+    const occurrences=new Map(),rows=new Map();
+    for(const item of items) {
+      const n=(occurrences.get(item.content)||0)+1;occurrences.set(item.content,n);
+      const key=JSON.stringify([item.content,n]);
+      let row=plan.rows.get(key);
+      if(!row) {
+        row=document.createElement("li");row.className="turn-plan-item";
+        const icon=document.createElement("span");icon.className="turn-plan-icon";icon.setAttribute("role","img");
+        const label=document.createElement("span");label.className="turn-plan-task";label.textContent=item.content;
+        row.append(icon,label);
+      }
+      row.dataset.status=item.status;
+      row.firstElementChild.setAttribute("aria-label",t(PLAN_STATUS[item.status]));
+      row.firstElementChild.title=t(PLAN_STATUS[item.status]);
+      rows.set(key,row);
+    }
+    for(const [key,row] of plan.rows)if(!rows.has(key))row.remove();
+    // Avoid moving unchanged DOM nodes when reconnecting and replaying events.
+    let at=plan.list.firstElementChild;
+    for(const row of rows.values()) {
+      if(row===at)at=at.nextElementSibling;
+      else plan.list.insertBefore(row,at);
+    }
+    plan.rows=rows;
+    return plan.root;
+  }
+  function replaceSuccessfulPlanCard(tool,target,card) {
+    if(!target.classList.contains("turn-actions")||confirmedPlan(tool)===null)return null;
+    const view=turnViews.get(target.closest(".turn-response")?.dataset.turnKey);
+    if(!view)return null;
+    // Only a successful tool result can remove the ordinary card. Errors,
+    // pending approvals and ambiguous/unconfirmed results remain inspectable.
+    if(card) {
+      card._permissionDialog?.remove();
+      const group=card.closest(".turn-tool-group");
+      card.closest(".tool-event")?.remove();
+      if(group&&!group.querySelector(".tool-card"))group.remove();else updateToolGroup(group);
+    }
+    return renderPlan(view);
+  }
+
   function upsertToolCard(tool, target = el.messages) {
     let card = target.querySelector(`[data-tool-key="${CSS.escape(tool.key||tool.id)}"]`);
+    const plan=replaceSuccessfulPlanCard(tool,target,card);
+    if(plan){scrollToBottom();return plan;}
     if (!card) {
       const article = document.createElement("article");
       article.className = "message assistant tool-event";
@@ -1109,6 +1342,7 @@
     const data = await api("/models");
     if (request !== state.modelsRequest || token !== state.token) return;
     state.connections = data.connections || [];
+    state.reasoningDefault = data.reasoning_default || "auto";
     if (resetDefault && !state.currentSession) { el.modelSelect.value = ""; state.planSelectionLost = false; }
     renderModels();
   }
@@ -1156,6 +1390,7 @@
     const recovery = state.disconnected;
     state.disconnected = null;
     $("feedback").replaceChildren();
+    hideRetryToast();
     if (recovery?.id === id && recovery.delivery && el.promptInput.value === recovery.delivery.original) {
       const users = (detail.messages || []).filter(m => m.role === "user");
       if (users.slice(recovery.delivery.before).some(m => m.content === recovery.delivery.text)) {
@@ -1205,8 +1440,7 @@
 
   async function createSession(keepComposer = false) {
     const selected = el.modelSelect.value ? JSON.parse(el.modelSelect.value) : null;
-    if (!selected && (state.planSelectionLost || state.connections.some(c => c.auth_kind === "chatgpt_plan")))
-      throw new Error(t("Choose an account and model"));
+    if (!selected) throw new Error(t("Choose an account and model"));
     const body = {};
     if (selected) {
       body.connection_id = selected.connection_id;
@@ -1483,32 +1717,26 @@
       if (data.message) {
         appendMessage({ role: "error", content: data.message },view?.actions||el.messages);
         state.promptFailure={sessionId,promptId,message:data.message};
-        reportError(new Error(data.message));
+        el.statusStat.textContent=data.message;
+        showRetryToast(data.message);
       }
     } else if (type === "finished") {
       const failure=state.promptFailure;
       setBusy(false);
-      if(failure?.sessionId===sessionId&&failure?.promptId===promptId){
-        if(!data.interrupted&&data.ok===false) reportError(new Error(failure.message));
-        else $("feedback").textContent="";
-        state.promptFailure=null;
-      }
+      const failedHere=failure?.sessionId===sessionId&&failure?.promptId===promptId;
+      if(failedHere)state.promptFailure=null;
       if (data.interrupted || data.ok === false) {
+        const message = failedHere ? failure.message : t(data.interrupted ? "Generation cancelled." : "Generation failed.");
+        el.statusStat.textContent=message;
         const lastPrompt = state.currentMessages.findLast(message => message.role === "user");
-        if (lastPrompt?.content) {
-          const retry = document.createElement("button");
-          retry.type = "button";
-          retry.className = "feedback-action";
-          retry.textContent = t("Retry");
-          retry.onclick = () => {
-            if (state.currentSession?.id !== sessionId || state.streaming || state.pending) return;
-            if (el.promptInput.value) return el.promptInput.focus();
-            el.promptInput.value = lastPrompt.content;
-            exclusive(submitPrompt);
-          };
-          $("feedback").append(" ", retry);
-        }
-      }
+        showRetryToast(message,lastPrompt?.content ? () => {
+          if (state.currentSession?.id !== sessionId || state.streaming || state.pending || state.disconnected) return;
+          if (el.promptInput.value) return el.promptInput.focus();
+          hideRetryToast();
+          el.promptInput.value = lastPrompt.content;
+          exclusive(submitPrompt);
+        } : null);
+      } else hideRetryToast();
       el.messages.querySelectorAll("dialog").forEach(box => box.remove());
       markFinished();
       if (state.streamAbort) state.streamAbort.abort();
@@ -1559,7 +1787,7 @@
     if (!text || state.streaming || state.disconnected || state.currentSession?.archived || state.currentSession?.council) return;
     if (!fitsPrompt(text)) throw Error(t('The entire prompt must fit in 32 KiB.'));
     const original = el.promptInput.value;
-    if (!state.currentSession && !el.modelSelect.value) {
+    if (!el.modelSelect.value) {
       reportError(new Error(t("Choose an account and model")));
       return;
     }
@@ -1577,13 +1805,16 @@
       return;
     }
     $("feedback").textContent = "";
+    hideRetryToast();
     const mode = el.modeSelect.value;
+    const reasoning = $("reasoning-select");
+    const effort = !$("reasoning-open").hidden && reasoning.value ? {reasoning_effort: reasoning.value} : {};
     const before = state.currentMessages.filter(m => m.role === "user").length;
     el.promptInput.readOnly = true;
     try {
       const started = await api(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
         method: "POST",
-        body: { text, mode, ...(state.admin && questionUI ? {question_ui:true} : {}) },
+        body: { text, mode, ...effort, ...(state.admin && questionUI ? {question_ui:true} : {}) },
       });
       if (!state.token) return;
       if (state.prefs.scroll_on_send !== false) state.followOutput = true;
@@ -1676,6 +1907,7 @@
   const modelSearch = $("model-search");
   const modePopup = $("mode-menu");
   const modeTrigger = $("mode-open");
+  const reasoningPopup = $("reasoning-menu"), reasoningTrigger = $("reasoning-open");
   const addPopup = $("add-menu"), addTrigger = $("add-open");
   const modelTrigger = $("model-open");
   function pickerRows(popup) { return [...popup.querySelectorAll("button:not(:disabled)")]; }
@@ -1710,6 +1942,32 @@
   }
   pickerKeys(modelPopup, modelTrigger);
   pickerKeys(modePopup, modeTrigger);
+  pickerKeys(reasoningPopup, reasoningTrigger);
+  function openReasoning() {
+    const field = $("reasoning-select");
+    reasoningPopup.replaceChildren();
+    for (const option of field.options) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.textContent = option.textContent;
+      row.setAttribute("aria-pressed", String(option.selected));
+      const value = option.value;
+      row.onclick = () => {
+        if (reasoningTrigger.disabled || reasoningTrigger.hidden || ![...field.options].some(o => o.value === value)) return;
+        hidePopup(reasoningPopup);
+        field.value = value;
+        field.dispatchEvent(new Event("change"));
+        reasoningTrigger.focus({preventScroll:true});
+      };
+      reasoningPopup.append(row);
+    }
+    positionPicker(reasoningPopup, reasoningTrigger, 156);
+    focusPickerRow(reasoningPopup, true);
+  }
+  reasoningPopup.addEventListener("beforetoggle", event => {
+    reasoningTrigger.setAttribute("aria-expanded", String(event.newState === "open"));
+    if (event.newState === "open") openReasoning();
+  });
   function drawModes() {
     const focused = modePopup.contains(document.activeElement) ? document.activeElement.dataset.modeValue : null;
     modePopup.replaceChildren();
@@ -1882,7 +2140,7 @@
     }
   });
   if (typeof window !== "undefined") {
-    window.addEventListener("resize", () => { if (popupIsOpen(projectPopup)) positionProjectMenu(); if (popupIsOpen(contextPopup)) positionContextMenu(); if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218); if (popupIsOpen(addPopup)) positionPicker(addPopup,addTrigger,240); });
+    window.addEventListener("resize", () => { if (popupIsOpen(projectPopup)) positionProjectMenu(); if (popupIsOpen(contextPopup)) positionContextMenu(); if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218); if (popupIsOpen(addPopup)) positionPicker(addPopup,addTrigger,240); if (popupIsOpen(reasoningPopup)) positionPicker(reasoningPopup,reasoningTrigger,156); });
     // Old WebKit releases can render the application but lack the native top
     // layer. Keep account, project and other existing menus dismissible there.
     if (!hasPopovers) {
@@ -1898,6 +2156,7 @@
             if (popup === contextPopup) positionContextMenu();
             if (popup === modelPopup) openModels();
             if (popup === modePopup) openModes();
+            if (popup === reasoningPopup) openReasoning();
             if (popup === addPopup) drawAddMenu();
             popup.classList.add("fallback-open");
             button.setAttribute("aria-expanded", "true");
@@ -2142,7 +2401,7 @@
       ["/help", "Shortcuts", () => settingsPage("help"), state.admin],
       ["/connections", "Connections", () => settingsPage("connections"), idle && state.admin],
       ["/plugins", "Plugins", () => settingsPage("plugins"), idle && state.admin],
-      ["/skills", "Skills & commands", () => settingsPage("skills"), idle && state.admin],
+      ["/skills", "Skills", () => settingsPage("skills"), idle && state.admin],
       ["/hooks", "Hooks", () => settingsPage("hooks"), idle && state.admin],
     ].filter(item => item[3]).map(([name,label,run]) => ({name,label,run}));
   }
@@ -2217,6 +2476,32 @@
       el.composer.requestSubmit();
     }
   });
+
+  let retryToastTimer=null;
+  function hideRetryToast() {
+    clearTimeout(retryToastTimer); retryToastTimer=null;
+    $("retry-toast").hidden=true;
+    $("retry-toast-action").onclick=null;
+    $("retry-toast-action").hidden=true;
+  }
+  function armRetryToast() {
+    clearTimeout(retryToastTimer);
+    const toast=$("retry-toast");
+    if(!toast.hidden&&!toast.matches(":hover")&&!toast.contains(document.activeElement))
+      retryToastTimer=setTimeout(hideRetryToast,10000);
+  }
+  function showRetryToast(message,retry=null) {
+    const toast=$("retry-toast"), action=$("retry-toast-action");
+    $("retry-toast-message").textContent=message;
+    action.hidden=!retry; action.onclick=retry;
+    toast.hidden=false; armRetryToast();
+  }
+  if(typeof window!=="undefined") {
+    const toast=$("retry-toast");
+    $("retry-toast-close").onclick=hideRetryToast;
+    for(const event of ["mouseenter","focusin"])toast.addEventListener(event,()=>clearTimeout(retryToastTimer));
+    for(const event of ["mouseleave","focusout"])toast.addEventListener(event,()=>setTimeout(armRetryToast,0));
+  }
 
   function reportError(error) {
     $("feedback").textContent = error.message;
@@ -2373,31 +2658,82 @@
       el.promptInput.focus();
     } catch (error) { reportError(error); }
   };
+  // Every binding delegates to the corresponding existing control; all permission,
+  // pending/streaming, model selection and draft-preservation guards stay in place.
   document.addEventListener("keydown", event => {
-    if (el.appShell.hidden || document.querySelector('dialog[open]')) return;
-    if ((event.ctrlKey || event.metaKey) && (event.key === ',' || event.code === 'Comma')) {
+    if (el.appShell.hidden || document.querySelector('dialog[open]') ||
+        event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        event.getModifierState?.("AltGraph") || event.repeat) return;
+    const ctrl = event.ctrlKey || event.metaKey;
+    const exactCtrl = ctrl && !event.altKey && !event.shiftKey;
+    const key = event.code || event.key;
+    if (exactCtrl && (event.key === ',' || key === 'Comma')) {
       if (!state.admin) return;
       event.preventDefault();
       openPopups().forEach(hidePopup);
       $('settings-open').click();
       return;
     }
-    if (openPopups().length) return;
-    if (!event.defaultPrevented && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.isComposing
-      && (event.key === "ArrowUp" || event.key === "ArrowDown") && !$("prompt-nav").hidden && $("slash-menu").hidden) {
+    if (openPopups().length || !$("slash-menu").hidden) return;
+    const editing = event.target instanceof Element &&
+      !!event.target.closest('input, textarea, select, [contenteditable="true"], [contenteditable="plaintext-only"]');
+    const exactAlt = event.altKey && !ctrl && !event.shiftKey;
+    const ctrlAlt = event.ctrlKey && event.altKey && !event.metaKey && !event.shiftKey;
+    if (exactAlt && (event.key === "ArrowUp" || event.key === "ArrowDown") && !$("prompt-nav").hidden) {
       event.preventDefault();
       jumpPrompt(event.key === "ArrowUp" ? -1 : 1);
       return;
     }
-    if (event.key === 'Escape' && state.streaming && !event.isComposing) return stopGeneration();
-    if (!(event.ctrlKey || event.metaKey)) return;
-    if (event.key === "k" || event.code === 'KeyK') {
+    if (!ctrl && !event.altKey && !event.shiftKey && event.key === 'Escape' && state.streaming) {
       event.preventDefault();
-      openSidebar();
-      $("search").focus();
-    } else if (event.key === "n" || (event.code === 'KeyN' && !event.shiftKey)) {
+      stopGeneration();
+      return;
+    }
+    const activate = id => {
+      const button = $(id);
+      if (!button || button.disabled || button.hidden) return;
       event.preventDefault();
-      el.newChat.click();
+      button.click();
+    };
+    if (exactCtrl) {
+      if (key === 'KeyK' || event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        openSidebar();
+        $("search").focus();
+      } else if (key === 'KeyN' || event.key.toLowerCase() === 'n') {
+        activate('new-chat');
+      } else if (key === 'KeyM' || event.key.toLowerCase() === 'm') {
+        activate('model-open');
+      }
+      return;
+    }
+    if (!ctrlAlt) return;
+    switch (key) {
+      case 'KeyS':
+        event.preventDefault();
+        if (getComputedStyle(el.sidebar).display !== 'none') el.closeSidebar.click();
+        else openSidebar();
+        break;
+      case 'KeyI': activate('details'); break;
+      case 'KeyC':
+        if (!el.promptInput.readOnly) { event.preventDefault(); el.promptInput.focus(); }
+        break;
+      case 'KeyJ':
+      case 'KeyK':
+        if (!editing) {
+          const id = key === 'KeyJ' ? 'previous' : 'next';
+          // These existing navigation buttons are hidden presentation controls,
+          // so invoke them directly when enabled, not via a second API path.
+          if (!$(id).disabled) { event.preventDefault(); $(id).click(); }
+        }
+        break;
+      case 'KeyP':
+      case 'KeyA':
+        if (!editing && state.admin && state.currentSession && !state.pending &&
+            !state.streaming && !state.disconnected) {
+          activate(key === 'KeyP' ? 'task-pin' : 'task-archive');
+        }
+        break;
     }
   });
 
@@ -2482,7 +2818,28 @@
     el.promptInput.oninput();
     el.promptInput.focus();
   };
+  // The host owns the isolated GTK view; the chat never embeds external HTML.
+  // Keep the previous inspector state until that native right dock closes.
+  let inspectorBeforeBrowser = null;
+  if (typeof window !== "undefined") window.addEventListener("accordcode:browser-dock", event => {
+    if (!document.body.classList.contains("desktop")) return;
+    if (event.detail?.open === true) {
+      if (inspectorBeforeBrowser === null) inspectorBeforeBrowser = el.appShell.classList.contains("inspecting");
+      document.body.classList.add("native-browser-docked");
+      $("browser-open").setAttribute("aria-pressed", "true");
+    } else {
+      document.body.classList.remove("native-browser-docked");
+      $("browser-open").setAttribute("aria-pressed", "false");
+      if (event.detail?.inspect === true || inspectorBeforeBrowser !== null)
+        el.appShell.classList.toggle("inspecting", event.detail?.inspect === true || inspectorBeforeBrowser === true);
+      inspectorBeforeBrowser = null;
+    }
+  });
   $("details").onclick = () => {
+    if (document.body.classList.contains("native-browser-docked")) {
+      location.href = "accordcode://browser/close";
+      return;
+    }
     $("details").setAttribute("aria-pressed", String(el.appShell.classList.toggle("inspecting")));
   };
   if (typeof MutationObserver !== "undefined") new MutationObserver(() => {
@@ -2526,7 +2883,7 @@
       root.style.setProperty("--chat-transcript-height", el.messages.clientHeight + "px");
       if (state.followOutput) el.messages.scrollTop = el.messages.scrollHeight;
       updateLatest();
-      if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218); if (popupIsOpen(addPopup)) positionPicker(addPopup,addTrigger,240);
+      if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218); if (popupIsOpen(addPopup)) positionPicker(addPopup,addTrigger,240); if (popupIsOpen(reasoningPopup)) positionPicker(reasoningPopup,reasoningTrigger,156);
       if (popupIsOpen(contextPopup)) positionContextMenu();
     }
     function queueFit() { if (!frame) frame = requestAnimationFrame(fitViewport); }

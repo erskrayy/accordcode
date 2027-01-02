@@ -1261,6 +1261,50 @@ fn changing_provider_with_high_reasoning_falls_back_to_auto() {
     );
 }
 
+#[test]
+fn actual_plan_reasoning_effort_uses_documented_responses_controls() {
+    use accordcode_domain::{Auth, ClientAdapter, ReasoningEffort};
+    use accordcode_gateway::{ClientAdapters, reasoning_efforts};
+    let fixture = Setup::new(
+        "https://api.openai.com/v1".to_owned(),
+        ApiProtocol::OpenAiResponses,
+        ClientProfile::Default,
+    );
+    let mut profile = fixture.profile.clone();
+    profile.auth = Auth::ChatGptPlan("plan-ref".to_owned().try_into().unwrap());
+    profile.model_ids = vec!["gpt-6.2-sol".into()];
+    let mut request = fixture.request();
+    request.model.model_id = "gpt-6.2-sol".into();
+    for (effort, wire) in [
+        (ReasoningEffort::Low, "low"),
+        (ReasoningEffort::Medium, "medium"),
+        (ReasoningEffort::High, "high"),
+        (ReasoningEffort::Xhigh, "xhigh"),
+        (ReasoningEffort::Max, "max"),
+    ] {
+        assert!(reasoning_efforts(&profile, &request.model.model_id).contains(&effort));
+        request.reasoning_effort = effort;
+        let body = ClientAdapters.adapt(&profile, &request).unwrap().body;
+        assert_eq!(body["reasoning"]["effort"], wire);
+        assert!(body.get("temperature").is_none());
+    }
+    request.reasoning_effort = ReasoningEffort::Auto;
+    assert!(
+        ClientAdapters
+            .adapt(&profile, &request)
+            .unwrap()
+            .body
+            .get("reasoning")
+            .is_none()
+    );
+    profile.auth = fixture.profile.auth.clone();
+    profile.base_url = "https://third-party.example/v1".into();
+    assert_eq!(
+        reasoning_efforts(&profile, &request.model.model_id),
+        &[ReasoningEffort::Auto]
+    );
+}
+
 #[tokio::test]
 async fn fallback_only_after_transient_http_rejection() {
     for status in [400, 401, 429, 503] {

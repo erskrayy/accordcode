@@ -174,7 +174,7 @@ def style_native(window):
 
 
 class ClientWindow(Gtk.Window):
-    def __init__(self, parent, binary, storage, folder, sandbox):
+    def __init__(self, parent, binary, storage, folder, sandbox, selected=None):
         super().__init__(title="Installed clients", transient_for=parent, destroy_with_parent=True)
         self.binary, self.storage, self.folder = binary, storage, folder
         self.read_only = sandbox == "read-only"
@@ -199,7 +199,8 @@ class ClientWindow(Gtk.Window):
         self.combo = Gtk.ComboBoxText()
         for ident, (name, _) in CLIENTS.items():
             self.combo.append(ident, name)
-        self.combo.set_active(0)
+        if selected not in CLIENTS or not self.combo.set_active_id(selected):
+            self.combo.set_active(0)
         self.combo.set_hexpand(True)
         selector.pack_start(self.combo, True, True, 0)
         self.refresh_btn = Gtk.Button(label="Refresh")

@@ -379,7 +379,15 @@ fn mcp_configuration_health_and_confirmed_removal_are_durable_and_passive() {
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let server = Server::start(temp.path(), &[]);
     let original = json!({"id":"fixture","command":executable,"args":[],"enabled":true});
-    let configured = server.ok("PUT", MCP, Some(json!({"servers":[original]})));
+    rejected(server.call("PUT", MCP, Some(json!({"servers":[original]}))));
+    let mut draft = original.clone();
+    draft["enabled"] = json!(false);
+    let disabled = server.ok("PUT", MCP, Some(json!({"servers":[draft]})));
+    let configured = server.ok(
+        "PUT",
+        MCP,
+        Some(json!({"servers":[original],"revision":disabled["revision"]})),
+    );
     let revision = configured["revision"].clone();
     assert!(
         revision.as_str().is_some_and(|value| !value.is_empty()),
@@ -848,7 +856,8 @@ send(request["id"], {"tools":[{"name":"fixture", "inputSchema":{"type":"object"}
         "/api/v1/desktop/workspace",
         Some(json!({"trust":true})),
     );
-    server.ok("PUT", MCP, Some(json!({"servers":[{"id":"fixture","command":"/usr/bin/python3","args":[script,marker],"enabled":true}]})));
+    let draft=server.ok("PUT", MCP, Some(json!({"servers":[{"id":"fixture","command":"/usr/bin/python3","args":[script,marker],"enabled":false}]})));
+    server.ok("PUT", MCP, Some(json!({"servers":[{"id":"fixture","command":"/usr/bin/python3","args":[script,marker],"enabled":true}],"revision":draft["revision"]})));
     let health = server.ok("GET", "/api/v1/desktop/mcp/health", None);
     assert_eq!(health["executed"], false);
     assert_eq!(health["servers"][0]["status"], "ready");

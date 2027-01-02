@@ -41,12 +41,41 @@ public final class NavigationSmoke extends Instrumentation {
                     ui.executeShellCommand("am start -W -n su.accordcode.agent/su.accordcode.work.MainActivity"))) {
                 while (input.read() != -1) {}
             }
-            await("Workspaces");
-            click("+ Add");
+            await("Chats");
+            click("Settings");
+            await("Model providers");
+            click("Model providers");
+            await("Model providers");
+            click("Add provider");
+            click("API key · choose protocol");
+            await("API provider");
+            click("Select API protocol");
+            click("Anthropic Messages");
+            await("https://api.anthropic.com/v1");
+            click("Cancel");
+            await("Model providers");
+            click("Add provider");
+            click("Sign in with OpenRouter");
+            await("Continue in browser");
+            click("Cancel"); // No real provider authorization or network request.
+            await("Model providers");
+            click("Back");
+            await("Chats");
+            click("Settings");
+            click("Execution locations");
+            await("Pair with PC or VPS");
+            click("This phone · Debian");
+            await("Debian Linux");
+            click("Close");
+            await("Execution locations");
             click("Pair with PC or VPS");
             await("Pairing code");
             click("Cancel");
-            await("Workspaces");
+            await("Execution locations");
+            click("Back");
+            await("Settings");
+            click("Close");
+            await("Chats");
             output.putString("result", "navigation passed");
             finish(-1, output);
         } catch (Exception | AssertionError e) {

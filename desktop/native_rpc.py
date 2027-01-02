@@ -512,8 +512,32 @@ VOICE_MAX_SECONDS = 60
 VOICE_RATE = 16000
 VOICE_MODEL_SHA256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
 VOICE_MODEL_SIZE = 147951465
-VOICE_SETUP = ("Offline dictation needs PulseAudio or PipeWire-Pulse, whisper-cli "
-               "and the verified multilingual base model. See Desktop README: Voice dictation.")
+VOICE_SETUP = ("The local Whisper model is missing or failed verification. "
+               "Download the verified model to enable offline dictation.")
+
+
+def voice_model_path(project=None):
+    import hashlib
+    import stat
+    home=Path.home().resolve()
+    data=Path(os.environ.get("XDG_DATA_HOME",str(home / ".local/share")))
+    if not data.is_absolute():
+        raise ValueError("Invalid local voice data directory.")
+    model=data / "accordcode/voice/ggml-base.bin"
+    if project is not None and model.resolve().is_relative_to(Path(project).resolve()):
+        raise ValueError("The voice model must be stored outside the opened project.")
+    try:
+        model=model.resolve(strict=True)
+        info=model.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                or info.st_uid not in (0,os.getuid()) or info.st_size != VOICE_MODEL_SIZE):
+            raise ValueError(VOICE_SETUP)
+        with model.open("rb") as stream:
+            if hashlib.file_digest(stream,"sha256").hexdigest()!=VOICE_MODEL_SHA256:
+                raise ValueError(VOICE_SETUP)
+    except (OSError,RuntimeError):
+        raise ValueError(VOICE_SETUP) from None
+    return model
 
 
 def voice_environment():
@@ -523,7 +547,6 @@ def voice_environment():
 
 
 def voice_config(project):
-    import hashlib
     import stat
     project = Path(project).resolve()
     home = Path.home().resolve()
@@ -539,11 +562,16 @@ def voice_config(project):
                     return str(real)
             except (OSError, RuntimeError):
                 continue
-        raise ValueError(VOICE_SETUP)
+        return None
 
     if not hasattr(os, "memfd_create"):
         raise ValueError("Offline dictation needs Linux anonymous-memory file support.")
-    record, whisper, pactl = trusted("parec"), trusted("whisper-cli"), trusted("pactl")
+    tools={name:trusted(name) for name in ("parec","whisper-cli","pactl")}
+    missing=[name for name,path in tools.items() if not path]
+    if missing:
+        raise ValueError("Missing or untrusted voice tools: "+", ".join(missing)
+                         +". On Arch: sudo pacman -S --needed libpulse whisper-cpp. No model redownload is needed.")
+    record,whisper,pactl=(tools[name] for name in ("parec","whisper-cli","pactl"))
     runtime = Path("/run/user") / str(os.getuid())
     socket = runtime / "pulse/native"
     try:
@@ -561,20 +589,7 @@ def voice_config(project):
             raise ValueError("Select a microphone, not a desktop-audio monitor, in your sound settings.")
     except (OSError, UnicodeError, subprocess.SubprocessError):
         raise ValueError("No accessible default microphone.") from None
-    data = Path(os.environ.get("XDG_DATA_HOME", str(home / ".local/share")))
-    model = data / "accordcode/voice/ggml-base.bin"
-    try:
-        model = model.resolve(strict=True)
-        info = model.stat()
-        if (not data.is_absolute() or model.is_relative_to(project) or not stat.S_ISREG(info.st_mode)
-                or info.st_mode & 0o022 or info.st_uid not in (0, os.getuid())
-                or info.st_size != VOICE_MODEL_SIZE):
-            raise ValueError(VOICE_SETUP)
-        with model.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != VOICE_MODEL_SHA256:
-                raise ValueError("Offline Whisper model checksum does not match. See Desktop README.")
-    except OSError:
-        raise ValueError(VOICE_SETUP) from None
+    model = voice_model_path(project)
     return (record, whisper, str(model), server, source)
 
 
@@ -699,7 +714,10 @@ class VoiceSession:
             if self.stop_requested.is_set():
                 self.send("idle")
                 return
-            pcm = self._capture([record, "--server=" + server, "--device=" + source, "--raw", "--format=s16le",
+            # On Arch parec is commonly a symlink to pacat. The trusted absolute
+            # executable resolves that symlink, losing the argv[0] recording mode.
+            # Always request capture explicitly (never playback on a microphone).
+            pcm = self._capture([record, "--record", "--server=" + server, "--device=" + source, "--raw", "--format=s16le",
                                  "--rate=16000", "--channels=1", "--latency-msec=100",
                                  "--client-name=AccordCode", "--stream-name=Voice dictation"])
             if self.canceled.is_set():
@@ -747,6 +765,15 @@ def install_voice_model(cancel, progress):
     # User-owned data directory only; never use project supplied file paths.
     if dest.is_symlink() or dest.stat().st_uid != os.getuid() or dest.stat().st_mode & 0o022:
         raise ValueError("Unsafe local voice model destination.")
+    if cancel.is_set():
+        return False
+    try:
+        voice_model_path()
+    except ValueError:
+        pass
+    else:
+        progress(VOICE_MODEL_SIZE,VOICE_MODEL_SIZE)
+        return not cancel.is_set()
     opener = build_opener(ProxyHandler({}), ModelRedirect())
     digest = hashlib.sha256()
     total = 0
@@ -781,3 +808,549 @@ def install_voice_model(cancel, progress):
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
+
+# Native notification boundary. The privileged local server returns only opaque
+# run IDs; page/model text can never be placed in OS notifications.
+_NOTIFICATION_ID = re.compile(r"prompt-[0-9a-f]{32}")
+_NOTIFICATION_SETTINGS = "/api/v1/desktop/preferences"
+_NOTIFICATION_STATUS = "/api/v1/desktop/notification-status"
+_NOTIFICATION_GAP = 5.0
+
+
+def _notification_get(origin, token, path):
+    match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", origin)
+    if (path not in (_NOTIFICATION_SETTINGS, _NOTIFICATION_STATUS)
+            or not match or not 1 <= int(match[1]) <= 65535
+            or not re.fullmatch(r"[a-fA-F0-9]{32,128}", token)):
+        raise ValueError("Invalid local notification endpoint")
+    client = HTTPConnection("127.0.0.1", int(match[1]), timeout=2)
+    try:
+        client.request("GET", path, headers={"Authorization": "Bearer " + token,
+                                            "Accept": "application/json"})
+        response = client.getresponse()
+        raw = response.read(32769)
+        if response.status != 200 or len(raw) > 32768:
+            raise OSError("Notification metadata unavailable")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError("Invalid notification metadata")
+        return result
+    finally:
+        client.close()
+
+
+def notification_snapshot(origin, token):
+    """Fetch only settings and metadata from the owning loopback engine."""
+    prefs = _notification_get(origin, token, _NOTIFICATION_SETTINGS).get("preferences", {})
+    if not isinstance(prefs, dict):
+        raise ValueError("Invalid notification preferences")
+    enabled = prefs.get("agent_notifications") is True
+    sound = prefs.get("notification_sound") is True
+    volume = prefs.get("notification_volume", 70)
+    if type(volume) is not int or not 0 <= volume <= 100:
+        raise ValueError("Invalid notification volume")
+    lang = "ru" if prefs.get("language") == "ru" else "en"
+    status = _notification_get(origin, token, _NOTIFICATION_STATUS) if enabled else {}
+    result = {"enabled": enabled, "sound": sound, "volume": volume, "language":lang}
+    for key in ("attention", "completed"):
+        values = status.get(key, [])
+        if (not isinstance(values, list) or len(values)>128 or
+                any(not isinstance(value,str) or not _NOTIFICATION_ID.fullmatch(value) for value in values)):
+            raise ValueError("Invalid notification run identity")
+        result[key] = tuple(dict.fromkeys(values))
+    return result
+
+
+class NotificationTracker:
+    """Process-only deduplication and rate limiting; no persisted chat or event text."""
+
+    def __init__(self):
+        self.workspaces = {}
+        self.last_sent = float("-inf")
+
+    def forget_missing(self, active_keys):
+        for key in set(self.workspaces)-set(active_keys):
+            self.workspaces.pop(key, None)
+
+    def observe(self, key, snapshot, focused, now=None):
+        """Return at most one generic notice. Visible/focused work consumes events quietly."""
+        now = time.monotonic() if now is None else now
+        if not snapshot["enabled"]:
+            self.workspaces.pop(key, None)
+            return None
+        current = {(kind, ident) for kind in ("attention", "completed") for ident in snapshot[kind]}
+        state = self.workspaces.get(key)
+        if state is None:
+            # First enabled poll establishes a baseline: never replay old tasks.
+            self.workspaces[key] = {"seen": set(current), "pending": set()}
+            return None
+        new = current-state["seen"]
+        state["seen"].update(current)
+        # Native endpoint itself retains at most 128 completion IDs.
+        # Keep active IDs and a bounded tail of previously observed ones.
+        if len(state["seen"])>1024:
+            old = state["seen"]-current
+            state["seen"] = current | set(sorted(old)[-512:])
+        if focused:
+            state["pending"].clear()
+            return None
+        state["pending"].update(new)
+        state["pending"].intersection_update(current)
+        if now-self.last_sent < _NOTIFICATION_GAP or not state["pending"]:
+            return None
+        kind = "attention" if any(item[0]=="attention" for item in state["pending"]) else "completed"
+        group = {item for item in state["pending"] if item[0]==kind}
+        state["pending"].difference_update(group)
+        self.last_sent=now
+        russian = snapshot["language"]=="ru"
+        if kind=="attention":
+            body = ("Требуется твоё внимание." if russian else "A task needs your attention.")
+        else:
+            body = ("Задача завершена." if russian else "A task has finished.")
+        if len(group)>1:
+            body = (("Несколько задач требуют внимания." if russian else "Tasks need your attention.")
+                    if kind=="attention" else ("Несколько задач завершены." if russian else "Tasks have finished."))
+        return {"kind":kind, "title":"AccordCode", "body":body,
+                "sound":snapshot["sound"], "volume":snapshot["volume"]}
+
+
+def _trusted_notification_binary(name):
+    """Only fixed root-owned system executables; never PATH or project binaries."""
+    import stat
+    if name not in ("canberra-gtk-play","gnome-control-center"):
+        return None
+    try:
+        path=Path("/usr/bin")/name
+        real=path.resolve(strict=True)
+        meta=real.stat()
+        if (real.parent not in (Path("/usr/bin"), Path("/bin"))
+                or not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0
+                or meta.st_mode & 0o022 or not os.access(real,os.X_OK)):
+            return None
+        return str(real)
+    except (OSError,RuntimeError):
+        return None
+
+
+def notification_sound_argv(kind, volume):
+    import math
+    executable = _trusted_notification_binary("canberra-gtk-play")
+    if executable is None or kind not in ("attention","completed") or type(volume) is not int or not 1 <= volume <=100:
+        return None
+    # libcanberra volume is dB gain, not system/global mixer volume.
+    level = 20*math.log10(volume/100)
+    sound = "message" if kind=="attention" else "complete"
+    return [executable, "--id="+sound, "--volume="+format(level,".2f")]
+
+
+def _notification_env():
+    # Keep only local display/audio/session context. Never pass provider keys,
+    # proxies, arbitrary loader overrides, project PATH or instructions.
+    names={"HOME","USER","LOGNAME","LANG","LC_ALL","LC_CTYPE","DISPLAY","WAYLAND_DISPLAY",
+           "XAUTHORITY","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","XDG_RUNTIME_DIR",
+           "XDG_CURRENT_DESKTOP","XDG_SESSION_TYPE","DBUS_SESSION_BUS_ADDRESS"}
+    return {**{k:v for k,v in os.environ.items() if k in names},"PATH":"/usr/bin:/bin"}
+
+
+def play_notification_sound(kind, volume):
+    argv=notification_sound_argv(kind,volume)
+    if argv is None:
+        return False
+    try:
+        result=subprocess.run(argv, env=_notification_env(), cwd=Path.home(),
+                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              timeout=5,check=False)
+        return result.returncode==0
+    except (OSError,subprocess.SubprocessError):
+        return False
+
+
+def notification_settings_argv():
+    # GNOME has a standard notifications panel. Hyprland, sway, etc. have
+    # daemon-specific configuration with no uniform safe settings command.
+    desktops=os.environ.get("XDG_CURRENT_DESKTOP","").upper().split(":")
+    binary=_trusted_notification_binary("gnome-control-center")
+    return [binary,"notifications"] if binary and "GNOME" in desktops else None
+
+
+def open_notification_settings():
+    argv=notification_settings_argv()
+    if argv is None:
+        return False
+    try:
+        subprocess.Popen(argv, env=_notification_env(), cwd=Path.home(), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def notification_capabilities():
+    return {"sound":_trusted_notification_binary("canberra-gtk-play") is not None,
+            "system_settings":notification_settings_argv() is not None}
+
+# MCP OAuth is native-only. No browser origin receives tokens, codes or PKCE state.
+# RFC 9728, RFC 8414, RFC 8707, RFC 7636, RFC 8252, RFC 9207.
+import base64
+import hashlib
+import http.client
+import http.server
+import ipaddress
+import secrets
+import socket
+import ssl
+from urllib.parse import urlunsplit, parse_qs
+
+class McpAuthError(Exception):
+    """Only fixed/safe user-facing errors. Never include remote bodies or secrets."""
+
+
+def mcp_native_command(binary, storage, workspace, server_id, action, revision='-', payload=None):
+    if action not in {'status','authorize','bearer','oauth','remove','revoke','refresh','cleanup'} or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',server_id):
+        raise McpAuthError('Invalid native MCP authentication action.')
+    if revision != '-' and not re.fullmatch(r'[0-9a-f]{64}',revision):
+        raise McpAuthError('Invalid MCP configuration revision.')
+    data = b'' if payload is None else (payload.encode('utf-8') if isinstance(payload,str) else json.dumps(payload,separators=(',',':')).encode('utf-8'))
+    try:
+        proc=subprocess.run([binary,'mcp-auth',action,str(storage),str(workspace),server_id,revision],input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120,check=False)
+        if proc.returncode != 0:
+            # Native Rust errors are fixed strings. Do not forward arbitrary subprocess stderr.
+            safe_messages = ('MCP configuration changed; reopen native authentication','MCP OAuth server does not advertise revocation; remove locally instead','MCP token revocation failed; credential remains disabled','MCP token revocation rejected; credential remains disabled','MCP settings are busy; refresh and retry','Trust the workspace before MCP OAuth','MCP credential exceeds OS keyring helper limit','MCP OAuth token audience or issuer mismatch','Cannot store MCP credential in OS keyring','MCP credential already expired','Invalid or misbound MCP credential','MCP secure credential unavailable','MCP secure credential missing; sign in again','MCP refresh failed; server remains disabled; sign in again','MCP refresh rejected; server remains disabled; sign in again','MCP refresh audience mismatch','MCP refresh response granted unexpected scope','MCP OAuth refused a private or non-public address','MCP OAuth DNS lookup failed','MCP OAuth DNS lookup timed out','MCP OAuth destination requires HTTPS','MCP cleanup ledger unavailable','Too many inactive MCP credentials; clean keyring entries first')
+            raw=proc.stderr.decode('utf-8','replace')
+            raise McpAuthError(next((m for m in safe_messages if m in raw),'MCP secure operation failed. Check the keyring and saved configuration.'))
+        if len(proc.stdout)>16384: raise McpAuthError('Invalid MCP authentication status.')
+        result=json.loads(proc.stdout)
+        if not isinstance(result,dict) or result.get('id')!=server_id or not re.fullmatch(r'[0-9a-f]{64}',result.get('revision','')):
+            raise McpAuthError('Invalid MCP authentication status.')
+        # Allowlist response fields; never pass through an unexpected field.
+        return {key:result[key] for key in ('id','endpoint','revision','enabled','state','kind','expires_at','revocable','refreshable','trusted','cleanup_pending','legacy_detached') if key in result}
+    except (OSError,ValueError,TypeError,subprocess.TimeoutExpired):
+        raise McpAuthError('MCP secure credential service unavailable; reopen Settings to verify status.') from None
+
+
+def _mcp_cancel(cancel):
+    if cancel is not None and cancel.is_set(): raise McpAuthError('MCP OAuth cancelled.')
+
+
+# OAuth network policy v3. Keep the explicit deny ranges in sync with Rust
+# mcp_auth::address_allowed; shared regression vectors enforce parity.
+_MCP_DENY4=tuple(ipaddress.ip_network(v) for v in ('0.0.0.0/8','10.0.0.0/8','100.64.0.0/10','127.0.0.0/8','169.254.0.0/16','172.16.0.0/12','192.0.0.0/24','192.0.2.0/24','192.88.99.0/24','192.168.0.0/16','198.18.0.0/15','198.51.100.0/24','203.0.113.0/24','224.0.0.0/4','240.0.0.0/4'))
+_MCP_DENY6=tuple(ipaddress.ip_network(v) for v in ('2001::/23','2001:db8::/32','2002::/16','3fff::/20'))
+_MCP_PUBLIC6=ipaddress.ip_network('2000::/3')
+def _mcp_ip_allowed(address,allow_loopback=False):
+    try:ip=ipaddress.ip_address(address)
+    except ValueError:return False
+    if ip.version==4:return (allow_loopback and ip in ipaddress.ip_network('127.0.0.0/8')) or not any(ip in net for net in _MCP_DENY4)
+    return (allow_loopback and ip==ipaddress.IPv6Address('::1')) or (ip in _MCP_PUBLIC6 and not any(ip in net for net in _MCP_DENY6))
+
+def _mcp_loopback(host):
+    if host=='localhost':return True
+    try:ip=ipaddress.ip_address(host)
+    except ValueError:return False
+    return ip in ipaddress.ip_network('127.0.0.0/8') if ip.version==4 else ip==ipaddress.IPv6Address('::1')
+
+def _mcp_url(raw, *, query=False):
+    if not isinstance(raw,str) or not raw or len(raw)>4096 or any(ord(c)<33 or ord(c)>126 for c in raw) or '\\' in raw or '#' in raw or ('?' in raw and not query):raise McpAuthError('Invalid MCP OAuth URL.')
+    try:u=urlsplit(raw);port=u.port
+    except ValueError:raise McpAuthError('Invalid MCP OAuth URL.') from None
+    if not raw.startswith(('https://','http://')) or u.scheme not in ('https','http') or not u.hostname or '@' in u.netloc or '%' in u.netloc or u.username is not None or u.password is not None or port==0 or u.netloc.endswith(':'):raise McpAuthError('Invalid MCP OAuth URL.')
+    host=u.hostname
+    if not (re.fullmatch(r'\[[0-9A-Fa-f:.]+\](?::[0-9]+)?',u.netloc) if ':' in host else re.fullmatch(r'[A-Za-z0-9.-]+(?::[0-9]+)?',u.netloc)):raise McpAuthError('Invalid MCP OAuth authority.')
+    try:ipaddress.ip_address(host)
+    except ValueError:
+        labels=host.split('.')
+        if len(host)>253 or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',label) for label in labels) or re.fullmatch(r'(?:[0-9]+|0x[0-9a-f]+)',labels[-1]):raise McpAuthError('Invalid MCP OAuth host.') from None
+    if u.scheme!='https' and not _mcp_loopback(host):raise McpAuthError('OAuth requires HTTPS except explicit loopback development.')
+    return u
+
+def _mcp_origin(raw):
+    u=_mcp_url(raw);return (u.scheme,u.hostname,u.port or (443 if u.scheme=='https' else 80))
+
+def _mcp_same_origin(a,b):return _mcp_origin(a)==_mcp_origin(b)
+
+def _mcp_address(host,port,local):
+    # Only explicitly configured literal loopback / localhost can use loopback.
+    # A DNS name resolving to loopback is not a local-development exception.
+    allow_loopback=local and _mcp_loopback(host)
+    if host=='localhost':addresses=['127.0.0.1']
+    else:
+        try:addresses=[str(ipaddress.ip_address(host))]
+        except ValueError:
+            try:addresses=list(dict.fromkeys(r[4][0] for r in socket.getaddrinfo(host,port,type=socket.SOCK_STREAM)))
+            except OSError:raise McpAuthError('MCP OAuth DNS lookup failed.') from None
+    if not addresses:raise McpAuthError('MCP OAuth DNS lookup failed.')
+    if not all(_mcp_ip_allowed(address,allow_loopback) for address in addresses):raise McpAuthError('MCP OAuth refused a private or non-public address.')
+    return addresses[0]
+
+def _mcp_destination(raw,local,cancel=None):
+    _mcp_cancel(cancel);u=_mcp_url(raw);port=u.port or (443 if u.scheme=='https' else 80)
+    if u.scheme=='http' and not (local and _mcp_loopback(u.hostname)):raise McpAuthError('Insecure MCP OAuth endpoint.')
+    address=_mcp_address(u.hostname,port,local);_mcp_cancel(cancel);return u,port,address
+
+
+def _mcp_request(raw, method='GET', form=None, body=None, *, local=False, cancel=None, context=None, headers_only=False):
+    u,port,address=_mcp_destination(raw,local,cancel)
+    conn=None
+    try:
+        if u.scheme=='https':
+            class PinnedTLS(http.client.HTTPSConnection):
+                def connect(self):
+                    sock=socket.create_connection((address,port),timeout=6)
+                    try:self.sock=self._context.wrap_socket(sock,server_hostname=self.host)
+                    except BaseException:sock.close();raise
+            ctx=context or ssl.create_default_context()
+            if ctx.verify_mode!=ssl.CERT_REQUIRED or not ctx.check_hostname: raise McpAuthError('MCP OAuth requires certificate and hostname verification.')
+            conn=PinnedTLS(u.hostname,port,timeout=6,context=ctx)
+        else:
+            class PinnedHTTP(http.client.HTTPConnection):
+                def connect(self):self.sock=socket.create_connection((address,port),timeout=6)
+            conn=PinnedHTTP(u.hostname,port,timeout=6)
+        headers={'Accept':'application/json, text/event-stream','User-Agent':'AccordCode Desktop MCP OAuth'}
+        if form is not None: data=urlencode(form).encode('ascii');headers['Content-Type']='application/x-www-form-urlencoded'
+        elif body is not None: data=json.dumps(body,separators=(',',':')).encode('utf-8');headers['Content-Type']='application/json'
+        else:data=None
+        conn.request(method,urlunsplit(('', '', u.path or '/',u.query,'')),body=data,headers=headers)
+        resp=conn.getresponse();code=resp.status;response_headers=resp.getheaders()
+        _mcp_cancel(cancel)
+        if 300<=code<400: raise McpAuthError('MCP OAuth endpoint redirected; redirects are not followed.')
+        if headers_only or code!=200 and code!=201:return code,response_headers,None
+        if resp.getheader('Content-Type','').split(';',1)[0].strip().lower()!='application/json': raise McpAuthError('MCP OAuth response is not JSON.')
+        end=time.monotonic()+8;chunks=[];size=0
+        while True:
+            _mcp_cancel(cancel)
+            if time.monotonic()>end:raise McpAuthError('MCP OAuth response timed out.')
+            chunk=resp.read1(min(8192,65537-size))
+            if not chunk:break
+            size+=len(chunk)
+            if size>65536:raise McpAuthError('MCP OAuth response is too large.')
+            chunks.append(chunk)
+        def unique_object(pairs):
+            result={}
+            for k,v in pairs:
+                if k in result:raise ValueError('duplicate key')
+                result[k]=v
+            return result
+        try: data=json.loads(b''.join(chunks),object_pairs_hook=unique_object)
+        except (ValueError,UnicodeError):raise McpAuthError('Invalid MCP OAuth JSON response.') from None
+        if not isinstance(data,dict):raise McpAuthError('Invalid MCP OAuth JSON response.')
+        return code,response_headers,data
+    except (OSError,http.client.HTTPException,ssl.SSLError):
+        raise McpAuthError('MCP OAuth network or TLS request failed.') from None
+    finally:
+        if conn:conn.close()
+
+
+def _mcp_well_known(raw,name,oidc=False):
+    u=_mcp_url(raw);path=u.path.rstrip('/')
+    return urlunsplit((u.scheme,u.netloc,(path+'/.well-known/'+name) if oidc else ('/.well-known/'+name+path),'',''))
+
+
+def _mcp_challenge(headers):
+    # Reject ambiguous duplicates; parse quoted parameters, including commas and escapes.
+    from urllib.request import parse_http_list,parse_keqv_list
+    found=[]
+    for name,value in headers:
+        if name.lower()!='www-authenticate':continue
+        match=re.search(r'(?:^|,\s*)Bearer\s+(.+)$',value,re.I)
+        if match:
+            items=parse_http_list(match.group(1));pairs={}
+            for item in items:
+                if '=' not in item:break
+                key,val=item.split('=',1);key=key.strip().lower()
+                if not re.fullmatch(r'[a-z_][a-z0-9_-]*',key):break
+                if key in pairs:raise McpAuthError('Ambiguous MCP OAuth challenge.')
+                parsed=parse_keqv_list([f'{key}={val}']);pairs[key]=parsed[key]
+            found.append(pairs)
+    if len(found)>1:raise McpAuthError('Ambiguous MCP OAuth challenge.')
+    return found[0] if found else {}
+
+
+def _mcp_metadata_array(doc,key,*,required=False,minimum=0,maximum=64,item_limit=1024):
+    if key not in doc:
+        if required:raise McpAuthError('Required MCP OAuth metadata array missing: '+key)
+        return None
+    value=doc[key]
+    if not isinstance(value,list) or not minimum<=len(value)<=maximum or any(not isinstance(v,str) or not re.fullmatch(r'[\x21-\x7e]{1,'+str(item_limit)+r'}',v) for v in value):raise McpAuthError('Invalid MCP OAuth metadata array: '+key)
+    if len(set(value))!=len(value):raise McpAuthError('Duplicate MCP OAuth metadata array entries: '+key)
+    return value
+
+def _mcp_metadata_bool(doc,key):
+    if key not in doc:return False
+    if type(doc[key]) is not bool:raise McpAuthError('Invalid MCP OAuth metadata boolean: '+key)
+    return doc[key]
+
+def _mcp_scopes(value):
+    if not isinstance(value,list) or len(value)>64 or any(not isinstance(v,str) or not re.fullmatch(r'[\x21\x23-\x5B\x5D-\x7E]{1,256}',v) for v in value) or len(set(value))!=len(value):raise McpAuthError('Invalid MCP OAuth scopes.')
+    return value
+
+def _mcp_audience_matches(value,expected):
+    if isinstance(value,str):return value==expected
+    return isinstance(value,list) and 1<=len(value)<=64 and all(isinstance(v,str) and 1<=len(v)<=4096 for v in value) and len(set(value))==len(value) and expected in value
+
+def _mcp_scope_string(value):
+    if not isinstance(value,str):raise McpAuthError('Invalid MCP OAuth scope response.')
+    return _mcp_scopes(value.split())
+
+def _mcp_authorization_base(raw,local,cancel=None):
+    # Strictly no prefilled query, including scope/request/request_uri, encoded
+    # aliases, duplicated parameters, and even an empty '?' delimiter.
+    if isinstance(raw,str) and '?' in raw:raise McpAuthError('MCP authorization endpoint must not contain prefilled query parameters.')
+    u,_,_=_mcp_destination(raw,local,cancel);return u
+
+
+def discover_mcp_oauth(endpoint,cancel=None,context=None):
+    """Explicit discovery only (GET, no credentials or MCP invocation)."""
+    resource=_mcp_url(endpoint);local=_mcp_loopback(resource.hostname)
+    code,headers,_=_mcp_request(endpoint,local=local,cancel=cancel,context=context,headers_only=True)
+    challenge=_mcp_challenge(headers) if code==401 else {}
+    advertised=challenge.get('resource_metadata')
+    if advertised:
+        if not _mcp_same_origin(endpoint,advertised):raise McpAuthError('MCP protected-resource metadata must match the configured origin.')
+        candidates=[advertised]
+    else:candidates=list(dict.fromkeys([_mcp_well_known(endpoint,'oauth-protected-resource'),urlunsplit((resource.scheme,resource.netloc,'/.well-known/oauth-protected-resource','',''))]))
+    metadata=None
+    for candidate in candidates:
+        code,_,data=_mcp_request(candidate,local=local,cancel=cancel,context=context)
+        if code==200:metadata=data;break
+        if code!=404:raise McpAuthError('MCP protected-resource metadata request failed.')
+    if not metadata or metadata.get('resource')!=endpoint:raise McpAuthError('MCP protected-resource metadata does not match the saved endpoint.')
+    issuers=_mcp_metadata_array(metadata,'authorization_servers',required=True,minimum=1,maximum=8,item_limit=4096)
+    # User selects the issuer before authorization-server metadata discovery.
+    for issuer in issuers:_mcp_url(issuer)
+    scopes=_mcp_metadata_array(metadata,'scopes_supported',item_limit=256)
+    return {'endpoint':endpoint,'issuers':issuers,'local':local,'required_scopes':_mcp_scope_string(challenge['scope']) if 'scope' in challenge else [],'scopes':_mcp_scopes(scopes or [])}
+
+
+def discover_mcp_issuer(resource,issuer,cancel=None,context=None):
+    if issuer not in resource['issuers']:raise McpAuthError('MCP authorization server was not advertised.')
+    if resource['local']!=_mcp_loopback(_mcp_url(resource['endpoint']).hostname):raise McpAuthError('MCP OAuth resource policy mismatch.')
+    metadata=None
+    for candidate in (_mcp_well_known(issuer,'oauth-authorization-server'),_mcp_well_known(issuer,'openid-configuration',True)):
+        code,_,data=_mcp_request(candidate,local=resource['local'],cancel=cancel,context=context)
+        if code==200:metadata=data;break
+        if code!=404:raise McpAuthError('MCP authorization metadata request failed.')
+    if not metadata or metadata.get('issuer')!=issuer:raise McpAuthError('MCP authorization issuer mismatch.')
+    pkce=_mcp_metadata_array(metadata,'code_challenge_methods_supported',required=True,minimum=1)
+    responses=_mcp_metadata_array(metadata,'response_types_supported',required=True,minimum=1)
+    grants=_mcp_metadata_array(metadata,'grant_types_supported',minimum=1)
+    methods=_mcp_metadata_array(metadata,'token_endpoint_auth_methods_supported',required=True,minimum=1)
+    if 'S256' not in pkce or 'code' not in responses or (grants is not None and 'authorization_code' not in grants):raise McpAuthError('MCP authorization server does not advertise authorization code with S256 PKCE.')
+    if 'none' not in methods:raise McpAuthError('MCP authorization server does not explicitly advertise public-client none authentication.')
+    issuer_response=_mcp_metadata_bool(metadata,'authorization_response_iss_parameter_supported');cimd=_mcp_metadata_bool(metadata,'client_id_metadata_document_supported')
+    endpoints={}
+    for key in ('authorization_endpoint','token_endpoint','registration_endpoint','revocation_endpoint'):
+        value=metadata.get(key)
+        if value is None and key in ('registration_endpoint','revocation_endpoint'):continue
+        if key=='authorization_endpoint':_mcp_authorization_base(value,resource['local'],cancel)
+        else:_mcp_destination(value,resource['local'],cancel)
+        if not _mcp_same_origin(issuer,value):raise McpAuthError('MCP OAuth endpoint is not on the selected issuer origin.')
+        endpoints[key]=value
+    return {**resource,**endpoints,'issuer':issuer,'issuer_response':issuer_response,'cimd':cimd}
+
+
+class _McpCallback(http.server.HTTPServer):
+    allow_reuse_address=False
+    def get_request(self):
+        connection,address=super().get_request();connection.settimeout(1.0);return connection,address
+
+
+class _McpCallbackHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*_):pass
+    def do_GET(self):
+        attempt=self.server.attempt
+        result=None;valid=False
+        try:
+            raw=urlsplit(self.path)
+            params=parse_qs(raw.query,strict_parsing=True,max_num_fields=12,keep_blank_values=True)
+            correct=not raw.netloc and raw.path==attempt.path and self.headers.get_all('Host')==[attempt.host] and len(self.path)<=8192 and params.get('state')==[attempt.state]
+            if correct:
+                valid=True
+                if any(len(v)!=1 for v in params.values()) or ('iss' in params and params['iss'][0]!=attempt.discovery['issuer']) or (attempt.discovery['issuer_response'] and 'iss' not in params):result=('error','MCP OAuth callback issuer or parameters mismatch.')
+                elif 'error' in params:result=('error','MCP OAuth consent denied or authorization failed.')
+                elif len(params.get('code',[]))!=1 or not params['code'][0] or len(params['code'][0])>4096:result=('error','Invalid MCP authorization code.')
+                else:result=('code',params['code'][0])
+        except (ValueError,TypeError):pass
+        if valid and attempt.callback is None:attempt.callback=result
+        body=b'AccordCode received the response. You can close this tab.' if valid else b'Invalid callback. Return to the authorization tab.'
+        try:
+            self.send_response(200 if valid else 400);self.send_header('Content-Type','text/plain; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'none'");self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+        except (OSError,ConnectionError):pass
+
+
+class McpOAuthAttempt:
+    def __init__(self,discovery,client_id,scopes,cancel=None,context=None):
+        self.discovery=discovery;self.context=context; self.callback=None;self.server=None
+        if discovery['local']!=_mcp_loopback(_mcp_url(discovery['endpoint']).hostname):raise McpAuthError('MCP OAuth resource policy mismatch.')
+        self.state=secrets.token_urlsafe(32);self.verifier=secrets.token_urlsafe(48)
+        self.path='/mcp/oauth/callback/'+hashlib.sha256(discovery['issuer'].encode()).hexdigest()[:16]
+        self.scopes=_mcp_scopes(scopes)
+        if not set(discovery['required_scopes']).issubset(self.scopes):raise McpAuthError('Requested scopes must include required MCP scopes.')
+        if discovery['scopes'] and not set(self.scopes).issubset(set(discovery['scopes'])|set(discovery['required_scopes'])):raise McpAuthError('Requested scope was not advertised.')
+        _mcp_authorization_base(discovery['authorization_endpoint'],discovery['local'],cancel)
+        try:
+            self.server=_McpCallback(('127.0.0.1',0),_McpCallbackHandler);self.server.timeout=0.25;self.server.attempt=self
+            self.host=f'127.0.0.1:{self.server.server_port}';self.redirect='http://'+self.host+self.path
+            if not client_id:
+                registration=discovery.get('registration_endpoint')
+                if not registration:raise McpAuthError('Enter your registered public-client ID; registration is not advertised.')
+                code,_,data=_mcp_request(registration,'POST',body={'client_name':'AccordCode Desktop','application_type':'native','redirect_uris':[self.redirect],'grant_types':['authorization_code'],'response_types':['code'],'token_endpoint_auth_method':'none'},local=discovery['local'],cancel=cancel,context=context)
+                if code not in (200,201) or not data or data.get('client_secret') or data.get('token_endpoint_auth_method')!='none' or _mcp_metadata_array(data,'redirect_uris',required=True,minimum=1,item_limit=4096)!=[self.redirect]:raise McpAuthError('MCP public-client registration failed or returned incompatible redirect/credentials.')
+                for key,expected in [('grant_types','authorization_code'),('response_types','code')]:
+                    advertised=_mcp_metadata_array(data,key,minimum=1)
+                    if advertised is not None and expected not in advertised:raise McpAuthError('MCP public-client registration returned incompatible metadata.')
+                client_id=data.get('client_id')
+            if not isinstance(client_id,str) or not re.fullmatch(r'[\x21-\x7E]{1,1024}',client_id):raise McpAuthError('Invalid registered MCP public-client ID.')
+            if client_id.startswith('https://'):
+                if not discovery['cimd']:raise McpAuthError('Issuer does not advertise Client ID Metadata Documents.')
+                code,_,document=_mcp_request(client_id,local=discovery['local'],cancel=cancel,context=context)
+                if code!=200 or not document or document.get('client_id')!=client_id or document.get('token_endpoint_auth_method')!='none' or 'authorization_code' not in _mcp_metadata_array(document,'grant_types',required=True,minimum=1):raise McpAuthError('Invalid public-client metadata document.')
+                if not any(self._registered_redirect(r) for r in _mcp_metadata_array(document,'redirect_uris',required=True,minimum=1,item_limit=4096)):raise McpAuthError('Client metadata redirect does not match the native callback.')
+            self.client_id=client_id
+            u=_mcp_authorization_base(discovery['authorization_endpoint'],discovery['local'],cancel)
+            params={'response_type':'code','client_id':client_id,'redirect_uri':self.redirect,'state':self.state,'code_challenge':base64.urlsafe_b64encode(hashlib.sha256(self.verifier.encode()).digest()).decode().rstrip('='),'code_challenge_method':'S256','resource':discovery['endpoint']}
+            if self.scopes:params['scope']=' '.join(self.scopes)
+            self.authorization_url=urlunsplit((u.scheme,u.netloc,u.path,urlencode(params),''))
+        except BaseException:
+            self.close();raise
+    def validate_browser_destination(self,cancel=None):
+        # Revalidate initial browser destination immediately before external handoff.
+        _mcp_authorization_base(self.discovery['authorization_endpoint'],self.discovery['local'],cancel)
+        return self.authorization_url
+    def _registered_redirect(self,raw):
+        try:
+            registered=urlsplit(raw);actual=urlsplit(self.redirect)
+            return registered.scheme==actual.scheme and registered.hostname==actual.hostname and registered.path==actual.path and not registered.query and not registered.fragment and registered.username is None and registered.password is None and (registered.port is None or registered.port==actual.port)
+        except ValueError:return False
+    def close(self):
+        if self.server:self.server.server_close();self.server=None
+        self.state='';self.verifier=''
+    def finish(self,cancel=None,timeout=180):
+        try:
+            deadline=time.monotonic()+timeout
+            while self.callback is None:
+                _mcp_cancel(cancel)
+                if time.monotonic()>=deadline:raise McpAuthError('MCP OAuth callback expired.')
+                self.server.handle_request()
+            _mcp_cancel(cancel);status,value=self.callback
+            if status!='code':raise McpAuthError(value)
+            code,_,data=_mcp_request(self.discovery['token_endpoint'],'POST',form={'grant_type':'authorization_code','code':value,'redirect_uri':self.redirect,'client_id':self.client_id,'code_verifier':self.verifier,'resource':self.discovery['endpoint']},local=self.discovery['local'],cancel=cancel,context=self.context)
+            _mcp_cancel(cancel)
+            if code!=200 or not data or str(data.get('token_type','')).lower()!='bearer':raise McpAuthError('MCP authorization-code exchange rejected.')
+            token=data.get('access_token');refresh=data.get('refresh_token');expiry=data.get('expires_in')
+            if not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9._~+/=-]{16,6144}',token) or (refresh is not None and (not isinstance(refresh,str) or not re.fullmatch(r'[A-Za-z0-9._~+/=-]{16,6144}',refresh))):raise McpAuthError('Invalid MCP OAuth token response.')
+            if type(expiry) is not int or not 6<=expiry<=31536000:raise McpAuthError('MCP OAuth response lacks a usable expiry.')
+            for key in ('resource','audience','aud'):
+                if key in data and not _mcp_audience_matches(data[key],self.discovery['endpoint']):raise McpAuthError('MCP OAuth response audience mismatch.')
+            if self.scopes and 'scope' in data and not set(_mcp_scope_string(data['scope'])).issubset(self.scopes):raise McpAuthError('MCP OAuth response granted unexpected scope.')
+            # Negative-only check on JWT claims; the resource server validates signature/audience.
+            parts=token.split('.')
+            if len(parts)==3:
+                try: claims=json.loads(base64.urlsafe_b64decode(parts[1]+'='*(-len(parts[1])%4)))
+                except (ValueError,UnicodeError):claims={}
+                if isinstance(claims,dict):
+                    aud=claims.get('aud');iss=claims.get('iss')
+                    if ('aud' in claims and not _mcp_audience_matches(aud,self.discovery['endpoint'])) or (iss is not None and iss!=self.discovery['issuer']):raise McpAuthError('MCP OAuth token audience or issuer mismatch.')
+                    if type(claims.get('exp')) is int:expiry=min(expiry,claims['exp']-int(time.time()))
+            if expiry<=5:raise McpAuthError('MCP OAuth token already expired.')
+            return {'kind':'oauth','access_token':token,'refresh_token':refresh,'resource':self.discovery['endpoint'],'issuer':self.discovery['issuer'],'client_id':self.client_id,'expires_at':int(time.time())+expiry,'revocation_endpoint':self.discovery.get('revocation_endpoint'),'token_endpoint':self.discovery['token_endpoint'],'scopes':_mcp_scope_string(data['scope']) if 'scope' in data else (self.scopes or None)}
+        finally:self.close()

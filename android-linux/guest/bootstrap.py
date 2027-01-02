@@ -334,12 +334,19 @@ def run_api(req):
         with os.fdopen(fd, "w") as f:
             f.write(req["token"] + "\n")
         threading.Thread(target=bridge.serve_forever, daemon=True).start()
-        cmd = [ENGINE, "serve", "--storage", str(HOME / ".local/share/accordcode/connections"),
+        # Android's native chat owns provider inference. The guest keeps its
+        # original storage and workspace but exposes only the execution broker.
+        # Workspace trust remains an explicit owner action, never a boot grant.
+        cmd = [ENGINE, "serve", "--execution-only", "--storage", str(HOME / ".local/share/accordcode/connections"),
                "--cwd", str(path), "--host", "127.0.0.1", "--port", "8787", "--token-file", str(token_file),
                ]
-        # This choice arrives solely over the native owner's virtio boot
-        # channel. Web/API prompts cannot elevate it; restart to revoke.
-        cmd += ["--full-access"] if req.get("full_access", False) else ["--sandbox", "workspace-write", "--no-network"]
+        # Execution-only never exposes the previous full-access runner,
+        # even if an older APK saved that opt-in. Keep the saved preference
+        # untouched, but the broker is restricted to this workspace.
+        # Ordinary broker shell operations independently enforce no-network.
+        # Only owner-configured, explicitly approved MCP servers may use
+        # their existing network-aware transport; no model inference route.
+        cmd += ["--sandbox", "workspace-write"]
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 180
@@ -360,6 +367,11 @@ def run_api(req):
                                     headers={"Authorization": "Bearer " + req["token"]}), timeout=2) as authenticated:
                                 if authenticated.status != 200 or json.load(authenticated).get("role") != "admin":
                                     raise RuntimeError("API authentication failed")
+                            with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8787/api/v1/execution/capabilities",
+                                    headers={"Authorization": "Bearer " + req["token"]}), timeout=3) as capabilities:
+                                available = json.load(capabilities)
+                                if capabilities.status != 200 or available.get("workspace") != str(path) or not isinstance(available.get("available"), bool):
+                                    raise RuntimeError("Execution broker readiness check failed")
                             if expected_upgrade_hash() is not None:
                                 with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8787/api/v1/version",
                                         headers={"Authorization": "Bearer " + req["token"]}), timeout=3) as version:

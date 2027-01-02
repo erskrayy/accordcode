@@ -81,7 +81,7 @@ impl Question {
 pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: NAME.into(),
-        description: "Ask the local user one genuine clarification when their decision is needed. Present 2–5 short distinct options; they may also type their own answer. Call this tool alone and wait for its result before acting on the choice. Never request passwords, secrets, or authorization for dangerous actions; normal tool permissions still apply. If the question expires or the user stops, the run stops without choosing for them.".into(),
+        description: "Ask the local user only when a necessary decision is genuinely unresolved after inspecting available context, or when the user explicitly requests a choice. Do not reconfirm an unambiguous user request or ask whether to carry out an already requested exact edit/deletion; the actual tool permission dialog handles action approval. Use sensible defaults for reversible details. Present 2–5 distinct options; call alone and wait for the answer. Never request secrets or use a question to bypass action permissions. If the question expires or the user stops, the run stops without choosing for them.".into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["question","options"],
             "properties":{"question":{"type":"string","minLength":1,"maxLength":MAX_PROMPT},
                 "options":{"type":"array","minItems":2,"maxItems":5,"items":{"type":"object","additionalProperties":false,

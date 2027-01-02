@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "desktop"))
-from desktop import Desktop, GLib, Gtk, WebKit2  # noqa: E402
+from desktop import workspace_view, Desktop, GLib, Gtk, WebKit2  # noqa: E402
 
 
 def main():
@@ -21,6 +21,10 @@ def main():
         storage, work = temp / "storage", temp / "project"
         storage.mkdir(mode=0o700)
         work.mkdir(mode=0o700)
+        theme = os.environ.get("ACCORDCODE_TEST_THEME", "dark")
+        if theme not in ("dark", "glass", "oled"):
+            raise ValueError("Unsupported native fixture theme")
+        (storage / "desktop-preferences.json").write_text(json.dumps({"theme": theme}))
         (storage / "connections.json").write_text(json.dumps({
             "version": 1, "connections": [{"id": "fixture", "name": "Fixture",
             "base_url": "http://127.0.0.1:9/v1", "protocol": "open_ai_chat_completions",
@@ -66,12 +70,23 @@ def main():
             directory = os.environ.get("ACCORDCODE_SCREENSHOTS")
             if directory:
                 import gi
-                gi.require_foreign("cairo")
                 output = Path(directory)
                 output.mkdir(parents=True, exist_ok=True)
                 # Snapshot the actual WebKitGTK view after its layout/paint.
                 GLib.timeout_add(400, loop.quit)
                 loop.run()
+                try:
+                    gi.require_foreign("cairo")
+                except ImportError:
+                    # Some minimal GTK QA environments ship GdkPixbuf but not
+                    # the Python cairo bridge. Capture the actual native window.
+                    from gi.repository import Gdk
+                    pixels = Gdk.pixbuf_get_from_window(window.get_window(), 0, 0,
+                        window.get_allocated_width(), window.get_allocated_height())
+                    if pixels is None:
+                        raise RuntimeError("Native GTK window capture failed")
+                    pixels.savev(str(output / name), "png", [], [])
+                    return
                 outcome = []
                 def snapshot_done(widget, response):
                     try:
@@ -91,10 +106,16 @@ def main():
         try:
             app.new(work)
             window = next(iter(app.windows))
-            view = window.get_child()
+            view = workspace_view(window)
             expect("!document.querySelector('#app-shell').hidden && document.querySelector('#model-select option')?.textContent === 'fixture-model'")
             expect("!!document.querySelector('.work-mascot').getBoundingClientRect().width && document.querySelector('#send-btn').disabled")
             expect("document.documentElement.dataset.season === ((new Date().getMonth()===11||new Date().getMonth()<2)?'winter':'none')")
+            expect(f"document.documentElement.dataset.theme === {json.dumps(theme)}")
+            expect("document.querySelector('.home-greeting').getBoundingClientRect().height>0 && document.querySelector('.work-mascot').getBoundingClientRect().y<innerHeight*0.65")
+            expect("document.querySelector('#sidebar-settings-icon').getBoundingClientRect().width>0")
+            if theme in ("oled", "glass"):
+                expect("document.querySelector('#composer-project').getBoundingClientRect().bottom <= document.querySelector('#prompt-input').getBoundingClientRect().top")
+                expect("document.querySelector('#model-open').getBoundingClientRect().left < document.querySelector('#mode-open').getBoundingClientRect().left")
             capture("native-start.png")
             expect("!document.querySelector('#mode-top') && document.querySelector('#model-provider').textContent === 'Fixture'")
             evaluate("document.querySelector('#model-open').click(); true")
@@ -123,13 +144,12 @@ def main():
             capture("native-context.png")
             evaluate("document.querySelector('#context-open').click(); true")
             evaluate("document.querySelector('#profile').click(); true")
-            expect("document.querySelector('#account-menu').matches(':popover-open') || document.querySelector('#account-menu').classList.contains('fallback-open')")
+            expect("document.querySelector('#settings').open && document.querySelector('#profile').classList.contains('direct-settings')")
             capture("native-profile.png")
-            evaluate("document.querySelector('#settings-open').click(); true")
             expect("document.querySelector('#settings').open && document.querySelectorAll('#settings-nav [data-page]').length >= 10")
             capture("native-settings.png")
             evaluate("document.querySelector('#settings-nav [data-page=connections]').click(); true")
-            expect("JSON.stringify([...document.querySelectorAll('.connection-tools a')].map(a=>a.getAttribute('href')))===JSON.stringify(['accordcode://connections/chatgpt','accordcode://connections/new','accordcode://connections/oauth','accordcode://clients'])")
+            expect("document.querySelectorAll('.provider-icon').length===9 && [...document.querySelectorAll('.provider-icon')].every(a=>a.querySelector('svg')&&a.getAttribute('aria-label')&&!a.textContent.trim()) && !!document.querySelector('.provider-icon[href=\"accordcode://connections/new/gemini\"]')")
             expect("document.querySelector('.connection-card code')?.textContent === 'fixture-model'")
             capture("native-connections.png")
             window.resize(390, 720)

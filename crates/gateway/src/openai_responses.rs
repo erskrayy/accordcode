@@ -97,6 +97,88 @@ pub(crate) fn plan_body(request: &NormalizedRequest) -> Result<Value> {
     Ok(body)
 }
 
+// The Plan stream may include documented citation metadata alongside text.
+// This client renders the plain output text; it never uses annotation data to
+// make a request, read a file, run a tool, or grant permission.
+fn plan_annotation(value: &Value) -> bool {
+    value.is_null()
+        || value.as_object().is_some_and(|object| {
+            object.len() <= 16
+                && matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some(
+                        "file_citation" | "url_citation" | "container_file_citation" | "file_path"
+                    )
+                )
+                && object.values().all(|field| match field {
+                    Value::String(value) => value.len() <= 8192,
+                    Value::Number(_) | Value::Null | Value::Bool(_) => true,
+                    _ => false,
+                })
+        })
+}
+
+fn annotations_supported(part: &Value, plan: bool) -> bool {
+    match part.get("annotations") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(values)) => {
+            values.is_empty()
+                || (plan && values.len() <= 1024 && values.iter().all(plan_annotation))
+        }
+        Some(_) => false,
+    }
+}
+
+fn plan_unsupported_at(stage: &'static str) -> accordcode_domain::AccordError {
+    let mut error = unsupported();
+    error.message = format!(
+        "ChatGPT plan unsupported Responses event or shape at {stage}. No automatic replay."
+    );
+    error
+}
+
+// Only ignore unknown metadata events that cannot introduce or modify any of
+// the output items. A validated response.completed is still mandatory, and
+// all output items, texts, usage and local function calls are checked there.
+fn plan_inert_event(kind: &str, value: &Value) -> bool {
+    kind.starts_with("response.")
+        && kind.len() <= 80
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'.' | b'_'))
+        && ![
+            "error",
+            "fail",
+            "incomplete",
+            "cancel",
+            "refusal",
+            "tool",
+            "call",
+            "output",
+            "content",
+            "reasoning",
+            "done",
+            "complete",
+        ]
+        .iter()
+        .any(|part| kind.contains(part))
+        && ![
+            "item",
+            "item_id",
+            "output_index",
+            "content_index",
+            "delta",
+            "text",
+            "error",
+            "arguments",
+            "name",
+            "call_id",
+            "response",
+        ]
+        .iter()
+        .any(|field| value.get(*field).is_some())
+}
+
 struct Part {
     block_index: u32,
     text: String,
@@ -183,11 +265,13 @@ impl Item {
                         .ok_or_else(invalid_stream)?;
                     if text(final_part, "type")? != "output_text"
                         || text(final_part, "text")? != part.text
-                        || final_part["annotations"]
-                            .as_array()
-                            .is_some_and(|values| !values.is_empty())
+                        || !annotations_supported(final_part, plan)
                     {
-                        return Err(unsupported());
+                        return Err(if plan {
+                            plan_unsupported_at("final message content")
+                        } else {
+                            unsupported()
+                        });
                     }
                 }
             }
@@ -275,7 +359,11 @@ impl Decoder {
                                 .as_array()
                                 .is_none_or(|parts| !parts.is_empty())
                         {
-                            return Err(unsupported());
+                            return Err(if self.plan {
+                                plan_unsupported_at("message item start")
+                            } else {
+                                unsupported()
+                            });
                         }
                         ItemContent::Message(BTreeMap::new())
                     }
@@ -284,7 +372,7 @@ impl Decoder {
                             && (item["namespace"].as_str() != Some(TOOL_NAMESPACE)
                                 || !item["name"].as_str().is_some_and(valid_tool_name))
                         {
-                            return Err(unsupported());
+                            return Err(plan_unsupported_at("function namespace"));
                         }
                         let block_index = self.block()?;
                         let mut tool = ToolCall {
@@ -305,14 +393,24 @@ impl Decoder {
                             .as_array()
                             .is_none_or(|parts| !parts.is_empty())
                         {
-                            return Err(unsupported());
+                            return Err(if self.plan {
+                                plan_unsupported_at("reasoning item start")
+                            } else {
+                                unsupported()
+                            });
                         }
                         ItemContent::Reasoning {
                             block_index: self.block()?,
                             parts: Vec::new(),
                         }
                     }
-                    _ => return Err(unsupported()),
+                    _ => {
+                        return Err(if self.plan {
+                            plan_unsupported_at("output item type")
+                        } else {
+                            unsupported()
+                        });
+                    }
                 };
                 self.items.insert(
                     output_index,
@@ -323,17 +421,47 @@ impl Decoder {
                     },
                 );
             }
+            "response.output_text.annotation.added" if self.plan => {
+                let content_index = index(&value, "content_index")?;
+                let annotation_index = index(&value, "annotation_index")?;
+                let ItemContent::Message(parts) = &mut self.item(&value)?.content else {
+                    return Err(invalid_stream());
+                };
+                if annotation_index >= 1024
+                    || !parts.contains_key(&content_index)
+                    || !plan_annotation(&value["annotation"])
+                {
+                    return Err(plan_unsupported_at("output text annotation"));
+                }
+            }
+            "response.reasoning_text.delta" | "response.reasoning_text.done" if self.plan => {
+                let content_index = index(&value, "content_index")?;
+                if content_index >= 1024
+                    || !matches!(&self.item(&value)?.content, ItemContent::Reasoning { .. })
+                {
+                    return Err(invalid_stream());
+                }
+                // Raw reasoning is not normalized or persisted; supported public
+                // summaries still use the existing reasoning summary events.
+                let field = if kind.ends_with(".delta") {
+                    "delta"
+                } else {
+                    "text"
+                };
+                let _ = text(&value, field)?;
+            }
             "response.content_part.added" => {
                 let content_index = index(&value, "content_index")?;
                 let part = &value["part"];
                 if text(part, "type")? != "output_text"
                     || !text(part, "text")?.is_empty()
-                    || part
-                        .get("annotations")
-                        .and_then(Value::as_array)
-                        .is_some_and(|values| !values.is_empty())
+                    || !annotations_supported(part, self.plan)
                 {
-                    return Err(unsupported());
+                    return Err(if self.plan {
+                        plan_unsupported_at("content part start")
+                    } else {
+                        unsupported()
+                    });
                 }
                 let block_index = self.block()?;
                 let ItemContent::Message(parts) = &mut self.item(&value)?.content else {
@@ -463,11 +591,13 @@ impl Decoder {
                 if !part.ended
                     || text(&value["part"], "type")? != "output_text"
                     || text(&value["part"], "text")? != part.text
-                    || value["part"]["annotations"]
-                        .as_array()
-                        .is_some_and(|values| !values.is_empty())
+                    || !annotations_supported(&value["part"], self.plan)
                 {
-                    return Err(unsupported());
+                    return Err(if self.plan {
+                        plan_unsupported_at("content part completion")
+                    } else {
+                        unsupported()
+                    });
                 }
             }
             "response.output_item.done" => {
@@ -540,6 +670,10 @@ impl Decoder {
                     cache_write_tokens: 0,
                 }));
                 events.push(StreamEvent::Finished(reason));
+            }
+            _ if self.plan && plan_inert_event(kind, &value) => {}
+            _ if self.plan => {
+                return Err(plan_unsupported_at("unknown or unsupported output event"));
             }
             _ => return Err(unsupported()),
         }
@@ -659,6 +793,75 @@ mod plan_tests {
                 .iter()
                 .any(|event| matches!(event, StreamEvent::Finished(FinishReason::ToolUse)))
         );
+    }
+
+    #[test]
+    fn plan_greeting_completes_despite_inert_metadata_and_annotations() {
+        let frame = |value: Value| Frame {
+            event: String::new(),
+            data: value.to_string(),
+        };
+        let annotation = json!({"type":"url_citation","url":"https://example.com","title":"Example","start_index":0,"end_index":6});
+        let part =
+            json!({"type":"output_text","text":"Привет!","annotations":[annotation.clone()]});
+        let item = json!({"id":"m","type":"message","role":"assistant","content":[part.clone()]});
+        let events = [
+            json!({"type":"response.created","response":{"id":"r","status":"in_progress"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message","role":"assistant","content":[]}}),
+            json!({"type":"response.content_part.added","output_index":0,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+            json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","content_index":0,"delta":"Привет!"}),
+            json!({"type":"response.output_text.annotation.added","output_index":0,"item_id":"m","content_index":0,"annotation_index":0,"annotation":annotation}),
+            json!({"type":"response.rate_limits.updated","rate_limits":[]}),
+            json!({"type":"response.output_text.done","output_index":0,"item_id":"m","content_index":0,"text":"Привет!"}),
+            json!({"type":"response.content_part.done","output_index":0,"item_id":"m","content_index":0,"part":part}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item.clone()}),
+            json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[item],"usage":{"input_tokens":8,"output_tokens":3}}}),
+        ];
+        let mut decoder = Decoder::plan();
+        let mut result = Vec::new();
+        for event in events {
+            result.extend(decoder.push(&frame(event)).unwrap());
+        }
+        assert_eq!(result.iter().filter(|event| matches!(event, StreamEvent::TextDelta { text, .. } if text == "Привет!")).count(), 1);
+        assert!(matches!(
+            result.last(),
+            Some(StreamEvent::Finished(FinishReason::Stop))
+        ));
+        assert!(
+            result.iter().any(
+                |e| matches!(e,StreamEvent::Usage(u) if u.input_tokens==8 && u.output_tokens==3)
+            )
+        );
+        assert!(
+            !result
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolStart { .. }))
+        );
+    }
+
+    #[test]
+    fn plan_rejects_unknown_output_and_does_not_expose_raw_reasoning() {
+        let frame = |value: Value| Frame {
+            event: String::new(),
+            data: value.to_string(),
+        };
+        assert!(
+            Decoder::plan()
+                .push(&frame(json!({"type":"response.unknown_tool_call"})))
+                .is_err()
+        );
+        assert!(
+            Decoder::plan()
+                .push(&frame(
+                    json!({"type":"response.unknown_info","item_id":"m"})
+                ))
+                .is_err()
+        );
+        let mut decoder = Decoder::plan();
+        decoder.push(&frame(json!({"type":"response.output_item.added","output_index":0,"item":{"id":"r","type":"reasoning","summary":[]}}))).unwrap();
+        let event = decoder.push(&frame(json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"r","content_index":0,"delta":"private reasoning"}))).unwrap();
+        assert!(event.is_empty());
+        assert!(decoder.push(&frame(json!({"type":"response.reasoning_text.done","output_index":0,"item_id":"r","content_index":0,"text":"private reasoning"}))).unwrap().is_empty());
     }
 
     #[test]

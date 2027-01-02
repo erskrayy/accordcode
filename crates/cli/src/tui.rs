@@ -2002,6 +2002,8 @@ impl App {
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
+            ReasoningEffort::Xhigh => "xhigh",
+            ReasoningEffort::Max => "max",
         }
         .to_owned()
     }
@@ -2012,13 +2014,21 @@ impl App {
                 ReasoningEffort::Auto => ReasoningEffort::Low,
                 ReasoningEffort::Low => ReasoningEffort::Medium,
                 ReasoningEffort::Medium => ReasoningEffort::High,
-                ReasoningEffort::High => ReasoningEffort::Auto,
+                ReasoningEffort::High | ReasoningEffort::Xhigh | ReasoningEffort::Max => {
+                    ReasoningEffort::Auto
+                }
             },
             "auto" => ReasoningEffort::Auto,
             "low" => ReasoningEffort::Low,
             "medium" => ReasoningEffort::Medium,
             "high" => ReasoningEffort::High,
-            _ => return Err(AccordError::invalid("Use /reasoning auto|low|medium|high")),
+            "xhigh" => ReasoningEffort::Xhigh,
+            "max" => ReasoningEffort::Max,
+            _ => {
+                return Err(AccordError::invalid(
+                    "Use /reasoning auto|low|medium|high|xhigh|max",
+                ));
+            }
         };
         let previous = self.config.reasoning_effort;
         self.config.reasoning_effort = level;

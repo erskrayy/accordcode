@@ -23,7 +23,7 @@ final class BootDiagnostics {
         catch(IOException ignored){}
     }
     synchronized void event(Enum<?> e,long now){
-        if(!(e instanceof Event||e instanceof GuestBootConsole.Stage||e instanceof GuestBootConsole.Issue||e instanceof GuestBootConsole.Evidence))return;
+        if(!(e instanceof Event||e instanceof LinuxFailure.Stage||e instanceof GuestBootConsole.Stage||e instanceof GuestBootConsole.Issue||e instanceof GuestBootConsole.Evidence))return;
         String line=String.format(Locale.ROOT,"%8d ms  %s\n",Math.max(0,now-began),e.name());
         byte[] bytes=line.getBytes(StandardCharsets.US_ASCII);
         try{

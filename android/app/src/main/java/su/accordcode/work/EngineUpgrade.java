@@ -20,9 +20,16 @@ final class EngineUpgrade {
     static final String PREVIOUS_FINAL_QA_SHA="41870273a2f58662cd48ccffcb0cef09a66152e069ca5f9cbdd5f0f82b6bfce7";
     static final String PREVIOUS_DUO_QA_SHA="fc2ca6816f00a84a45789429194dfb6b4d32f973ba9b840e5392414dd097e2ae";
     static final String PREVIOUS_DUO_10018_SHA="c3b0b07c6174f3ef8fc6b6808adf6c4c45b5d255433ba7613b29ba184b52ac13";
+    // Previous signed private harness QA APKs (10029 and 10030 share the engine).
+    static final String PREVIOUS_10020_QA_SHA="dd832897115a8086dd26297c15185e0f7c0b7d03999758600cdd45bb30beeda8";
+    static final String PREVIOUS_10027_QA_SHA="dd6783bc2ba6012d8564662b713e68a474728986dbdf70619b89bfc55b7cdb83";
+    static final String PREVIOUS_10030_QA_SHA="317ce696a0a913c8b0736d28fa20cf8468e44204fa932678b0e904a23ddd3e6c";
+    // Signed private QA10035 APK SHA-256 93dcb7391ca7697a94e1f0fc48c848795cafadbea38f5bfc312aba40b2841aa2.
+    // The verified embedded engine and prepared-image manifest agree on this pin.
+    static final String PREVIOUS_10035_QA_SHA="10f10dbe0cb1cfe7288fd4e625ceeeac692a6c3610d663f9fe42f511eb2d1044";
     static final String TARGET_VERSION="0.0.1";
     static boolean trustedPrevious(String oldHash,String targetHash){
-        return oldHash!=null&&targetHash!=null&&targetHash.matches("[0-9a-f]{64}")&&(oldHash.equals(targetHash)||oldHash.equals(PREVIOUS_SHA)||oldHash.equals(PREVIOUS_105_SHA)||oldHash.equals(PREVIOUS_107_SHA)||oldHash.equals(PREVIOUS_001_SHA)||oldHash.equals(PREVIOUS_HARNESS_QA_SHA)||oldHash.equals(PREVIOUS_REDESIGN_QA_SHA)||oldHash.equals(PREVIOUS_FULL_QA_SHA)||oldHash.equals(PREVIOUS_OAUTH_QA_SHA)||oldHash.equals(PREVIOUS_FINAL_QA_SHA)||oldHash.equals(PREVIOUS_DUO_QA_SHA)||oldHash.equals(PREVIOUS_DUO_10018_SHA));
+        return oldHash!=null&&targetHash!=null&&targetHash.matches("[0-9a-f]{64}")&&(oldHash.equals(targetHash)||oldHash.equals(PREVIOUS_SHA)||oldHash.equals(PREVIOUS_105_SHA)||oldHash.equals(PREVIOUS_107_SHA)||oldHash.equals(PREVIOUS_001_SHA)||oldHash.equals(PREVIOUS_HARNESS_QA_SHA)||oldHash.equals(PREVIOUS_REDESIGN_QA_SHA)||oldHash.equals(PREVIOUS_FULL_QA_SHA)||oldHash.equals(PREVIOUS_OAUTH_QA_SHA)||oldHash.equals(PREVIOUS_FINAL_QA_SHA)||oldHash.equals(PREVIOUS_DUO_QA_SHA)||oldHash.equals(PREVIOUS_DUO_10018_SHA)||oldHash.equals(PREVIOUS_10020_QA_SHA)||oldHash.equals(PREVIOUS_10027_QA_SHA)||oldHash.equals(PREVIOUS_10030_QA_SHA)||oldHash.equals(PREVIOUS_10035_QA_SHA));
     }
     static boolean needsSeedRebuild(String pending,String seeded,String target)throws IOException{
         if(pending!=null&&!trustedPrevious(pending,target))

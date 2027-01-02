@@ -22,7 +22,7 @@ class Dictation(unittest.TestCase):
 import os,sys,time
 assert '--server=unix:/fixture' in sys.argv
 assert '--device=fixture-microphone' in sys.argv
-assert '--raw' in sys.argv and '--rate=16000' in sys.argv
+assert '--record' in sys.argv and '--raw' in sys.argv and '--rate=16000' in sys.argv
 while True:
     os.write(1,b'\\x00\\x10'*8000)
     time.sleep(.04)
@@ -101,6 +101,13 @@ print('Привет, edit me! </script>')
         self.assertTrue(session.done.wait(3))
         self.assertEqual(events,[{"state":"error","message":voice.VOICE_SETUP}])
 
+    def test_missing_tools_do_not_prompt_model_download(self):
+        with patch.object(voice.os,"access",return_value=False):
+            with self.assertRaises(ValueError) as raised:
+                voice.voice_config(self.root)
+        self.assertIn("whisper-cli",str(raised.exception))
+        self.assertNotEqual(str(raised.exception),voice.VOICE_SETUP)
+
     def test_download_size_digest_and_atomic_cancel(self):
         from unittest.mock import MagicMock
         data=b"fixture model bytes"
@@ -113,6 +120,8 @@ print('Привет, edit me! </script>')
              patch.object(voice,"VOICE_MODEL_SHA256",hashlib.sha256(data).hexdigest()):
             self.assertTrue(voice.install_voice_model(threading.Event(),lambda *_:None))
             self.assertEqual(dest.read_bytes(),data)
+            self.assertTrue(voice.install_voice_model(threading.Event(),lambda *_:None))
+            self.assertEqual(opener.open.call_count,1)
             cancel=threading.Event()
             self.assertFalse(voice.install_voice_model(cancel,lambda *_:cancel.set()))
             self.assertEqual(dest.read_bytes(),data)

@@ -57,7 +57,7 @@
       </div>
       <div id="session-list" class="session-list"></div>
       <div class="sidebar-footer">
-        <button id="profile" aria-label="Account menu" title="Account menu" aria-haspopup="true" popovertarget="account-menu"><b id="initial">A</b><span id="username">AccordCode</span><span class="caret"></span></button>
+        <button id="profile" aria-label="Account menu" title="Account menu" aria-haspopup="true" popovertarget="account-menu"><b id="initial">A</b><svg id="sidebar-settings-icon" aria-hidden="true" viewBox="0 0 20 20" hidden><path d="M7 3l1-2h4l1 2 3 1 2 3-1 3 1 3-2 3-3 1-1 2H8l-1-2-3-1-2-3 1-3-1-3 2-3z"/><circle cx="10" cy="10" r="3"/></svg><span id="username">AccordCode</span><span class="caret"></span></button>
         <div id="account-menu" popover class="popup">
           <small id="account-label"></small>
           <button id="settings-open" data-page="work"><svg viewBox="0 0 20 20"><path d="M7 3l1-2h4l1 2 3 1 2 3-1 3 1 3-2 3-3 1-1 2H8l-1-2-3-1-2-3 1-3-1-3 2-3z"/><circle cx="10" cy="10" r="3"/></svg> Settings <kbd>Ctrl+,</kbd></button>
@@ -124,7 +124,7 @@
   <path fill="#bf6171" d="M20 77h30v6H20zM46 77h7v12h-7z"/>
   <path fill="#6cb7bf" d="M80 77h31v6H80zM107 77h7v12h-7z"/>
   <path fill="#dceaf4" opacity=".8" d="M3 91h16v3H3zM22 91h28v3H22zM63 91h18v3H63zM88 91h32v3H88z"/>
-</g><g class="mascot-blink"><path fill="#34D399" d="M20 20h10v10H20zm20 0h10v10H40z"/><path fill="#38BDF8" d="M80 20h10v10H80zm20 0h10v10h-10z"/><path fill="#A78BFA" d="M30 60h10v10H30z"/><path fill="#FBBF24" d="M80 60h10v10H80zm20 0h10v10h-10z"/></g></svg></div></div>
+</g><g class="mascot-blink"><path fill="#34D399" d="M20 20h10v10H20zm20 0h10v10H40z"/><path fill="#38BDF8" d="M80 20h10v10H80zm20 0h10v10h-10z"/><path fill="#A78BFA" d="M30 60h10v10H30z"/><path fill="#FBBF24" d="M80 60h10v10H80zm20 0h10v10h-10z"/></g></svg><h1 class="home-greeting" data-ui>What’s up next?</h1></div></div>
       <div class="welcome-tail">
         <div class="suggestions">
           <button id="instructions"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 3h8l4 4v10H4zM12 3v4h4M7 11h6m-6 3h4"/></svg> Add instructions</button>
@@ -137,6 +137,9 @@
 
       <button type="button" id="chat-latest" data-ui title="Jump to latest" aria-label="Jump to latest" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v12m-5-5 5 5 5-5"/></svg></button>
       <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Commands" data-ui hidden></div>
+      <div id="retry-toast" class="retry-toast" role="status" aria-live="polite" hidden>
+        <span id="retry-toast-message"></span><button type="button" id="retry-toast-action" hidden data-ui>Retry</button><button type="button" id="retry-toast-close" aria-label="Close" title="Close" data-ui>×</button>
+      </div>
       <div class="input-deck">
       <form id="composer" class="composer">
         <input id="file" type="file" hidden>
@@ -151,7 +154,7 @@
             <button type="button" id="add-instructions" data-ui>Add instructions</button>
             <h3 id="add-extension-heading" data-ui>Extensions</h3>
             <button id="add-plugins" type="button" data-ui>Marketplace</button>
-            <button id="add-skills" type="button" data-ui>Skills &amp; commands</button>
+            <button id="add-skills" type="button" data-ui>Skills</button>
             <button id="add-mcp" type="button" data-ui>MCP servers</button>
           </div>
           <a id="composer-project" href="accordcode://project" class="native composer-project" data-ui title="Change folder…" aria-label="Project" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg><span id="composer-project-name">Project</span></a>
@@ -174,6 +177,11 @@
             <div id="model-results" role="group" aria-label="Model" data-ui></div>
           </div>
           <select hidden id="model-select" aria-label="Model" title="Model"></select>
+          <button type="button" id="reasoning-open" class="composer-picker" popovertarget="reasoning-menu" aria-haspopup="dialog" aria-controls="reasoning-menu" aria-expanded="false" aria-label="Reasoning effort" title="Reasoning effort" data-ui hidden disabled>
+            <span id="reasoning-label"></span><svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg>
+          </button>
+          <div class="popup composer-picker-menu" id="reasoning-menu" role="dialog" aria-label="Reasoning effort" popover data-ui></div>
+          <select id="reasoning-select" hidden tabindex="-1" aria-hidden="true"></select>
           <button type="button" id="context-open" aria-label="Context" data-ui popovertarget="context-panel"><span id="context-percent">—</span><svg class="context-ring" aria-hidden="true" viewBox="0 0 20 20"><circle class="context-ring-track" cx="10" cy="10" r="7"/><circle id="context-ring-fill" cx="10" cy="10" r="7" pathLength="100" transform="rotate(-90 10 10)" stroke-dasharray="0 100"/></svg></button>
           <div id="context-panel" class="popup" popover></div>
           <button type="button" id="voice-input" aria-label="Voice input" title="Voice input" aria-pressed="false" data-ui><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="7.5" y="2" width="5" height="10" rx="2.5"/><path d="M4.5 9v1a5.5 5.5 0 0 0 11 0V9M10 15.5v3m-3 0h6"/></svg></button>

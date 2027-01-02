@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
-    os::unix::process::CommandExt,
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -639,7 +639,7 @@ fn grep_rust(
         let Ok(meta) = fs::symlink_metadata(path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX_TEXT_BYTES as u64 {
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_TEXT_BYTES as u64 {
             continue;
         }
         // Re-check the sandbox-resolved target after walking; directory symlinks

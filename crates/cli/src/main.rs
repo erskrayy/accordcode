@@ -10,6 +10,7 @@ mod file_search;
 mod host_ssh;
 mod lsp;
 mod mcp;
+mod mcp_auth;
 mod memory;
 mod models;
 mod native_browser;
@@ -840,6 +841,15 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|arg| arg == "mcp-auth") {
+        return match mcp_auth::command(&arguments[1..]).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if arguments.first().is_some_and(|arg| arg == "providers") {
         return providers::command(&arguments[1..]).await;
     }

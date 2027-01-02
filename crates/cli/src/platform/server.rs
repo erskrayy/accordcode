@@ -52,6 +52,7 @@ type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 type Resp = Response<BoxBody>;
 
 pub struct ServerOptions {
+    pub execution_only: bool,
     pub storage: PathBuf,
     pub cwd: PathBuf,
     pub host: IpAddr,
@@ -97,8 +98,13 @@ struct PendingProviderOAuth {
 }
 
 include!("plan_oauth.rs");
+#[path = "settings_import.rs"]
+mod settings_import;
 
 struct AppState {
+    execution_only: bool,
+    execution: super::execution::Broker,
+    mcp_tests: std::sync::Mutex<std::collections::HashMap<String, accordcode_domain::Cancellation>>,
     plan_pending: tokio::sync::Mutex<Option<PlanFlow>>,
     oauth_local: bool,
     oauth_pending: tokio::sync::Mutex<Option<PendingProviderOAuth>>,
@@ -130,6 +136,9 @@ struct DesktopPreferences {
     winter_decorations: bool,
     high_contrast: bool,
     scroll_on_send: bool,
+    agent_notifications: bool,
+    notification_sound: bool,
+    notification_volume: u8,
 }
 
 impl Default for DesktopPreferences {
@@ -150,6 +159,9 @@ impl Default for DesktopPreferences {
             winter_decorations: true,
             high_contrast: false,
             scroll_on_send: true,
+            agent_notifications: false,
+            notification_sound: false,
+            notification_volume: 70,
         }
     }
 }
@@ -158,8 +170,10 @@ impl DesktopPreferences {
     fn parse(value: Value) -> std::result::Result<Self, Resp> {
         let invalid = || bad_request("Invalid desktop preferences");
         let prefs: Self = serde_json::from_value(value).map_err(|_| invalid())?;
-        if matches!(prefs.theme.as_str(), "system" | "dark" | "dim" | "light")
-            && (13..=19).contains(&prefs.font_size)
+        if matches!(
+            prefs.theme.as_str(),
+            "system" | "dark" | "dim" | "light" | "glass" | "midnight" | "oled"
+        ) && (13..=19).contains(&prefs.font_size)
             && matches!(prefs.default_mode.as_str(), "write" | "plan")
             && matches!(prefs.transcript.as_str(), "normal" | "focus" | "verbose")
             && matches!(prefs.language.as_str(), "en" | "ru")
@@ -173,6 +187,7 @@ impl DesktopPreferences {
                 "system" | "jetbrains" | "monospace"
             )
             && (11..=20).contains(&prefs.code_font_size)
+            && prefs.notification_volume <= 100
         {
             Ok(prefs)
         } else {
@@ -224,7 +239,7 @@ impl AppState {
             StatusCode::OK,
             json!({
                 "preferences": preferences, "workspace": platform.cwd, "trusted": trusted,
-                "sandbox": sandbox, "full_access": platform.config.access.full_access, "username": std::env::var("USER").unwrap_or_else(|_| "Local".into())
+                "sandbox": sandbox, "full_access": platform.config.access.full_access, "version": env!("CARGO_PKG_VERSION"), "username": std::env::var("USER").unwrap_or_else(|_| "Local".into())
             }),
         ))
     }
@@ -1027,33 +1042,54 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
     let query = uri.query().map(str::to_owned);
     let headers = req.headers().clone();
 
-    // Static Web UI (no provider keys are ever sent to the browser).
-    match (method.as_str(), path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            return Ok(text_response(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                web::INDEX_HTML,
-            ));
+    // The execution-only daemon does not expose a duplicated chat/UI.
+    if !state.execution_only {
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/") | ("GET", "/index.html") => {
+                return Ok(text_response(
+                    StatusCode::OK,
+                    "text/html; charset=utf-8",
+                    web::INDEX_HTML,
+                ));
+            }
+            ("GET", "/app.js") => {
+                return Ok(text_response(
+                    StatusCode::OK,
+                    "text/javascript; charset=utf-8",
+                    web::APP_JS,
+                ));
+            }
+            ("GET", "/styles.css") => {
+                return Ok(text_response(
+                    StatusCode::OK,
+                    "text/css; charset=utf-8",
+                    web::STYLES_CSS,
+                ));
+            }
+            _ => {}
         }
-        ("GET", "/app.js") => {
-            return Ok(text_response(
-                StatusCode::OK,
-                "text/javascript; charset=utf-8",
-                web::APP_JS,
-            ));
-        }
-        ("GET", "/styles.css") => {
-            return Ok(text_response(
-                StatusCode::OK,
-                "text/css; charset=utf-8",
-                web::STYLES_CSS,
-            ));
-        }
-        _ => {}
     }
-
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if state.execution_only
+        && !matches!(
+            segments.as_slice(),
+            ["api", "v1", "execution", ..]
+                | ["api", "v1", "health"]
+                | ["api", "v1", "version"]
+                | ["api", "v1", "openapi.json"]
+                | ["api", "v1", "devices", ..]
+                | ["api", "v1", "desktop", "workspace"]
+                | ["api", "v1", "desktop", "mcp", ..]
+                | ["api", "v1", "desktop", "permissions"]
+                | ["api", "v1", "harnesses", ..]
+        )
+    {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Execution-only daemon: route unavailable",
+        ));
+    }
     if segments.as_slice() == ["api", "v1", "health"] {
         if method != hyper::Method::GET {
             return Err(error_response(
@@ -1069,6 +1105,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 "name": SERVER_NAME,
                 "version": env!("CARGO_PKG_VERSION"),
                 "api_version": API_VERSION,
+                "execution_only":state.execution_only,
                 "uptime_seconds": state.platform.uptime_seconds(),
             }),
         ));
@@ -1092,7 +1129,24 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         ));
     }
     if segments.as_slice() == ["api", "v1", "openapi.json"] && method == hyper::Method::GET {
-        return Ok(json_response(StatusCode::OK, openapi_spec()));
+        let mut spec = openapi_spec();
+        if state.execution_only {
+            if let Some(paths) = spec["paths"].as_object_mut() {
+                paths.retain(|route, _| {
+                    route.starts_with("/execution")
+                        || route.starts_with("/devices")
+                        || route.starts_with("/harnesses")
+                        || route.starts_with("/desktop/mcp")
+                        || matches!(
+                            route.as_str(),
+                            "/health" | "/version" | "/desktop/workspace" | "/desktop/permissions"
+                        )
+                });
+            }
+            spec["info"]["description"] =
+                json!("Execution-only workspace API: no chat, model or provider endpoints.");
+        }
+        return Ok(json_response(StatusCode::OK, spec));
     }
     if segments.as_slice() == ["api", "v1", "devices", "pair"] && method == hyper::Method::POST {
         if state.platform.config.access.full_access {
@@ -1155,6 +1209,51 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
     }
 
     let role = caller.role()?;
+    if let ["api", "v1", "execution", ..] = segments.as_slice() {
+        let broker = &state.execution;
+        if segments.as_slice() == ["api", "v1", "execution", "capabilities"]
+            && method == hyper::Method::GET
+        {
+            return Ok(json_response(
+                StatusCode::OK,
+                broker.capabilities(&state.platform, &role),
+            ));
+        }
+        if !super::execution::allowed_owner(&role) {
+            return Err(forbidden("Workspace file access consent required"));
+        }
+        if method != hyper::Method::POST {
+            return Err(bad_request("Use POST for execution operations"));
+        }
+        let reply = match segments.as_slice() {
+            ["api", "v1", "execution", "prepare"] => {
+                let body = read_json(req, 512 * 1024).await?;
+                broker.prepare(&state.platform, &role, body)
+            }
+            ["api", "v1", "execution", id, "run"] => {
+                let body = read_json(req, 1024).await?;
+                broker.run(&state.platform, &role, id, body).await
+            }
+            ["api", "v1", "execution", id, "cancel"] => {
+                let body = read_json(req, 1024).await?;
+                if body.as_object().is_none_or(|o| !o.is_empty()) {
+                    return Err(bad_request("Cancel takes an empty JSON object"));
+                }
+                broker.cancel(&role, id)
+            }
+            _ => {
+                return Err(error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Unknown execution route",
+                ));
+            }
+        };
+        return reply
+            .map(|v| json_response(StatusCode::OK, v))
+            .map_err(accord_error);
+    }
+
     // All session-ID routes (including future endpoints) must pass the same
     // scope check before they can read data or obtain an event/run handle.
     if matches!(&role, Role::Device { .. })
@@ -1494,6 +1593,39 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .map(|value| json_response(StatusCode::OK, value))
                 .map_err(accord_error)
         }
+        ["api", "v1", "desktop", "permissions"]
+            if method == hyper::Method::GET || method == hyper::Method::POST =>
+        {
+            caller.require_admin()?;
+            if !state.oauth_local {
+                return Err(forbidden(
+                    "Permission rules require the local desktop administrator",
+                ));
+            }
+            let result = if method == hyper::Method::POST {
+                let body = read_json(req, 65536).await?;
+                super::permissions::update(&state.platform, body)
+            } else {
+                super::permissions::get(&state.platform)
+            };
+            result
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "settings-import", action] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            if !state.oauth_local {
+                return Err(forbidden(
+                    "Settings import requires the local desktop administrator",
+                ));
+            }
+            let body = read_json(req, 8192).await?;
+            match *action {
+                "preview" => settings_import::preview(&state, body),
+                "apply" => settings_import::apply(&state, body),
+                _ => Err(bad_request("Unknown settings import action")),
+            }
+        }
         ["api", "v1", "desktop", "preferences"] => {
             caller.require_admin()?;
             let update = match method {
@@ -1508,6 +1640,18 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 }
             };
             state.desktop_preferences(update)
+        }
+        ["api", "v1", "desktop", "notification-status"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            if !state.oauth_local || !state.platform.config.access.desktop_environment {
+                return Err(forbidden(
+                    "Notifications require the local desktop administrator",
+                ));
+            }
+            Ok(json_response(
+                StatusCode::OK,
+                state.platform.notification_status(),
+            ))
         }
         ["api", "v1", "desktop", "mcp"]
             if method == hyper::Method::GET || method == hyper::Method::PUT =>
@@ -1536,12 +1680,49 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .map(|value| json_response(StatusCode::OK, value))
                 .map_err(accord_error)
         }
+        ["api", "v1", "desktop", "mcp", "import-preview"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            if !state.oauth_local {
+                return Err(forbidden("MCP import requires local administrator"));
+            }
+            let body = read_json(req, 131072).await?;
+            let format = body["format"]
+                .as_str()
+                .ok_or_else(|| bad_request("Expected import format"))?;
+            let text = body["text"]
+                .as_str()
+                .ok_or_else(|| bad_request("Expected configuration text"))?;
+            if body.as_object().is_none_or(|o| o.len() != 2) {
+                return Err(bad_request("Expected only format and configuration text"));
+            }
+            crate::mcp::import_preview(format, text)
+                .map(|v| json_response(StatusCode::OK, v))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "mcp", "test", id, "cancel"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            if !state.oauth_local {
+                return Err(forbidden("MCP tests require local administrator"));
+            }
+            let tests = state
+                .mcp_tests
+                .lock()
+                .map_err(|_| bad_request("MCP test registry unavailable"))?;
+            tests
+                .get(*id)
+                .ok_or_else(|| bad_request("MCP test is no longer running"))?
+                .cancel();
+            Ok(json_response(StatusCode::OK, json!({"cancelled":true})))
+        }
         ["api", "v1", "desktop", "mcp", "test"] if method == hyper::Method::POST => {
             caller.require_admin()?;
+            if !state.oauth_local {
+                return Err(forbidden("MCP tests require local administrator"));
+            }
             let body = read_json(req, 2048).await?;
             let id = body
                 .as_object()
-                .filter(|v| v.len() == 3)
+                .filter(|v| v.len() == 3 || (v.len() == 4 && v.contains_key("request_id")))
                 .and_then(|v| v.get("id"))
                 .and_then(Value::as_str)
                 .filter(|id| crate::mcp::valid_id(id))
@@ -1580,20 +1761,72 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             let call = crate::mcp::Call {
                 server: id.to_owned(),
                 tool: None,
+                kind: None,
                 arguments: None,
+            };
+            let config = state.platform.load_config().map_err(accord_error)?;
+            let input = json!({"server":id});
+            if config.project_denies("mcp_list")
+                || config
+                    .permissions
+                    .deny
+                    .iter()
+                    .any(|rule| crate::tools::rule_matches(rule, "mcp_list", &input))
+            {
+                return Err(bad_request("MCP discovery is denied by permissions"));
+            }
+            let request_id = match body.get("request_id") {
+                Some(v) => v
+                    .as_str()
+                    .filter(|id| crate::mcp::valid_id(id))
+                    .ok_or_else(|| bad_request("Invalid test request ID"))?
+                    .to_owned(),
+                None => super::runner::random_hex(),
+            };
+            let cancel = accordcode_domain::Cancellation::default();
+            {
+                let mut tests = state
+                    .mcp_tests
+                    .lock()
+                    .map_err(|_| bad_request("MCP test registry unavailable"))?;
+                if tests.len() >= 4 || tests.contains_key(&request_id) {
+                    return Err(bad_request("MCP test already active or busy"));
+                }
+                tests.insert(request_id.clone(), cancel.clone());
+            }
+            struct TestGuard<'a> {
+                registry: &'a std::sync::Mutex<
+                    std::collections::HashMap<String, accordcode_domain::Cancellation>,
+                >,
+                id: String,
+                cancel: accordcode_domain::Cancellation,
+            }
+            impl Drop for TestGuard<'_> {
+                fn drop(&mut self) {
+                    self.cancel.cancel();
+                    if let Ok(mut tests) = self.registry.lock() {
+                        tests.remove(&self.id);
+                    }
+                }
+            }
+            let _guard = TestGuard {
+                registry: &state.mcp_tests,
+                id: request_id,
+                cancel: cancel.clone(),
             };
             let result = crate::mcp::run(
                 server,
                 &state.platform.cwd,
                 &store.access,
+                Some(&store.mcp_path()),
                 &call,
-                &accordcode_domain::Cancellation::default(),
+                &cancel,
             )
             .await
             .map_err(bad_request)?;
             Ok(json_response(
                 StatusCode::OK,
-                json!({"id":id,"tools":result["tools"]}),
+                json!({"id":id,"tools":result["tools"],"resources":result["resources"],"prompts":result["prompts"],"protocolVersion":result["protocolVersion"],"log":result["log"]}),
             ))
         }
         ["api", "v1", "desktop", "connections"] if method == hyper::Method::GET => {
@@ -1608,7 +1841,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                     "auth_kind":accordcode_gateway::plan_lease::kind(&p.auth),
                     "signed_in":accordcode_gateway::plan_lease::signed_in(&p.auth)
                 })).collect::<Vec<_>>();
-                Ok::<Value, AccordError>(json!({"connections":list,"active_connection":active.map(|id|id.as_str().to_owned())}))
+                Ok::<Value, AccordError>(json!({"connections":list,"active_connection":active.map(|id|id.as_str().to_owned()),"cleanup_pending":store.cleanup_pending()?}))
             }).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not load connections"))?.map_err(accord_error)?;
             Ok(json_response(StatusCode::OK, output))
         }
@@ -1643,6 +1876,48 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 let active = store.select_connection(&saved.profile.id).is_ok();
                 Ok::<Value, AccordError>(json!({"id":saved.profile.id.as_str(),"name":saved.profile.name,"active":active,"cleanup_pending":saved.cleanup_pending}))
             }).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not update connection"))?.map_err(accord_error)?;
+            Ok(json_response(StatusCode::OK, output))
+        }
+        ["api", "v1", "desktop", "connections", id] if method == hyper::Method::DELETE => {
+            caller.require_admin()?;
+            if !state.oauth_local || state.platform.config.access.read_only() {
+                return Err(forbidden(
+                    "Connection deletion requires the writable local desktop administrator",
+                ));
+            }
+            let id = connection_id(id)?;
+            let body = read_json(req, 8192).await?;
+            let fields = body
+                .as_object()
+                .ok_or_else(|| bad_request("Review and confirm this exact connection"))?;
+            if fields.len() != 4
+                || fields.get("confirm") != Some(&Value::Bool(true))
+                || fields.get("id").and_then(Value::as_str) != Some(id.as_str())
+            {
+                return Err(bad_request("Review and confirm this exact connection"));
+            }
+            let name = fields
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad_request("Confirmed connection name required"))?
+                .to_owned();
+            let base_url = fields
+                .get("base_url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad_request("Confirmed connection destination required"))?
+                .to_owned();
+            let store = Arc::clone(&state.platform.store);
+            let output = tokio::task::spawn_blocking(move || {
+                let expected = store.get(&id)?.ok_or_else(||AccordError::invalid("Unknown connection ID; refresh Connections"))?;
+                if !matches!(expected.auth,accordcode_domain::Auth::ApiKey(_)) {
+                    return Err(AccordError::invalid("ChatGPT plan connections use Sign out; removing registered identities is not supported"));
+                }
+                if expected.name != name || expected.base_url != base_url {
+                    return Err(AccordError::invalid("Connection changed; refresh and confirm its name and destination again"));
+                }
+                let removed=store.delete_if_current(&expected)?;
+                Ok::<Value, AccordError>(json!({"id":id.as_str(),"deleted":true,"cleanup_pending":removed.cleanup_pending,"active_connection":removed.active_connection.map(|id|id.as_str().to_owned())}))
+            }).await.map_err(|_|error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not remove connection; refresh Connections before retrying"))?.map_err(accord_error)?;
             Ok(json_response(StatusCode::OK, output))
         }
         ["api", "v1", "desktop", "connections", id, "activate"]
@@ -1953,6 +2228,13 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                     .ok_or_else(|| bad_request("question_ui must be a boolean"))?,
                 None => false,
             };
+            let reasoning_effort = body
+                .get("reasoning_effort")
+                .map(|value| {
+                    serde_json::from_value::<accordcode_domain::ReasoningEffort>(value.clone())
+                        .map_err(|_| bad_request("Invalid reasoning_effort"))
+                })
+                .transpose()?;
             let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
             let connection_id = body
                 .get("connection_id")
@@ -1970,6 +2252,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                         connection_id,
                         budget,
                         question_ui,
+                        reasoning_effort,
                     },
                 )
                 .await
@@ -2267,6 +2550,9 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 })?;
             device.status = "approved".to_owned();
             device.file_access = file_access;
+            if !file_access {
+                state.execution.revoke(id);
+            }
             device.approved_at = Some(unix_seconds());
             let result = json!({
                 "id": device.id,
@@ -2289,6 +2575,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 ));
             }
             state.save_devices(&document).map_err(accord_error)?;
+            state.execution.revoke(id);
             Ok(json_response(StatusCode::OK, json!({"deleted": id})))
         }
         _ => Err(error_response(
@@ -2542,6 +2829,7 @@ fn openapi_spec() -> Value {
                         "mode": {"type": "string", "enum": ["plan", "write", "auto"]},
                         "budget": {"type": "string", "description": "Token count or dollar limit, e.g. 20000 or $2.50"},
                         "question_ui": {"type": "boolean", "default": false, "description": "Authenticated desktop supports interactive ask_user cards"},
+                        "reasoning_effort": {"type":"string","enum":["auto","low","medium","high","xhigh","max"],"description":"Optional per-prompt selection; must be supported by selected model"},
                         "model": {"type": "string"},
                         "connection_id": {"type": "string"}
                     },
@@ -2557,6 +2845,10 @@ fn openapi_spec() -> Value {
             }
         },
         "paths": {
+            "/execution/capabilities":{"get":{"summary":"Describe the actual restricted workspace tool capabilities","responses":{"200":{"description":"Workspace, availability, reason and tool schemas"}}}},
+            "/execution/prepare":{"post":{"summary":"Freeze exact tool input for this caller and workspace; no execution","responses":{"200":{"description":"One-use operation ID and approval metadata"}}}},
+            "/execution/{id}/run":{"post":{"summary":"Execute the exact unexpired frozen operation with explicit approve:true","responses":{"200":{"description":"Tool output, error flag, diff and changed files"}}}},
+            "/execution/{id}/cancel":{"post":{"summary":"Cancel the exact caller-owned operation","responses":{"200":{"description":"Cancelled"}}}},
             "/health": {"get": {"summary": "Health check", "security": [], "responses": {"200": {"description": "OK"}}}},
             "/version": {"get": {"summary": "Server version", "security": [], "responses": {"200": {"description": "OK"}}}},
             "/openapi.json": {"get": {"summary": "OpenAPI description", "security": [], "responses": {"200": {"description": "OK"}}}},
@@ -2571,6 +2863,9 @@ fn openapi_spec() -> Value {
             "/desktop/git/compare": {"get":{"summary":"Compare committed HEAD against the existing local origin/main ref; never fetches","responses":{"200":{"description":"Changed files since local merge base"},"400":{"description":"Local base unavailable"}}}},
             "/desktop/git/diff": {"post":{"summary":"Read-only changed-file Git diff page (staged, working, untracked or local base); admin loopback only","responses":{"200":{"description":"Bounded unified diff page"},"400":{"description":"Invalid or unavailable changed path"},"403":{"description":"Local administrator required"}}}},
             "/desktop/usage": {"get":{"summary":"Retained local API usage metrics, not provider quota (admin)","responses":{"200":{"description":"Local counters"}}}},
+            "/desktop/settings-import/preview": {"post":{"summary":"Preview allowlisted local Claude Code, Codex or Antigravity CLI settings; owner loopback only","responses":{"200":{"description":"Reviewable migration items and revision"},"403":{"description":"Local administrator required"}}}},
+            "/desktop/settings-import/apply": {"post":{"summary":"Apply explicitly selected settings from an unchanged reviewed local preview","responses":{"200":{"description":"Per-item result"},"400":{"description":"Invalid or stale selection"},"403":{"description":"Local administrator required"}}}},
+            "/desktop/notification-status": {"get":{"summary":"Local desktop notification metadata only (admin)","responses":{"200":{"description":"Opaque run IDs for current attention and completed tasks"},"403":{"description":"Local desktop admin required"}}}},
             "/desktop/preferences": {
                 "get": {"summary":"Desktop preferences and workspace metadata (admin)", "responses":{"200":{"description":"Preferences"}}},
                 "put": {"summary":"Replace desktop preferences (admin)", "responses":{"200":{"description":"Saved preferences"}}}
@@ -2581,11 +2876,13 @@ fn openapi_spec() -> Value {
             },
             "/desktop/mcp/health":{"get":{"summary":"Inspect MCP availability without executing any process (admin)","responses":{"200":{"description":"Static server health; executed is false"}}}},
             "/desktop/mcp/{id}":{"delete":{"summary":"Remove MCP configuration with confirm=id and current revision (admin)","responses":{"200":{"description":"Remaining configuration"},"400":{"description":"Invalid, unconfirmed or stale request"}}}},
-            "/desktop/mcp/test":{"post":{"summary":"Explicitly launch the confirmed current revision of an MCP stdio server and list tools (admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
+            "/desktop/mcp/import-preview":{"post":{"summary":"Preview pasted Claude Code JSON or Codex TOML without execution (local admin)","responses":{"200":{"description":"Disabled candidates and skipped entry IDs"}}}},
+            "/desktop/mcp/test/{id}/cancel":{"post":{"summary":"Cancel the exact active discovery request (local admin)","responses":{"200":{"description":"Cancellation requested"}}}},
+            "/desktop/mcp/test":{"post":{"summary":"Explicitly discover tools, resources and prompts from the confirmed saved MCP server (local admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
             "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
             "/desktop/connections": {"get":{"summary":"List editable connection metadata (administrator only; no secrets)","responses":{"200":{"description":"OK"}}},"post": {"summary": "Create API connection in secure local vault (administrator only; never returns credentials)", "responses": {"201": {"description":"Created"}, "400": {"description":"Invalid request"}, "403":{"description":"Administrator required"}}}},
             "/desktop/connections/discover": {"post":{"summary":"Preview provider models without saving credentials or connection metadata (native local administrator only)","responses":{"200":{"description":"Sanitized list of model IDs and optional display names, or failure code"},"400":{"description":"Invalid discovery form"},"401":{"description":"Unauthorized"},"403":{"description":"Local native administrator required"}}}},
-            "/desktop/connections/{id}": {"put":{"summary":"Edit connection metadata and optionally replace API key (administrator only)","responses":{"200":{"description":"Updated"}}}},
+            "/desktop/connections/{id}": {"put":{"summary":"Edit connection metadata and optionally replace API key (administrator only)","responses":{"200":{"description":"Updated"}}},"delete":{"summary":"Remove exact confirmed API-key connection only (writable local administrator); preserve sessions, no automatic alternate account","responses":{"200":{"description":"Removed; cleanup_pending reports keyring cleanup"},"400":{"description":"Invalid confirmation, changed profile, active lease or unsupported account"},"403":{"description":"Writable local administrator required"}}}},
             "/desktop/connections/{id}/activate": {"post":{"summary":"Activate saved connection (administrator only)","responses":{"200":{"description":"OK"}}}},
             "/desktop/connections/{id}/test": {"post":{"summary":"Read-only provider model discovery (no inference; administrator only)","responses":{"200":{"description":"Sanitized verification result"}}}},
             "/sessions": {
@@ -2790,6 +3087,9 @@ pub async fn run(options: ServerOptions) -> Result<()> {
     ));
     let (shutdown, _) = watch::channel(false);
     let state = Arc::new(AppState {
+        execution_only: options.execution_only,
+        execution: Default::default(),
+        mcp_tests: Default::default(),
         oauth_local: options.host.is_loopback(),
         oauth_pending: tokio::sync::Mutex::new(None),
         plan_pending: tokio::sync::Mutex::new(None),
@@ -2894,6 +3194,7 @@ pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
         ..Default::default()
     };
     let mut sandbox_explicit = false;
+    let mut execution_only = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -2951,6 +3252,7 @@ pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
                 });
             }
             "--full-access" if inline.is_none() => access.full_access = true,
+            "--execution-only" if inline.is_none() => execution_only = true,
             "--no-network" => access.no_network = true,
             "--desktop-environment" => access.desktop_environment = true,
             "--host-environment" => access.host_environment = true,
@@ -2983,7 +3285,18 @@ pub fn parse_options(args: &[String]) -> Result<ServerOptions> {
         }
         access.sandbox = None;
     }
+    if execution_only
+        && (access.full_access
+            || access.host_environment
+            || access.desktop_environment
+            || !access.extra_dirs.is_empty())
+    {
+        return Err(AccordError::invalid(
+            "Execution-only mode cannot expose full access, host environment or extra directories",
+        ));
+    }
     Ok(ServerOptions {
+        execution_only,
         storage: storage.unwrap_or(crate::terminal::default_storage()?),
         cwd: cwd.unwrap_or(
             std::env::current_dir()
@@ -3009,6 +3322,7 @@ Options:
   --sandbox read-only|workspace-write  Tool sandbox (default workspace-write)
   --full-access              DANGER: local owner opt-in, all user files/network; routine local inspection/edits run directly; risky, unknown and outside-project actions require one-time confirmation. Separate private history; pairing disabled.
   --add-dir DIR              Additional authorized directory (repeatable)
+  --execution-only          No chat/provider/UI routes; local workspace tool broker and owner management only
   --no-network               Disable web tools and isolate shell networking
   --desktop-environment      Local Desktop user PATH (no credentials)
   --host-environment         Explicit owner grant for compatible shell environment and SSH-agent

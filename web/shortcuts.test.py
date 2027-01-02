@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Real Chromium keyboard checks against actual app, with local API fixtures."""
+import importlib.util, os
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+WEB = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location('fixture', WEB/'studio-workspace.test.py')
+f = importlib.util.module_from_spec(spec); spec.loader.exec_module(f)
+
+def check(condition, title): f.check(condition, title)
+def run(browser):
+    ctx,p,errors = f.boot(browser)
+    f.open_first(p)
+    def press(chord): p.keyboard.press(chord)
+    def active(id): p.wait_for_function("id=>document.querySelector('.session-item.active')?.dataset.id===id", arg=id)
+    def blur(): p.evaluate('document.activeElement?.blur()')
+    active('0'); blur()
+    press('Control+Alt+j'); active('1'); check(True,'previous task actually opens next older session')
+    blur(); press('Control+Alt+k'); active('0'); check(True,'next task returns to newer session')
+    p.locator('#prompt-input').fill('keep this draft'); press('Control+Alt+j'); active('0')
+    check(p.locator('#prompt-input').input_value()=='keep this draft','navigation does not steal text editing')
+    press('Control+k'); check(p.locator('#search').evaluate('e=>e===document.activeElement'),'search focused')
+    p.locator('#search').fill('Refine the model picker'); press('Enter'); active('2'); check(True,'search Enter opens actual result')
+    p.locator('#search').fill(''); blur()
+    press('Control+Alt+s'); check(p.locator('#app-shell').evaluate('e=>e.classList.contains("collapsed")'),'sidebar collapsed')
+    press('Control+Alt+s'); check(not p.locator('#app-shell').evaluate('e=>e.classList.contains("collapsed")'),'sidebar restored')
+    press('Control+Alt+i'); check(p.locator('#app-shell').evaluate('e=>e.classList.contains("inspecting")'),'inspector opened')
+    press('Control+Alt+i'); check(not p.locator('#app-shell').evaluate('e=>e.classList.contains("inspecting")'),'inspector closed')
+    press('Control+m'); p.locator('#model-menu').wait_for(); check(True,'model picker opened')
+    press('Escape'); check(p.locator('#model-menu').is_hidden(),'Escape dismisses model popup')
+    press('Control+Alt+c'); check(p.locator('#prompt-input').evaluate('e=>e===document.activeElement'),'composer focused')
+    p.locator('#prompt-input').fill('line one'); press('End'); press('Shift+Enter')
+    check(p.locator('#prompt-input').input_value()=='line one\n','Shift+Enter inserts newline')
+    press('Control+Shift+n'); active('2'); check(True,'Ctrl+Shift+N not handled as new task by web')
+    press('Control+,'); p.locator('#settings').wait_for(); check(True,'Ctrl+, opens settings')
+    p.locator('#settings-nav [data-page=help]').click()
+    groups=p.locator('#settings-body .setting-group-title').all_text_contents()
+    check(groups==['Task navigation','Workspace','Conversation','Native desktop window'],'four organized shortcut groups')
+    check(p.locator('#settings-body kbd').count()==26,'26 supported desktop bindings listed')
+    press('Control+Alt+c'); check(p.locator('#settings').is_visible(),'modal prevents background shortcuts')
+    f.captures(p,'shortcuts-dark')
+    p.locator('#settings-close').click()
+    edited=[]
+    def patch(route):
+        data=route.request.post_data_json; edited.append(data)
+        route.fulfill(json={'session':{'pinned':True, 'archived':data.get('archived',False),'first_message':f.TITLES[2]}})
+    p.route('**/api/v1/sessions/2', patch)
+    p.route('**/api/v1/sessions?archived=true',lambda r:r.fulfill(json={'sessions':[]}))
+    p.locator('#prompt-input').focus(); press('Control+Alt+p'); p.wait_for_timeout(120)
+    check(not edited,'pin shortcut intentionally ignored while editing')
+    blur(); press('Control+Alt+p'); p.wait_for_function('document.querySelector("#task-pin").textContent==="Unpin"')
+    check(edited==[{'pinned':True}],'pin shortcut calls supported PATCH')
+    blur(); press('Control+Alt+a'); p.wait_for_function('document.querySelector("#task-archive").textContent==="Restore task"')
+    check(edited[-1]=={'archived':True},'archive shortcut invokes existing reversible task operation')
+    check(not errors, 'no JS errors or unexpected external/API requests')
+    ctx.close()
+
+def conversation(browser):
+    spec2=importlib.util.spec_from_file_location('mobilefixture',WEB/'mobile-chat.test.py')
+    m=importlib.util.module_from_spec(spec2);spec2.loader.exec_module(m)
+    ctx,p,errors,posts=m.start(browser,WEB,None,(1360,840),touch=False,desktop=True)
+    p.locator('#prompt-ticks button').nth(12).click()
+    p.keyboard.press('Alt+ArrowUp')
+    p.wait_for_function('document.querySelector("#prompt-position").textContent==="12 / 24"')
+    check(True,'Alt+Up navigates to prior real prompt')
+    p.keyboard.press('Alt+ArrowDown')
+    p.wait_for_function('document.querySelector("#prompt-position").textContent==="13 / 24"')
+    check(True,'Alt+Down navigates to next real prompt')
+    stopped=[]
+    p.route('**/api/v1/sessions/fixture/cancel',lambda r:(stopped.append(r.request.method),r.fulfill(json={})))
+    p.locator('#prompt-input').fill('Keyboard send')
+    p.keyboard.press('Control+Enter')
+    p.wait_for_function("typeof fixtureEvent === 'function'")
+    check(len(posts)==1 and posts[0]['text']=='Keyboard send','Ctrl+Enter sends exactly one real request')
+    p.keyboard.press('Escape')
+    p.wait_for_timeout(120)
+    check(stopped==['POST'],'Escape invokes actual cancellation request')
+    p.evaluate("fixtureEvent('finished','')")
+    p.locator('#stop-btn').wait_for(state='hidden')
+    created=[]
+    new=dict(m.SESSION,id='new-task',first_message='New task fixture')
+    def tasks(route):
+        if route.request.method=='POST':
+            created.append(route.request.post_data_json);route.fulfill(json={'id':'new-task'})
+        else: route.fulfill(json={'sessions':[new,m.SESSION]})
+    p.route('**/api/v1/sessions',tasks)
+    p.route('**/api/v1/sessions/new-task',lambda r:r.fulfill(json={'id':'new-task','session':new,'connection_id':'c','cwd':'/fixture','model':m.MODEL,'messages':[],'context':{}}))
+    p.locator('#prompt-input').fill('Unsaved draft')
+    p.keyboard.press('Control+n')
+    p.wait_for_function("document.querySelector('.session-item.active')?.dataset.id==='new-task'")
+    check(len(created)==1,'Ctrl+N opens one real new task')
+    check(p.locator('.session-item[data-id="fixture"] .draft-badge').is_visible(),'new task preserves previous unsent draft')
+    check(not errors,'conversation shortcut traffic clean')
+    ctx.close()
+
+if __name__=='__main__':
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM','/usr/bin/chromium'),headless=True,args=['--disable-gpu','--no-sandbox'])
+        try: run(browser); conversation(browser)
+        finally: browser.close()
+    print(f'{f.N} shortcut checks passed')

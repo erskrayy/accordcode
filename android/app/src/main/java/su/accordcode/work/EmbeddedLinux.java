@@ -40,6 +40,9 @@ final class EmbeddedLinux {
     final HarnessJobs harnessJobs;
     private volatile Process qemu;
     private volatile LinuxFailure.Stage stage=LinuxFailure.Stage.STORAGE;
+    private volatile long attemptAt,stageAt;
+    private volatile LinuxFailure.Stage timeoutStage;
+    private volatile Thread worker;
     private volatile PinnedDownload.Transfer downloads;
     private boolean forcedStop;
     private volatile LocalSocket bootstrap;
@@ -153,7 +156,7 @@ final class EmbeddedLinux {
         if(!initialSetup)return;
         try{PowerManager manager=context.getSystemService(PowerManager.class);if(manager==null)return;
             PowerManager.WakeLock lock=manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"AccordCode:LinuxSetup");
-            lock.setReferenceCounted(false);lock.acquire(GuestProtocol.SETUP_LIMIT_MS);setupWakeLock=lock;
+            lock.setReferenceCounted(false);lock.acquire(LinuxBootBudget.SETUP_TOTAL);setupWakeLock=lock;
         }catch(RuntimeException ignored){}
     }
     private void releaseSetupWakeLock(){
@@ -190,6 +193,14 @@ final class EmbeddedLinux {
         }catch(Exception e){return false;}
     }
     boolean installed(){return disk.isFile()&&seed.isFile();}
+    boolean autoStartEnabled(){
+        return LinuxServicePolicy.defaultAutoStart(readyMarker().isFile(),context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).getAll());
+    }
+    boolean setAutoStartEnabled(boolean enabled){return context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putBoolean("auto-start",enabled).commit();}
+    synchronized boolean canAutoStart(){
+        return LinuxServicePolicy.canAutoStart(installed(),readyMarker().isFile(),autoStartEnabled(),
+            busy||ready||stopping,context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).contains("last-safe-failure"))&&available();
+    }
     boolean existingLegacy(){return disk.isFile()&&!new File(root,"runtime-v2").isFile();}
     private RuntimeManifest runtimeManifest()throws Exception{
         try(InputStream in=context.getAssets().open(RuntimeManifest.ASSET)){return RuntimeManifest.read(in);}
@@ -239,8 +250,50 @@ final class EmbeddedLinux {
         }catch(Exception e){return "Linux setup unavailable: verified runtime files missing.";}
     }
     static String secret(){byte[] b=new byte[32];RNG.nextBytes(b);return RuntimeFiles.hex(b);}
-    private void cancelled()throws IOException{if(stopping||Thread.currentThread().isInterrupted())throw new IOException("Linux setup cancelled.");}
+    private void cancelled()throws IOException{
+        if(timeoutStage!=null)throw new SocketTimeoutException("Linux startup stage exceeded its deadline");
+        if(stopping||Thread.currentThread().isInterrupted())throw new IOException("Linux setup cancelled.");
+        if(stage==LinuxFailure.Stage.RUNNING||ready)return;
+        long now=SystemClock.elapsedRealtime();
+        if(startupExpired(now)){
+            bootEvent(BootDiagnostics.Event.HARD_LIMIT);timeoutStage=stage;
+            throw new SocketTimeoutException("Linux startup stage exceeded its deadline");
+        }
+    }
+    private boolean startupExpired(long now){
+        long limit=stage==LinuxFailure.Stage.WAIT_GUEST?LinuxBootBudget.guest(initialSetup):LinuxBootBudget.stage(stage);
+        return LinuxBootBudget.expired(now,attemptAt,LinuxBootBudget.total(initialSetup))||
+            LinuxBootBudget.expired(now,stageAt,limit);
+    }
+    /** Called by the native FGS ticker, including when a platform I/O read has
+     * not returned to the worker. Never start a second worker or delete a disk. */
+    void checkStartupDeadline(){
+        PinnedDownload.Transfer transfer;LocalSocket channel;Thread task;
+        synchronized(this){
+            if(!busy||ready||stopping||timeoutStage!=null||!startupExpired(SystemClock.elapsedRealtime()))return;
+            timeoutStage=stage;bootEvent(BootDiagnostics.Event.HARD_LIMIT);
+            context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putString("last-safe-failure",LinuxFailure.safe(timeoutStage,new SocketTimeoutException("Startup timed out"))).apply();
+            transfer=downloads;channel=bootstrap;task=worker;
+        }
+        // Disconnect may itself perform I/O; never block main/UI thread.
+        Thread abort=new Thread(()->{
+            if(task!=null)task.interrupt();
+            if(channel!=null)try{channel.close();}catch(IOException ignored){}
+            if(transfer!=null)transfer.cancel();
+        },"linux-startup-deadline");
+        abort.start();
+    }
     private void report(String state,int amount){status=state;percent=amount;}
+    String displayStatus(){
+        if(!busy||ready||stopping)return status;
+        LinuxFailure.Stage expired=timeoutStage;
+        if(expired!=null)return "Linux startup timed out ["+expired.code+"]. Cancelling safely; existing disk preserved. If Android does not release the process, Force stop the app, not Clear storage.";
+        long now=SystemClock.elapsedRealtime();
+        LinuxFailure.Stage current=stage;
+        long stageLimit=current==LinuxFailure.Stage.WAIT_GUEST?LinuxBootBudget.guest(initialSetup):LinuxBootBudget.stage(current);
+        long limit=Math.min(stageLimit,Math.max(0,LinuxBootBudget.total(initialSetup)-(stageAt-attemptAt)));
+        return status+" · "+current.code+" "+GuestProtocol.elapsed(now-stageAt)+" / "+GuestProtocol.elapsed(limit);
+    }
     synchronized void foregroundStartRefused(){
         if(busy||ready||stopping)return; // never replace a live worker's progress
         repairRequested=false;
@@ -248,19 +301,19 @@ final class EmbeddedLinux {
         try{context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit()
             .putString("last-safe-failure",status).apply();}catch(RuntimeException ignored){}
     }
-    private void stage(LinuxFailure.Stage next){stage=next;}
+    private synchronized void stage(LinuxFailure.Stage next){stageAt=SystemClock.elapsedRealtime();stage=next;bootEvent(next);}
     private RuntimeFiles.Progress progress(String label){
         return (done,total)->{cancelled();report(label+" · "+done+" / "+(total>0?Long.toString(total):"—")+" B",total>0?(int)(done*100/total):-1);};
     }
     synchronized boolean start(Runnable ended){
         if(busy||ready||stopping)return false;
         if(!available()){status="Embedded runtime is missing from this APK or unsupported by this phone.";return false;}
-        busy=true;ready=false;stopping=false;forcedStop=false;token=null;harnessJobs.reset(null);downloads=new PinnedDownload.Transfer();
+        busy=true;ready=false;stopping=false;forcedStop=false;token=null;timeoutStage=null;attemptAt=stageAt=SystemClock.elapsedRealtime();stage=LinuxFailure.Stage.RECOVER;harnessJobs.reset(null);downloads=new PinnedDownload.Transfer(this::cancelled);
         initialSetup=!readyMarker().isFile()||repairRequested||requiresEngineSetup();targetEngine=null;expectedBootstrap=null;upgradePending=false;upgradeAttested=false;previousAttestationSeen=false;guestPhaseReceived=false;bootDiagnostics=null;earlyKernelLog=null;bootConsolePhase=null;bootConsoleAt=0;bootConsoleError=null;keepSetupAwake();report("Preparing Linux…",-1);
         Thread t=new Thread(()->{
             String failure=null;
-            try{stage(LinuxFailure.Stage.RECOVER);recoverPreviousVm();stage(LinuxFailure.Stage.STORAGE);setup();boot();}
-            catch(Exception e){if(!stopping){failure=LinuxFailure.safe(stage,e);context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putString("last-safe-failure",failure).apply();}}
+            try{mkdir(root);bootDiagnostics=new BootDiagnostics(bootDiagnosticsFile(),attemptAt);earlyKernelLog=new EarlyKernelLog(earlyKernelFile());stage(LinuxFailure.Stage.RECOVER);recoverPreviousVm();stage(LinuxFailure.Stage.STORAGE);setup();boot();}
+            catch(Exception e){if(!stopping||timeoutStage!=null){LinuxFailure.Stage expired=timeoutStage;failure=LinuxFailure.safe(expired==null?stage:expired,expired==null?e:new SocketTimeoutException("Startup timed out"));context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putString("last-safe-failure",failure).apply();}}
             finally{
                 // One owner (this worker) performs shutdown. Stop merely requests
                 // cancellation; it never holds a monitor while waiting for QEMU.
@@ -280,18 +333,21 @@ final class EmbeddedLinux {
                     else if(userStopped&&!hadVm)report("Linux setup stopped. Saved downloads and projects are preserved.",-1);
                     else report("Linux stopped.",-1);
                     if(dnsRelay!=null){dnsRelay.close();dnsRelay=null;}
-                    qemu=null;bootstrap=null;downloads=null;busy=false;ready=false;stopping=false;token=null;harnessJobs.reset(null);initialSetup=false;repairRequested=false;releaseSetupWakeLock();
+                    qemu=null;bootstrap=null;downloads=null;timeoutStage=null;worker=null;busy=false;ready=false;stopping=false;token=null;harnessJobs.reset(null);initialSetup=false;repairRequested=false;releaseSetupWakeLock();
                 }
                 ended.run();
             }}, "accordcode-linux");
-        try{t.start();return true;}
-        catch(RuntimeException e){releaseSetupWakeLock();busy=false;initialSetup=false;repairRequested=false;downloads=null;report("Linux failed: Android could not start the VM worker.",-1);return false;}
+        try{worker=t;t.start();return true;}
+        catch(RuntimeException e){worker=null;releaseSetupWakeLock();busy=false;initialSetup=false;repairRequested=false;downloads=null;report("Linux failed: Android could not start the VM worker.",-1);return false;}
     }
-    void stop(){
+    void stop(){stop(true);}
+    void stopFromServiceDestroy(){stop(false);}
+    private void stop(boolean userRequested){
         final PinnedDownload.Transfer transfer;
         synchronized(this){
             if(stopping||(!busy&&!ready&&qemu==null))return;
             stopping=true;releaseSetupWakeLock();transfer=downloads;
+            if(userRequested)context.getSharedPreferences("embedded-linux",Context.MODE_PRIVATE).edit().putBoolean("auto-start",false).apply();
             report(qemu==null?"Cancelling Linux setup · saved files will be kept":"Stop requested · preparing graceful guest shutdown",-1);
         }
         if(transfer!=null)transfer.cancel();
@@ -598,6 +654,7 @@ final class EmbeddedLinux {
             stage(LinuxFailure.Stage.BUILD_SEED);report("Preparing offline Linux packages…",-1);
             PackageTar.create(tarPart,packages,progress("Preparing offline packages"));RuntimeFiles.replace(tarPart,packageTar);
         }
+        stage(LinuxFailure.Stage.BUILD_SEED);
         File packageManifest=new File(stage,RuntimeManifest.PACKAGE_JSON);
         try(FileOutputStream out=new FileOutputStream(packageManifest)){out.write(manifest.bytes);out.getFD().sync();}
         cancelled();report("Verifying bundled AccordCode engine…",-1);
@@ -633,8 +690,9 @@ final class EmbeddedLinux {
         // package bundle remains in seed for a failed/retried first guest boot.
         base.delete();for(File file:packages.values())file.delete();pkgDir.delete();cache.delete();for(File f:stage.listFiles())f.delete();stage.delete();
     }
-    private static final class GuestWait {
-        final long began=SystemClock.elapsedRealtime(),deadline=began+GuestProtocol.SETUP_LIMIT_MS;
+    private final class GuestWait {
+        final long began=SystemClock.elapsedRealtime(),deadline=began+LinuxBootBudget.guest(initialSetup);
+        final LinuxBootBudget.Progress evidence=new LinuxBootBudget.Progress(began);
         long last=began;
         String phase="QEMU running · waiting for Debian guest";
         int progress=-1;
@@ -652,11 +710,12 @@ final class EmbeddedLinux {
             long now=SystemClock.elapsedRealtime();
             if(bootConsoleError!=null)throw new IOException("Linux failed: "+bootConsoleError+". Original disk preserved.");
             if(!guestPhaseReceived)wait.last=Math.max(wait.last,bootConsoleAt);
-            if(now>=wait.deadline){bootEvent(BootDiagnostics.Event.HARD_LIMIT);throw new IOException("Linux failed: initial guest setup exceeded the 90-minute limit. Retry Repair bootstrap; existing disk preserved.");}
-            if(now-wait.last>=GuestProtocol.SILENCE_LIMIT_MS){
+            if(now>=wait.deadline){bootEvent(BootDiagnostics.Event.HARD_LIMIT);throw new IOException("Linux failed: Debian startup exceeded its "+(LinuxBootBudget.guest(initialSetup)/60000)+"-minute limit. Retry or copy diagnostics; existing disk preserved.");}
+            long silence=LinuxBootBudget.silence(wait.lastLoggedPhase);
+            if(now-wait.last>=silence){
                 bootEvent(BootDiagnostics.Event.SILENCE_LIMIT);
                 String last=guestPhaseReceived?wait.phase:bootConsolePhase==null?"QEMU firmware/socket startup":bootConsolePhase;
-                throw new IOException("Linux failed: no new Debian activity for 15 minutes. Last stage: "+last+". Copy Linux diagnostics and retry Repair bootstrap; existing disk preserved.");
+                throw new IOException("Linux failed: no new Debian activity for "+(silence/60000)+" minutes. Last stage: "+last+". Copy Linux diagnostics and retry Repair bootstrap; existing disk preserved.");
             }
             showGuestWait(wait);
             JSONObject m=reader.next(in);if(m==null)continue;
@@ -679,7 +738,7 @@ final class EmbeddedLinux {
                 guestPhaseReceived=true;
                 String label=GuestProtocol.description(m),phase=m.optString("phase");
                 if(!phase.equals(wait.lastLoggedPhase)){bootEvent(BootDiagnostics.phase(phase));wait.lastLoggedPhase=phase;}
-                wait.phase=label;wait.progress=GuestProtocol.progress(m);wait.last=SystemClock.elapsedRealtime();continue;
+                wait.phase=label;wait.progress=GuestProtocol.progress(m);if(wait.evidence.observe(phase,wait.progress,SystemClock.elapsedRealtime()))wait.last=wait.evidence.last();continue;
             }
             if("failed".equals(state)){bootEvent(BootDiagnostics.Event.GUEST_FAILED);throw GuestProtocol.failure(m);}
             if(expected.equals(state)){
@@ -692,7 +751,7 @@ final class EmbeddedLinux {
                 if("running".equals(state))bootEvent(BootDiagnostics.Event.GUEST_RUNNING);
                 return m;
             }
-            if(skipReady&&"ready".equals(state)&&++duplicates<=40){wait.last=SystemClock.elapsedRealtime();continue;}
+            if(skipReady&&"ready".equals(state)&&++duplicates<=40)continue;
             throw new IOException("Linux failed: unexpected guest bootstrap status; original disk preserved.");
         }
     }
@@ -754,8 +813,6 @@ final class EmbeddedLinux {
         android.app.ActivityManager.MemoryInfo memory=memoryInfo();
         int requestedMemory=memorySetting();
         int cap=VmMemoryPolicy.maximumSafe(memory.totalMem,memory.availMem,memory.threshold);
-        bootDiagnostics=new BootDiagnostics(bootDiagnosticsFile(),SystemClock.elapsedRealtime());
-        earlyKernelLog=new EarlyKernelLog(earlyKernelFile());
         int guestMemory=VmMemoryPolicy.selected(requestedMemory,memory.totalMem,cap);
         if(guestMemory==0){bootEvent(BootDiagnostics.Event.DEVICE_MEMORY_LOW);throw new IOException("Linux failed: insufficient available RAM for the selected VM memory. Close other apps or choose Automatic / a lower memory setting. Existing disk preserved.");}
         boolean legacy=existingLegacy();

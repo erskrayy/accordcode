@@ -12,15 +12,18 @@ final class PinnedDownload {
         int code(); long length(); String range(); String encoding(); InputStream body() throws IOException;
     }
     interface Source {Reply open(String url,long offset) throws IOException;}
+    interface Guard {void check() throws IOException;}
     static final class Unavailable extends IOException {Unavailable(int status){super("Download returned HTTP "+status+". The pinned file is unavailable.");}}
     static final class Transfer {
         private volatile HttpURLConnection active;
         private volatile boolean cancelled;
         private final Source source;
-        Transfer(){this.source=this::connect;}
-        Transfer(Source source){this.source=source;}
+        private final Guard guard;
+        Transfer(){this(()->{});}
+        Transfer(Guard guard){this.source=this::connect;this.guard=guard;}
+        Transfer(Source source){this.source=source;this.guard=()->{};}
         void cancel(){cancelled=true;HttpURLConnection conn=active;if(conn!=null)conn.disconnect();}
-        private void check()throws IOException{if(cancelled||Thread.currentThread().isInterrupted())throw new IOException("Linux setup cancelled.");}
+        private void check()throws IOException{if(cancelled||Thread.currentThread().isInterrupted())throw new IOException("Linux setup cancelled.");guard.check();}
         private Reply connect(String address,long offset)throws IOException{
             URL url=new URL(address);
             for(int redirects=0;redirects<8;redirects++){

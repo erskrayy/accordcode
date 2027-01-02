@@ -22,14 +22,14 @@ W="/projects/accordcode"
 TITLES=["Group the command history","Check keyboard navigation","Refine the model picker"]
 METRIC={"input_tokens":1123,"output_tokens":91,"cached_input_tokens":0,"local_input_bytes":5120,"local_output_chars":197,
         "text_tokens_per_second":18.125,"observed_ttft_ms":373,"request_elapsed_ms":1640,"local_chars_per_second":31.875,"calculated_cost_usd":0.00001234}
-def boot(browser,web=WEB,size=(1360,840),lang="en",theme="dark",variant="default"):
+def boot(browser,web=WEB,size=(1360,840),lang="en",theme="dark",variant="default",titles=None):
     ctx=browser.new_context(viewport={"width":size[0],"height":size[1]},reduced_motion="reduce",service_workers="block")
     p=ctx.new_page(); p.set_default_timeout(4000);errors=[]
     p.on("pageerror",lambda e: errors.append(str(e)))
     prefs={"theme":theme,"language":lang,"font_size":14,"transcript":"normal","send_enter":True,"show_environment":False,
            "default_mode":"write","reduced_motion":True,"interface_font":"system","code_font":"system","winter_decorations":False,
            "transcript_width":"normal","code_font_size":13,"high_contrast":False}
-    sessions=[{"id":str(i),"cwd":W,"model":"deepseek-flash","connection_id":"c","first_message":s} for i,s in enumerate(TITLES)]
+    sessions=[{"id":str(i),"cwd":W,"model":"deepseek-flash","connection_id":"c","first_message":s} for i,s in enumerate(TITLES if titles is None else titles)]
     metric=dict(METRIC)
     if variant in ("partial","legacy"):
         metric.update(input_tokens=None,output_tokens=None,cached_input_tokens=None,text_tokens_per_second=None)
@@ -78,7 +78,7 @@ def run(b,before):
     captures(p,"home-dark")
     p.locator("#resume-list button").first.click();p.locator(".turn-answer").wait_for()
     check(p.locator(".turn-tool-group").count()==1 and p.locator(".turn-tool-group details").first.is_hidden(),"compact expandable activity")
-    check(p.locator(".response-stats summary").inner_text()=="18.125 tok/s · 1.64 s","compact measured token rate and total duration")
+    check(p.locator(".response-stats summary").inner_text()=="18.1 tok/s · 1.6 s","compact measured token rate and total duration")
     captures(p,"chat-dark")
     p.locator("#add-open").click();captures(p,"add-menu")
     check(p.locator("#attach").is_visible() and p.locator("#add-skills").is_visible(),"plus menu contains real attachment and extension routes")
@@ -89,6 +89,7 @@ def run(b,before):
     p.locator(".response-stats summary").click()
     check("0.00001234" in p.locator(".response-stats dl").inner_text(),"small calculated cost not rounded to zero")
     check("5,120" in p.locator(".response-stats dl").inner_text(),"exact locally measured input bytes")
+    check("18.125 tok/s" in p.locator(".response-stats dl").inner_text() and "1,640" in p.locator(".response-stats dl").inner_text(),"expanded metrics preserve precise rate and duration")
     p.locator(".response-stats summary").click()
     p.locator("#context-open").click()
     check(p.locator('[role=meter]').get_attribute("aria-valuetext")=="1,214 / 8,192 tokens","exact counts for nonterminating short percentage")
@@ -102,7 +103,7 @@ def run(b,before):
     p.locator("#project-open").click();check(p.locator("#project-current-path").inner_text()==W,"project menu retains actual path");p.keyboard.press("Escape")
     p.locator("#details").click();p.locator("#inspector-usage summary").click();check(p.locator("#cost-stat").inner_text()=="Calculated cost: $0.00001234","inspector distinguishes calculated cost")
     captures(p,"environment");p.locator("#details").click()
-    p.locator("#profile").click();captures(p,"profile");p.locator("#settings-open").click()
+    p.locator("#profile").click();p.locator("#settings").wait_for();captures(p,"profile")
     p.locator('#settings-nav [data-page="appearance"]').click()
     check(p.locator("#settings-body .setting-group").count()>0,"settings render grouped preferences")
     captures(p,"appearance");p.locator("#settings-close").click()
@@ -119,7 +120,7 @@ def run(b,before):
     check(not errors,"no unhandled JS errors or unexpected network requests");ctx.close()
     for v in ("partial","legacy"):
         ctx,p,errors=boot(b,variant=v);open_first(p)
-        check("31.875 chars/s" in p.locator(".response-stats summary").inner_text(),v+" falls back to actual character rate")
+        check("31.9 chars/s" in p.locator(".response-stats summary").inner_text(),v+" falls back to actual character rate")
         p.locator("#context-open").click()
         check(p.locator("#context-panel [role=meter]").count()==0,v+" never invents usage percentage")
         check("1,359" in p.locator("#context-panel").inner_text(),v+" local history count remains available")

@@ -23,6 +23,15 @@ final class LinuxServicePolicy {
         catch(RuntimeException|LinkageError ignored){}
     }
 
+    static boolean defaultAutoStart(boolean authenticated,Map<String,?> prefs){
+        // Successful explicit installation is pre-existing authorization to
+        // resume Linux when starting this app, unless the user opted out.
+        return StartupPrefs.bool(prefs,"auto-start",authenticated);
+    }
+    static boolean canAutoStart(boolean installed,boolean authenticated,boolean authorized,boolean active,boolean failure){
+        return installed&&authenticated&&authorized&&!active&&!failure;
+    }
+
     static boolean deferStart(boolean foreground,boolean finishing,boolean destroyed){
         return !foreground&&!finishing&&!destroyed;
     }

@@ -3,7 +3,8 @@ use std::{
     collections::HashSet,
     fs,
     io::Read,
-    path::{Path, PathBuf},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_SKILL_BYTES: u64 = 128 * 1024;
@@ -22,6 +23,75 @@ pub struct Skill {
 /// Project-specific skills take precedence over user skills; AccordCode-specific
 /// directories take precedence over shared .agents directories.
 pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
+    scan(project, home, None).0
+}
+
+/// The same discovery rules and precedence used in the system prompt. Only an
+/// exact, model-invocable manifest may be returned; no inherited directory access.
+pub(crate) fn read_discovered_manifest(
+    project: &Path,
+    home: &Path,
+    requested: &Path,
+) -> Option<String> {
+    if !requested.is_absolute() || requested.file_name()? != "SKILL.md" {
+        return None;
+    }
+    scan(project, home, Some(requested)).1
+}
+
+/// Walk each component with no-follow descriptors. This avoids symlink swaps
+/// between discovery and the read, hard-link aliases, FIFOs and device files.
+fn read_manifest(path: &Path) -> Option<String> {
+    use nix::{
+        fcntl::{OFlag, openat},
+        sys::stat::Mode,
+    };
+    let mut parts = path.components();
+    if parts.next()? != Component::RootDir {
+        return None;
+    }
+    let mut dir = fs::File::open("/").ok()?;
+    let mut parts = parts.peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        let last = parts.peek().is_none();
+        let flags = OFlag::O_RDONLY
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_CLOEXEC
+            | if last {
+                OFlag::empty()
+            } else {
+                OFlag::O_DIRECTORY
+            };
+        let file: fs::File = openat(&dir, name, flags, Mode::empty()).ok()?.into();
+        if !last {
+            dir = file;
+            continue;
+        }
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_SKILL_BYTES {
+            return None;
+        }
+        let mut text = String::new();
+        (&file)
+            .take(MAX_SKILL_BYTES + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        if text.len() as u64 > MAX_SKILL_BYTES
+            || text.contains('\0')
+            || file.metadata().ok()?.nlink() != 1
+        {
+            return None;
+        }
+        return Some(text);
+    }
+    None
+}
+
+fn scan(project: &Path, home: &Path, requested: Option<&Path>) -> (Vec<Skill>, Option<String>) {
     let roots = [
         project.join(".accordcode/skills"),
         project.join(".agents/skills"),
@@ -30,12 +100,14 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
     ];
     let mut result = Vec::new();
     let mut names = HashSet::new();
+    let mut selected = None;
     for (prefix, root) in roots
         .into_iter()
         .map(|root| (String::new(), root))
         .chain(crate::commands::plugin_dirs(home, "skills"))
     {
-        if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
+        if !root.is_absolute()
+            || !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
             || !root
                 .parent()
                 .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
@@ -49,7 +121,7 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
         paths.sort();
         for path in paths {
             if result.len() >= MAX_SKILLS {
-                return result;
+                return (result, selected);
             }
             // Do not traverse symlinks: a skill directory is explicitly local data.
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
@@ -60,22 +132,16 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
             {
                 continue;
             }
-            let Ok(handle) = fs::File::open(&file) else {
+            let Some(text) = read_manifest(&file) else {
                 continue;
             };
-            let mut text = String::new();
-            if handle
-                .take(MAX_SKILL_BYTES + 1)
-                .read_to_string(&mut text)
-                .is_err()
-                || text.len() as u64 > MAX_SKILL_BYTES
-            {
-                continue;
-            }
             if let Some((name, description, disable_model_invocation)) = metadata(&text) {
                 let name = format!("{prefix}{name}");
                 if !names.insert(name.clone()) {
                     continue;
+                }
+                if requested == Some(file.as_path()) && !disable_model_invocation {
+                    selected = Some(text);
                 }
                 result.push(Skill {
                     name,
@@ -86,7 +152,7 @@ pub fn discover(project: &Path, home: &Path) -> Vec<Skill> {
             }
         }
     }
-    result
+    (result, selected)
 }
 
 pub(crate) fn metadata(text: &str) -> Option<(String, String, bool)> {

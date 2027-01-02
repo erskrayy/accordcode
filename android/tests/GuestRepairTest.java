@@ -36,6 +36,13 @@ public final class GuestRepairTest {
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_FINAL_QA_SHA,target));
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_DUO_QA_SHA,target));
         ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_DUO_10018_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_10020_QA_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_10027_QA_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_10030_QA_SHA,target));
+        ok(EngineUpgrade.trustedPrevious(EngineUpgrade.PREVIOUS_10035_QA_SHA,target));
+        ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_10035_QA_SHA,EngineUpgrade.PREVIOUS_10035_QA_SHA,target));
+        ok(EngineUpgrade.isPreviousAttestation(new JSONObject().put("engine_sha256",EngineUpgrade.PREVIOUS_10035_QA_SHA),target,true,false));
+        ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_10030_QA_SHA,EngineUpgrade.PREVIOUS_10030_QA_SHA,target));
         ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_DUO_10018_SHA,EngineUpgrade.PREVIOUS_DUO_10018_SHA,target));
         ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_DUO_QA_SHA,EngineUpgrade.PREVIOUS_DUO_QA_SHA,target));
         ok(EngineUpgrade.needsSeedRebuild(EngineUpgrade.PREVIOUS_FINAL_QA_SHA,EngineUpgrade.PREVIOUS_FINAL_QA_SHA,target));

@@ -20,7 +20,8 @@ pub use oauth::{
     OAuthAuthorization, OpenRouterOAuth, PendingHeadlessOpenRouterOAuth, PendingOpenRouterOAuth,
 };
 pub use profiles::{
-    ClientAdapters, effective_reasoning_effort, is_official_deepseek_chat, validate_native_claude,
+    ClientAdapters, effective_reasoning_effort, is_official_deepseek_chat, reasoning_efforts,
+    validate_native_claude,
 };
 pub use session::LocalGateway;
 pub use transport::HttpModelTransport;

@@ -11,7 +11,7 @@ use std::{
 use accordcode_connections::SecretToolStore;
 use accordcode_domain::{
     AccordError, Cancellation, ConnectionProfile, ConnectionStore, ContentBlock, ErrorKind,
-    ModelRef, Result,
+    ModelRef, ReasoningEffort, Result,
 };
 use accordcode_gateway::HttpModelTransport;
 use serde_json::{Value, json};
@@ -47,6 +47,7 @@ pub struct PromptOptions {
     pub connection_id: Option<String>,
     pub budget: Budget,
     pub question_ui: bool,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl RunMode {
@@ -196,6 +197,8 @@ pub struct RunState {
     pub started_at: u64,
     pub turn: u64,
     pub mode: RunMode,
+    // Only the owning local desktop's runs are eligible for native notifications.
+    notify_desktop_owner: bool,
 }
 
 impl RunState {
@@ -282,6 +285,7 @@ pub struct Platform {
     pub transport: Arc<HttpModelTransport<SecretToolStore>>,
     hubs: Mutex<HashMap<String, EventHub>>,
     runs: Mutex<HashMap<String, Arc<RunState>>>,
+    notification_completions: Mutex<VecDeque<String>>,
     started: Instant,
 }
 
@@ -350,6 +354,7 @@ impl Platform {
             transport,
             hubs: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
+            notification_completions: Mutex::new(VecDeque::new()),
             started: Instant::now(),
         })
     }
@@ -369,6 +374,67 @@ impl Platform {
 
     pub fn running(&self, session_id: &str) -> Option<Arc<RunState>> {
         self.runs.lock().unwrap().get(session_id).cloned()
+    }
+
+    pub(super) fn active_run_modes(&self) -> Vec<&'static str> {
+        self.runs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|run| run.mode.as_str())
+            .collect()
+    }
+
+    pub(super) fn with_idle_runs<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        let active = self.runs.lock().unwrap();
+        if !active.is_empty() {
+            return Err(AccordError::invalid(
+                "Finish or stop active tasks before changing permission rules",
+            ));
+        }
+        action()
+    }
+
+    /// Metadata-only, bounded native desktop notification snapshot. Never
+    /// return transcript text, tool names, requests, questions or credentials.
+    pub fn notification_status(&self) -> Value {
+        let current: Vec<_> = self
+            .runs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|run| run.notify_desktop_owner)
+            .take(128)
+            .cloned()
+            .collect();
+        let attention: Vec<_> = current
+            .iter()
+            .filter(|run| {
+                !run.done.load(Ordering::Acquire)
+                    && !run.cancel.is_cancelled()
+                    && (!run.pending.lock().unwrap().is_empty()
+                        || run
+                            .questions
+                            .as_ref()
+                            .is_some_and(|q| q.snapshot().is_some()))
+            })
+            .map(|run| &run.prompt_id)
+            .collect();
+        let completed = self.notification_completions.lock().unwrap();
+        json!({"attention": attention, "completed": &*completed})
+    }
+
+    fn note_notification_completion(&self, run: &RunState, interrupted: bool, ok: bool) {
+        if !run.notify_desktop_owner || interrupted || !ok {
+            return;
+        }
+        let mut completed = self.notification_completions.lock().unwrap();
+        if !completed.contains(&run.prompt_id) {
+            if completed.len() >= 128 {
+                completed.pop_front();
+            }
+            completed.push_back(run.prompt_id.clone());
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -401,7 +467,9 @@ impl Platform {
         let active = self.store.selected_connection()?;
         let list = self.store.list()?;
         let mut connections = Vec::new();
+        let reasoning_default = self.load_config()?.reasoning_effort;
         for profile in list {
+            let overrides = self.store.model_overrides(&profile.id)?;
             let mut models = Vec::new();
             for model in models::cache_models(&profile) {
                 models.push(json!({
@@ -409,6 +477,9 @@ impl Platform {
                     "display_name": model.display_name,
                     "context_window": model.context_window,
                     "free": model.free,
+                    "reasoning_efforts": if overrides.get(&model.id).and_then(|m| m.reasoning)==Some(false) {
+                        &[ReasoningEffort::Auto][..]
+                    } else { accordcode_gateway::reasoning_efforts(&profile,&model.id) },
                 }));
             }
             connections.push(json!({
@@ -424,7 +495,7 @@ impl Platform {
             }));
         }
         Ok(
-            json!({"connections": connections, "active_connection": active.map(|id| id.as_str().to_owned())}),
+            json!({"connections": connections, "active_connection": active.map(|id| id.as_str().to_owned()), "reasoning_default": reasoning_default}),
         )
     }
 
@@ -757,6 +828,7 @@ impl Platform {
             connection_id,
             budget,
             question_ui,
+            reasoning_effort,
         } = options;
         if prompt.trim().is_empty() {
             return Err(AccordError::invalid("Prompt must not be empty"));
@@ -838,6 +910,17 @@ impl Platform {
                 "The session model is not configured for its connection",
             ));
         }
+        if let Some(effort) = reasoning_effort {
+            let overrides = self.store.model_overrides(&profile.id)?;
+            if !accordcode_gateway::reasoning_efforts(&profile, &state.model).contains(&effort)
+                || (effort != ReasoningEffort::Auto
+                    && overrides.get(&state.model).and_then(|m| m.reasoning) == Some(false))
+            {
+                return Err(AccordError::invalid(
+                    "Selected model does not support this reasoning effort",
+                ));
+            }
+        }
         // Persist acceptance before publishing a run slot or returning HTTP 202.
         // SessionState::apply already appends this user message to history.
         let turn = state.turn + 1;
@@ -880,6 +963,8 @@ impl Platform {
             started_at: unix_seconds(),
             turn,
             mode,
+            notify_desktop_owner: matches!(&role, Role::Admin)
+                && self.config.access.desktop_environment,
         });
         self.runs
             .lock()
@@ -902,6 +987,7 @@ impl Platform {
                     budget,
                     log,
                     owner_client,
+                    reasoning_effort,
                 )
                 .await;
             // An observer of the terminal event must be able to start the next
@@ -916,6 +1002,7 @@ impl Platform {
             platform.runs.lock().unwrap().remove(&session_key);
             match result {
                 Ok((interrupted, ok, text)) => {
+                    platform.note_notification_completion(&run_state, interrupted, ok);
                     hub.publish(json!({
                         "type": "finished",
                         "prompt_id": run_state.prompt_id,
@@ -968,6 +1055,7 @@ impl Platform {
         budget: Budget,
         log: Arc<SessionLog>,
         owner_client: bool,
+        reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<(bool, bool, String)> {
         // Native desktop process flags express local owner consent, not
         // authorization for any paired device to use the same SSH agent.
@@ -983,6 +1071,9 @@ impl Platform {
         let turn = state.turn;
         let messages = state.history.clone();
         let mut config = self.config.load_for(&self.cwd)?;
+        if let Some(effort) = reasoning_effort {
+            config.reasoning_effort = effort;
+        }
         // Existing hooks are launched outside the tool PID/privilege boundary.
         // Full access requires an explicit grant for nonroutine shell operations;
         // automatic hook launch would violate that. Preserve their saved config.
@@ -1437,6 +1528,7 @@ mod tests {
             started_at: 0,
             turn: 1,
             mode: RunMode::Write,
+            notify_desktop_owner: true,
         }
     }
 

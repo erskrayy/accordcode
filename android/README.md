@@ -1,4 +1,6 @@
 # AccordCode Work — Android 0.0.1
+> Current private Android 10037 QA: [native provider protocols and OAuth](PROVIDERS-10037.md), based on the [unified client and execution-only workspace](UNIFIED-CLIENT.md). The 10035 independent-chat instructions and older launcher instructions are historical.
+
 > This source targets the existing stable application ID. See [release signing and Android continuity](../docs/release-trust.md) before upgrading. Keep 1.x data and the separate harness QA installation intact.
 >
 > Standalone Linux: see [EMBEDDED-LINUX.md](EMBEDDED-LINUX.md). The instructions below describe the legacy 1.0.0 remote/manual-Termux launcher.

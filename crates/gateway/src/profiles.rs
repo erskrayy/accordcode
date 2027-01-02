@@ -14,24 +14,42 @@ pub struct ClientAdapters;
 
 /// The actual applied effort; unsupported connections/models preserve provider defaults.
 /// UI callers can compare this with the preference to display an Auto fallback.
-pub fn effective_reasoning_effort(
+pub fn reasoning_efforts(
     connection: &ConnectionProfile,
     model_id: &str,
-    preferred: accordcode_domain::ReasoningEffort,
-) -> accordcode_domain::ReasoningEffort {
+) -> &'static [accordcode_domain::ReasoningEffort] {
+    use accordcode_domain::ReasoningEffort::*;
     let official = url::Url::parse(&connection.base_url).is_ok_and(|url| {
         url.scheme() == "https"
             && url.host_str() == Some("api.openai.com")
             && url.port_or_known_default() == Some(443)
             && matches!(url.path().trim_end_matches('/'), "" | "/v1")
     });
-    if official
-        && matches!(
-            connection.protocol,
-            ApiProtocol::OpenAiResponses | ApiProtocol::OpenAiChatCompletions
-        )
-        && supported_reasoning_model(model_id)
+    if !official {
+        return &[Auto];
+    }
+    if connection.protocol == ApiProtocol::OpenAiResponses && extended_reasoning_model(model_id) {
+        // These exact Responses models document low through max; do not infer
+        // support from provider names or other compatible endpoints.
+        &[Auto, Low, Medium, High, Xhigh, Max]
+    } else if matches!(
+        connection.protocol,
+        ApiProtocol::OpenAiResponses | ApiProtocol::OpenAiChatCompletions
+    ) && supported_reasoning_model(model_id)
+        && !extended_reasoning_model(model_id)
     {
+        &[Auto, Low, Medium, High]
+    } else {
+        &[Auto]
+    }
+}
+
+pub fn effective_reasoning_effort(
+    connection: &ConnectionProfile,
+    model_id: &str,
+    preferred: accordcode_domain::ReasoningEffort,
+) -> accordcode_domain::ReasoningEffort {
+    if reasoning_efforts(connection, model_id).contains(&preferred) {
         preferred
     } else {
         accordcode_domain::ReasoningEffort::Auto
@@ -50,11 +68,26 @@ pub fn is_official_deepseek_chat(connection: &ConnectionProfile) -> bool {
         })
 }
 
-pub(crate) fn supported_reasoning_model(model_id: &str) -> bool {
+fn extended_reasoning_model(model_id: &str) -> bool {
     matches!(
         model_id,
-        "o3" | "o3-mini" | "o4-mini" | "gpt-5" | "gpt-5-mini" | "gpt-5-nano"
+        "gpt-6.1-sol"
+            | "gpt-6.2-sol"
+            | "gpt-6.2-astra"
+            | "gpt-6.3-astra"
+            | "gpt-6-astra"
+            | "gpt-6-sol"
+            | "gpt-6.1-terra"
+            | "gpt-6-luna"
     )
+}
+
+pub(crate) fn supported_reasoning_model(model_id: &str) -> bool {
+    extended_reasoning_model(model_id)
+        || matches!(
+            model_id,
+            "o3" | "o3-mini" | "o4-mini" | "gpt-5" | "gpt-5-mini" | "gpt-5-nano"
+        )
 }
 
 impl ClientAdapter for ClientAdapters {

@@ -391,3 +391,9 @@
  :root.android-app .android-compact-composer .options #context-open.android-context-stacked {flex-basis:60px;width:60px;min-width:60px}
  :root.android-app .android-compact-composer #android-context-counts {max-width:60px;font-size:10.5px;line-height:13px}
 }
+
+/* Keep the reasoning control touch-sized and all actions reachable on small screens. */
+:root.android-app .android-compact-composer .options #reasoning-open {min-width:48px;max-width:92px;flex-shrink:1;padding-inline:4px}
+@media(max-width:430px){
+ :root.android-app .android-compact-composer .options:has(#reasoning-open:not([hidden])){flex-wrap:wrap}
+}

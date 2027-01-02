@@ -741,6 +741,44 @@ fn selected_connection_survives_restart_and_clears_on_delete() {
 }
 
 #[test]
+fn confirmed_api_deletion_is_exact_leased_and_cleanup_aware() {
+    let directory = TestDirectory::new();
+    let secrets = FakeSecretStore::default();
+    let store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    let target = create(&store, FIRST);
+    let other = create(&store, SECOND);
+    store.select_connection(&target.id).unwrap();
+    let mut renamed = target.clone();
+    renamed.name = "Changed after review".into();
+    let current = store
+        .edit_if_current(&target, &renamed, None)
+        .unwrap()
+        .profile;
+    assert!(store.delete_if_current(&target).is_err());
+    let lease = store.acquire(&target.id).unwrap();
+    assert!(store.delete_if_current(&current).is_err());
+    let sibling_store = FileConnectionStore::open(directory.data(), secrets.clone()).unwrap();
+    assert!(sibling_store.delete_if_current(&current).is_err());
+    assert_eq!(
+        store.selected_connection().unwrap(),
+        Some(target.id.clone())
+    );
+    drop(lease);
+    secrets.0.fail_delete.store(true, Ordering::Relaxed);
+    let deleted = store.delete_if_current(&current).unwrap();
+    assert!(deleted.cleanup_pending);
+    assert!(deleted.active_connection.is_none());
+    assert!(store.get(&target.id).unwrap().is_none());
+    assert!(store.get(&other.id).unwrap().is_some());
+    assert!(store.delete_if_current(&current).is_err());
+    secrets.0.fail_delete.store(false, Ordering::Relaxed);
+    store.retry_cleanup().unwrap();
+    assert!(!store.cleanup_pending().unwrap());
+    assert_eq!(store.acquire(&other.id).unwrap().secret().expose(), SECOND);
+    assert_eq!(store.selected_connection().unwrap(), None);
+}
+
+#[test]
 fn metadata_backup_round_trip_needs_rekey() {
     let source_directory = TestDirectory::new();
     let target_directory = TestDirectory::new();

@@ -137,12 +137,12 @@ AccordCode uses the default **microphone** of local PulseAudio or PipeWire-Pulse
 the host never sends audio to providers, the engine, or the network.
 
 Install PulseAudio utilities (`parec` and `pactl`; Arch package
-`libpulse`) and `whisper-cli` from your distribution or the
+`libpulse`) and `whisper-cli` (Arch package `whisper-cpp`) from your distribution or the
 [official whisper.cpp project](https://github.com/ggml-org/whisper.cpp).
 The CLI must be installed as a trusted executable in `/usr/bin`,
 `/usr/local/bin`, or `~/.local/bin`, rather than the opened workspace.
-The first microphone click prompts for the optional multilingual base model
-(142 MiB, SHA-256 verified against the pinned upstream revision). After
+The first microphone click reports missing tools before prompting for the optional multilingual base model
+(142 MiB, SHA-256 verified against the pinned upstream revision). A verified model is reused. After
 one-time setup, dictation works offline.
 
 For manual setup, download the pinned
@@ -161,9 +161,9 @@ and no microphone access for remote paired workspaces.
 ### Isolated browser (build 10032, Desktop Linux)
 
 Open **Browser** from the desktop toolbar/tray or press `Ctrl+B`. This opens a
-separate native WebKitGTK window; it is not the privileged workspace WebView
+resizable native WebKitGTK pane on the right, replacing Changes / Usage; it is not the privileged workspace WebView
 or a copy of the user's normal browser profile. Enter a public HTTPS address
-and use the native Back/Forward/Reload controls. Closing the window discards
+and use the native Back/Forward/Reload controls. Closing the browser pane restores the previous inspector and discards
 its ephemeral session. The browser does not support local development previews,
 loopback, intranet, file URLs or private IPs in this build. Browser and API
 connections do not spoof third-party clients; the API connection editor shows
@@ -173,8 +173,7 @@ For a trusted local Desktop project, tool-capable models can request
 `browser.navigate`, `read`, `click`, `scroll`, `back`, `forward`, or
 `reload` via the single `browser` tool. A requested navigation opens a
 visible native confirmation; approve once to visit and share bounded text from
-that public origin. On a manually opened page, explicitly enable **Share this
-page with assistant**. Every agent translation of an element into a click
+that public origin. On a manually opened page, explicitly enable **Share with AI**. Every agent translation of an element into a click
 requires a fresh read (element ID + snapshot), shows the exact label /
 destination for one-time approval, and revalidates the element before
 dispatch. Browser navigation / history actions require a native confirmation,
@@ -219,3 +218,40 @@ client only as the complete legacy member set. A previously installed
 pre-10032 strict updater does not know these new members: use the new
 owner-authenticated installer/bootstrap (or a trusted source install) for
 the first upgrade; do not bypass archive checks or signatures.
+
+### Connections shortcuts
+
+The settings row contains icon-only launchers with accessible names and tooltips. ChatGPT Plan and OpenRouter retain their existing account authorization. Claude Code opens the native installed-client window with Claude selected, using its own sign-in flow and conversation adapter. No Claude browser tokens are imported. Gemini, Claude API, OpenAI API and DeepSeek open prefilled API-key forms using their official endpoints; user-provided keys are saved only after confirmation through the existing native keyring flow. These API presets do not imply access to web-chat subscriptions. Google consumer Code Assist login is discontinued, so Gemini uses the [documented Gemini API compatibility endpoint](https://aistudio.google.com/docs/openai). Claude identity-only sign-in does not itself authorize inference (see [Claude sign-in docs](https://platform.claude.com/docs/en/manage-claude/oauth-apps/sign-in-with-claude)).
+
+Skills and Commands are separate settings pages. Built-in terminal command references are collapsed in Commands and do not appear in Skills. Custom plugin command editing remains available separately.
+
+Saved API-key connections have a trash icon. The local writable administrator must confirm the exact name and destination. Removal preserves stored conversations, rejects active leases, and does not silently select any other default account. Secure-store cleanup failures are reported rather than silently ignored; remove the provider key remotely yourself if needed. ChatGPT Plan profiles use their existing sign-out flow and are not silently discarded.
+
+### Notifications (Linux desktop)
+
+Open Settings → Notifications to opt in to task notifications. Agent notifications
+and additional sound are disabled initially; sound volume defaults to 70%.
+These preferences persist in the existing desktop preference file; older settings
+adopt the defaults. The local desktop administrator's engine exposes only opaque
+run IDs for successful completed tasks and current approvals / questions.
+The native app polls every three seconds, avoids historical notification replay,
+suppresses alerts while any app window is active, and deduplicates per run/kind
+with a global five-second gap. Notification titles and bodies are fixed generic
+strings; no prompts, code, credentials or opaque IDs go to the notification daemon.
+
+A desktop session bus and a notification daemon supporting freedesktop notifications
+are needed. The app requests suppression of daemon-implied sound, but the daemon
+may apply its own policy. Optional additional themed sound is available only if
+the root-owned system `canberra-gtk-play` executable is installed (Arch package
+`libcanberra`); its volume is local event gain, not the global mixer. Missing sound
+or daemon support fails quietly, without network or shell fallback. The system
+settings shortcut is shown only when GNOME's real system notifications panel is
+available; Hyprland users configure their own notification daemon. This setting is
+native Linux desktop only. Tests exercise UI, preference validation, and local
+notification policy with fixtures, not a physical Arch notification daemon/speaker.
+
+### Desktop themes and settings
+
+The existing Dark, Dim, Light and System themes retain their palettes. Appearance also offers Dark glass, Midnight and OLED black. The glass effect is internal to the workspace: lightly translucent surfaces and restrained highlights, without a desktop-compositor requirement. High-contrast or reduced-transparency configurations use opaque surfaces. Desktop opens Settings directly from the bottom sidebar (no fictional unified account); settings groups separate preferences, agent controls, extensions, system and current workspace. The workspace overview reports actual discovered counts, not invented per-extension token budgets.
+
+Exact provider vector assets are pinned and vendored in web/brand-assets from Lobe Icons 1.107.0 (MIT notice in LICENSE, with no runtime CDN). Code blocks expose a user-gesture copy action on the header; it copies literal displayed code, never executes it. Successful, validated todo_write results render a live per-turn checklist; failures remain visible. Explicit user requests do not need a duplicate clarification question, but runtime tool approvals are still required by policy.

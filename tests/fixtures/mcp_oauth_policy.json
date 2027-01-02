@@ -1,0 +1,241 @@
+{
+  "addresses": [
+    {
+      "address": "8.8.8.8",
+      "local": false,
+      "allow": true
+    },
+    {
+      "address": "93.184.216.34",
+      "local": false,
+      "allow": true
+    },
+    {
+      "address": "127.0.0.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "127.1.2.3",
+      "local": true,
+      "allow": true
+    },
+    {
+      "address": "::1",
+      "local": true,
+      "allow": true
+    },
+    {
+      "address": "::1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "0.0.0.0",
+      "local": true,
+      "allow": false
+    },
+    {
+      "address": "10.0.0.1",
+      "local": true,
+      "allow": false
+    },
+    {
+      "address": "100.64.0.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "169.254.169.254",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "172.16.0.1",
+      "local": true,
+      "allow": false
+    },
+    {
+      "address": "192.168.1.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "192.0.0.8",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "192.0.2.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "192.88.99.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "198.18.0.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "198.51.100.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "203.0.113.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "224.0.0.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "240.0.0.1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "2606:4700:4700::1111",
+      "local": false,
+      "allow": true
+    },
+    {
+      "address": "fc00::1",
+      "local": true,
+      "allow": false
+    },
+    {
+      "address": "fe80::1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "ff00::1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "::ffff:127.0.0.1",
+      "local": true,
+      "allow": false
+    },
+    {
+      "address": "64:ff9b::a00:1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "2001::1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "2001:db8::1",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "2002:c0a8:101::",
+      "local": false,
+      "allow": false
+    },
+    {
+      "address": "3fff::1",
+      "local": false,
+      "allow": false
+    }
+  ],
+  "urls": [
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://8.8.8.8/token",
+      "allow": true
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://127.0.0.1/token",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "http://localhost/token",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://10.1.2.3/token",
+      "allow": false
+    },
+    {
+      "resource": "https://127.0.0.1:8443/mcp",
+      "target": "https://127.0.0.1:8443/token",
+      "allow": true
+    },
+    {
+      "resource": "http://localhost:9000/mcp",
+      "target": "http://127.0.0.1:9000/token",
+      "allow": true
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://2130706433/token",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://127.1/token",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://0x7f000001/token",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://8.8.8.8:0/token",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://@8.8.8.8/token",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://8.8.8.8/token?",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://8.8.8.8/token#",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://8.8.8.8/token?scope=admin",
+      "allow": false
+    },
+    {
+      "resource": "https://127.0.0.1/mcp",
+      "target": "https://[::ffff:127.0.0.1]/token",
+      "allow": false
+    },
+    {
+      "resource": "https://127.0.0.1/mcp",
+      "target": "https://[::1]evil/token",
+      "allow": false
+    },
+    {
+      "resource": "https://example.com/mcp",
+      "target": "https://example.com:0/token",
+      "allow": false
+    }
+  ]
+}

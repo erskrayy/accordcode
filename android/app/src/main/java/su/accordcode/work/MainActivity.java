@@ -11,7 +11,6 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
-import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -19,14 +18,12 @@ import android.content.res.ColorStateList;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
-import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.webkit.*;
 import android.widget.*;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -42,14 +39,11 @@ public final class MainActivity extends Activity {
     private int GREEN=0xff8bd5ac,RED=0xffffb4ab,DIVIDER=0xff343b43,SECONDARY=0xff22262b;
     private boolean lightTheme;
     private String mobileStyle="",mobileWorkspaceScript="";
-    private static final int PICK_FILE = 101, ENABLE_LINUX_NOTIFICATIONS = 103;
+    private static final int ENABLE_LINUX_NOTIFICATIONS = 103;
     private SharedPreferences prefs;
     private JSONArray entries = new JSONArray();
     private LinearLayout root;
     private TextView status;
-    private WebView browser;
-    private Endpoint browserEndpoint;
-    private ValueCallback<Uri[]> pendingFile;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private AlertDialog linuxDialog;
@@ -59,10 +53,16 @@ public final class MainActivity extends Activity {
     private boolean updateChecking, updateManualRequested;
     private Updates.Release availableUpdate;
     private volatile int generation = 0;
-    private String browserWorkspaceId;
-    private long workspaceBackEpoch;
-    private boolean workspaceBackPending,workspaceBackDialog;
     private boolean busy = false;
+    private PhoneChatUi phoneChat;
+    private boolean phoneChatActive, autoStartConsidered;
+    private final ExecutorService locationWorker=Executors.newSingleThreadExecutor();
+    private final java.util.Map<String,LocationCheck> locationChecks=new java.util.HashMap<>();
+    private final java.util.Set<String> locationChecking=new java.util.HashSet<>();
+    private static final class LocationCheck{
+        final boolean available;final String status,workspace;
+        LocationCheck(boolean a,String s,String w){available=a;status=s;workspace=w;}
+    }
 
     private boolean compatibilityUi,recoveryScreen;
     private volatile boolean activityDead;
@@ -79,7 +79,7 @@ public final class MainActivity extends Activity {
         // recreation of the permission dialog. Never save an OAuth code/token.
         out.putBoolean("start_after_notification_prompt",startAfterNotificationPrompt);
         out.putBoolean("start_when_resumed",startWhenResumed);
-        if(browser!=null && browserWorkspaceId!=null)out.putString("open_workspace_id",browserWorkspaceId);
+        if(phoneChatActive&&phoneChat!=null)out.putString("phone_chat_id",phoneChat.selectedId());
     }
     @Override protected void onRestoreInstanceState(Bundle state){
         if(sameUiState(state))try{super.onRestoreInstanceState(state);}catch(RuntimeException|LinkageError invalid){startupWarning("restore UI state",invalid);}
@@ -123,24 +123,19 @@ public final class MainActivity extends Activity {
             catch (Exception ignored) { entries = new JSONArray(); }
             startupStage="Linux state";
             vm = EmbeddedLinux.get(this);
-            startupStage="workspace screen";
-            showWorkspaces("");
+            startupStage="phone chat screen";
+            initPhoneChat();
+            showPhoneChats();
             startupStage="notification target";
             try{
                 Intent target=getIntent();
                 if(target!=null && LinuxService.OPEN_WORKSPACE.equals(target.getAction()))openNotificationTarget(target);
                 else if(sameUiState(state)){
-                    String id=state.getString("open_workspace_id");
-                    // Restore by local record ID only, never an address, token, or WebView history.
-                    // A stopped guest must still be started explicitly by its owner.
-                    if(id!=null && !id.isEmpty())for(int i=0;i<entries.length();i++){
-                        JSONObject entry=entries.optJSONObject(i);
-                        if(entry!=null && id.equals(entry.optString("id"))){
-                            if(!EmbeddedLinux.LOCAL_ID.equals(id)||vm.ready&&!vm.stopping)openProject(entry);
-                            else setStatus("Phone Linux is not running. Open Linux to reconnect.",MUTED);
-                            break;
-                        }
-                    }
+                    String chat=state.getString("phone_chat_id");
+                    if(chat!=null)phoneChat.restoreChat(chat);
+                    // Legacy workspace sessions remain on their server. Never reopen
+                    // a separate chat client during a saved-state restoration.
+
                 }
             }catch(RuntimeException failure){startupWarning(startupStage,failure);}
             startupStage="update check";
@@ -213,7 +208,7 @@ public final class MainActivity extends Activity {
     private void syncBack(){
         if(android.os.Build.VERSION.SDK_INT<33||compatibilityUi)return;
         try{
-            boolean nested=settingsPage!=null||browser!=null;
+            boolean nested=settingsPage!=null||phoneChatActive&&phoneChat!=null&&phoneChat.nested();
             if(nested&&backCallback==null){
                 android.window.OnBackInvokedCallback callback=this::onBackPressed;
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,callback);backCallback=callback;
@@ -273,26 +268,6 @@ public final class MainActivity extends Activity {
     private void base() {
         root = column(); root.setBackgroundColor(BG); setContentView(root);applySystemBars();fitInsets(root);syncBack();
     }
-    private final VoiceDictation voice = new VoiceDictation(this);
-    private void destroyBrowser() {
-        workspaceBackEpoch++;workspaceBackPending=false;workspaceBackDialog=false;
-        voice.cancel(false);
-        browserWorkspaceId=null;
-        if (pendingFile != null) { pendingFile.onReceiveValue(null); pendingFile = null; }
-        if (browser != null) {
-            browser.stopLoading();
-            browser.evaluateJavascript("try{sessionStorage.clear()}catch(e){}", null);
-            browser.clearHistory();
-            browser.clearCache(true);
-            ViewGroup parent = (ViewGroup) browser.getParent();
-            if (parent != null) parent.removeView(browser);
-            browser.destroy();
-            browser = null;
-            browserEndpoint = null;
-        }
-        syncBack();
-    }
-
     private Button iconButton(String glyph, String description, View.OnClickListener action) {
         Button b=button(glyph,false,action);b.setTextSize(20);b.setPadding(0,0,0,0);
         b.setContentDescription(description);b.setBackground(buttonBg(Color.TRANSPARENT,8));return b;
@@ -329,43 +304,102 @@ public final class MainActivity extends Activity {
         line.setClickable(true);line.setFocusable(true);line.setContentDescription(title+", "+sub);line.setOnClickListener(action);
         parent.addView(line,fill(-2));
     }
-    private void showWorkspaces(String message) {
-        generation++;busy=false;clearSettingsPage(false);refreshModelsPending=false;destroyBrowser();base();
-        // Keep the add control visible while the list scrolls. A second navigation
-        // destination never replaces the history or the current connection.
-        LinearLayout bar=row();bar.setPadding(dp(12),0,dp(4),0);bar.setBackgroundColor(PANEL);
-        ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_accord);
-        bar.addView(icon,new LinearLayout.LayoutParams(dp(24),dp(24)));
-        TextView name=strong("AccordCode",15,TEXT);name.setPadding(dp(8),0,0,0);bar.addView(name,grow());
-        Button add=iconButton("+","Add workspace",v->showAddMenu());bar.addView(add,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        root.addView(bar,fill(48));rule(root);
-        ScrollView scroll=new ScrollView(this);scroll.setVerticalScrollBarEnabled(false);
-        LinearLayout body=column();body.setPadding(dp(12),dp(12),dp(12),dp(16));scroll.addView(body,fill(-2));adaptiveBody(scroll,body,896);
-        body.addView(strong("Workspaces",22,TEXT));spacer(body,4);
-        status=label(message,14,message.isEmpty()?MUTED:RED);status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        status.setVisibility(message.isEmpty()?View.GONE:View.VISIBLE);body.addView(status,fill(-2));
-        if(availableUpdate!=null){body.addView(button("Android update · "+availableUpdate.tag,false,v->showUpdateResult(availableUpdate)),fill(-2));spacer(body,6);}
-        LinearLayout lanes=column();body.addView(lanes,fill(-2));
-        LinearLayout recent=column(),connect=column();
-        sectionLabel(connect,"Connect");LinearLayout devices=group(connect);
-        compactEntry(devices,"▣","This phone",vm.ready?"Linux running":vm.installed()?"Linux installed":"Set up Debian",v->showLinuxHelp());
-        seam(devices,42);compactEntry(devices,"⇄","Pair with PC or VPS","Use a remote workspace",v->addProject(null,true));
-        sectionLabel(recent,"Recent");LinearLayout records=group(recent);int count=0;
-        for(int i=0;i<entries.length();i++){JSONObject item=entries.optJSONObject(i);if(item==null)continue;if(count++>0)seam(records,42);addWorkspaceRow(records,item);}
-        if(count==0){TextView empty=label("No workspaces connected yet.",14,MUTED);empty.setPadding(dp(12),dp(12),dp(12),dp(12));records.addView(empty);}
-        LinearLayout first=count==0?connect:recent,second=count==0?recent:connect;
-        lanes.addView(first,fill(-2));lanes.addView(second,fill(-2));
-        lanes.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
-            boolean wide=r-l>=dp(656);if((lanes.getOrientation()==LinearLayout.HORIZONTAL)==wide)return;
-            lanes.setOrientation(wide?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);lanes.setBaselineAligned(false);
-            first.setLayoutParams(wide?new LinearLayout.LayoutParams(0,-2,1):fill(-2));
-            LinearLayout.LayoutParams tail=wide?new LinearLayout.LayoutParams(0,-2,1):fill(-2);tail.leftMargin=wide?dp(12):0;second.setLayoutParams(tail);
+    private void initPhoneChat(){
+        phoneChat=new PhoneChatUi(this,new PhoneChatUi.Host(){
+            public void displayPhonePage(View page){
+                if(activityDead||!phoneChatActive)return;
+                base();root.addView(page,new LinearLayout.LayoutParams(-1,-1));syncBack();
+            }
+            public void openLinux(){showLinuxHelp();}
+            public void openSettings(){showAppMenu();}
+            public java.util.List<PhoneChatUi.Location> locations(){return executionLocations();}
+            public void checkLocation(String id,boolean offerTrust,Runnable complete){checkExecutionLocation(id,offerTrust,complete);}
+        },BG,PANEL,HIGH,TEXT,MUTED,BLUE,ON_BLUE,RED,DIVIDER);
+    }
+    private java.util.List<PhoneChatUi.Location> executionLocations(){
+        java.util.ArrayList<PhoneChatUi.Location> list=new java.util.ArrayList<>();
+        boolean ready=vm!=null&&vm.ready&&!vm.stopping&&vm.token!=null;
+        LocationCheck local=locationChecks.get(EmbeddedLinux.LOCAL_ID);
+        String status=vm==null?"Starting runtime controller":vm.busy||vm.stopping?vm.displayStatus():ready?(local==null?"Running · access checked on selection":local.status):
+            !vm.available()?"Unavailable on this device":vm.installed()?"Installed · stopped":"Not installed";
+        final String localToken=ready?vm.token:null;
+        list.add(new PhoneChatUi.Location(EmbeddedLinux.LOCAL_ID,"This phone · Debian",status,ready&&(local==null||local.available),
+            ConnectionPolicy.LOCAL_ORIGIN,ready?()->new WorkspaceExecutionClient(EmbeddedLinux.LOCAL_ID,ConnectionPolicy.LOCAL_ORIGIN,localToken):null));
+        for(int i=0;i<entries.length();i++){
+            JSONObject item=entries.optJSONObject(i);if(item==null)continue;String id=item.optString("id");
+            if(id.isEmpty()||EmbeddedLinux.LOCAL_ID.equals(id))continue;
+            try{
+                Endpoint endpoint=Endpoint.parse(item.getString("origin"));final JSONObject encrypted=new JSONObject(item.getJSONObject("token").toString());
+                boolean paired=ConnectionPolicy.paired(endpoint.origin,item.optString("role"));boolean approved="approved".equals(item.optString("status"))&&ConnectionPolicy.supportsRole(paired,endpoint,item.optString("role"));
+                LocationCheck cached=locationChecks.get(id);String desc=approved?(cached==null?"Paired · verify access on selection":cached.status):"Awaiting approval or not authorized";
+                list.add(new PhoneChatUi.Location(id,item.optString("name","Remote PC / VPS"),desc,approved&&(cached==null||cached.available),
+                    endpoint.origin,approved?()->new WorkspaceExecutionClient(id,endpoint.origin,Vault.decrypt(id,endpoint,encrypted)):null));
+            }catch(Exception invalid){}
+        }return list;
+    }
+    private void checkExecutionLocation(String id,boolean offerTrust,Runnable complete){
+        if(id==null||id.isEmpty()||locationChecking.contains(id)){if(complete!=null)complete.run();return;}
+        final boolean local=EmbeddedLinux.LOCAL_ID.equals(id);
+        final Endpoint endpoint;final String direct;final JSONObject encrypted;
+        try{
+            if(local){
+                if(vm==null||!vm.ready||vm.stopping||vm.token==null){locationChecks.remove(id);if(complete!=null)complete.run();return;}
+                endpoint=Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN);direct=vm.token;encrypted=null;
+            }else{
+                JSONObject record=null;for(int i=0;i<entries.length();i++){JSONObject item=entries.optJSONObject(i);if(item!=null&&id.equals(item.optString("id"))){record=item;break;}}
+                if(record==null||!"approved".equals(record.optString("status"))){if(complete!=null)complete.run();return;}
+                endpoint=Endpoint.parse(record.getString("origin"));if(!ConnectionPolicy.supportsRole(ConnectionPolicy.paired(endpoint.origin,record.optString("role")),endpoint,record.optString("role")))throw new IOException();
+                encrypted=new JSONObject(record.getJSONObject("token").toString());direct=null;
+            }
+        }catch(Exception invalid){locationChecks.put(id,new LocationCheck(false,"Invalid or expired connection",""));if(complete!=null)complete.run();return;}
+        locationChecking.add(id);
+        locationWorker.execute(()->{
+            try{
+                String token=local?direct:Vault.decrypt(id,endpoint,encrypted);ApiClient api=new ApiClient(endpoint);
+                JSONObject capability=api.get("/execution/capabilities",token);boolean available=capability.optBoolean("available",false);
+                String workspace=capability.optString("workspace"),reason=capability.optString("reason","Execution unavailable");
+                runOnUiThread(()->{
+                    locationChecking.remove(id);if(activityDead)return;
+                    String summary=available?("Ready"+(workspace.isEmpty()?"":" · "+workspace)):reason;
+                    locationChecks.put(id,new LocationCheck(available,summary,workspace));if(complete!=null)complete.run();
+                    if(local&&offerTrust&&!available&&!workspace.isEmpty()&&reason.toLowerCase(java.util.Locale.ROOT).contains("trust")&&screenForeground&&phoneChatActive&&phoneChat!=null&&phoneChat.isLocationSelected(id)){
+                        new AlertDialog.Builder(this).setTitle("Trust Debian workspace?").setMessage("Allow tools in this exact local workspace:\n"+workspace+"\n\nIndividual actions still follow workspace approval and tool policy.")
+                            .setNegativeButton("Cancel",null).setPositiveButton("Trust this workspace",(d,w)->{
+                                if(!vm.ready||vm.stopping||!java.util.Objects.equals(direct,vm.token)||phoneChat==null||!phoneChat.isLocationSelected(id))return;
+                                locationWorker.execute(()->{try{
+                                    JSONObject current=api.get("/execution/capabilities",direct);
+                                    if(!workspace.equals(current.optString("workspace")))throw new IOException();
+                                    api.post("/desktop/workspace",direct,new JSONObject().put("trust",true));
+                                    runOnUiThread(()->checkExecutionLocation(id,false,complete));
+                                }catch(Exception error){runOnUiThread(()->Toast.makeText(this,"Could not trust this workspace. Check Debian status.",Toast.LENGTH_LONG).show());}});
+                            }).show();
+                    }
+                });
+            }catch(Exception error){runOnUiThread(()->{locationChecking.remove(id);if(activityDead)return;locationChecks.put(id,new LocationCheck(false,"Unavailable · verify host, approval and updated broker",""));if(complete!=null)complete.run();});}
         });
-        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        LinearLayout nav=row();nav.setBackgroundColor(PANEL);nav.setPadding(dp(8),dp(2),dp(8),dp(2));rule(root);
-        navItem(nav,"Workspaces",0,true,()->scroll.smoothScrollTo(0,0));
-        navItem(nav,"Linux",1,false,this::showLinuxHelp);navItem(nav,"Settings",2,false,this::showAppMenu);
-        root.addView(nav,fill(-2));
+    }
+    private void showPhoneChats(){
+        generation++;busy=false;clearSettingsPage(false);status=null;
+        phoneChatActive=true;
+        if(phoneChat==null)initPhoneChat();
+        phoneChat.showHome();syncBack();
+    }
+    private void showPhoneChatProviders(){
+        clearSettingsPage(false);
+        if(!phoneChatActive){showPhoneChats();}
+        phoneChat.showProfiles();syncBack();
+    }
+    private void showWorkspaces(String message) {
+        if(!phoneChatActive)showPhoneChats();
+        if(phoneChat!=null)phoneChat.hide();generation++;busy=false;
+        LinearLayout body=settingsScreen("Execution locations",this::showAppMenu,false);
+        status=label(message,14,message.isEmpty()?MUTED:RED);status.setVisibility(message.isEmpty()?View.GONE:View.VISIBLE);status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(status,fill(-2));
+        sectionLabel(body,"On this device");LinearLayout local=group(body);
+        settingsRow(local,"This phone · Debian",vm.ready?"Running":vm.busy?vm.displayStatus():vm.installed()?"Installed · stopped":"Not installed",this::showLinuxHelp);
+        sectionLabel(body,"Paired PC / VPS");LinearLayout remote=group(body);
+        settingsRow(remote,"Pair with PC or VPS","Connect an authorized execution location",()->addProject(null,true));
+        for(int i=0;i<entries.length();i++){JSONObject item=entries.optJSONObject(i);if(item==null||EmbeddedLinux.LOCAL_ID.equals(item.optString("id")))continue;seam(remote,12);addWorkspaceRow(remote,item);}
+        sectionLabel(body,"Legacy history");TextView note=label("Earlier Debian and remote conversations remain in their original workspaces. They are not imported, deleted, or sent to the phone provider.",13,MUTED);body.addView(note,fill(-2));
     }
     private void navItem(LinearLayout nav,String title,int icon,boolean selected,Runnable action){
         LinearLayout item=column();item.setGravity(Gravity.CENTER);item.setMinimumHeight(dp(48));item.setBackground(buttonBg(selected?HIGH:Color.TRANSPARENT,8));
@@ -432,7 +466,7 @@ public final class MainActivity extends Activity {
         boolean pending="pending".equals(item.optString("status"));
         LinearLayout card=row();card.setBackground(buttonBg(Color.TRANSPARENT,0));card.setPadding(dp(10),dp(3),dp(4),dp(3));
         card.addView(deviceGlyph(local),new LinearLayout.LayoutParams(dp(24),dp(24)));
-        card.setFocusable(true);card.setContentDescription("Open "+name);card.setOnClickListener(v->openProject(item));
+        card.setFocusable(true);card.setContentDescription("Manage "+name);card.setOnClickListener(v->workspaceOptions(item));
         LinearLayout words=column();words.setPadding(dp(8),0,0,0);
         TextView title=strong(name,15,TEXT);title.setMaxLines(1);title.setEllipsize(TextUtils.TruncateAt.END);words.addView(title);
         TextView detail=label(pending?"Awaiting approval":local?"Phone Linux":origin,12,MUTED);
@@ -447,11 +481,10 @@ public final class MainActivity extends Activity {
     private void workspaceOptions(JSONObject item) {
         boolean embedded=EmbeddedLinux.LOCAL_ID.equals(item.optString("id"));
         new AlertDialog.Builder(this).setTitle(item.optString("name","Workspace"))
-            .setItems(new String[]{embedded?"Linux runtime":"Edit connection", "Forget workspace"}, (d, which) -> {
+            .setItems(new String[]{embedded?"Linux runtime":"Check authorization", "Edit connection", "Forget workspace"}, (d, which) -> {
                 if (which == 0) {
-                    if(embedded)showLinuxHelp();
-                    else addProject(item,ConnectionPolicy.paired(item.optString("origin"),item.optString("role")));
-                }
+                    if(embedded)showLinuxHelp();else openProject(item);
+                }else if(which==1){if(!embedded)addProject(item,ConnectionPolicy.paired(item.optString("origin"),item.optString("role")));}
                 else new AlertDialog.Builder(this).setTitle("Forget this workspace?")
                     .setMessage("This removes the saved connection from this phone. It does not delete Linux projects or sessions. Revoke paired devices on the server separately.")
                     .setNegativeButton("Cancel", null)
@@ -555,6 +588,7 @@ public final class MainActivity extends Activity {
         entries = updated; return true;
     }
     private void remove(String id) {
+        locationChecks.remove(id);
         JSONArray next = new JSONArray();
         for (int i=0;i<entries.length();i++) {
             JSONObject item=entries.optJSONObject(i);
@@ -584,80 +618,38 @@ public final class MainActivity extends Activity {
     private void setStatus(String value, int color) {
         if (status != null) { status.setVisibility(value.isEmpty()?View.GONE:View.VISIBLE);status.setTextColor(color);status.setText(value); }
     }
-    private void openProject(JSONObject item) {
-        if (busy) return;
-        if(EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))){if(vm.stopping||!vm.ready){showLinuxHelp();return;}try{item.put("token",Vault.encrypt(EmbeddedLinux.LOCAL_ID,Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN),vm.token));}catch(Exception e){setStatus("Cannot access local keyring.",RED);return;}}
-        busy = true; final int request = ++generation;
-        setStatus("Opening " + item.optString("name", "workspace") + "…", MUTED);
-        worker.execute(() -> {
-            Endpoint endpoint;
-            try { endpoint=Endpoint.parse(item.getString("origin")); }
-            catch(Exception e) { runOnUiThread(()->{if(request==generation){busy=false;setStatus("Saved address is invalid.",RED);}});return; }
-            try {
-                if(!endpoint.local && "admin".equals(item.optString("role"))) throw new IOException("Remote administrator tokens are not accepted. Pair this device instead.");
-                String token=Vault.decrypt(item.getString("id"),endpoint,item.getJSONObject("token"));
-                ApiClient api=new ApiClient(endpoint);
-                String version;
-                for(int attempt=0;;attempt++){
-                    if(request!=generation || Thread.currentThread().isInterrupted())return;
-                    try{version=api.verifyServer().optString("version","unknown");break;}
-                    catch(Exception failure){
-                        long delay=ConnectionPolicy.probeRetryMillis(failure,attempt);
-                        if(delay<0)throw failure;
-                        Thread.sleep(delay);
-                    }
-                }
-                final String engineVersion=version;
-                JSONObject me=api.get("/devices/me",token);
-                String state=me.optString("status"),role=me.optString("role");
-                if (!state.equals("pending")&&!state.equals("approved")) throw new IOException("Device is not authorized.");
-                if(!ConnectionPolicy.supportsRole(ConnectionPolicy.paired(endpoint.origin,item.optString("role")),endpoint,role))throw new IOException("Remote administrator tokens are not accepted. Pair this device instead.");
-                String workspace="", sandbox="";
-                if (role.equals("admin")&&state.equals("approved")) {
-                    JSONObject workspaceInfo=api.get("/desktop/workspace",token);
-                    workspace=workspaceInfo.optString("workspace","");sandbox=workspaceInfo.optString("sandbox","");
-                }
-                boolean firstConnection=false;
-                if(EmbeddedLinux.LOCAL_ID.equals(item.optString("id"))&&endpoint.local&&role.equals("admin")&&state.equals("approved")){
-                    JSONArray models=api.get("/models",token).optJSONArray("connections");
-                    firstConnection=models!=null&&models.length()==0;
-                }
-                final boolean needsConnection=firstConnection;
-                String actualWorkspace=workspace, actualSandbox=sandbox;
-                runOnUiThread(()->{
-                    if (request!=generation || isFinishing() || isDestroyed())return;
-                    busy=false;
-                    try { item.put("status",state).put("role",role).put("device_id",me.optString("device_id")); save(item); }catch(Exception ignored){}
-                    if (state.equals("pending")) { showWorkspaces("");showPending(item); }
-                    else {
-                        showWork(item,endpoint,token,actualWorkspace,role,me.optBoolean("file_access"),actualSandbox,engineVersion);
-                        if(needsConnection)showConnectionForm(item,endpoint,token);
-                    }
+    private void openProject(JSONObject item){
+        if(busy)return;
+        final String id=item.optString("id");
+        if(EmbeddedLinux.LOCAL_ID.equals(id)){showLinuxHelp();return;}
+        busy=true;setStatus("Checking authorization…",MUTED);final int epoch=generation,settingsRequest=settingsEpoch;
+        worker.execute(()->{try{
+            Endpoint endpoint=Endpoint.parse(item.getString("origin"));ApiClient api=new ApiClient(endpoint);api.verifyServer();
+            String token=Vault.decrypt(id,endpoint,item.getJSONObject("token"));JSONObject me=api.get("/devices/me",token);
+            String state=me.optString("status"),role=me.optString("role");
+            if(!ConnectionPolicy.supportsRole(ConnectionPolicy.paired(endpoint.origin,item.optString("role")),endpoint,role)||!("approved".equals(state)||"pending".equals(state)))throw new IOException("Device is not authorized.");
+            runOnUiThread(()->{if(activityDead||epoch!=generation||settingsRequest!=settingsEpoch){busy=false;return;}busy=false;
+                try{item.put("status",state).put("role",role).put("device_id",me.optString("device_id"));save(item);}catch(Exception ignored){}
+                showWorkspaces("pending".equals(state)?"Waiting for host approval.":"Paired location saved. Select it from a conversation.");
+                if("pending".equals(state))showPending(item);else checkExecutionLocation(id,false,()->{
+                    LocationCheck result=locationChecks.get(id);if(settingsPage!=null&&result!=null)setStatus(result.status,result.available?MUTED:RED);
                 });
-            } catch(Exception ex) {
-                runOnUiThread(()->{if(request==generation&&!isFinishing()&&!isDestroyed()){busy=false;setStatus(explain(ex,endpoint),RED);}});
-            }
-        });
+            });
+        }catch(Exception e){runOnUiThread(()->{if(activityDead||epoch!=generation||settingsRequest!=settingsEpoch){busy=false;return;}busy=false;setStatus("Could not verify the paired location. Check the host and approval.",RED);});}});
     }
     private LinearLayout settingsPage;
     private FrameLayout settingsOverlay;
     private Runnable settingsBack;
-    private EditText settingsKey;
-    private OpenRouterPolicy.ScreenAttempt settingsOAuth;
     private int settingsEpoch;
     private boolean settingsSecure;
-    private boolean refreshModelsPending;
-    private final ExecutorService connectionWorker=Executors.newSingleThreadExecutor();
 
     private boolean ownsLocalEngine(Endpoint endpoint,String token){
         return endpoint!=null&&ConnectionPolicy.LOCAL_ORIGIN.equals(endpoint.origin)&&vm!=null&&vm.ready&&!vm.stopping&&token!=null&&token.equals(vm.token);
     }
-    private boolean canManageProviders(Endpoint endpoint,String token){return !activityDead&&ownsLocalEngine(endpoint,token);}
+    private boolean canManageHarnesses(Endpoint endpoint,String token){return !activityDead&&ownsLocalEngine(endpoint,token);}
     private void clearSettingsPage(boolean refresh){
         settingsEpoch++;
-        if(settingsOAuth!=null){settingsOAuth.abandoned();settingsOAuth=null;}
         if(harnessTerminal!=null){harnessTerminal.close();harnessTerminal=null;}
-        if(settingsKey!=null){settingsKey.setText("");settingsKey=null;}
         if(settingsSecure){getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);settingsSecure=false;}
         if(settingsPage!=null){
             android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
@@ -670,10 +662,7 @@ public final class MainActivity extends Activity {
             if(root!=null)root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
             syncBack();
         }
-        if(refresh&&refreshModelsPending&&browser!=null){
-            browser.evaluateJavascript("window.dispatchEvent(new Event('accordcode:connections-changed'))",null);
-            refreshModelsPending=false;
-        }
+        if(refresh&&phoneChatActive&&phoneChat!=null)phoneChat.resume();
     }
     private LinearLayout settingsScreen(String title,Runnable back,boolean secure){
         clearSettingsPage(false);
@@ -737,29 +726,19 @@ public final class MainActivity extends Activity {
     }
     private void showSettings(Endpoint endpoint,String token,String details,Runnable refresh){
         LinearLayout body=settingsScreen("Settings",()->clearSettingsPage(true),false);
-        sectionLabel(body,"Workspace");LinearLayout workspaceGroup=group(body);
-        if(browser!=null&&endpoint!=null)settingsRow(workspaceGroup,"Workspace settings","Agent, permissions, MCP, marketplace",()->{
-            clearSettingsPage(true);
-            if(browser!=null)browser.evaluateJavascript("(function(){const b=document.getElementById('settings-open');if(b)b.click();})()",null);
-        });
-        boolean providers=canManageProviders(endpoint,token);
-        boolean remote=endpoint!=null&&!endpoint.local;
-        settingsRow(workspaceGroup,"Model connections",providers?"Manage API providers":remote?"Managed by PC / VPS":"Requires local Linux",()->{
-            if(canManageProviders(endpoint,token))showProviderList(endpoint,token,"",false,()->showSettings(endpoint,token,details,refresh));
-            else if(remote)Toast.makeText(this,"Edit providers on the server that owns this workspace.",Toast.LENGTH_LONG).show();
+        sectionLabel(body,"AI");LinearLayout chatGroup=group(body);
+        settingsRow(chatGroup,"Model providers","One shared model configuration and chat history",this::showPhoneChatProviders);
+        sectionLabel(body,"Execution");LinearLayout workspaceGroup=group(body);
+        settingsRow(workspaceGroup,"Execution locations","Manage paired PC / VPS and this phone",()->showWorkspaces(""));
+        boolean providers=canManageHarnesses(endpoint,token);
+        settingsRow(workspaceGroup,"Linux harness management",providers?"Codex · Claude Code · OpenCode":"Requires local Debian",()->{
+            if(canManageHarnesses(endpoint,token))showHarnesses(endpoint,token,()->showSettings(endpoint,token,details,refresh));
             else {clearSettingsPage(true);showLinuxHelp();}
-        });
-        if(!remote)settingsRow(workspaceGroup,"Harnesses",providers?"Codex · Claude Code · OpenCode":"Requires local Linux",()->{
-            if(canManageProviders(endpoint,token))showHarnesses(endpoint,token,()->showSettings(endpoint,token,details,refresh));
-            else {clearSettingsPage(true);showLinuxHelp();}
-        });
-        if(!details.isEmpty())settingsRow(workspaceGroup,"Workspace",details,()->{
-            if(refresh!=null){clearSettingsPage(true);refresh.run();}
         });
         sectionLabel(body,"This phone");LinearLayout runtimeGroup=group(body);
         settingsRow(runtimeGroup,"Linux runtime",vm.ready?"Running":vm.installed()?"Installed":"Not installed",()->{clearSettingsPage(true);showLinuxHelp();});
         settingsRow(runtimeGroup,"Linux memory",memoryLabel(vm.memorySetting()),()->showMemorySettings(()->showSettings(endpoint,token,details,refresh)));
-        if(!remote)settingsRow(runtimeGroup,"Tool access",vm.fullAccessSetting()?"Full · guest only":"Restricted",()->showToolAccessSettings(()->showSettings(endpoint,token,details,refresh)));
+        settingsRow(runtimeGroup,"Tool access",vm.fullAccessSetting()?"Full · guest only":"Restricted",()->showToolAccessSettings(()->showSettings(endpoint,token,details,refresh)));
         sectionLabel(body,"Appearance");LinearLayout appearance=group(body);
         String preference=StartupPrefs.theme(prefs.getAll());
         settingsRow(appearance,"Theme",preference.equals("dark")?"Dark":preference.equals("light")?"Light":"System",()->{
@@ -838,344 +817,10 @@ public final class MainActivity extends Activity {
     private void providerNotice(TextView info,String text,boolean error){
         info.setText(text);info.setTextColor(error?RED:GREEN);info.setVisibility(text.isEmpty()?View.GONE:View.VISIBLE);
     }
-    private String providerError(Exception e){
-        String msg=e.getMessage();
-        if(msg!=null && msg.equals("Server returned HTTP 404."))return "This Linux engine does not support provider editing. Update AccordCode and restart Linux.";
-        if(msg!=null && msg.equals("Server returned HTTP 400."))return "Linux rejected the fields. A changed provider origin requires a new API key.";
-        if(msg!=null && msg.startsWith("Authorization rejected"))return "Linux authorization expired. Reopen the local workspace.";
-        return "Could not reach or save to Linux. Check the runtime and try again.";
-    }
-    private void showProviderList(Endpoint endpoint,String token,String notice,boolean warning,Runnable back){
-        if(!canManageProviders(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
-        LinearLayout body=settingsScreen("Connections",back,false);int request=settingsEpoch;
-        LinearLayout heading=row();heading.addView(label("Model providers",14,MUTED),grow());
-        Button add=button("+ Add",true,v->showProviderEditor(endpoint,token,null,back));heading.addView(add,new LinearLayout.LayoutParams(dp(84),dp(48)));
-        body.addView(heading);spacer(body,6);
-        body.addView(button("Sign in with OpenRouter",false,v->showOpenRouterOAuth(endpoint,token,back)),fill(48));
-        body.addView(button("Provider accounts (native clients)",false,v->showHarnesses(endpoint,token,()->showProviderList(endpoint,token,"",false,back))),fill(48));
-        spacer(body,6);
-        TextView info=label("",13,MUTED);info.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(info,fill(-2));providerNotice(info,notice,warning);
-        LinearLayout list=column();body.addView(list,fill(-2));
-        list.addView(label("Loading…",13,MUTED));
-        connectionWorker.execute(()->{
-            JSONArray profiles=null;String failure="";
-            try{
-                if(!canManageProviders(endpoint,token))throw new IOException();
-                profiles=new ApiClient(endpoint).get("/desktop/connections",token).getJSONArray("connections");
-            }catch(Exception e){failure=providerError(e);}
-            final JSONArray data=profiles;final String error=failure;
-            runOnUiThread(()->{
-                if(request!=settingsEpoch||isFinishing()||isDestroyed())return;
-                list.removeAllViews();
-                if(data==null){providerNotice(info,error,true);list.addView(button("Retry",false,v->showProviderList(endpoint,token,"",false,back)),fill(48));return;}
-                if(data.length()==0){list.addView(label("No providers configured.",14,MUTED));spacer(list,8);return;}
-                for(int i=0;i<data.length();i++){
-                    JSONObject profile=data.optJSONObject(i);if(profile==null)continue;
-                    String title=profile.optString("name","Connection");boolean active=profile.optBoolean("active");
-                    String model=profile.optJSONArray("model_ids")!=null?profile.optJSONArray("model_ids").optString(0,"No model"):"No model";
-                    String titleText=(active?"●  ":"")+title;
-                    boolean editable=profile.optBoolean("editable",true)&&ProviderForm.protocolIndex(profile.optString("protocol"))>=0;
-                    settingsRow(list,titleText,model+(active?"  ·  Active":"")+(editable?"":"  ·  Read-only"),()->{
-                        if(editable)showProviderEditor(endpoint,token,profile,back);
-                        else providerNotice(info,"This connection is managed by its native client.",true);
-                    });
-                }
-            });
-        });
-    }
-    private void showOpenRouterOAuth(Endpoint endpoint,String token,Runnable back){
-        if(!canManageProviders(endpoint,token))return;
-        Runnable list=()->showProviderList(endpoint,token,"",false,back);
-        LinearLayout body=settingsScreen("OpenRouter",list,true);
-        int request=settingsEpoch;
-        body.addView(label("Your OpenRouter account and credits.",13,MUTED));
-        EditText name=new EditText(this);name.setSingleLine(true);name.setText("OpenRouter");
-        EditText models=new EditText(this);models.setSingleLine(true);models.setHint("provider/model");
-        formField(body,"Connection name",name);formField(body,"Model IDs (comma separated)",models);
-        TextView result=label("",13,MUTED);body.addView(result,fill(-2));
-        Button begin=button("Continue",true,v->{});
-        body.addView(begin,fill(48));
-        begin.setOnClickListener(v->{
-            String title=name.getText().toString().trim();
-            JSONArray ids=new JSONArray();
-            for(String part:models.getText().toString().split(",")){
-                String id=part.trim();if(!id.isEmpty())ids.put(id);
-            }
-            if(title.isEmpty()||ids.length()==0||ids.length()>32){providerNotice(result,"Enter a name and 1–32 model IDs.",true);return;}
-            begin.setEnabled(false);providerNotice(result,"Starting sign-in…",false);
-            connectionWorker.execute(()->{
-                JSONObject response=null;
-                try{
-                    if(canManageProviders(endpoint,token))
-                        response=new ApiClient(endpoint).post("/desktop/oauth/openrouter/begin",token,new JSONObject().put("name",title).put("model_ids",ids));
-                }catch(Exception ignored){}
-                final JSONObject data=response;
-                runOnUiThread(()->{
-                    if(request!=settingsEpoch||activityDead||isDestroyed()){
-                        if(data!=null)cancelOpenRouterOAuth(endpoint,token,data.optString("id"));return;
-                    }
-                    if(data==null||!OpenRouterPolicy.validId(data.optString("id"))||!validOpenRouterUrl(data.optString("url"))){
-                        if(data!=null)cancelOpenRouterOAuth(endpoint,token,data.optString("id"));
-                        begin.setEnabled(true);providerNotice(result,"Unable to start sign-in. Update the local engine and retry.",true);return;
-                    }
-                    showOpenRouterCode(endpoint,token,data.optString("id"),data.optString("url"),back);
-                });
-            });
-        });
-    }
-    static boolean validOpenRouterUrl(String value){return OpenRouterPolicy.validUrl(value);}
-    private void cancelOpenRouterOAuth(Endpoint endpoint,String token,String id){
-        if(!OpenRouterPolicy.validId(id))return;
-        Runnable cancel=()->{
-            try{if(ownsLocalEngine(endpoint,token))new ApiClient(endpoint).post("/desktop/oauth/openrouter/cancel",token,new JSONObject().put("id",id));}
-            catch(Exception ignored){}
-        };
-        try{connectionWorker.execute(cancel);}
-        catch(java.util.concurrent.RejectedExecutionException destroyed){
-            // Begin can complete while the Activity is being recreated. Cancel
-            // this exact stale attempt even after its original executor closes.
-            Thread cleanup=new Thread(cancel,"openrouter-cancel");cleanup.setDaemon(true);cleanup.start();
-        }
-    }
-    private void showOpenRouterCode(Endpoint endpoint,String token,String id,String url,Runnable back){
-        Runnable list=()->showProviderList(endpoint,token,"",false,back);
-        Runnable cancel=list;
-        LinearLayout body=settingsScreen("OpenRouter sign-in",cancel,true);
-        OpenRouterPolicy.ScreenAttempt attempt=new OpenRouterPolicy.ScreenAttempt(()->cancelOpenRouterOAuth(endpoint,token,id));
-        settingsOAuth=attempt;
-        int request=settingsEpoch;
-        body.addView(label("Authorize in your browser and enter the one-time code here.",14,MUTED));
-        body.addView(button("Open OpenRouter",true,v->{
-            if(!validOpenRouterUrl(url))return;
-            try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}
-            catch(Exception ignored){Toast.makeText(this,"No browser available",Toast.LENGTH_SHORT).show();}
-        }),fill(48));
-        EditText code=new EditText(this);code.setSingleLine(true);
-        code.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        code.setSaveEnabled(false);code.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        code.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        code.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4096)});
-        settingsKey=code;
-        formField(body,"Authorization code",code);
-        TextView info=label("",13,MUTED);body.addView(info,fill(-2));
-        Button finish=button("Connect",true,v->{});body.addView(finish,fill(48));
-        Button abort=button("Cancel",false,v->cancel.run());body.addView(abort,fill(48));
-        finish.setOnClickListener(v->{
-            String value=code.getText().toString().trim();code.setText("");
-            if(value.isEmpty()){providerNotice(info,"Enter the code from OpenRouter.",true);return;}
-            attempt.submitted();finish.setEnabled(false);abort.setEnabled(false);code.setEnabled(false);
-            settingsBack=()->Toast.makeText(this,"Finishing sign-in…",Toast.LENGTH_SHORT).show();
-            providerNotice(info,"Connecting…",false);
-            connectionWorker.execute(()->{
-                boolean ok=false;
-                try{if(canManageProviders(endpoint,token)){new ApiClient(endpoint).post("/desktop/oauth/openrouter/finish",token,new JSONObject().put("id",id).put("code",value));ok=true;}}
-                catch(Exception ignored){}
-                final boolean success=ok;
-                if(!success)cancelOpenRouterOAuth(endpoint,token,id);
-                runOnUiThread(()->{
-                    if(request!=settingsEpoch||isDestroyed())return;
-                    if(success){refreshModelsPending=true;showProviderList(endpoint,token,"OpenRouter connected.",false,back);}
-                    else showProviderList(endpoint,token,"Sign-in failed or expired. Check your OpenRouter keys before repeating.",true,back);
-                });
-            });
-        });
-    }
-
-    private void formField(LinearLayout body,String title,View field){
-        TextView caption=label(title,12,MUTED);body.addView(caption);spacer(body,4);body.addView(field,fill(48));spacer(body,8);
-    }
-    private void chooseCatalog(java.util.List<String> ids,EditText destination){
-        String previous=destination.getText().toString();
-        java.util.LinkedHashSet<String> selected=new java.util.LinkedHashSet<>();
-        if(!previous.trim().isEmpty())try{selected.addAll(java.util.Arrays.asList(ProviderForm.models(previous)));}catch(IllegalArgumentException ignored){}
-        LinearLayout content=column();pad(content,12);EditText query=field("Search model IDs","",false);content.addView(query,fill(48));
-        ListView list=new ListView(this);list.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);list.setDividerHeight(0);
-        ArrayAdapter<String> rows=new ArrayAdapter<>(this,android.R.layout.simple_list_item_multiple_choice);
-        list.setAdapter(rows);content.addView(list,new LinearLayout.LayoutParams(-1,0,1));
-        TextView count=label("",13,MUTED);count.setPadding(0,dp(8),0,0);content.addView(count);
-        Runnable update=()->{String filter=query.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
-            rows.setNotifyOnChange(false);rows.clear();list.clearChoices();
-            for(String id:ids)if(id.toLowerCase(java.util.Locale.ROOT).contains(filter))rows.add(id);
-            rows.notifyDataSetChanged();for(int i=0;i<rows.getCount();i++)list.setItemChecked(i,selected.contains(rows.getItem(i)));
-            count.setText(rows.getCount()+" shown · "+selected.size()+" selected");
-        };
-        query.addTextChangedListener(watch(update));list.setOnItemClickListener((parent,view,pos,id)->{
-            String item=rows.getItem(pos);
-            if(!selected.remove(item)){if(selected.size()>=32){list.setItemChecked(pos,false);Toast.makeText(this,"Choose up to 32 models.",Toast.LENGTH_SHORT).show();return;}selected.add(item);}
-            count.setText(rows.getCount()+" shown · "+selected.size()+" selected");
-        });update.run();
-        AlertDialog picker=new AlertDialog.Builder(this).setTitle("Choose models").setView(content)
-            .setNegativeButton("Cancel",null).setPositiveButton("Use selection",(d,w)->destination.setText(TextUtils.join(", ",selected))).create();
-        if(picker.getWindow()!=null)picker.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        showSheet(picker);
-        content.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
-            int available=root.getHeight()-root.getPaddingTop()-root.getPaddingBottom();
-            int want=Math.min(dp(280),Math.max(dp(48),available-dp(250)));
-            if(list.getLayoutParams().height!=want)list.setLayoutParams(fillPx(want));
-        });
-        int initial=root.getHeight()-root.getPaddingTop()-root.getPaddingBottom();
-        list.setLayoutParams(fillPx(Math.min(dp(280),Math.max(dp(48),initial-dp(250)))));
-    }
-    private LinearLayout.LayoutParams fillPx(int pixels){return new LinearLayout.LayoutParams(-1,pixels);}
-    private static android.text.TextWatcher watch(Runnable action){return new android.text.TextWatcher(){
-        public void beforeTextChanged(CharSequence value,int start,int count,int after){}
-        public void onTextChanged(CharSequence value,int start,int before,int count){action.run();}
-        public void afterTextChanged(android.text.Editable value){}
-    };}
-    private void showProviderEditor(Endpoint endpoint,String token,JSONObject profile,Runnable back){
-        if(!canManageProviders(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
-        boolean existing=profile!=null;
-        Runnable listBack=()->showProviderList(endpoint,token,"",false,back);
-        LinearLayout body=settingsScreen(existing?"Edit connection":"New connection",listBack,true);
-        int request=settingsEpoch;
-        EditText name=field("Provider name",existing?profile.optString("name"):"",false);
-        EditText baseUrl=field("https://api.example.com/v1",existing?profile.optString("base_url"):"",false);
-        baseUrl.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
-        StringBuilder modelText=new StringBuilder();
-        JSONArray savedModels=existing?profile.optJSONArray("model_ids"):null;
-        if(savedModels!=null)for(int i=0;i<savedModels.length();i++){if(i>0)modelText.append(", ");modelText.append(savedModels.optString(i));}
-        EditText models=field("Model ID",modelText.toString(),false);
-        EditText key=field(existing?"Leave blank to keep saved key":"API key","",true);settingsKey=key;key.setSaveEnabled(false);
-        Spinner protocol=new Spinner(this);protocol.setBackgroundColor(Color.TRANSPARENT);protocol.setPadding(dp(12),0,dp(8),0);
-        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,ProviderForm.LABELS);adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);protocol.setAdapter(adapter);
-        int selected=existing?ProviderForm.protocolIndex(profile.optString("protocol")):0;
-        protocol.setSelection(Math.max(0,selected));protocol.setContentDescription("Protocol");
-        LinearLayout choice=row();choice.setBackground(shape(HIGH,8));choice.addView(protocol,new LinearLayout.LayoutParams(0,-1,1));
-        TextView caret=label("▾",18,MUTED);caret.setGravity(Gravity.CENTER);caret.setContentDescription("Choose protocol");caret.setFocusable(true);choice.addView(caret,new LinearLayout.LayoutParams(dp(48),dp(48)));caret.setOnClickListener(v->protocol.performClick());
-        if(!existing){
-            TextView presetLabel=label("Provider preset",12,MUTED);body.addView(presetLabel);spacer(body,4);
-            LinearLayout presets=row();Button deepseek=button("DeepSeek",false,v->{
-                key.setText("");name.setText("DeepSeek");baseUrl.setText("https://api.deepseek.com");
-                models.setText("");protocol.setSelection(0);
-            });
-            Button custom=button("Custom",false,v->{
-                key.setText("");name.setText("");baseUrl.setText("");models.setText("");protocol.setSelection(0);
-            });
-            presets.addView(deepseek,new LinearLayout.LayoutParams(0,dp(48),1));presets.addView(new View(this),new LinearLayout.LayoutParams(dp(8),1));
-            presets.addView(custom,new LinearLayout.LayoutParams(0,dp(48),1));body.addView(presets,fill(-2));spacer(body,14);
-        }
-        sectionLabel(body,"Provider");
-        formField(body,"Name",name);formField(body,"API endpoint",baseUrl);formField(body,"Protocol",choice);formField(body,"API key",key);
-        sectionLabel(body,"Models");
-        Button discover=button("Load models",false,v->{});body.addView(discover,fill(-2));
-        TextView selectedLabel=label("",13,TEXT);selectedLabel.setMaxLines(2);selectedLabel.setEllipsize(TextUtils.TruncateAt.END);
-        selectedLabel.setPadding(dp(4),dp(6),dp(4),0);body.addView(selectedLabel,fill(-2));
-        Button manual=button("Enter model IDs manually",false,v->{});manual.setBackground(buttonBg(Color.TRANSPARENT,8));manual.setTextColor(BLUE);body.addView(manual,fill(-2));
-        LinearLayout manualFields=column();body.addView(manualFields,fill(-2));manualFields.setVisibility(View.GONE);
-        formField(manualFields,"Model IDs · first is default",models);
-        manual.setOnClickListener(v->{boolean open=manualFields.getVisibility()!=View.VISIBLE;manualFields.setVisibility(open?View.VISIBLE:View.GONE);manual.setText(open?"Hide manual entry":"Enter model IDs manually");if(open)models.requestFocus();});
-        Runnable selectedChanged=()->{String value=models.getText().toString().trim();selectedLabel.setVisibility(value.isEmpty()?View.GONE:View.VISIBLE);selectedLabel.setText(value);};
-        models.addTextChangedListener(watch(selectedChanged));selectedChanged.run();
-        TextView hint=label(existing?"A different endpoint or protocol needs a new key.":"The API key is saved only in the Linux keyring.",12,MUTED);body.addView(hint);spacer(body,8);
-        TextView outcome=label("",13,MUTED);outcome.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(outcome,fill(-2));
-        discover.setOnClickListener(v->{
-            final JSONObject draft=new JSONObject();final String originalUrl=baseUrl.getText().toString(),originalKey=key.getText().toString();
-            final int protocolIndex=protocol.getSelectedItemPosition();
-            try{
-                String address=ProviderForm.url(originalUrl),type=ProviderForm.PROTOCOLS[protocolIndex];
-                String entered=ProviderForm.key(originalKey,existing && ProviderForm.sameEndpoint(address,type,profile.optString("base_url"),profile.optString("protocol")));
-                draft.put("name",ProviderForm.title(name.getText().toString())).put("base_url",address).put("protocol",type);
-                if(existing)draft.put("profile_id",profile.getString("id"));if(!entered.isEmpty())draft.put("api_key",entered);
-            }catch(IllegalArgumentException invalid){providerNotice(outcome,invalid.getMessage(),true);return;}catch(Exception invalid){providerNotice(outcome,"Check the provider details.",true);return;}
-            discover.setEnabled(false);providerNotice(outcome,"Loading model catalog…",false);
-            connectionWorker.execute(()->{
-                java.util.List<String> ids=new java.util.ArrayList<>();String failure="";
-                try{
-                    if(!canManageProviders(endpoint,token))throw new IOException();
-                    JSONObject data=new ApiClient(endpoint).discover(token,draft);
-                    if(!data.optBoolean("ok"))failure=ProviderForm.discoveryFailure(data.optString("code"));
-                    else{JSONArray rows=data.getJSONArray("models");
-                        for(int i=0;i<Math.min(1024,rows.length());i++){JSONObject item=rows.optJSONObject(i);if(item==null)continue;String id=item.optString("id","");
-                            try{String[] checked=ProviderForm.models(id);if(checked.length==1 && checked[0].equals(id))ids.add(id);}catch(IllegalArgumentException ignored){}
-                        }
-                        if(ids.isEmpty())failure=ProviderForm.discoveryFailure("empty_catalog");
-                    }
-                }catch(Exception invalid){failure="Could not load models. Check Linux and your provider, or enter an ID manually.";}
-                final String message=failure;
-                runOnUiThread(()->{
-                    if(request!=settingsEpoch||isDestroyed()||!canManageProviders(endpoint,token))return;
-                    discover.setEnabled(true);
-                    if(!originalUrl.contentEquals(baseUrl.getText())||!originalKey.contentEquals(key.getText())||protocolIndex!=protocol.getSelectedItemPosition()){
-                        providerNotice(outcome,"Provider details changed. Reload the model list.",true);return;}
-                    providerNotice(outcome,message,!message.isEmpty());if(message.isEmpty())chooseCatalog(ids,models);
-                });
-            });
-        });
-        LinearLayout footer=row();footer.setPadding(dp(12),dp(6),dp(12),dp(8));footer.setBackgroundColor(PANEL);
-        Button cancel=button("Cancel",false,v->listBack.run());Button saveButton=button("Save & verify",true,v->{});
-        footer.addView(cancel,new LinearLayout.LayoutParams(0,dp(48),1));View gap=new View(this);footer.addView(gap,new LinearLayout.LayoutParams(dp(8),1));
-        footer.addView(saveButton,new LinearLayout.LayoutParams(0,dp(48),2));rule(settingsPage);settingsPage.addView(footer,fill(-2));
-        Button activate=button("Use saved connection",false,v->{});
-        Button verify=button("Verify saved connection",false,v->{});
-        if(existing){
-            spacer(body,12);body.addView(verify,fill(48));
-            if(!profile.optBoolean("active")){spacer(body,8);body.addView(activate,fill(48));}
-        }
-        verify.setOnClickListener(v->{
-            verify.setEnabled(false);activate.setEnabled(false);saveButton.setEnabled(false);providerNotice(outcome,"Checking saved provider…",false);
-            connectionWorker.execute(()->{
-                String message;boolean ok=false;
-                try{
-                    if(!canManageProviders(endpoint,token))throw new IOException();
-                    JSONObject check=new ApiClient(endpoint).post(ProviderForm.route(profile.getString("id"))+"/test",token,new JSONObject());
-                    ok=check.optBoolean("ok");message=ProviderForm.verification(check.optString("code"));
-                }catch(Exception ignored){message="Saved connection could not be verified. Check Linux and try again.";}
-                final String result=message;final boolean passed=ok;
-                runOnUiThread(()->{if(request!=settingsEpoch||isDestroyed())return;verify.setEnabled(true);activate.setEnabled(true);saveButton.setEnabled(true);providerNotice(outcome,result,!passed);});
-            });
-        });
-        activate.setOnClickListener(v->{
-            activate.setEnabled(false);verify.setEnabled(false);saveButton.setEnabled(false);providerNotice(outcome,"Activating…",false);
-            connectionWorker.execute(()->{
-                boolean ok=false;String error="";
-                try{if(!canManageProviders(endpoint,token))throw new IOException();new ApiClient(endpoint).post(ProviderForm.route(profile.getString("id"))+"/activate",token,new JSONObject());ok=true;}catch(Exception e){error=providerError(e);}
-                final boolean result=ok;final String failure=error;
-                runOnUiThread(()->{if(request!=settingsEpoch||isDestroyed())return;activate.setEnabled(true);verify.setEnabled(true);saveButton.setEnabled(true);if(result){refreshModelsPending=true;showProviderList(endpoint,token,"Connection is active.",false,back);}else providerNotice(outcome,failure,true);});
-            });
-        });
-        saveButton.setOnClickListener(v->{
-            final JSONObject payload=new JSONObject();
-            try{
-                payload.put("name",ProviderForm.title(name.getText().toString())).put("base_url",ProviderForm.url(baseUrl.getText().toString()))
-                    .put("protocol",ProviderForm.PROTOCOLS[protocol.getSelectedItemPosition()]);
-                JSONArray ids=new JSONArray();for(String id:ProviderForm.models(models.getText().toString()))ids.put(id);payload.put("model_ids",ids);
-                String inputKey=ProviderForm.key(key.getText().toString(),existing && ProviderForm.sameEndpoint(payload.getString("base_url"),payload.getString("protocol"),profile.optString("base_url"),profile.optString("protocol")));
-                if(!inputKey.isEmpty())payload.put("api_key",inputKey);
-            }catch(IllegalArgumentException e){providerNotice(outcome,e.getMessage(),true);return;}catch(Exception e){providerNotice(outcome,"Invalid fields.",true);return;}
-            saveButton.setEnabled(false);cancel.setEnabled(false);activate.setEnabled(false);verify.setEnabled(false);settingsBack=()->{};
-            name.setEnabled(false);baseUrl.setEnabled(false);models.setEnabled(false);key.setEnabled(false);protocol.setEnabled(false);
-            providerNotice(outcome,"Saving in Linux…",false);
-            connectionWorker.execute(()->{
-                boolean saved=false,verified=false;String message="";
-                try{
-                    if(!canManageProviders(endpoint,token))throw new IOException();
-                    ApiClient api=new ApiClient(endpoint);
-                    JSONObject response=existing?api.put(ProviderForm.route(profile.getString("id")),token,payload):api.post("/desktop/connections",token,payload);
-                    payload.remove("api_key");
-                    String id=response.getString("id");saved=true;
-                    JSONObject check=api.post(ProviderForm.route(id)+"/test",token,new JSONObject());
-                    verified=check.optBoolean("ok");message=ProviderForm.verification(check.optString("code"));
-                }catch(Exception e){message=saved?"Saved. Endpoint verification unavailable.":"Not saved. "+providerError(e);}
-                finally{payload.remove("api_key");}
-                final boolean didSave=saved,passed=verified;final String detail=message;
-                runOnUiThread(()->{
-                    if(request!=settingsEpoch||isFinishing()||isDestroyed())return;
-                    settingsBack=listBack;key.setText("");cancel.setEnabled(true);
-                    if(didSave){refreshModelsPending=true;showProviderList(endpoint,token,detail,!passed,back);}
-                    else{name.setEnabled(true);baseUrl.setEnabled(true);models.setEnabled(true);key.setEnabled(true);protocol.setEnabled(true);saveButton.setEnabled(true);activate.setEnabled(true);verify.setEnabled(true);providerNotice(outcome,detail,true);}
-                });
-            });
-        });
-    }
-    private void showConnectionForm(JSONObject item,Endpoint endpoint,String token){
-        if(!canManageProviders(endpoint,token))return;
-        showProviderList(endpoint,token,"",false,()->clearSettingsPage(true));
-    }
-
     private final ExecutorService harnessWorker=Executors.newSingleThreadExecutor();
     private HarnessTerminal harnessTerminal;
     private void showHarnesses(Endpoint endpoint,String token,Runnable back){
-        if(!canManageProviders(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
+        if(!canManageHarnesses(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
         LinearLayout body=settingsScreen("Harnesses",back,false);int request=settingsEpoch;
         body.addView(label("Optional native clients inside your private Linux workspace.",13,MUTED));spacer(body,8);
         TextView info=label("Loading…",13,MUTED);info.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(info);
@@ -1183,7 +828,7 @@ public final class MainActivity extends Activity {
         harnessWorker.execute(()->{
             JSONArray profiles=null;String error="";
             try{
-                if(!canManageProviders(endpoint,token))throw new IOException();
+                if(!canManageHarnesses(endpoint,token))throw new IOException();
                 profiles=new HarnessApi(endpoint,token).status();
             }catch(Exception ex){
                 error="Harnesses unavailable. Update the Linux engine or retry.";
@@ -1255,12 +900,12 @@ public final class MainActivity extends Activity {
             harnessWorker.execute(()->{
                 String state=null;
                 try{
-                    if(!canManageProviders(endpoint,token))throw new IOException();
+                    if(!canManageHarnesses(endpoint,token))throw new IOException();
                     state=new HarnessApi(endpoint,token).observe(client);
                 }catch(Exception ignored){state=null;}
                 final String observed=state;
                 runOnUiThread(()->{
-                    if(request!=settingsEpoch||isDestroyed()||!canManageProviders(endpoint,token))return;
+                    if(request!=settingsEpoch||isDestroyed()||!canManageHarnesses(endpoint,token))return;
                     review.setEnabled(true);
                     if(observed==null){providerNotice(progress,"Could not verify current Linux status. Request remains blocked.",true);return;}
                     String display="managed".equals(observed)?"installed":"external".equals(observed)?"externally installed":"not installed";
@@ -1272,10 +917,10 @@ public final class MainActivity extends Activity {
                         .setMessage(HarnessPolicy.name(client)+" is "+display+" in the newly verified Linux session. "
                             +"Acknowledge this status to close the old request. Nothing will be installed or retried.")
                         .setNegativeButton("Keep blocked",null).setPositiveButton("Acknowledge status",(d,w)->{
-                            if(request!=settingsEpoch||!canManageProviders(endpoint,token))return;
+                            if(request!=settingsEpoch||!canManageHarnesses(endpoint,token))return;
                             review.setEnabled(false);
                             harnessWorker.execute(()->{
-                                boolean ok=canManageProviders(endpoint,token)&&vm.harnessJobs.acknowledge(token,entry,observed);
+                                boolean ok=canManageHarnesses(endpoint,token)&&vm.harnessJobs.acknowledge(token,entry,observed);
                                 runOnUiThread(()->{if(request!=settingsEpoch||isDestroyed())return;
                                     if(ok)showHarnesses(endpoint,token,back);else providerNotice(progress,"Could not reconcile. No request sent.",true);});
                             });
@@ -1301,10 +946,10 @@ public final class MainActivity extends Activity {
         if(view instanceof ViewGroup){ViewGroup group=(ViewGroup)view;for(int i=0;i<group.getChildCount();i++)setHarnessEnabled(group.getChildAt(i),enabled);}
     }
     private void startHarnessJob(Endpoint endpoint,String token,String client,String action,Runnable back,TextView progress,LinearLayout card,int request){
-        if(request!=settingsEpoch||activityDead||isFinishing()||isDestroyed()||!canManageProviders(endpoint,token))return;
+        if(request!=settingsEpoch||activityDead||isFinishing()||isDestroyed()||!canManageHarnesses(endpoint,token))return;
         setHarnessEnabled(card,false);progress.setVisibility(View.VISIBLE);progress.setTextColor(MUTED);progress.setText("Starting…");
         harnessWorker.execute(()->{
-            vm.harnessJobs.submit(token,client,action,()->canManageProviders(endpoint,token),
+            vm.harnessJobs.submit(token,client,action,()->canManageHarnesses(endpoint,token),
                 ()->new HarnessApi(endpoint,token).install(client,action));
             runOnUiThread(()->{
                 if(request!=settingsEpoch||activityDead||isDestroyed())return;
@@ -1318,7 +963,7 @@ public final class MainActivity extends Activity {
         cancel.setOnClickListener(v->{
             cancel.setEnabled(false);progress.setText("Cancelling…");
             harnessWorker.execute(()->{
-                boolean cancelled=false;try{if(canManageProviders(endpoint,token)){new HarnessApi(endpoint,token).cancelJob(id);cancelled=true;}}catch(Exception ignored){}
+                boolean cancelled=false;try{if(canManageHarnesses(endpoint,token)){new HarnessApi(endpoint,token).cancelJob(id);cancelled=true;}}catch(Exception ignored){}
                 final boolean result=cancelled;
                 runOnUiThread(()->{
                     if(request!=settingsEpoch||isDestroyed())return;
@@ -1333,7 +978,7 @@ public final class MainActivity extends Activity {
         if(request!=settingsEpoch||activityDead||isFinishing()||isDestroyed())return;
         harnessWorker.execute(()->{
             JSONObject result=null;boolean missing=false;
-            try{if(canManageProviders(endpoint,token))result=new HarnessApi(endpoint,token).job(id);}
+            try{if(canManageHarnesses(endpoint,token))result=new HarnessApi(endpoint,token).job(id);}
             catch(ApiClient.HttpFailure failure){missing=failure.status==404;}
             catch(Exception ignored){}
             final JSONObject status=result;final boolean gone=missing;
@@ -1345,7 +990,7 @@ public final class MainActivity extends Activity {
                     showHarnesses(endpoint,token,back);return;
                 }
                 if(status==null){
-                    if(!canManageProviders(endpoint,token)){providerNotice(progress,"Linux disconnected. Reopen Harnesses after reconnecting.",true);return;}
+                    if(!canManageHarnesses(endpoint,token)){providerNotice(progress,"Linux disconnected. Reopen Harnesses after reconnecting.",true);return;}
                     providerNotice(progress,"Cannot check progress. Retrying…",true);
                     ui.postDelayed(()->pollHarnessJob(endpoint,token,client,id,back,progress,card,cancel,request),5000);
                     return;
@@ -1357,9 +1002,9 @@ public final class MainActivity extends Activity {
                 }else if(("done".equals(state)||"error".equals(state))&&id.equals(status.optString("id"))){
                     // File I/O is off the UI thread, and only the expected receipt can retire this record.
                     harnessWorker.execute(()->{
-                        boolean cleared=canManageProviders(endpoint,token)&&vm.harnessJobs.terminal(token,client,id,false);
+                        boolean cleared=canManageHarnesses(endpoint,token)&&vm.harnessJobs.terminal(token,client,id,false);
                         runOnUiThread(()->{
-                            if(request!=settingsEpoch||isDestroyed()||!canManageProviders(endpoint,token))return;
+                            if(request!=settingsEpoch||isDestroyed()||!canManageHarnesses(endpoint,token))return;
                             if(!cleared){showHarnesses(endpoint,token,back);return;}
                             if("done".equals(state)){Toast.makeText(this,HarnessPolicy.name(client)+" ready",Toast.LENGTH_SHORT).show();showHarnesses(endpoint,token,back);}
                             else{cancel.setVisibility(View.GONE);providerNotice(progress,status.optString("progress","Installation failed or was cancelled."),true);setHarnessEnabled(card,true);}
@@ -1370,7 +1015,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void showHarnessTerminal(Endpoint endpoint,String token,String client,String action,Runnable back){
-        if(!canManageProviders(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
+        if(!canManageHarnesses(endpoint,token)){clearSettingsPage(true);showLinuxHelp();return;}
         Runnable close=()->showHarnesses(endpoint,token,back);
         LinearLayout body=settingsScreen(HarnessPolicy.name(client),()->{},true);
         // Replace the normal scrollable settings content with a terminal occupying
@@ -1440,137 +1085,9 @@ public final class MainActivity extends Activity {
         dialog.setOnDismissListener(d->ui.removeCallbacks(poll[0]));dialog.show();
     }
 
-    private void showWork(JSONObject item, Endpoint endpoint, String token, String path, String role, boolean files, String sandbox, String engineVersion) {
-        clearSettingsPage(false);refreshModelsPending=false;destroyBrowser(); base();
-        LinearLayout workBar=row(); workBar.setBackgroundColor(PANEL);workBar.setPadding(dp(4),0,dp(4),0);
-        Button back=iconButton("‹","Workspaces",v->requestWorkspaceBack(false));
-        workBar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        LinearLayout title=column(); title.setPadding(dp(10),0,dp(4),0);
-        TextView name=strong(item.optString("name"),15,TEXT);name.setMaxLines(1);name.setEllipsize(TextUtils.TruncateAt.END);title.addView(name);
-        String permissions=sandbox.equals("read-only")?"Read-only":role.equals("admin")?"Admin":files?"Confirm edits":"Read-only";
-        TextView metadata=label((ConnectionPolicy.paired(endpoint.origin,role)?"Remote Linux":"Phone Linux")+"  ·  "+permissions,11,GREEN);
-        metadata.setMaxLines(1);metadata.setEllipsize(TextUtils.TruncateAt.END);title.addView(metadata);workBar.addView(title,grow());
-        Button more=iconButton("⚙","Settings",v->showSettings(endpoint,token,"Engine "+engineVersion+" · "+permissions,()->{
-            showWorkspaces("");openProject(item);
-        }));
-        workBar.addView(more,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        root.addView(workBar,fill(48));
-
-        browserWorkspaceId=item.optString("id");
-        browserEndpoint = endpoint;
-        WebView web = new WebView(this);
-        browser = web; web.setBackgroundColor(BG);syncBack();
-        WebView.setWebContentsDebuggingEnabled(false);
-        WebSettings settings=web.getSettings();
-        settings.setJavaScriptEnabled(true); settings.setDomStorageEnabled(true);
-        settings.setAllowFileAccess(false);
-        // Content URIs are only available via the explicit document picker below; no storage permission.
-        settings.setAllowContentAccess(true);
-        settings.setAllowFileAccessFromFileURLs(false);settings.setAllowUniversalAccessFromFileURLs(false);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setJavaScriptCanOpenWindowsAutomatically(false);settings.setSupportMultipleWindows(false);
-        settings.setGeolocationEnabled(false);settings.setMediaPlaybackRequiresUserGesture(true);
-        settings.setCacheMode(WebSettings.LOAD_NO_CACHE); settings.setSafeBrowsingEnabled(true);
-        CookieManager.getInstance().setAcceptCookie(false);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
-        web.setWebViewClient(new WebViewClient(){
-            @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
-                String target=req.getUrl().toString();
-                if(endpoint.contains(target)) return false;
-                if(req.isForMainFrame()&&req.hasGesture()&&browser==v&&v.getUrl()!=null&&endpoint.contains(v.getUrl())){
-                    if(ConnectionPolicy.LOCAL_ORIGIN.equals(endpoint.origin) && screenForeground &&
-                            ("accordcode://voice/start".equals(target) || "accordcode://voice/stop".equals(target) ||
-                             "accordcode://voice/cancel".equals(target))) {
-                        if("accordcode://voice/start".equals(target))voice.start(v);
-                        else if("accordcode://voice/stop".equals(target))voice.stop(v);
-                        else voice.cancel(true);
-                    } else if("accordcode://connections".equals(target)&&role.equals("admin")&&canManageProviders(endpoint,token))
-                        showProviderList(endpoint,token,"",false,()->clearSettingsPage(true));
-                    else if("accordcode://linux".equals(target))showLinuxHelp();
-                    else if("accordcode://workspaces".equals(target))requestWorkspaceBack(false);
-                    else if("accordcode://settings".equals(target))
-                        showSettings(endpoint,token,"Engine "+engineVersion+" · "+permissions,()->{showWorkspaces("");openProject(item);});
-                }
-                return true;
-            }
-            @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
-                if(endpoint.contains(req.getUrl().toString())) return null;
-                return new WebResourceResponse("text/plain","UTF-8",403,"Blocked origin",java.util.Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));
-            }
-            @Override public void onPageStarted(WebView v,String url,android.graphics.Bitmap icon) {
-                if(browser==v)voice.cancel(false);
-            }
-            @Override public void onPageFinished(WebView v,String url) {
-                if(endpoint.contains(url)&&browser==v) {
-                    // Exact packaged mobile stylesheet, scoped to Android so desktop is unaffected.
-                    String voiceMarker = "window.__accordcodeNativeVoice="+
-                            (ConnectionPolicy.LOCAL_ORIGIN.equals(endpoint.origin)?"true":"false")+
-                            ";window.dispatchEvent(new CustomEvent('accordcode:voice',{detail:{state:'idle'}}));";
-                    v.evaluateJavascript(voiceMarker,null);
-                    String providerClass=role.equals("admin")&&canManageProviders(endpoint,token)?"document.body.classList.add('android-native');":"";
-                    v.evaluateJavascript("(function(){document.documentElement.classList.add('android-app');document.body.classList.add('android-app');document.documentElement.dataset.androidTheme='"+(lightTheme?"light":"dark")+"';"+providerClass+
-                        "if(!document.getElementById('accord-android-style')){const s=document.createElement('style');s.id='accord-android-style';s.textContent="+JSONObject.quote(mobileStyle+"\n:root.android-app[data-android-theme]{--accent:"+colorCss(BLUE)+";--mode:"+colorCss(BLUE)+";}")+";document.head.append(s);}"+
-                        "return ("+(mobileWorkspaceScript.isEmpty()?"false":mobileWorkspaceScript)+");})()",result->{
-                        // Older connected engines or any injection failure keep the native header.
-                        if(browser==v)workBar.setVisibility("true".equals(result)?View.GONE:View.VISIBLE);
-                    });
-                }
-            }
-            @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
-                // Renderer is already dead. Never send JS or callbacks to it; clear only this view.
-                boolean wasCurrent = browser == v;
-                if (wasCurrent) {
-                    workspaceBackEpoch++;workspaceBackPending=false;workspaceBackDialog=false;
-                    voice.cancel(false);
-                    pendingFile = null;
-                    browser = null;
-                    browserEndpoint = null;
-                }
-                if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
-                v.destroy();
-                if (wasCurrent && !isFinishing() && !isDestroyed()) {
-                    showWorkspaces("WebView renderer stopped. Reopen the workspace to reconnect.");
-                }
-                return true;
-            }
-            @Override public void onReceivedError(WebView v,WebResourceRequest request,WebResourceError error) {
-                if (request.isForMainFrame() && browser==v) showWorkspaces("Engine disconnected. Reopen the workspace after restarting or reconnecting Linux.");
-            }
-            @Override public void onReceivedSslError(WebView v,SslErrorHandler handler,android.net.http.SslError error) { handler.cancel(); }
-        });
-        web.setWebChromeClient(new WebChromeClient() {
-            @Override public void onPermissionRequest(PermissionRequest req) { req.deny(); }
-            @Override public void onGeolocationPermissionsShowPrompt(String origin,GeolocationPermissions.Callback cb){cb.invoke(origin,false,false);}
-            @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb,FileChooserParams params) {
-                if(v!=browser||browserEndpoint==null){cb.onReceiveValue(null);return true;}
-                if(pendingFile!=null)pendingFile.onReceiveValue(null);
-                pendingFile=cb;
-                Intent choose=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                try { startActivityForResult(choose,PICK_FILE); }
-                catch(ActivityNotFoundException e){pendingFile.onReceiveValue(null);pendingFile=null;}
-                return true;
-            }
-        });
-        root.addView(web,new LinearLayout.LayoutParams(-1,0,1));
-        WebStorage.getInstance().deleteAllData();
-        web.loadUrl(endpoint.bootstrap(token,path));
-    }
-
-    @Override protected void onActivityResult(int code,int result,Intent data) {
+    @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
-        if(code!=PICK_FILE||pendingFile==null)return;
-        ValueCallback<Uri[]> cb=pendingFile;pendingFile=null;
-        Uri uri=result==RESULT_OK&&data!=null?data.getData():null;
-        if(uri==null||!"content".equals(uri.getScheme())){cb.onReceiveValue(null);return;}
-        long size=-1;
-        try(Cursor c=getContentResolver().query(uri,new String[]{OpenableColumns.SIZE},null,null,null)){
-            if(c!=null&&c.moveToFirst()&&!c.isNull(0))size=c.getLong(0);
-        }catch(Exception ignored){}
-        if(size<0||size>32768){
-            Toast.makeText(this,"Select a text document with a known size of at most 32 KiB.",Toast.LENGTH_LONG).show();cb.onReceiveValue(null);return;
-        }
-        cb.onReceiveValue(new Uri[]{uri});
+        if(code==PhoneChatUi.PICK_TEXT&&phoneChat!=null)phoneChat.onAttachment(result==RESULT_OK&&data!=null?data.getData():null);
     }
 
     private String appVersion(){
@@ -1578,6 +1095,7 @@ public final class MainActivity extends Activity {
         catch(Exception ignored){return "unknown";}
     }
     private void showAppMenu(){
+        if(phoneChatActive&&phoneChat!=null)phoneChat.hide();
         showSettings(Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN),vm.ready?vm.token:null,"",null);
     }
     private void checkUpdates(boolean manual){
@@ -1608,7 +1126,7 @@ public final class MainActivity extends Activity {
                         .setMessage("No verified release metadata for this channel. Installed Android app: "+appIdentity()+". The Linux engine is updated separately.")
                         .setPositiveButton("Close",null).show();
                     else showUpdateResult(release);
-                }else if(verified&&availableUpdate!=null&&browser==null&&!busy)setStatus("Android update available: "+availableUpdate.tag+". Open settings to review.",BLUE);
+                }else if(verified&&availableUpdate!=null&&!busy)setStatus("Android update available: "+availableUpdate.tag+". Open settings to review.",BLUE);
             });
         });
     }
@@ -1659,10 +1177,13 @@ public final class MainActivity extends Activity {
         if(vm.existingLegacy()){spacer(box,6);box.addView(label("Existing Linux disk preserved.",12,MUTED));}
         spacer(box,16);
         LinearLayout runtimeCard=column();runtimeCard.setBackground(shape(HIGH,8));pad(runtimeCard,12);
-        linuxStatus=label(vm.available()?vm.status:"Linux unavailable on this device.",14,vm.available()?TEXT:RED);
+        linuxStatus=label(vm.available()?vm.displayStatus():"Linux unavailable on this device.",14,vm.available()?TEXT:RED);
         linuxStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);runtimeCard.addView(linuxStatus);
         if(!vm.installed()&&vm.available()){spacer(runtimeCard,8);runtimeCard.addView(label(vm.installSummary(),12,MUTED));}
         box.addView(runtimeCard);
+        TextView independent=label("Chat remains available while Debian starts. Select Debian as an execution location in a conversation.",13,MUTED);box.addView(independent,fill(-2));
+        Switch auto=new Switch(this);auto.setText("Start installed Linux when app opens");auto.setTextColor(TEXT);auto.setMinimumHeight(dp(48));auto.setChecked(vm.autoStartEnabled());auto.setEnabled(vm.available());
+        auto.setOnCheckedChangeListener((v,checked)->vm.setAutoStartEnabled(checked));box.addView(auto,fill(-2));
         ProgressBar progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);progress.setProgressTintList(ColorStateList.valueOf(BLUE));runtimeCard.addView(progress,fill(6));
         spacer(box,12);
         Button primary=button(vm.installed()?"Start Linux":"Install Linux",true,v->{});
@@ -1687,25 +1208,25 @@ public final class MainActivity extends Activity {
         Button powerSettings=button("Open Android app settings",false,v->openAppSettings());powerSettings.setVisibility(View.GONE);box.addView(powerSettings,fill(48));
         ScrollView runtimeScroll=new ScrollView(this);runtimeScroll.addView(box);
         AlertDialog dialog=new AlertDialog.Builder(this).setView(runtimeScroll).setNegativeButton("Close",null).create();
-        linuxDialog=dialog;final boolean[] autoOpen={false};
+        linuxDialog=dialog;
         repair.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Repair Linux bootstrap?")
             .setMessage("Repair startup files. Projects, disk and keyring stay intact.")
-            .setNegativeButton("Cancel",null).setPositiveButton("Repair & start",(d,w)->{if(vm.requestRepair()){autoOpen[0]=true;startEmbedded();}}).show());
+            .setNegativeButton("Cancel",null).setPositiveButton("Repair & start",(d,w)->{if(vm.requestRepair()){startEmbedded();}}).show());
         primary.setOnClickListener(v->{
-            if(vm.ready){connectEmbedded(dialog);return;}
+            if(vm.ready){dialog.dismiss();return;}
             if(vm.busy){new Thread(()->vm.stop()).start();return;}
             if(!vm.available())return;
-            if(vm.installed()){autoOpen[0]=true;startEmbedded();return;}
+            if(vm.installed()){startEmbedded();return;}
             new AlertDialog.Builder(this).setTitle("Install Linux?")
                 .setMessage(vm.installSummary())
-                .setNegativeButton("Cancel",null).setPositiveButton("Install",(d,w)->{autoOpen[0]=true;startEmbedded();}).show();
+                .setNegativeButton("Cancel",null).setPositiveButton("Install",(d,w)->{startEmbedded();}).show();
         });
         final Runnable[] refresh={null};
         refresh[0]=()->{
             if(!dialog.isShowing()||isFinishing()||isDestroyed())return;
-            linuxStatus.setText(vm.available()?vm.status:"Linux unavailable on this device.");
+            linuxStatus.setText(vm.available()?vm.displayStatus():"Linux unavailable on this device.");
             progress.setVisibility((vm.busy||vm.stopping)?View.VISIBLE:View.GONE);progress.setIndeterminate(vm.percent<0);if(vm.percent>=0)progress.setProgress(vm.percent);
-            primary.setEnabled(vm.available()&&!vm.stopping);primary.setText(vm.stopping?"Stopping…":vm.ready?"Open workspace":vm.busy?"Cancel / stop":vm.installed()?"Start Linux":"Install Linux");
+            primary.setEnabled(vm.available()&&!vm.stopping);primary.setText(vm.stopping?"Stopping…":vm.ready?"Ready · close":vm.busy?"Cancel / stop":vm.installed()?(vm.status.startsWith("Linux failed")||vm.status.startsWith("Android refused")?"Retry Linux":"Start Linux"):"Install Linux");
             stop.setVisibility(vm.ready?View.VISIBLE:View.GONE);stop.setEnabled(!vm.stopping);
             repair.setVisibility(vm.canRepair()?View.VISIBLE:View.GONE);
             diagnostics.setVisibility(vm.hasBootDiagnostics()?View.VISIBLE:View.GONE);disclose.setVisibility(vm.canRepair()||vm.hasBootDiagnostics()?View.VISIBLE:View.GONE);
@@ -1713,7 +1234,7 @@ public final class MainActivity extends Activity {
             notificationSettings.setVisibility(notificationsEnabled()?View.GONE:View.VISIBLE);
             boolean restricted=backgroundRestricted();
             backgroundHint.setVisibility(restricted?View.VISIBLE:View.GONE);powerSettings.setVisibility(restricted?View.VISIBLE:View.GONE);
-            if(vm.ready&&!vm.stopping&&autoOpen[0]){connectEmbedded(dialog);return;}
+            if(auto.isChecked()!=vm.autoStartEnabled())auto.setChecked(vm.autoStartEnabled());
             ui.postDelayed(refresh[0],400);
         };
         dialog.setOnDismissListener(v->{ui.removeCallbacks(refresh[0]);if(linuxDialog==dialog){linuxDialog=null;linuxStatus=null;}});
@@ -1781,16 +1302,13 @@ public final class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
         super.onRequestPermissionsResult(code,permissions,grants);
-        if(code==VoiceDictation.REQUEST_MIC){
-            if(browser!=null && grants.length>0 && grants[0]!=PackageManager.PERMISSION_GRANTED)
-                VoiceDictation.send(browser,"error","message","Microphone permission denied.");
-            return;
-        }
+        if(code==PhoneChatVoice.REQUEST_MIC){if(grants.length==0||grants[0]!=PackageManager.PERMISSION_GRANTED)Toast.makeText(this,"Microphone permission denied.",Toast.LENGTH_SHORT).show();return;}
         if(code!=ENABLE_LINUX_NOTIFICATIONS)return;
         if(!notificationsEnabled())Toast.makeText(this,"Notifications disabled. Stop Linux inside AccordCode, or enable notifications in Android Settings.",Toast.LENGTH_LONG).show();
         if(startAfterNotificationPrompt){startAfterNotificationPrompt=false;startEmbeddedService();}
     }
     private void startEmbeddedService(){
+        locationChecks.remove(EmbeddedLinux.LOCAL_ID);
         // A permission dialog may finish while the Activity is still paused on
         // some phones. Android 12+ refuses FGS startup from the background.
         if(isFinishing()||isDestroyed())return;
@@ -1808,21 +1326,8 @@ public final class MainActivity extends Activity {
     private void openNotificationTarget(Intent intent){
         if(intent==null||!LinuxService.OPEN_WORKSPACE.equals(intent.getAction()))return;
         intent.setAction(null);
-        if(vm.ready&&!vm.stopping){connectEmbedded(linuxDialog);return;}
-        if(vm.busy||vm.stopping)showLinuxHelp();
+        showLinuxHelp();
     }
-    private void connectEmbedded(AlertDialog dialog){
-        try{
-            String token=vm.token;
-            if(vm.stopping||!vm.ready||token==null)return;
-            Endpoint endpoint=Endpoint.parse(ConnectionPolicy.LOCAL_ORIGIN);
-            JSONObject saved=new JSONObject().put("id",EmbeddedLinux.LOCAL_ID).put("name","Phone Linux").put("origin",endpoint.origin)
-                .put("role","admin").put("status","approved").put("token",Vault.encrypt(EmbeddedLinux.LOCAL_ID,endpoint,token));
-            if(!save(saved))throw new IOException("Cannot save workspace.");
-            if(dialog!=null)dialog.dismiss();showWorkspaces("");openProject(saved);
-        }catch(Exception e){if(linuxStatus!=null){linuxStatus.setTextColor(RED);linuxStatus.setText("Could not open local workspace. Retry.");}}
-    }
-
     private boolean screenForeground;
     private static void screenWake(android.view.Window window,boolean keep){
         if(window==null)return;
@@ -1833,58 +1338,34 @@ public final class MainActivity extends Activity {
     }
     private final Runnable setupScreenPulse=new Runnable(){@Override public void run(){
         if(isFinishing()||isDestroyed())return;
-        screenWake(getWindow(),vm!=null&&vm.setupActive());
+        screenWake(getWindow(),vm!=null&&vm.setupActive()&&!phoneChatActive);
         ui.postDelayed(this,1000);
     }};
     @Override protected void onResume(){
-        super.onResume();screenForeground=true;ui.removeCallbacks(setupScreenPulse);ui.post(setupScreenPulse);
+        super.onResume();screenForeground=true;if(phoneChat!=null)phoneChat.foreground();ui.removeCallbacks(setupScreenPulse);ui.post(setupScreenPulse);
         if(startWhenResumed)ui.post(()->{if(startWhenResumed)startEmbeddedService();});
+        else if(!autoStartConsidered)ui.post(()->{
+            if(!screenForeground||isFinishing()||isDestroyed()||autoStartConsidered)return;
+            autoStartConsidered=true;
+            if(vm!=null&&vm.canAutoStart())try{
+                startForegroundService(new Intent(this,LinuxService.class).setAction(LinuxService.AUTO_START));
+            }catch(RuntimeException|LinkageError failure){vm.foregroundStartRefused();}
+        });
     }
     @Override protected void onPause(){
-        voice.cancel(true);
+        if(phoneChat!=null)phoneChat.pause();
         screenForeground=false;ui.removeCallbacks(setupScreenPulse);screenWake(getWindow(),false);
         if(linuxDialog!=null)screenWake(linuxDialog.getWindow(),false);
         super.onPause();
     }
 
-    // Never synthesize Escape: in the shared chat that can stop a running tool.
-    // The bridge returns only a UI state, not the contents of the user's draft.
-    private void requestWorkspaceBack(boolean dismissTransient) {
-        final WebView target=browser;
-        if(target==null||workspaceBackPending||workspaceBackDialog||isFinishing()||isDestroyed())return;
-        workspaceBackPending=true;final long epoch=++workspaceBackEpoch;
-        ui.postDelayed(()->{
-            if(epoch!=workspaceBackEpoch||browser!=target||!workspaceBackPending)return;
-            workspaceBackPending=false;workspaceBackEpoch++;
-            Toast.makeText(this,"Workspace is not responding. Try Back again.",Toast.LENGTH_SHORT).show();
-        },1800);
-        try{
-            target.evaluateJavascript("(function(){return typeof window.__accordAndroidBack==='function'?window.__accordAndroidBack("+dismissTransient+"):'unknown';})()",result->{
-                if(epoch!=workspaceBackEpoch||browser!=target||isFinishing()||isDestroyed())return;
-                workspaceBackPending=false;
-                if(settingsPage!=null||"\"handled\"".equals(result))return;
-                if("\"leave\"".equals(result)){showWorkspaces("");return;}
-                // Old or incompatible pages might still have an unsent draft.
-                workspaceBackDialog=true;
-                final AlertDialog confirm=new AlertDialog.Builder(this)
-                    .setTitle("Leave workspace?")
-                    .setMessage("\"draft\"".equals(result)?"Unsent drafts in this workspace will be discarded. Submitted tasks remain saved.":"Unsent text may be discarded. Submitted tasks remain saved.")
-                    .setNegativeButton("Stay",null)
-                    .setPositiveButton("Leave",(d,w)->{if(browser==target&&settingsPage==null)showWorkspaces("");}).create();
-                confirm.setOnDismissListener(d->workspaceBackDialog=false);
-                confirm.show();
-            });
-        }catch(RuntimeException failure){
-            workspaceBackPending=false;workspaceBackEpoch++;
-            Toast.makeText(this,"Workspace is not responding. Try Back again.",Toast.LENGTH_SHORT).show();
-        }
-    }
     @Override public void onBackPressed() {
         if(settingsPage!=null){if(settingsBack!=null)settingsBack.run();return;}
-        if(browser!=null)requestWorkspaceBack(true);else super.onBackPressed();
+        if(phoneChatActive&&phoneChat!=null&&phoneChat.back()){syncBack();return;}
+        super.onBackPressed();
     }
     @Override protected void onDestroy() {
-        activityDead=true;generation++;ui.removeCallbacksAndMessages(null);clearSettingsPage(false);destroyBrowser();
-        worker.shutdownNow();connectionWorker.shutdown();harnessWorker.shutdown();updateWorker.shutdownNow();super.onDestroy();
+        activityDead=true;generation++;ui.removeCallbacksAndMessages(null);if(phoneChat!=null)phoneChat.close();clearSettingsPage(false);
+        worker.shutdownNow();locationWorker.shutdownNow();harnessWorker.shutdown();updateWorker.shutdownNow();super.onDestroy();
     }
 }

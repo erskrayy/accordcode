@@ -101,36 +101,13 @@ def main():
                 if not args.skip_install: run("install","-r",args.apk)
                 shell("input","keyevent","82")
                 shell("am","start","-n",PACKAGE+"/su.accordcode.work.MainActivity")
-                find("This phone");shot("01-workspaces.png")
-                if not args.pair_only:
-                    tap(find("+ Add"));tap(find("Connect running phone engine"))
-                    form=wait(lambda:(xs if len(xs:= [n for n in nodes() if n.get("class")=="android.widget.EditText"])>=3 else None))
-                    tap(form[0]);shell("input","keyevent","KEYCODE_MOVE_END")
-                    for _ in range(len("Phone Linux")):shell("input","keyevent","KEYCODE_DEL")
-                    shell("input","text","TestProject")
-                    # Existing fixed port in the form. If a different port was chosen, replace URL.
-                    if args.port!=8787:
-                        tap(form[1]);shell("input","keyevent","KEYCODE_MOVE_END")
-                        for _ in range(len("http://127.0.0.1:8787")):shell("input","keyevent","KEYCODE_DEL")
-                        shell("input","text",base)
-                    # With the IME open the secret can move off-screen; get latest form.
-                    secret=wait(lambda:next((n for n in nodes() if n.get("class")=="android.widget.EditText" and n.get("text")=="Server token"),None))
-                    enter(secret,DUMMY);shell("input","keyevent","4")
-                    tap(find("Connect",clickable=True))
-                    find("Phone Linux  ·  Admin")
-                    # Native toolbar and real shared frontend both loaded.
-                    find("New task");shot("02-work.png")
-                    tap(find("Show sidebar",clickable=True))
-                    tap(find("New task",clickable=True))
-                    wait(lambda:api("GET","/sessions").get("sessions"),seconds=30)
-                    shot("02-task.png")
-                    # Return to launcher; saved workspace token must reconnect (Keystore).
-                    tap(find("Workspaces",clickable=True));find("Open TestProject");shot("03-saved.png")
-                    tap(find("Open TestProject",clickable=True));find("Phone Linux  ·  Admin");find("New task")
-                    tap(find("Workspaces",clickable=True));find("Pair with PC or VPS")
+                find("Chats");shot("00-unified-chat.png")
+                tap(find("Settings",clickable=True));tap(find("Execution locations"));find("Pair with PC or VPS");shot("01-locations.png")
+                # Pairing is execution-location management only; no WebView task is created.
+                initial_sessions=api("GET","/sessions").get("sessions",[])
                 code=api("POST","/devices/pairing",{}).get("code")
                 assert code
-                tap(find("+ Add"));tap(find("Pair with PC or VPS"))
+                tap(find("Pair with PC or VPS"))
                 form=wait(lambda:(xs if len(xs:= [n for n in nodes() if n.get("class")=="android.widget.EditText"])>=3 else None))
                 phone=f"PairedPhone{time.time_ns() % 1000000}"
                 enter(form[0],phone)
@@ -143,11 +120,10 @@ def main():
                 target=next(d for d in rows if phone in d.get("name",""))
                 device_id=target["id"]
                 api("POST",f"/devices/{device_id}/approve",{"allow_files":False})
-                find("Remote Linux  ·  Read-only");shot("05-approved-readonly.png")
-                tap(find("Workspaces",clickable=True))
-                tap(find("Open "+phone,clickable=True))
-                find("Remote Linux  ·  Read-only")
-                print("ANDROID_EMULATOR_OK pairing, read-only approval and saved reconnect")
+                wait(lambda:not any(n.get("text")=="Waiting for device approval" for n in nodes()))
+                find("Manage "+phone,clickable=True);shot("05-approved-location.png")
+                assert api("GET","/sessions").get("sessions",[])==initial_sessions
+                print("ANDROID_EMULATOR_OK paired location authorized, no separate workspace chat created")
             finally:
                 engine.terminate()
                 try:engine.wait(timeout=5)

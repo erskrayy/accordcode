@@ -8,7 +8,6 @@ import org.json.JSONObject;
 /** Bounded status-only guest protocol. Never render untrusted free-form text. */
 final class GuestProtocol {
     static final int MAX_LINE=1024, MAX_MESSAGES=100000;
-    static final long SETUP_LIMIT_MS=90L*60*1000, SILENCE_LIMIT_MS=15L*60*1000;
     static final class Reader {
         private final ByteArrayOutputStream pending=new ByteArrayOutputStream();
         private int count;

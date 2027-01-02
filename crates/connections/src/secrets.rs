@@ -46,6 +46,8 @@ pub(crate) fn validate_key(value: &SecretValue) -> Result<()> {
 pub struct SecretToolStore {
     program: PathBuf,
     metadata_program: PathBuf,
+    application: &'static str,
+    label: &'static str,
 }
 
 impl Default for SecretToolStore {
@@ -53,6 +55,8 @@ impl Default for SecretToolStore {
         Self {
             program: PathBuf::from("/usr/bin/secret-tool"),
             metadata_program: PathBuf::from("/usr/bin/gdbus"),
+            application: "accordcode",
+            label: "--label=AccordCode API key",
         }
     }
 }
@@ -64,6 +68,13 @@ struct ToolOutput {
 }
 
 impl SecretToolStore {
+    pub fn mcp() -> Self {
+        Self {
+            application: "accordcode-mcp",
+            label: "--label=AccordCode MCP credential",
+            ..Self::default()
+        }
+    }
     fn execute(
         &self,
         action: &str,
@@ -73,9 +84,14 @@ impl SecretToolStore {
         let mut command = Command::new(&self.program);
         command.arg(action);
         if action == "store" {
-            command.args(["--label=AccordCode API key"]);
+            command.arg(self.label);
         }
-        command.args(["application", "accordcode", "reference", reference.as_str()]);
+        command.args([
+            "application",
+            self.application,
+            "reference",
+            reference.as_str(),
+        ]);
         Self::run(command, value)
     }
 
@@ -95,7 +111,8 @@ impl SecretToolStore {
                 "5",
             ])
             .arg(format!(
-                "{{'application': 'accordcode', 'reference': '{}'}}",
+                "{{'application': '{}', 'reference': '{}'}}",
+                self.application,
                 reference.as_str()
             ));
         let output = Self::run(command, None)?;
@@ -267,6 +284,7 @@ esac
         let store = SecretToolStore {
             program: program.clone(),
             metadata_program: program.clone(),
+            ..SecretToolStore::default()
         };
         let reference = SecretRef::try_from("test-reference".to_owned()).unwrap();
         let secret = SecretValue::from_bytes(b"dummy-pipe-secret".to_vec()).unwrap();
@@ -302,6 +320,7 @@ esac
         let absent = SecretToolStore {
             program: directory.join("absent"),
             metadata_program: directory.join("absent"),
+            ..SecretToolStore::default()
         };
         assert!(
             absent
