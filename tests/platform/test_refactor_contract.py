@@ -197,8 +197,9 @@ def run(binary, baseline):
             d = Desktop(base, provider)
             if not baseline:
                 prior = d.api("GET", d.path)["context"]
-                require(prior["used_tokens"] >= 0 and prior["limit_tokens"] > 0 and prior["estimated"],
-                        "New context should show an estimate, not an invented provider count")
+                require(prior["used_tokens"] is None and prior["limit_tokens"] is None
+                        and prior["configured_limit_tokens"] > 0 and prior["local_history_bytes"] > 0,
+                        "New context must expose only measured local bytes, not invented tokens")
             d.turn("probe requested context")
             req = provider.requests[-1]
             system = "\n".join(str(m["content"]) for m in req["messages"] if m["role"] == "system")
@@ -208,9 +209,10 @@ def run(binary, baseline):
             tools = {t["function"]["name"]: t["function"] for t in req["tools"]}
             if not baseline:
                 actual = d.api("GET", d.path)["context"]
-                require(actual["used_tokens"] == 100 and actual["estimated"] is False,
-                        "Provider usage should reflect THIS request, 94 input + 6 output")
-                print("PASS: scoped context estimate and provider count")
+                require(actual["used_tokens"] == 100 and actual["input_tokens"] == 94
+                        and actual["output_tokens"] == 6 and actual["limit_tokens"] is None,
+                        "Provider usage should reflect THIS request, 94 input + 6 output; uncatalogued limit stays unknown")
+                print("PASS: local context bytes and scoped provider count")
             expected = {"bash", "read_file", "write_file", "edit_file", "glob", "grep", "web_fetch", "todo_write"}
             require(expected <= tools.keys(), f"Missing tools: {expected - tools.keys()}")
             if not baseline:
@@ -335,7 +337,8 @@ def run(binary, baseline):
             require(compacted["session_id"] == d.session and compacted["compacted_messages"] > 0,
                     "Long active history was not compacted")
             projection = d.api("GET", d.path)["context"]
-            require(projection["estimated"], "Stale provider count persisted after compaction")
+            require(projection["used_tokens"] is None and projection["local_history_bytes"] > 0,
+                    "Stale provider count persisted after compaction")
             preserved = d.api("GET", d.path + "/messages")["messages"]
             require(all(x in preserved for x in prior_messages), "Compaction destroyed transcript")
             d.turn("continue after compaction")

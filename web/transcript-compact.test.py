@@ -15,7 +15,7 @@ PREFS = {"theme":"dark","language":"en","send_enter":True,"show_environment":Fal
 NOTICE = "DeepSeek live reasoning is shown when the exact provider stream is available. Exact in-memory replay is not saved. Older/restarted history uses non-thinking compatibility."
 
 
-def start(browser, width, height, touch=False):
+def start(browser, width, height, touch=False, native=False):
     ctx = browser.new_context(viewport={"width":width,"height":height},is_mobile=touch,has_touch=touch,
                               reduced_motion="reduce",service_workers="block")
     page = ctx.new_page()
@@ -60,7 +60,7 @@ def start(browser, width, height, touch=False):
         return orig.call(this,url,options);
       };
     })()""")
-    page.goto(ORIGIN+"/#token=local-fixture")
+    page.goto(ORIGIN+"/#token=local-fixture"+("&desktop=1" if native else ""))
     page.wait_for_selector("#app-shell.active-chat")
     if touch:
         page.evaluate("document.documentElement.classList.add('android-app');document.body.classList.add('android-app','android-native')")
@@ -74,8 +74,8 @@ def start(browser, width, height, touch=False):
     return ctx,page,errors
 
 
-def test(browser,width,height,touch=False):
-    ctx,p,errors=start(browser,width,height,touch)
+def test(browser,width,height,touch=False,native=False):
+    ctx,p,errors=start(browser,width,height,touch,native)
     emit=lambda typ,body: p.evaluate("([t,b])=>fixtureEvent(t,b)",[typ,body])
     p.wait_for_function("document.querySelector('.turn-working')&&!document.querySelector('.turn-working').hidden")
     emit("notice",{"text":NOTICE})
@@ -134,7 +134,7 @@ def test(browser,width,height,touch=False):
         # Preference changes must expand/collapse already-rendered groups,
         # not only cards created by future tool calls.
         for mode,opened in [("verbose",True),("focus",False),("normal",False)]:
-            p.evaluate("document.querySelector('#settings-direct').click()")
+            p.keyboard.press("Control+,")
             p.locator("#settings-nav [data-page=appearance]").click()
             p.locator("[name=transcript]").select_option(mode)
             p.locator("#settings-save").click()
@@ -156,6 +156,6 @@ if __name__=="__main__":
     with sync_playwright() as pw:
         browser=pw.chromium.launch(executable_path=os.environ.get("CHROMIUM") or None,
              args=["--no-sandbox","--disable-dev-shm-usage","--disable-gpu"])
-        for dimensions in [(520,1000,False),(320,640,True),(1260,900,False)]:
+        for dimensions in [(400,480,False,True),(520,1000,False),(320,640,True),(1260,900,False)]:
             test(browser,*dimensions)
         browser.close()

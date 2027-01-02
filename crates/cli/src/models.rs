@@ -74,6 +74,12 @@ pub async fn refresh_connection(
     id: &ConnectionId,
     config_store: Option<&ConfigStore>,
 ) -> Result<ModelFetch> {
+    if store
+        .get(id)?
+        .is_some_and(|p| matches!(p.auth, accordcode_domain::Auth::ChatGptPlan(_)))
+    {
+        return accordcode_gateway::refresh_catalog(store.shared(), id).await;
+    }
     let lease = store.acquire(id)?;
     let profile = lease.profile().clone();
     let fetch = fetch_models_with_key(
@@ -127,6 +133,7 @@ pub fn cache_models(profile: &ConnectionProfile) -> Vec<ModelInfo> {
                 .get(id.as_str())
                 .map(|info| (**info).clone())
                 .unwrap_or_else(|| ModelInfo {
+                    display_name: None,
                     id: id.clone(),
                     context_window: None,
                     price_in: None,
@@ -148,6 +155,10 @@ pub fn spawn_startup_refresh(
             Err(_) => return,
         };
         for profile in profiles {
+            // Entitlements are fetched on explicit sign-in/switch/use only.
+            if matches!(profile.auth, accordcode_domain::Auth::ChatGptPlan(_)) {
+                continue;
+            }
             match refresh_connection(&store, &profile.id, Some(&config_store)).await {
                 Ok(fetch) => {
                     let _ = sender.send(Ok(format!(
@@ -181,6 +192,7 @@ mod context_window_tests {
             headers: Default::default(),
             model_cache: Some(ModelCache {
                 models: vec![ModelInfo {
+                    display_name: None,
                     id: "m".into(),
                     context_window: Some(32768),
                     price_in: None,

@@ -401,6 +401,7 @@ impl Platform {
             for model in models::cache_models(&profile) {
                 models.push(json!({
                     "id": model.id,
+                    "display_name": model.display_name,
                     "context_window": model.context_window,
                     "free": model.free,
                 }));
@@ -409,7 +410,8 @@ impl Platform {
                 "id": profile.id.as_str(),
                 "name": profile.name,
                 "protocol": profile.protocol,
-                "user_agent": profile.user_agent_preset(),
+                "auth_kind": accordcode_gateway::plan_lease::kind(&profile.auth),
+                "signed_in": accordcode_gateway::plan_lease::signed_in(&profile.auth),
                 "active": active.as_ref() == Some(&profile.id),
                 "default_model": profile.model_ids.first(),
                 "model_ids": profile.model_ids,
@@ -501,10 +503,10 @@ impl Platform {
         let meta = self.sessions.metadata(&state)?;
         let running = self.running(id);
         let messages = transcript_messages(&state);
-        let cost = crate::session::summarize_costs(&state.metrics);
+        let cost = super::extensions::public_usage(&state.metrics);
         let context = self.context_info(&state);
         Ok(json!({
-            "session": meta,
+            "session": meta.public_json(),
             "id": state.id,
             "cwd": state.cwd,
             "connection_id": state.connection_id,
@@ -513,11 +515,14 @@ impl Platform {
             "messages": messages,
             "todos": state.todos,
             "cost": {
-                "input_tokens": cost.input_tokens,
-                "output_tokens": cost.output_tokens,
-                "cached_input_tokens": cost.cached_input_tokens,
-                "total_usd": cost.total_usd,
-                "known": cost.known,
+                "input_tokens": cost["input_tokens"],
+                "output_tokens": cost["output_tokens"],
+                "cached_input_tokens": cost["cached_input_tokens"],
+                "total_usd": null,
+                "known": false,
+                "calculated_total_usd": cost["calculated_cost_usd"],
+                "local_input_bytes": cost["local_input_bytes"],
+                "local_output_chars": cost["local_output_chars"],
             },
             "context": context,
             "compacting": hub.compacting.load(Ordering::Acquire),
@@ -538,7 +543,7 @@ impl Platform {
         let metric = profile
             .as_ref()
             .and_then(|profile| state.reported_context_metric(profile.id.as_str(), &state.model));
-        let usage = state.display_context_usage(&state.connection_id, &state.model);
+        let usage = state.reported_context_usage(&state.connection_id, &state.model);
         let fallback = self
             .load_config()
             .map(|config| config.context_window)
@@ -548,13 +553,15 @@ impl Platform {
             .map(|profile| models::context_window(profile, &state.model, fallback))
             .unwrap_or((fallback, false));
         json!({
-            "used_tokens": usage.0,
-            "input_tokens": metric.map(|m| m.input_tokens),
-            "output_tokens": metric.map(|m| m.output_tokens),
-            "cached_input_tokens": metric.map(|m| m.cached_input_tokens),
-            "limit_tokens": limit,
-            "estimated": usage.1,
-            "limit_estimated": !verified,
+            "used_tokens": usage,
+            "input_tokens": metric.and_then(|m| m.exact_input_tokens()),
+            "output_tokens": metric.and_then(|m| m.exact_output_tokens()),
+            "cached_input_tokens": metric.and_then(|m|m.exact_cached_input_tokens()),
+            "limit_tokens": verified.then_some(limit),
+            "configured_limit_tokens": fallback,
+            "local_history_bytes": serde_json::to_vec(&state.history).ok().map(|bytes| bytes.len()),
+            "estimated": false,
+            "limit_estimated": false,
             "message_count": state.history.len(),
             "tool_count": state.history.iter().flat_map(|m| &m.content)
                 .filter(|block| matches!(block, ContentBlock::ToolUse { .. })).count(),
@@ -1124,7 +1131,7 @@ impl Platform {
                 }
                 AgentEvent::Metrics(metrics) => {
                     reasoning_rate = crate::session::StreamRate::default();
-                    let value = serde_json::to_value(&metrics).unwrap_or_else(|_| json!({}));
+                    let value = metrics.public_json();
                     hub_for_cb.publish(json!({
                         "type": "metrics",
                         "prompt_id": prompt_id,
@@ -1210,7 +1217,7 @@ impl Platform {
                     }
                     CouncilEvent::PhaseDone {role,phase,status,text,reasoning,metrics} => {
                         let elapsed_ms = phase_started.take().map(|start| start.elapsed().as_millis() as u64);
-                        json!({"type":"council_done","role":role,"phase":phase,"status":status,"text":text,"reasoning":reasoning,"metrics":metrics,"elapsed_ms":elapsed_ms})
+                        json!({"type":"council_done","role":role,"phase":phase,"status":status,"text":text,"reasoning":reasoning,"metrics":metrics.as_ref().map(|m|m.public_json()),"elapsed_ms":elapsed_ms})
                     }
                     CouncilEvent::Diff {text} => json!({"type":"diff","text":text}),
                     CouncilEvent::Finished {..} => return Ok(()),
@@ -1315,7 +1322,7 @@ pub fn transcript_messages(state: &SessionState) -> Vec<Value> {
                     "content": text,
                     "reasoning": reasoning,
                     "interrupted": interrupted,
-                    "metrics": metrics,
+                    "metrics": metrics.as_ref().map(|metric|metric.public_json()),
                     "tool_calls": tool_calls.iter().map(|(id, name, input)| json!({
                         "id": id,
                         "name": name,
@@ -1361,7 +1368,7 @@ pub fn transcript_messages(state: &SessionState) -> Vec<Value> {
                 "content": text,
                 "reasoning": reasoning,
                 "tools": tools,
-                "metrics": metrics,
+                "metrics": metrics.as_ref().map(|metric|metric.public_json()),
             }),
             crate::session::TranscriptKind::Notice(text) => json!({
                 "turn": entry.turn,

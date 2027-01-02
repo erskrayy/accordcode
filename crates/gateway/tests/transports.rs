@@ -896,6 +896,7 @@ async fn delayed_discovery_cannot_replace_new_limits_or_rotated_credentials() {
             fetched_at: 1,
             models: vec![ModelInfo {
                 id: "model".into(),
+                display_name: None,
                 context_window: None,
                 price_in: None,
                 price_out: None,
@@ -1007,6 +1008,7 @@ fn catalog_commit_rejects_profile_model_selection_changed_during_fetch() {
     let cache = accordcode_domain::ModelCache {
         models: vec![accordcode_domain::ModelInfo {
             id: "provider-model".into(),
+            display_name: None,
             context_window: None,
             price_in: None,
             price_out: None,

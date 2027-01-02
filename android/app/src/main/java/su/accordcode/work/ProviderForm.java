@@ -45,6 +45,19 @@ final class ProviderForm {
         for(int i=0;i<PROTOCOLS.length;i++)if(PROTOCOLS[i].equals(protocol))return i;
         return -1;
     }
+    static boolean sameEndpoint(String baseUrl,String protocol,String savedUrl,String savedProtocol){
+        return baseUrl.equals(savedUrl) && protocol.equals(savedProtocol);
+    }
+    static String discoveryFailure(String code){
+        switch(code){
+            case "unauthorized":return "The provider rejected the key.";
+            case "key_required":return "Enter a key for this endpoint and protocol.";
+            case "rate_limited":return "Provider rate limit reached. Retry later.";
+            case "models_unsupported":return "This provider has no model catalog. Enter a model ID instead.";
+            case "empty_catalog":return "The provider returned no model IDs.";
+            default:return "Model list unavailable. Check the endpoint, or enter a model ID.";
+        }
+    }
     static String verification(String code){
         switch(code){
             case "ok":return "Saved. API endpoint and model discovery verified; inference balance is not checked.";

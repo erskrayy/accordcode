@@ -1,6 +1,6 @@
 use accordcode_domain::{
-    AccordError, AdaptedRequest, ApiProtocol, ClientAdapter, ClientProfile, ConnectionProfile,
-    ContentBlock, ErrorKind, ModelMetadata, NormalizedRequest, Result,
+    AccordError, AdaptedRequest, ApiProtocol, Auth, ClientAdapter, ClientProfile,
+    ConnectionProfile, ContentBlock, ErrorKind, ModelMetadata, NormalizedRequest, Result,
 };
 
 use crate::{anthropic, openai_chat, openai_responses, transport::validate};
@@ -78,6 +78,10 @@ impl ClientAdapters {
         request: &NormalizedRequest,
         settings: Option<&ModelMetadata>,
     ) -> Result<AdaptedRequest> {
+        let plan = matches!(connection.auth, Auth::ChatGptPlan(_));
+        if plan {
+            crate::probe::validate_plan_profile(connection)?;
+        }
         let encode = encoder(connection.client_profile, connection.protocol).ok_or_else(|| {
             unsupported("Selected client profile has no adapter for this normalized API protocol")
         })?;
@@ -120,7 +124,15 @@ impl ClientAdapters {
                 effective.reasoning_effort = accordcode_domain::ReasoningEffort::Auto;
             }
         }
-        let mut adapted = encode(&effective)?;
+        let mut adapted = if plan {
+            AdaptedRequest {
+                path: "responses".to_owned(),
+                headers: Default::default(),
+                body: openai_responses::plan_body(&effective)?,
+            }
+        } else {
+            encode(&effective)?
+        };
         if is_official_deepseek_chat(connection) {
             // DeepSeek documents max_tokens, not OpenAI's max_completion_tokens.
             let fields = adapted

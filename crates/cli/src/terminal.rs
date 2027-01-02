@@ -21,8 +21,8 @@ use crate::{
     council_engine::{self, CouncilEvent, CouncilMode, CouncilRequest},
     models,
     session::{
-        SessionEvent, SessionLog, SessionState, SessionStore, TranscriptKind, human_tokens,
-        metric_cost, new_session_id, summarize_costs_with, unix_seconds,
+        SessionEvent, SessionLog, SessionState, SessionStore, TranscriptKind, new_session_id,
+        unix_seconds,
     },
     tools::TodoItem,
 };
@@ -266,21 +266,21 @@ impl Repl {
         let Some(model) = profile.model_ids.first() else {
             return format_context_status(None, None);
         };
-        let (tokens, estimated) = self.state.display_context_usage(profile.id.as_str(), model);
+        let tokens = self
+            .state
+            .reported_context_usage(profile.id.as_str(), model);
         let (window, known) =
             crate::models::context_window(profile, model, self.config.context_window);
-        format!(
-            "Context: {}{tokens} / {}{window} tokens ({}{:.1}%){}",
-            if estimated { "~" } else { "" },
-            if known { "" } else { "~" },
-            if estimated || !known { "~" } else { "" },
-            tokens as f64 / window as f64 * 100.0,
-            if known {
-                ""
-            } else {
-                " · configured fallback limit"
-            }
-        )
+        let mut status = format_context_status(tokens, known.then_some(window));
+        if tokens.is_none()
+            && let Ok(bytes) = serde_json::to_vec(&self.state.history)
+        {
+            status.push_str(&format!(" · {} local history bytes", bytes.len()));
+        }
+        if !known {
+            status.push_str(&format!(" · configured limit {window} tokens"));
+        }
+        status
     }
 
     fn selected_profile(&self) -> Result<ConnectionProfile> {
@@ -844,63 +844,57 @@ impl Repl {
             }
             "/cost" => {
                 let metrics = &self.state.metrics;
-                let mut total_in = 0u64;
-                let mut total_out = 0u64;
-                let mut known = true;
-                let mut by_model: std::collections::BTreeMap<String, (u64, u64, Option<f64>)> =
-                    std::collections::BTreeMap::new();
-                let mut by_role: std::collections::BTreeMap<String, (u64, u64)> =
-                    std::collections::BTreeMap::new();
-                for metric in metrics {
-                    total_in += metric.input_tokens;
-                    total_out += metric.output_tokens;
-                    if metric_cost(metric, Some(&self.config.prices)).is_none() {
-                        known = false;
-                    }
-                    let entry = by_model
-                        .entry(metric.model.clone())
-                        .or_insert((0, 0, Some(0.0)));
-                    entry.0 += metric.input_tokens;
-                    entry.1 += metric.output_tokens;
-                    if let Some(cost) = metric_cost(metric, Some(&self.config.prices)) {
-                        if let Some(existing) = &mut entry.2 {
-                            *existing += cost;
-                        }
-                    } else {
-                        entry.2 = None;
-                    }
-                    let role = by_role.entry(metric.role.clone()).or_default();
-                    role.0 += metric.input_tokens;
-                    role.1 += metric.output_tokens;
+                fn fmt(n: Option<u64>) -> String {
+                    n.map_or_else(|| "—".into(), |v| v.to_string())
                 }
-                let summary = summarize_costs_with(metrics, Some(&self.config.prices));
+                fn sum<I>(mut values: I) -> Option<u64>
+                where
+                    I: Iterator<Item = Option<u64>>,
+                {
+                    values.try_fold(0_u64, |sum, m| sum.checked_add(m?))
+                }
+                let mut groups: std::collections::BTreeMap<
+                    &str,
+                    Vec<&crate::session::ResponseMetrics>,
+                > = Default::default();
+                for m in metrics {
+                    groups.entry(&m.model).or_default().push(m);
+                }
+                let inputs = sum(metrics.iter().map(|m| m.exact_input_tokens()));
+                let outputs = sum(metrics.iter().map(|m| m.exact_output_tokens()));
+                let calculated = metrics
+                    .iter()
+                    .try_fold(0.0, |total, m| m.calculated_cost().map(|c| total + c))
+                    .filter(|n: &f64| n.is_finite());
                 println!(
-                    "Session cost: in {} · out {} tokens · {}",
-                    human_tokens(total_in),
-                    human_tokens(total_out),
-                    crate::pricing::format_total_cost(summary.total_usd, known)
+                    "Session usage: in {} · out {} tokens · calculated cost {} (not billing)",
+                    fmt(inputs),
+                    fmt(outputs),
+                    calculated.map_or_else(|| "—".into(), crate::pricing::format_calculated_usd)
                 );
-                if summary.cached_input_tokens > 0 || summary.cache_write_tokens > 0 {
+                let reported = metrics
+                    .iter()
+                    .filter(|m| {
+                        m.exact_input_tokens().is_some() && m.exact_output_tokens().is_some()
+                    })
+                    .count();
+                if reported < metrics.len() {
                     println!(
-                        "Cache tokens: read {} · write {}",
-                        human_tokens(summary.cached_input_tokens),
-                        human_tokens(summary.cache_write_tokens)
+                        "Provider token reports: {reported}/{} requests",
+                        metrics.len()
+                    );
+                    let local_input = sum(metrics.iter().map(|m| m.local_input_bytes));
+                    let local_output = sum(metrics.iter().map(|m| m.local_output_chars));
+                    println!(
+                        "Local measurements: {} request bytes · {} response characters",
+                        fmt(local_input),
+                        fmt(local_output)
                     );
                 }
-                for (model, (input, output, cost)) in by_model {
-                    println!(
-                        "  {model} · in {} · out {} · {}",
-                        human_tokens(input),
-                        human_tokens(output),
-                        cost.map_or_else(|| "$?".to_owned(), crate::pricing::format_usd)
-                    );
-                }
-                for (role, (input, output)) in by_role {
-                    println!(
-                        "  role {role} · in {} · out {}",
-                        human_tokens(input),
-                        human_tokens(output)
-                    );
+                for (model, group) in groups {
+                    let input = sum(group.iter().map(|m| m.exact_input_tokens()));
+                    let output = sum(group.iter().map(|m| m.exact_output_tokens()));
+                    println!("  {model} · in {} · out {} tokens", fmt(input), fmt(output));
                 }
             }
             "/sessions" if !args.trim().is_empty() => {

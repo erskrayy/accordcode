@@ -58,6 +58,7 @@ pub(crate) struct Decoder {
     reason: Option<FinishReason>,
     blocks: BTreeMap<u32, Block>,
     usage: Usage,
+    final_output_reported: bool,
     cache_creation: u64,
     cache_read: u64,
     input: u64,
@@ -211,6 +212,15 @@ impl Decoder {
                 }
                 if let Some(usage) = value.get("usage") {
                     self.usage(usage)?;
+                    // Usage is cumulative. A message_start count or an
+                    // intermediate delta does not prove the final output.
+                    if self.reason.is_some()
+                        && usage
+                            .get("output_tokens")
+                            .is_some_and(|tokens| !tokens.is_null())
+                    {
+                        self.final_output_reported = true;
+                    }
                 }
             }
             "message_stop" if self.started => {
@@ -221,11 +231,95 @@ impl Decoder {
                     return Err(invalid_stream());
                 }
                 let reason = self.reason.take().ok_or_else(invalid_stream)?;
-                events.push(StreamEvent::Usage(self.usage.clone()));
+                // Keep a valid response even when a compatible provider omits
+                // its final usage report. Consumers can measure local output
+                // but must not mistake the initial token count for the total.
+                if self.final_output_reported {
+                    events.push(StreamEvent::Usage(self.usage.clone()));
+                }
                 events.push(StreamEvent::Finished(reason));
             }
             _ => return Err(unsupported()),
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(decoder: &mut Decoder, value: Value) -> Vec<StreamEvent> {
+        decoder
+            .push(&Frame {
+                event: value["type"].as_str().unwrap().to_owned(),
+                data: value.to_string(),
+            })
+            .unwrap()
+    }
+
+    fn finish(terminal: Value, intermediate: Option<u64>) -> Vec<StreamEvent> {
+        let mut decoder = Decoder::default();
+        event(
+            &mut decoder,
+            json!({"type":"message_start","message":{"content":[],"usage":{"input_tokens":11,"output_tokens":0}}}),
+        );
+        assert_eq!(
+            event(
+                &mut decoder,
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hello"}})
+            ),
+            vec![StreamEvent::TextDelta {
+                block_index: 0,
+                text: "Hello".into()
+            }]
+        );
+        event(&mut decoder, json!({"type":"content_block_stop","index":0}));
+        if let Some(count) = intermediate {
+            event(
+                &mut decoder,
+                json!({"type":"message_delta","delta":{},"usage":{"output_tokens":count}}),
+            );
+        }
+        let mut result = event(&mut decoder, terminal);
+        result.extend(event(&mut decoder, json!({"type":"message_stop"})));
+        result
+    }
+
+    #[test]
+    fn absent_final_output_usage_never_reuses_start_or_intermediate_count() {
+        for terminal in [
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":null}}),
+        ] {
+            for intermediate in [None, Some(2)] {
+                assert_eq!(
+                    finish(terminal.clone(), intermediate),
+                    vec![StreamEvent::Finished(FinishReason::Stop)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_terminal_output_count_including_zero_is_authoritative() {
+        for total in [0, 5] {
+            let events = finish(
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":total}}),
+                None,
+            );
+            assert_eq!(
+                events,
+                vec![
+                    StreamEvent::Usage(Usage {
+                        input_tokens: 11,
+                        output_tokens: total,
+                        ..Usage::default()
+                    }),
+                    StreamEvent::Finished(FinishReason::Stop)
+                ]
+            );
+        }
     }
 }

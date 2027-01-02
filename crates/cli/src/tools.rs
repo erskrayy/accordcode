@@ -12,10 +12,14 @@ use serde_json::{Value, json};
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 18] = [
+pub const TOOL_NAMES: [&str; 22] = [
     "lsp",
     "scout",
     "read_file",
+    "read_files",
+    "file_outline",
+    "file_stat",
+    "git_inspect",
     "edit_file",
     "apply_patch",
     "write_file",
@@ -132,6 +136,42 @@ pub fn definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "read_files".to_owned(),
+            description: "Read 1–8 ordinary project text-file ranges in a single call, with numbered lines, total line counts and continuation offsets. Each file is bounded; total output <= 48 KiB. Uses only the primary workspace and refuses sensitive paths and symlinks. Use read_file for PDF, notebook or images.".into(),
+            input_schema: json!({"type":"object","additionalProperties":false,"required":["files"],"properties":{
+                "files":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
+                    "path":{"type":"string","minLength":1,"maxLength":4096},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":300}
+                }}}
+            }}),
+        },
+        ToolDefinition {
+            name: "file_outline".to_owned(),
+            description: "Fast offline lexical outline of declarations and headings in a source or documentation file, with 1-based line numbers. Supports Rust, Python, JS/TS, Java/Kotlin, C/C++, Go, Ruby, Shell, Markdown, TOML and more. Heuristic, not semantic LSP; use read_file to inspect relevant ranges.".into(),
+            input_schema: json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{
+                "path":{"type":"string","minLength":1,"maxLength":4096},"offset":{"type":"integer","minimum":1},"max_results":{"type":"integer","minimum":1,"maximum":300}
+            }}),
+        },
+        ToolDefinition {
+            name: "file_stat".to_owned(),
+            description: "Exact size, modification time and executable bit of a project file. Optional sha256=true computes a streaming SHA-256 up to 512 MiB (never sends file contents). Detects concurrent changes, respects workspace boundaries.".into(),
+            input_schema: json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{
+                "path":{"type":"string","minLength":1,"maxLength":4096},"sha256":{"type":"boolean"}
+            }}),
+        },
+        ToolDefinition {
+            name: "git_inspect".to_owned(),
+            description: "Inspect Git status, diff summary, exact-file diff, or recent commit subjects, with fixed read-only arguments in the existing no-network Bubblewrap sandbox. Full diff requires one exact regular project file. No commits, checkout, staging, remote, push or arbitrary command. Optional staged=true applies only to diff/diff_summary; history limit 1–30.".into(),
+            input_schema: json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
+                "action":{"type":"string","enum":["status","diff_summary","diff","history"]},
+                "path":{"type":"string","minLength":1,"maxLength":4096},
+                "staged":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":30}
+            },"allOf":[
+                {"if":{"properties":{"action":{"const":"diff"}}},"then":{"required":["path"]}},
+                {"if":{"properties":{"action":{"enum":["status","history"]}}},"then":{"not":{"required":["staged"]}}},
+                {"if":{"properties":{"action":{"enum":["status","diff_summary","diff"]}}},"then":{"not":{"required":["limit"]}}}
+            ]}),
+        },
+        ToolDefinition {
             name: "apply_patch".to_owned(),
             description: "Batch 1-32 exact replacements in existing workspace text files. Use relative paths in the main workspace and absolute paths in additional directories. Each old_string must be nonempty and unique after preceding edits. All edits are checked before writing.".to_owned(),
             input_schema: json!({"type":"object","additionalProperties":false,"required":["edits"],"properties":{"edits":{
@@ -232,7 +272,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "grep".to_owned(),
-            description: "Search text files for a literal pattern using ripgrep when available (bounded Rust fallback under sandbox or if missing). Returns path:line:match.".to_owned(),
+            description: "Search text files for literal patterns by default, or regular expressions with regex=true (Rust syntax, bounded native engine). Returns path:line:match. Respects ignored and denied paths.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -240,6 +280,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     "path": {"type": "string","maxLength":4096},
                     "glob": {"type": "string","minLength":1,"maxLength":256},
                     "case_sensitive": {"type": "boolean"},
+                    "regex": {"type": "boolean"},
                     "max_results": {"type": "integer","minimum":1,"maximum":2000}
                 },
                 "required": ["pattern"],
@@ -320,6 +361,20 @@ pub fn description_for(name: &str, input: &Value) -> String {
         )
         .trim()
         .to_owned(),
+        "read_files" => input["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(8)
+            .filter_map(|entry| entry["path"].as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        "file_outline" | "file_stat" => input["path"].as_str().unwrap_or("?").to_owned(),
+        "git_inspect" => format!(
+            "Git {}: {}",
+            input["action"].as_str().unwrap_or("?"),
+            input["path"].as_str().unwrap_or("workspace")
+        ),
         "apply_patch" => input["edits"]
             .as_array()
             .into_iter()
@@ -407,7 +462,8 @@ pub fn permission_pattern(name: &str, input: &Value) -> String {
                 format!("bash:{first}*")
             }
         }
-        "lsp" | "read_file" | "edit_file" | "write_file" | "delete_file" => {
+        "lsp" | "read_file" | "file_outline" | "file_stat" | "edit_file" | "write_file"
+        | "delete_file" => {
             format!("{name}:{}", input["path"].as_str().unwrap_or("*"))
         }
         "move_file" => format!("move_file:{}", input["from"].as_str().unwrap_or("*")),
@@ -428,6 +484,16 @@ pub fn rule_matches(rule: &str, tool: &str, input: &Value) -> bool {
         return false;
     }
     let candidate = match tool {
+        "read_files" => {
+            return input["files"].as_array().is_some_and(|files| {
+                !files.is_empty()
+                    && files.iter().all(|file| {
+                        file["path"]
+                            .as_str()
+                            .is_some_and(|path| wildcard_match(pattern, path))
+                    })
+            });
+        }
         "apply_patch" => {
             return input["edits"].as_array().is_some_and(|edits| {
                 !edits.is_empty()
@@ -443,9 +509,9 @@ pub fn rule_matches(rule: &str, tool: &str, input: &Value) -> bool {
             input["job_id"].as_u64().unwrap_or_default()
         ),
         "bash" => input["command"].as_str().unwrap_or("").to_owned(),
-        "lsp" | "read_file" | "edit_file" | "write_file" | "delete_file" => {
-            input["path"].as_str().unwrap_or("").to_owned()
-        }
+        "lsp" | "read_file" | "file_outline" | "file_stat" | "edit_file" | "write_file"
+        | "delete_file" => input["path"].as_str().unwrap_or("").to_owned(),
+        "git_inspect" => input["path"].as_str().unwrap_or(".").to_owned(),
         "move_file" => input["from"].as_str().unwrap_or("").to_owned(),
         "glob" | "list" | "grep" => input["path"].as_str().unwrap_or("").to_owned(),
         _ => input.to_string(),
@@ -736,6 +802,10 @@ pub(crate) fn validate_data_tool(name: &str, input: &Value) -> Result<(), String
     if !matches!(
         name,
         "read_file"
+            | "read_files"
+            | "file_outline"
+            | "file_stat"
+            | "git_inspect"
             | "edit_file"
             | "apply_patch"
             | "write_file"
@@ -812,7 +882,7 @@ pub async fn execute(
     name: &str,
     input: &Value,
     cancellation: &Cancellation,
-    _config: &AppConfig,
+    config: &AppConfig,
 ) -> ToolOutcome {
     if cancellation.is_cancelled() {
         return ToolOutcome::error("Tool cancelled before execution");
@@ -828,11 +898,23 @@ pub async fn execute(
     if let Err(error) = validate_data_tool(name, input) {
         return ToolOutcome::error(error);
     }
+    if matches!(
+        name,
+        "read_files" | "file_outline" | "file_stat" | "git_inspect"
+    ) && (config.project_denies(name)
+        || config.project_denies("read_file")
+        || config.permissions.deny.iter().any(|rule| {
+            rule_matches(rule, name, input) || path_denied(rule, name, input, &runtime.root)
+        }))
+    {
+        return ToolOutcome::error("Path or tool denied by workspace permissions");
+    }
     match name {
-        "apply_patch" | "read_file" | "edit_file" | "write_file" | "delete_file" | "move_file"
-        | "glob" | "list" | "grep" | "todo_write" => {
+        "apply_patch" | "read_file" | "read_files" | "file_outline" | "file_stat" | "edit_file"
+        | "write_file" | "delete_file" | "move_file" | "glob" | "list" | "grep" | "todo_write" => {
             let runtime = runtime.clone();
             let name = name.to_owned();
+            let deny = config.permissions.deny.clone();
             let input = input.clone();
             let cancellation = cancellation.clone();
             tokio::task::spawn_blocking(move || {
@@ -841,6 +923,15 @@ pub async fn execute(
                 }
                 match name.as_str() {
                     "read_file" => read_file(&runtime, &input),
+                    "read_files" => {
+                        crate::workspace_tools::read_files(&runtime, &input, &cancellation)
+                    }
+                    "file_outline" => {
+                        crate::workspace_tools::file_outline(&runtime, &input, &cancellation)
+                    }
+                    "file_stat" => {
+                        crate::workspace_tools::file_stat(&runtime, &input, &cancellation)
+                    }
                     "apply_patch" => apply_patch(&runtime, &input, false),
                     "edit_file" => edit_file(&runtime, &input),
                     "write_file" => write_file(&runtime, &input),
@@ -848,7 +939,7 @@ pub async fn execute(
                     "move_file" => move_file(&runtime, &input),
                     "glob" => glob(&runtime, &input, &cancellation),
                     "list" => list(&runtime, &input, &cancellation),
-                    "grep" => grep(&runtime, &input, &cancellation),
+                    "grep" => crate::file_search::grep(&runtime, &input, &cancellation, &deny),
                     "todo_write" => todo_write(&runtime, &input),
                     _ => unreachable!(),
                 }
@@ -856,6 +947,18 @@ pub async fn execute(
             .await
             .unwrap_or_else(|_| ToolOutcome::error("Tool execution task failed"))
         }
+        "git_inspect" => match crate::workspace_tools::git_command(&runtime.root, input) {
+            Ok(command) => {
+                crate::shell_terminal::run_routine(
+                    &runtime.root,
+                    &command,
+                    cancellation,
+                    runtime.output.clone(),
+                )
+                .await
+            }
+            Err(error) => ToolOutcome::error(error),
+        },
         "lsp" => match crate::lsp::query(&runtime.root, input, cancellation).await {
             Ok(text) => ToolOutcome::ok(text),
             Err(error) => ToolOutcome::error(error),
@@ -1571,6 +1674,37 @@ pub(crate) fn path_denied(rule: &str, name: &str, input: &Value, root: &Path) ->
     if name == "apply_patch" {
         return patch_denied(rule, input, root);
     }
+    if name == "read_files" {
+        return input["files"].as_array().is_some_and(|files| {
+            files.iter().any(|file| {
+                let Some(raw) = file["path"].as_str() else {
+                    return true;
+                };
+                permission_path_variants(root, raw).iter().any(|candidate| {
+                    let item = json!({"path":candidate});
+                    rule_matches(rule, "read_file", &item)
+                        || rule.strip_prefix("read_files:").is_some_and(|pattern| {
+                            wildcard_match(pattern, &candidate.to_string_lossy())
+                        })
+                })
+            })
+        });
+    }
+    if matches!(name, "file_outline" | "file_stat" | "git_inspect") {
+        if let Some(raw) = input["path"].as_str() {
+            if name == "git_inspect" && rule.starts_with("read_file:") && !root.join(raw).is_file()
+            {
+                // A directory summary can encompass denied children.
+                return true;
+            }
+            return permission_path_variants(root, raw).iter().any(|candidate| {
+                let item = json!({"path":candidate});
+                rule_matches(rule, "read_file", &item) || rule_matches(rule, name, &item)
+            });
+        }
+        // Unscoped Git summaries must not circumvent any read_file deny.
+        return name == "git_inspect" && (rule == "read_file" || rule.starts_with("read_file:"));
+    }
     let keys: &[&str] = if name == "move_file" {
         &["from", "to"]
     } else if matches!(
@@ -2218,8 +2352,9 @@ fn list(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> To
     crate::file_search::list(runtime, input, cancellation)
 }
 
+#[cfg(test)]
 fn grep(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation) -> ToolOutcome {
-    crate::file_search::grep(runtime, input, cancellation)
+    crate::file_search::grep(runtime, input, cancellation, &[])
 }
 
 #[derive(Default)]

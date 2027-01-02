@@ -24,7 +24,7 @@ def check(ok, label):
     print("ok", count, label, flush=True)
 
 def start(browser, web, native, size, touch=True, desktop=False, fallback=False,
-          full_access=False, role="admin", file_access=False):
+          full_access=False, role="admin", file_access=False, context_detail=None):
     ctx = browser.new_context(viewport=dict(width=size[0],height=size[1]), is_mobile=touch, has_touch=touch,
                               reduced_motion="reduce", service_workers="block")
     page = ctx.new_page(); page.set_default_timeout(5000)
@@ -47,7 +47,7 @@ def start(browser, web, native, size, touch=True, desktop=False, fallback=False,
             "/desktop/workspace":{"workspace":"/fixture","full_access":full_access,"git":{"branch":"topic/"+"b"*60}},
             "/models":{"connections":[{"id":"c","name":"Fixture","active":True,"model_ids":[MODEL,"fixture/short"]}]},
             "/sessions":{"sessions":[session]}, "/sessions/fixture":{"id":"fixture","session":session,"model":session["model"],
-                "connection_id":"c","cwd":"/fixture","messages":HISTORY}, "/sessions/fixture/messages":{"prompt_id":"turn-qa"}}
+                "connection_id":"c","cwd":"/fixture","messages":HISTORY,"context":context_detail or {}}, "/sessions/fixture/messages":{"prompt_id":"turn-qa"}}
         key = path.removeprefix("/api/v1")
         if key == "/sessions/fixture/model" and req.request.method == "POST":
             selected = req.request.post_data_json
@@ -101,7 +101,7 @@ def run(browser, native, baseline):
         ctx,p,errors,posts = start(browser,WEB,native,(w,h))
         check(p.locator("html").get_attribute("data-mobile-chat") is not None, f"{w}px Android layout active")
         check(p.locator("#composer .options").count() == 1, "production Android overlay integrated")
-        form=rect(p,"#composer"); visible=[rect(p,s) for s in ("#attach","#model-open","#mode-select","#send-btn")]
+        form=rect(p,"#composer"); visible=[rect(p,s) for s in ("#add-open","#model-open","#mode-open","#send-btn","#voice-input")]
         check(all(r and r['width']>=47.9 and r['height']>=47.9 for r in visible), "primary targets at least 48×48")
         check(all(r['x']>=form['x']-1 and r['x']+r['width']<=form['x']+form['width']+1 for r in visible), "primary controls reachable without panning")
         check(p.evaluate("document.documentElement.scrollWidth <= innerWidth"), "no horizontal page overflow")
@@ -172,8 +172,7 @@ def run(browser, native, baseline):
 
     for size in [(1280,800),(600,580)]:
         ctx,p,errors,_=start(browser,WEB,None,size,touch=False,desktop=True)
-        check(not p.locator("#insert-line").is_visible() and not p.locator("#mode-readout").is_visible()
-              and p.locator("html").get_attribute("data-mobile-chat") is None,"desktop retains existing controls")
+        check(not p.locator("#insert-line").is_visible() and p.locator("html").get_attribute("data-mobile-chat") is None,"desktop retains existing controls")
         if baseline:
             c2,p2,e2,_=start(browser,baseline/"web",None,size,touch=False,desktop=True)
             check(metrics(p)==metrics(p2) and not e2, f"desktop {size[0]}px: 8 measured elements match original layout exactly")

@@ -18,7 +18,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, GLib, Gtk, WebKit2
+from gi.repository import AyatanaAppIndicator3 as Indicator, Gdk, GLib, Gtk, Pango, WebKit2
 try:
     gi.require_version("GLibUnix", "2.0")
     from gi.repository import GLibUnix
@@ -28,9 +28,11 @@ except (ImportError, ValueError):
 # In isolated mode, trust only modules shipped beside this host, never the
 # selected project directory or PYTHONPATH.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_clients import ClientWindow
+from native_clients import ClientWindow, native_class, native_primary, native_section, style_native
 from native_rpc import (read_bootstrap, stop_process, openrouter_request,
-                        pending_oauth_id, parse_openrouter_begin, valid_oauth_code)
+                        pending_oauth_id, parse_openrouter_begin, valid_oauth_code,
+                        plan_profile_id, parse_chatgpt_begin, chatgpt_request, discover_connection_models,
+                        VoiceSession, voice_event_script, VOICE_SETUP, install_voice_model)
 from update_check import check as check_release_update, update_instructions
 from release_client import TrustNotProvisioned
 
@@ -44,6 +46,7 @@ ICON = Path(__file__).resolve().parent.parent / "assets/accordcode-logo.png"
 def error(parent, message):
     dialog = Gtk.MessageDialog(transient_for=parent, modal=True, text=message,
                                message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE)
+    style_native(dialog)
     dialog.run()
     dialog.destroy()
 
@@ -91,8 +94,18 @@ def connection_request(origin, token, method="GET", ident=None, payload=None):
 
 def endpoint_origin(value):
     url = urlsplit(value)
-    if url.scheme not in ("https", "http") or not url.hostname or url.username is not None or url.password is not None:
-        raise ValueError("Invalid endpoint")
+    if (url.scheme not in ("https", "http") or not url.hostname or url.username is not None
+            or url.password is not None or "?" in value or "#" in value or "\\" in value
+            or any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
+        raise ValueError("Use an HTTPS provider endpoint without credentials or query parameters.")
+    if url.scheme == "http":
+        import ipaddress
+        try:
+            loopback = ipaddress.ip_address(url.hostname).is_loopback
+        except ValueError:
+            loopback = url.hostname.lower() == "localhost"
+        if not loopback:
+            raise ValueError("Use HTTPS for non-local providers.")
     return url.scheme, url.hostname.lower(), url.port or (443 if url.scheme == "https" else 80)
 
 
@@ -102,10 +115,33 @@ def settings(parent, origin, token, open_clients=None, new=False, on_changed=Non
     except (OSError, ValueError, HTTPException):
         error(parent, "Could not read the connection store.")
         return
-    dialog = Gtk.Dialog(title="Add API connection" if new else "Connections", transient_for=parent, modal=True)
+    dialog = Gtk.Dialog(title="Add API connection" if new else "Connections", transient_for=parent,
+                        modal=True, destroy_with_parent=True, use_header_bar=False)
+    style_native(dialog)
+    bar = Gtk.HeaderBar(title="New connection" if new else "Connections", show_close_button=True)
+    dialog.set_titlebar(bar)
+    dialog.set_default_size(420, 480)
+    dialog.set_resizable(True)
     dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save and activate", Gtk.ResponseType.OK)
-    grid = Gtk.Grid(column_spacing=16, row_spacing=12, margin=22)
-    dialog.get_content_area().add(grid)
+    native_primary(dialog.get_widget_for_response(Gtk.ResponseType.OK))
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    dialog.set_response_sensitive(Gtk.ResponseType.OK, False)
+    native_class(dialog.get_action_area(), "accord-footer")
+    # Scrolling content is independent of the action bar, so small windows
+    # retain the Save/Cancel actions while exposing all fields.
+    container = dialog.get_content_area()
+    container.set_border_width(0)
+    body_scroll = Gtk.ScrolledWindow()
+    body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    body_scroll.set_min_content_height(120)
+    body_scroll.set_vexpand(True)
+    container.pack_start(body_scroll, True, True, 0)
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7, margin=9)
+    body_scroll.add(content)
+    credentials, credential_body = native_section("CONNECTION")
+    grid = Gtk.Grid(column_spacing=7, row_spacing=4)
+    credential_body.pack_start(grid, False, False, 0)
+    content.pack_start(credentials, False, False, 0)
     profile = Gtk.ComboBoxText()
     profile.append("", "New API connection")
     for item in profiles["connections"]:
@@ -117,7 +153,7 @@ def settings(parent, origin, token, open_clients=None, new=False, on_changed=Non
             ("anthropic_messages", "Anthropic Messages")):
         protocol.append(slug, title)
     protocol.set_active(0)
-    name, endpoint, models, key = [Gtk.Entry(width_chars=38) for _ in range(4)]
+    name, endpoint, models, key = [Gtk.Entry(width_chars=9) for _ in range(4)]
     name.set_max_length(120)
     endpoint.set_max_length(2048)
     key.set_max_length(4096)
@@ -126,42 +162,297 @@ def settings(parent, origin, token, open_clients=None, new=False, on_changed=Non
     key.set_visibility(False)
     key.set_input_purpose(Gtk.InputPurpose.PASSWORD)
     fields = [("Connection", profile), ("Name", name), ("Protocol", protocol),
-              ("Endpoint", endpoint), ("Models", models), ("API key", key)]
+              ("Endpoint", endpoint), ("API key", key)]
     for row, (label, widget) in enumerate(fields):
         if new and widget is profile:
             continue
-        grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
+        widget.set_hexpand(True)
+        row_label = native_class(Gtk.Label(label=label, xalign=0), "accord-muted")
+        row_label.set_mnemonic_widget(widget)
+        grid.attach(row_label, 0, row, 1, 1)
         grid.attach(widget, 1, row, 1, 1)
+
+    models_panel, models_body = native_section("MODELS")
+    toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    search = Gtk.SearchEntry(placeholder_text="Search models", width_chars=9)
+    search.set_hexpand(True)
+    load = native_primary(Gtk.Button(label="Load models"))
+    spinner = Gtk.Spinner()
+    toolbar.pack_start(search, True, True, 0)
+    toolbar.pack_start(spinner, False, False, 0)
+    toolbar.pack_end(load, False, False, 0)
+    models_body.pack_start(toolbar, False, False, 0)
+    status = native_class(Gtk.Label(xalign=0, wrap=True), "accord-muted")
+    status.set_max_width_chars(44)
+    models_body.pack_start(status, False, False, 0)
+    listing = Gtk.ListStore(bool, str, str)
+    filtered = listing.filter_new()
+    def visible(model, tree_iter, _data):
+        query = search.get_text().strip().casefold()
+        return not query or query in model[tree_iter][1].casefold() or query in model[tree_iter][2].casefold()
+    filtered.set_visible_func(visible, None)
+    tree = Gtk.TreeView(model=filtered, headers_visible=False, enable_search=False)
+    toggle = Gtk.CellRendererToggle(activatable=True)
+    tree.append_column(Gtk.TreeViewColumn("Use", toggle, active=0))
+    renderer = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END, ypad=4, xpad=3)
+    tree.append_column(Gtk.TreeViewColumn("Model", renderer, text=2))
+    tree.get_column(1).set_expand(True)
+    tree.set_tooltip_column(1)
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_min_content_height(86)
+    scroll.set_vexpand(True)
+    scroll.add(tree)
+    models_body.pack_start(scroll, True, True, 0)
+    footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+    count = native_class(Gtk.Label(xalign=0), "accord-muted")
+    default = Gtk.ComboBoxText()
+    default.set_hexpand(True)
+    for combo in (profile, default):
+        for cell in combo.get_cells():
+            if isinstance(cell, Gtk.CellRendererText):
+                cell.set_property("ellipsize", Pango.EllipsizeMode.END)
+                cell.set_property("width-chars", 12)
+                cell.set_property("max-width-chars", 28)
+    footer.pack_start(count, False, False, 0)
+    footer.pack_end(default, True, True, 0)
+    footer.pack_end(native_class(Gtk.Label(label="Default"), "accord-muted"), False, False, 0)
+    models_body.pack_start(footer, False, False, 0)
+    advanced = Gtk.Expander(label="Enter model IDs manually")
+    advanced.add(models)
+    models_body.pack_start(advanced, False, False, 0)
+    content.pack_start(models_panel, True, True, 0)
     if open_clients:
         button = Gtk.Button(label="Installed clients…")
         button.set_tooltip_text("Use Codex CLI, Claude Code or OpenCode with its own account.")
         button.connect("clicked", lambda *_: dialog.response(Gtk.ResponseType.APPLY))
-        grid.attach(button, 1, len(fields), 1, 1)
+        content.pack_start(button, False, False, 0)
+
+    catalog, selected_ids = {}, []
+    epoch = 0
+    updating = True
+    closed = False
+    manual_edited = False
 
     def selected_profile():
         return next((item for item in profiles["connections"] if item["id"] == profile.get_active_id()), None)
 
-    def select(_combo):
+    def form(require_models=False):
         selected = selected_profile()
-        editable = selected is None or selected.get("editable") is True
+        payload = {"name": name.get_text().strip(), "base_url": endpoint.get_text().strip(),
+                   "protocol": protocol.get_active_id()}
+        if not all(payload.values()):
+            raise ValueError("Enter a name, endpoint and protocol.")
+        if len(payload["name"].encode("utf-8")) > 120 or len(payload["base_url"].encode("utf-8")) > 2048:
+            raise ValueError("The name or endpoint is too long.")
+        if any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0x202a <= ord(c) <= 0x202e
+               or 0x2066 <= ord(c) <= 0x2069 for value in payload.values() for c in value):
+            raise ValueError("Invalid connection details.")
+        endpoint_origin(payload["base_url"])
+        if key.get_text():
+            if any(not 33 <= ord(c) <= 126 for c in key.get_text()):
+                raise ValueError("API keys cannot contain spaces or control characters.")
+            payload["api_key"] = key.get_text()
+        elif (not selected or selected.get("editable") is not True
+                or selected["base_url"] != payload["base_url"] or selected["protocol"] != payload["protocol"]):
+            raise ValueError("Enter a new API key when changing endpoint or protocol.")
+        if require_models:
+            ids = [model.strip() for model in models.get_text().split(",")] if manual_edited else list(selected_ids)
+            if (not 1 <= len(ids) <= 32 or len(ids) != len(set(ids)) or not all(ids)
+                    or any(len(m.encode("utf-8")) > 256 or m.strip() != m or any(
+                        ord(c) < 32 or 127 <= ord(c) <= 159 or 0x202a <= ord(c) <= 0x202e
+                        or 0x2066 <= ord(c) <= 0x2069 for c in m) for m in ids)):
+                raise ValueError("Select 1–32 unique models or enter their IDs in Advanced.")
+            payload["model_ids"] = ids
+        elif selected:
+            payload["profile_id"] = selected["id"]
+        return payload
+
+    def editable():
+        item = selected_profile()
+        return item is None or item.get("editable") is True
+
+    def ready():
+        if not editable():
+            return False
+        try:
+            form()
+            return True
+        except ValueError:
+            return False
+
+    def update_save():
+        if not editable():
+            selected = selected_profile() or {}
+            available = not (selected.get("auth_kind") == "chatgpt_plan" and selected.get("signed_in") is False)
+            dialog.set_response_sensitive(Gtk.ResponseType.OK, available)
+            return
+        try:
+            form(require_models=True)
+        except ValueError:
+            dialog.set_response_sensitive(Gtk.ResponseType.OK, False)
+        else:
+            dialog.set_response_sensitive(Gtk.ResponseType.OK, True)
+
+    def set_selection(ids, write_manual=True):
+        nonlocal selected_ids, updating, manual_edited
+        previous = updating
+        updating = True
+        selected_ids = list(dict.fromkeys(ids))
+        if write_manual:
+            manual_edited = False
+            models.set_text(", ".join(selected_ids))
+        default.remove_all()
+        for ident in selected_ids:
+            default.append(ident, catalog.get(ident, ident))
+        if selected_ids:
+            default.set_active_id(selected_ids[0])
+        default.set_sensitive(editable() and bool(selected_ids))
+        count.set_text(f"{len(selected_ids)} / 32 selected")
+        known = dict(catalog)
+        known.update((ident, catalog.get(ident, ident)) for ident in selected_ids)
+        listing.clear()
+        for ident, label in sorted(known.items(), key=lambda pair: (pair[1].casefold(), pair[0])):
+            listing.append([ident in selected_ids, ident, label if label == ident else f"{label}  ·  {ident}"])
+        filtered.refilter()
+        updating = previous
+        update_save()
+
+    def default_changed(*_):
+        if updating:
+            return
+        chosen = default.get_active_id()
+        if chosen in selected_ids:
+            set_selection([chosen] + [m for m in selected_ids if m != chosen])
+
+    def toggled(_cell, path):
+        if not editable():
+            return
+        row = filtered[path]
+        ident = row[1]
+        ids = list(selected_ids)
+        if ident in ids:
+            ids.remove(ident)
+        elif len(ids) < 32:
+            ids.append(ident)
+        else:
+            status.set_text("Select at most 32 models.")
+            return
+        set_selection(ids)
+
+    def manual_changed(*_):
+        nonlocal manual_edited
+        if updating:
+            return
+        manual_edited = True
+        ids = [model.strip() for model in models.get_text().split(",") if model.strip()]
+        set_selection(ids, False)
+
+    def invalidate():
+        nonlocal epoch, catalog
+        epoch += 1
+        catalog = {}
+        spinner.stop()
+        set_selection(selected_ids, False)
+        load.set_sensitive(ready())
+
+    def completed(generation, catalog_result, failure):
+        nonlocal catalog
+        # The request carries credentials only inside the native worker and
+        # completes against the form snapshot, never a subsequently edited one.
+        if closed or generation != epoch:
+            return False
+        spinner.stop()
+        load.set_sensitive(ready())
+        if catalog_result is None:
+            message = {"unauthorized": "Provider rejected credentials.",
+                       "rate_limited": "Provider rate limit reached.",
+                       "models_unsupported": "This provider does not expose a model list."}.get(failure,
+                       "Could not load models. Retry or enter IDs manually in Advanced.")
+            status.set_text(message)
+            advanced.set_expanded(True)
+        else:
+            catalog = catalog_result
+            set_selection(selected_ids, False)
+            status.set_text(f"{len(catalog)} models available." if catalog else "No models returned.")
+            if not catalog:
+                advanced.set_expanded(True)
+        return False
+
+    def discover(*_):
+        nonlocal epoch
+        if closed or not ready():
+            return False
+        try:
+            payload = form()
+        except ValueError:
+            return False
+        epoch += 1
+        generation = epoch
+        load.set_sensitive(False)
+        spinner.start()
+        status.set_text("Loading models from " + endpoint.get_text().strip() + "…")
+        def work():
+            try:
+                response = discover_connection_models(origin, token, payload)
+                result = ({row["id"]: row.get("display_name") or row["id"]
+                           for row in response["models"]} if response["ok"] else None)
+                failure = response.get("code")
+            except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                result, failure = None, "unavailable"
+            finally:
+                payload.pop("api_key", None)
+            GLib.idle_add(completed, generation, result, failure)
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def input_changed(widget):
+        if updating:
+            return
+        if widget in (endpoint, protocol):
+            set_selection([])
+        invalidate()
+        status.set_text("Load models or enter IDs manually." if ready() else "Enter connection details and API key.")
+
+    def select(_combo):
+        nonlocal updating, catalog
+        updating = True
+        invalidate()
+        selected = selected_profile()
+        allow_edit = editable()
         for _, field in fields[1:]:
-            field.set_sensitive(editable)
+            field.set_sensitive(allow_edit)
+        for widget in (search, tree, models, advanced):
+            widget.set_sensitive(allow_edit)
         name.set_text(selected["name"] if selected else "")
         endpoint.set_text(selected["base_url"] if selected else "")
-        models.set_text(", ".join(selected["model_ids"]) if selected else "")
         protocol.set_active_id(selected["protocol"]) if selected else protocol.set_active(0)
         key.set_text("")
-        key.set_placeholder_text("Leave blank to keep saved key" if selected and editable
+        key.set_placeholder_text("Leave blank to keep saved key" if selected and allow_edit
                                  else "Not editable" if selected else "Stored in the OS keyring")
-        key.set_tooltip_text("Changing the provider origin requires a new key." if selected and editable else None)
+        key.set_tooltip_text("Changing endpoint or protocol requires a new key." if selected and allow_edit else None)
+        catalog = {}
+        set_selection(selected["model_ids"] if selected else [])
         dialog.get_widget_for_response(Gtk.ResponseType.OK).set_label(
-            "Activate" if selected and not editable else "Save and activate")
+            "Activate" if selected and not allow_edit else "Save and activate")
+        load.set_sensitive(ready())
+        status.set_text("Load models or enter IDs manually." if ready() else "Enter connection details and API key." if allow_edit else "Read-only connection.")
+        updating = False
+        update_save()
 
+    toggle.connect("toggled", toggled)
+    search.connect("search-changed", lambda *_: filtered.refilter())
+    models.connect("changed", manual_changed)
+    default.connect("changed", default_changed)
+    load.connect("clicked", discover)
+    for widget in (name, endpoint, protocol, key):
+        widget.connect("changed", input_changed)
     profile.connect("changed", select)
     if new or not profiles.get("active_connection") or not profile.set_active_id(profiles["active_connection"]):
         profile.set_active(0)
     select(profile)
     dialog.show_all()
+    response = Gtk.ResponseType.CANCEL
     try:
         while (response := dialog.run()) == Gtk.ResponseType.OK:
             selected = selected_profile()
@@ -170,22 +461,15 @@ def settings(parent, origin, token, open_clients=None, new=False, on_changed=Non
                 if selected and selected.get("editable") is not True:
                     saved = connection_request(origin, token, "POST", ident)
                 else:
-                    payload = {"name": name.get_text().strip(),
-                               "base_url": endpoint.get_text().strip(),
-                               "protocol": protocol.get_active_id(),
-                               "model_ids": [model.strip() for model in models.get_text().split(",")]}
-                    if (not all(payload.values()) or not 1 <= len(payload["model_ids"]) <= 32
-                            or not all(payload["model_ids"])):
-                        error(dialog, "Enter a name, endpoint, protocol and 1–32 model IDs.")
+                    try:
+                        payload = form(require_models=True)
+                    except ValueError as ex:
+                        error(dialog, str(ex))
                         continue
-                    proposed = endpoint_origin(payload["base_url"])
-                    if key.get_text():
-                        payload["api_key"] = key.get_text()
-                    elif not selected or endpoint_origin(selected["base_url"]) != proposed:
-                        error(dialog, "Enter a new API key when changing the provider origin." if selected
-                              else "Enter an API key to add this connection.")
-                        continue
-                    saved = connection_request(origin, token, "PUT" if ident else "POST", ident, payload)
+                    try:
+                        saved = connection_request(origin, token, "PUT" if ident else "POST", ident, payload)
+                    finally:
+                        payload.pop("api_key", None)
                 if saved.get("active") is not True or saved.get("cleanup_pending") is True:
                     error(dialog, "Connection saved, but activation or secure-store cleanup needs attention. Review your saved connections.")
                 if on_changed is not None:
@@ -196,10 +480,9 @@ def settings(parent, origin, token, open_clients=None, new=False, on_changed=Non
                         -1, None, None, None, None, None)
                 break
             except (OSError, HTTPException, ValueError):
-                error(dialog, "Could not save or activate the connection. Check the endpoint, models and unlocked keyring, then review saved connections before retrying.")
-            finally:
-                key.set_text("")
+                error(dialog, "Could not save or activate the connection. Check the endpoint, models and unlocked keyring, then review your saved connections before retrying.")
     finally:
+        closed = True
         key.set_text("")
         dialog.destroy()
     if open_clients and response == Gtk.ResponseType.APPLY:
@@ -214,6 +497,8 @@ class Desktop:
         self.full_grants = {}
         self.windows = {}
         self.client_windows = {}
+        self.voice_sessions = {}
+        self.voice_setup_active = False
         self.checking_update = False
         self.oauth_busy = False
         self.tray = Indicator.Indicator.new("accordcode", str(ICON) if ICON.exists() else "accordcode",
@@ -236,14 +521,16 @@ class Desktop:
         current = self.windows.get(parent) or Path.home()
         dialog = Gtk.Dialog(title="Open project", transient_for=parent, modal=True,
                             destroy_with_parent=True, use_header_bar=True)
+        style_native(dialog)
         dialog.set_resizable(True)
-        dialog.set_default_size(520, 370)
+        dialog.set_default_size(420, 420)
         dialog.set_position(Gtk.WindowPosition.CENTER_ON_PARENT if parent else Gtk.WindowPosition.CENTER)
         dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open project", Gtk.ResponseType.OK)
+        native_primary(dialog.get_widget_for_response(Gtk.ResponseType.OK))
         dialog.set_default_response(Gtk.ResponseType.OK)
         content = dialog.get_content_area()
-        content.set_border_width(14)
-        content.set_spacing(10)
+        content.set_border_width(9)
+        content.set_spacing(6)
 
         # A compact folder-only navigator. No system file chooser's remembered
         # geometry or large sidebar; typing a path or navigating both work.
@@ -274,11 +561,15 @@ class Desktop:
         footer.pack_end(hidden, False, False, 0)
         content.pack_start(footer, False, False, 0)
         host_environment = Gtk.CheckButton(label="Allow this workspace to use my SSH agent and SSH configuration")
+        host_environment.get_child().set_line_wrap(True)
+        host_environment.get_child().set_max_width_chars(42)
         host_environment.set_tooltip_text("Local owner only. Gives shell commands access to your SSH signing socket; leave off for untrusted projects.")
         host_environment.set_active(self.args.host_environment and self.args.sandbox == "workspace-write")
         host_environment.set_sensitive(self.args.sandbox == "workspace-write")
         content.pack_start(host_environment, False, False, 0)
         full_access = Gtk.CheckButton(label="Full access to my Linux files and network (local owner only)")
+        full_access.get_child().set_line_wrap(True)
+        full_access.get_child().set_max_width_chars(42)
         full_access.set_sensitive(self.args.sandbox == "workspace-write")
         full_access.set_tooltip_text("Off by default. Safe local edits and limited inspection need no prompt; unknown, sensitive, destructive and outside-project actions require one-time approval. No sudo; paired devices disabled.")
         content.pack_start(full_access, False, False, 0)
@@ -359,6 +650,7 @@ class Desktop:
         warning = Gtk.MessageDialog(transient_for=parent, modal=True,
             message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.NONE,
             text="Allow full Linux user access?")
+        style_native(warning)
         warning.format_secondary_text(
             "The agent can access or change all files readable/writable by your Linux account, "
             "and use the network, including SSH. Safe local edits and limited read-only inspection run directly. Unknown commands, destructive actions, sensitive paths, and access outside the project require one-time approval. "
@@ -418,6 +710,12 @@ class Desktop:
         self.windows[window] = folder
         window.set_default_size(1260, 760)
         view = WebKit2.WebView.new_with_context(context)
+        view.get_user_content_manager().add_script(WebKit2.UserScript.new(
+            "window.__accordcodeNativeVoice = true;", WebKit2.UserContentInjectedFrames.TOP_FRAME,
+            WebKit2.UserScriptInjectionTime.START, None, None))
+        view.connect("load-changed", lambda _, event: self.cancel_voice(window, False)
+                     if event == WebKit2.LoadEvent.STARTED else None)
+        window.connect("focus-out-event", lambda *_: self.cancel_voice(window) or False)
         view.connect("context-menu", lambda *_: True)
         view.connect("permission-request", self.deny)
         view.connect("decide-policy", self.policy, window, origin)
@@ -510,6 +808,7 @@ class Desktop:
             dialog = Gtk.MessageDialog(transient_for=window, modal=True,
                 text=titles[result.status], message_type=Gtk.MessageType.INFO,
                 buttons=Gtk.ButtonsType.CLOSE)
+            style_native(dialog)
             instructions, command = update_instructions(HOST_DIR.parent)
             detail = (f"Installed: {result.current} ({(result.current_revision or 'unknown')[:12]})\n"
                       f"Official release: {result.latest} ({result.latest_revision[:12]})")
@@ -551,7 +850,7 @@ class Desktop:
         if window not in self.windows:
             return False
         if self.oauth_busy:
-            error(window, "An OpenRouter sign-in is already in progress.")
+            error(window, "An account sign-in is already in progress.")
             return False
         folder = self.windows[window]
         proc, origin, token, _ = self.servers[folder]
@@ -589,11 +888,13 @@ class Desktop:
 
         dialog = Gtk.Dialog(title="Sign in with OpenRouter", transient_for=window,
                             modal=True, destroy_with_parent=True)
+        style_native(dialog)
         dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Continue", Gtk.ResponseType.OK)
+        native_primary(dialog.get_widget_for_response(Gtk.ResponseType.OK))
         dialog.set_default_response(Gtk.ResponseType.OK)
         box = dialog.get_content_area()
-        box.set_spacing(12)
-        box.set_border_width(18)
+        box.set_spacing(7)
+        box.set_border_width(10)
         name = Gtk.Entry(text="OpenRouter", placeholder_text="Connection name", max_length=120,
                          activates_default=True)
         models = Gtk.Entry(placeholder_text="Model IDs, comma-separated", max_length=8192,
@@ -641,11 +942,13 @@ class Desktop:
                 return False
             prompt = Gtk.Dialog(title="OpenRouter authorization", transient_for=window,
                                 modal=True, destroy_with_parent=True)
+            style_native(prompt)
             prompt.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Connect", Gtk.ResponseType.OK)
+            native_primary(prompt.get_widget_for_response(Gtk.ResponseType.OK))
             prompt.set_default_response(Gtk.ResponseType.OK)
             content = prompt.get_content_area()
-            content.set_border_width(18)
-            content.set_spacing(12)
+            content.set_border_width(10)
+            content.set_spacing(7)
             text = Gtk.Label(label="Authorize in your browser, then enter the one-time code.",
                              xalign=0, wrap=True)
             text.set_max_width_chars(55)
@@ -706,6 +1009,7 @@ class Desktop:
             if alive():
                 dialog = Gtk.MessageDialog(transient_for=window, modal=True,
                     text="OpenRouter connection saved.", buttons=Gtk.ButtonsType.OK)
+                style_native(dialog)
                 detail = "Choose it in the model menu or Connections settings."
                 if cleanup_pending:
                     detail += "\nSecure-store cleanup is pending. Review your saved connections."
@@ -717,11 +1021,316 @@ class Desktop:
         threading.Thread(target=begin, daemon=True).start()
         return False
 
+    def open_chatgpt(self, window, profile_id=None):
+        """Native system-browser loopback sign-in. WebKit never sees the URL."""
+        if window not in self.windows or (profile_id is not None and not plan_profile_id(profile_id)):
+            return False
+        if self.oauth_busy:
+            error(window, "An account sign-in is already in progress.")
+            return False
+        folder = self.windows[window]
+        proc, origin, token, _ = self.servers[folder]
+        if proc.poll() is not None:
+            error(window, "Local engine is not running.")
+            return False
+        confirm = Gtk.MessageDialog(transient_for=window, modal=True,
+            text="Continue with ChatGPT", message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.NONE)
+        style_native(confirm)
+        confirm.format_secondary_text(
+            "Sign in securely in your browser. Eligible requests use the selected ChatGPT plan or credits, "
+            "with limits shared with ChatGPT and Codex. Existing accounts remain separate.")
+        confirm.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Continue with ChatGPT", Gtk.ResponseType.OK)
+        native_primary(confirm.get_widget_for_response(Gtk.ResponseType.OK))
+        confirm.set_default_response(Gtk.ResponseType.CANCEL)
+        response = confirm.run()
+        confirm.destroy()
+        if response != Gtk.ResponseType.OK:
+            return False
+        self.oauth_busy = True
+        prompt = None
+        stopped = False
+        closing = False
+        first_account = False
+
+        def alive():
+            return (window in self.windows and self.windows[window] == folder
+                    and self.servers.get(folder, (None,))[0] is proc and proc.poll() is None)
+
+        def call(action, payload):
+            return chatgpt_request(origin, token, action, payload)
+
+        def close_prompt():
+            nonlocal closing, prompt
+            closing = True
+            if prompt is not None:
+                current, prompt = prompt, None
+                current.destroy()
+
+        def completed(result=None, failure=False):
+            self.oauth_busy = False
+            close_prompt()
+            # A response may be lost after a successful exchange. Reload only
+            # metadata and never blindly retry or select a different account.
+            self.connections_changed()
+            if alive() and not stopped:
+                if failure:
+                    error(window, "ChatGPT sign-in failed or expired. Check your saved connections before trying again.")
+                elif result and not result["catalog_ready"]:
+                    error(window, "ChatGPT account saved, but its model list is unavailable. Use Check models in Connections to retry.")
+                elif first_account:
+                    welcome = Gtk.MessageDialog(transient_for=window, modal=True,
+                        text="You're using your ChatGPT plan", buttons=Gtk.ButtonsType.OK)
+                    style_native(welcome)
+                    welcome.format_secondary_text(
+                        "Eligible requests use this plan when you select this account in the model menu. "
+                        "Review usage and manage limits in ChatGPT settings.")
+                    welcome.get_widget_for_response(Gtk.ResponseType.OK).set_label("Got it")
+                    welcome.run()
+                    welcome.destroy()
+            return False
+
+        def cancel(ident):
+            try:
+                call("cancel", {"flow_id": ident})
+            except (OSError, ValueError, HTTPException, TypeError):
+                pass
+
+        def finish(ident):
+            try:
+                result = call("finish", {"flow_id": ident})
+                if profile_id is not None and result["profile_id"] != profile_id:
+                    raise ValueError("Account mismatch")
+                GLib.idle_add(completed, result)
+            except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                GLib.idle_add(completed, None, True)
+
+        def begin():
+            nonlocal first_account
+            data = None
+            try:
+                if profile_id is None:
+                    existing = connection_request(origin, token)["connections"]
+                    first_account = not any(p.get("auth_kind") == "chatgpt_plan" for p in existing)
+                data = call("start", {"profile_id": profile_id})
+                ident, url, expires = parse_chatgpt_begin(data, returning=profile_id is not None)
+                GLib.idle_add(show_browser, ident, url, time.monotonic() + expires)
+            except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                if isinstance(data, dict) and pending_oauth_id(data.get("flow_id")):
+                    cancel(data["flow_id"])
+                GLib.idle_add(completed, None, True)
+
+        def show_browser(ident, url, deadline):
+            nonlocal prompt, stopped
+            if not alive() or time.monotonic() >= deadline:
+                stopped = True
+                threading.Thread(target=lambda: (cancel(ident), GLib.idle_add(completed)), daemon=True).start()
+                return False
+            prompt = Gtk.Dialog(title="ChatGPT sign-in", transient_for=window,
+                                modal=True, destroy_with_parent=True)
+            style_native(prompt)
+            prompt.set_default_size(360, 145)
+            prompt.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            body = prompt.get_content_area()
+            body.set_border_width(10)
+            body.set_spacing(7)
+            spinner = Gtk.Spinner()
+            body.add(spinner)
+            note = Gtk.Label(label="Complete sign-in in your browser. This window will close automatically.",
+                             xalign=0, wrap=True)
+            note.set_max_width_chars(55)
+            body.add(note)
+
+            def stop(*_):
+                nonlocal stopped
+                if closing or stopped:
+                    return
+                stopped = True
+                threading.Thread(target=cancel, args=(ident,), daemon=True).start()
+                close_prompt()
+            prompt.connect("response", stop)
+            def destroyed(*_):
+                nonlocal prompt
+                prompt = None
+                stop()
+            prompt.connect("destroy", destroyed)
+            prompt.show_all()
+            spinner.start()
+            try:
+                if not Gtk.show_uri_on_window(prompt, url, Gdk.CURRENT_TIME):
+                    raise ValueError("Cannot open system browser")
+            except (GLib.Error, ValueError):
+                stop()
+                error(window, "Could not open your browser. Start sign-in again.")
+                GLib.idle_add(completed)
+                return False
+            threading.Thread(target=finish, args=(ident,), daemon=True).start()
+            return False
+
+        threading.Thread(target=begin, daemon=True).start()
+        return False
+
+    def signout_chatgpt(self, window, profile_id):
+        if window not in self.windows or not plan_profile_id(profile_id):
+            return False
+        if self.oauth_busy:
+            error(window, "An account sign-in is already in progress.")
+            return False
+        folder = self.windows[window]
+        proc, origin, token, _ = self.servers[folder]
+        if proc.poll() is not None:
+            error(window, "Local engine is not running.")
+            return False
+        try:
+            profile = next(p for p in connection_request(origin, token)["connections"]
+                           if p["id"] == profile_id and p.get("auth_kind") == "chatgpt_plan")
+        except (OSError, ValueError, KeyError, StopIteration, HTTPException):
+            error(window, "ChatGPT account unavailable.")
+            return False
+        dialog = Gtk.MessageDialog(transient_for=window, modal=True,
+            text="Sign out of this ChatGPT account?", message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE)
+        style_native(dialog)
+        dialog.format_secondary_text(
+            profile["name"] + "\n\nOnly this account in AccordCode will be signed out. Other accounts remain unchanged.")
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Sign out", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        response = dialog.run()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK:
+            return False
+        self.oauth_busy = True
+
+        def complete(result):
+            self.oauth_busy = False
+            self.connections_changed()
+            if window in self.windows:
+                if result is None:
+                    error(window, "Sign-out could not be confirmed. Check your saved connections.")
+                elif not result["revocation_confirmed"]:
+                    error(window, "Signed out locally. Remote revocation was not confirmed; disconnect AccordCode in ChatGPT settings.")
+            return False
+
+        def work():
+            try:
+                result = chatgpt_request(origin, token, "signout", {"profile_id": profile_id})
+            except (OSError, ValueError, KeyError, HTTPException, TypeError):
+                result = None
+            GLib.idle_add(complete, result)
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    @staticmethod
+    def open_chatgpt_usage(window):
+        try:
+            if not Gtk.show_uri_on_window(window, "https://chatgpt.com/settings/usage", Gdk.CURRENT_TIME):
+                error(window, "Could not open ChatGPT settings.")
+        except GLib.Error:
+            error(window, "Could not open ChatGPT settings.")
+        return False
+
     @staticmethod
     def open_settings(window):
         window.get_child().evaluate_javascript(
             'document.getElementById("settings-open")?.click()', -1, None, None,
             None, None, None)
+
+    def cancel_voice(self, window, notify=True):
+        session = self.voice_sessions.pop(window, None)
+        if session is not None:
+            session.cancel()
+            if notify and window in self.windows:
+                self.voice_event(window, {"state": "idle"})
+        return False
+
+    def voice_event(self, window, detail):
+        if window in self.windows:
+            view = window.get_child()
+            if view is not None:
+                view.evaluate_javascript(voice_event_script(detail), -1, None, None, None, None, None)
+        return False
+
+    def voice_setup(self, window):
+        if self.voice_setup_active or window not in self.windows:
+            return False
+        self.voice_setup_active = True
+        dialog = Gtk.Dialog(title="Offline voice dictation", transient_for=window,
+                            modal=True, destroy_with_parent=True)
+        style_native(dialog)
+        dialog.add_buttons("Close", Gtk.ResponseType.CANCEL,
+                           "Download model · 142 MiB", Gtk.ResponseType.OK)
+        content = dialog.get_content_area()
+        content.set_border_width(18)
+        content.set_spacing(12)
+        note = Gtk.Label(label="Voice runs locally. Install PulseAudio utilities (parec and pactl) "
+                              "or PipeWire-Pulse, plus whisper-cli from whisper.cpp. "
+                              "Download the verified multilingual base model once. No audio is uploaded.",
+                         xalign=0, wrap=True, selectable=True)
+        note.set_max_width_chars(55)
+        content.add(note)
+        content.show_all()
+        if dialog.run() == Gtk.ResponseType.OK:
+            cancel = threading.Event()
+            download = dialog.get_widget_for_response(Gtk.ResponseType.OK)
+            download.set_sensitive(False)
+            dialog.get_widget_for_response(Gtk.ResponseType.CANCEL).set_label("Cancel download")
+            status = Gtk.ProgressBar()
+            status.set_show_text(True)
+            status.set_text("0 / 147,951,465 bytes")
+            content.add(status)
+            status.show()
+
+            def progress(received, total):
+                def update():
+                    if not cancel.is_set():
+                        status.set_fraction(received / total)
+                        status.set_text(f"{received:,} / {total:,} bytes")
+                    return False
+                GLib.idle_add(update)
+
+            def done(message):
+                if not cancel.is_set():
+                    note.set_text(message)
+                    status.hide()
+                    dialog.get_widget_for_response(Gtk.ResponseType.CANCEL).set_label("Close")
+                return False
+
+            def worker():
+                try:
+                    if install_voice_model(cancel, progress):
+                        GLib.idle_add(done, "Model verified and installed. Close this dialog and tap the microphone again.")
+                except (OSError, ValueError, RuntimeError):
+                    GLib.idle_add(done, "Could not download or verify the model. No partial model was installed. See Desktop README for manual setup.")
+            threading.Thread(target=worker, daemon=True).start()
+            dialog.run()
+            cancel.set()
+        dialog.destroy()
+        self.voice_setup_active = False
+        return False
+
+    def voice_action(self, window, action):
+        if window not in self.windows:
+            return False
+        session = self.voice_sessions.get(window)
+        if action == "cancel":
+            self.cancel_voice(window)
+        elif action == "stop" and session is not None:
+            session.stop()
+        elif action == "start" and window.is_active() and (session is None or session.done.is_set()):
+            if any(not item.done.is_set() for owner, item in self.voice_sessions.items() if owner != window):
+                return self.voice_event(window, {"state": "error", "message": "Another workspace is using dictation."})
+            def emit(detail):
+                def deliver():
+                    if self.voice_sessions.get(window) is attempt and not attempt.canceled.is_set():
+                        self.voice_event(window, detail)
+                        if detail.get("state") == "error" and detail.get("message") == VOICE_SETUP:
+                            self.voice_setup(window)
+                    return False
+                GLib.idle_add(deliver)
+            attempt = VoiceSession(self.windows[window], emit)
+            self.voice_sessions[window] = attempt
+            attempt.start()
+        return False
 
     @staticmethod
     def deny(view, request):
@@ -737,9 +1346,18 @@ class Desktop:
             return False
         decision.ignore()
         if action.is_user_gesture():
+            voice = re.fullmatch(r"accordcode://voice/(start|stop|cancel)/?", uri)
+            if voice and kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and (view.get_uri() or "").startswith(origin + "/"):
+                GLib.idle_add(self.voice_action, window, voice[1])
+                return True
             recent = re.fullmatch(r"accordcode://(resume|folder)/([a-zA-Z0-9_][a-zA-Z0-9_-]{0,127})", uri)
             if recent:
                 GLib.idle_add(self.open_recent, window, *recent.groups())
+                return True
+            account = re.fullmatch(r"accordcode://connections/chatgpt/(reauth|signout)/([a-f0-9]{32})", uri)
+            if account:
+                callback = self.open_chatgpt if account[1] == "reauth" else self.signout_chatgpt
+                GLib.idle_add(callback, window, account[2])
                 return True
             actions = {"accordcode://quit": Gtk.main_quit,
                        "accordcode://minimize": window.iconify,
@@ -750,6 +1368,8 @@ class Desktop:
                        "accordcode://check-updates": lambda: self.check_updates(window),
                        "accordcode://connections/new": lambda: self.connection_settings(window, new=True),
                        "accordcode://connections/oauth": lambda: self.open_oauth(window),
+                       "accordcode://connections/chatgpt": lambda: self.open_chatgpt(window),
+                       "accordcode://connections/chatgpt/usage": lambda: self.open_chatgpt_usage(window),
                        "accordcode://connections": lambda: self.connection_settings(window),
                        "accordcode://clients": lambda: self.clients(window),
                        "accordcode://project": lambda: self.choose(window)}
@@ -769,6 +1389,7 @@ class Desktop:
         return False
 
     def close(self, window, event):
+        self.cancel_voice(window)
         if len(self.windows) == 1:
             window.hide()
             return True
@@ -782,6 +1403,11 @@ class Desktop:
         return False
 
     def stop(self):
+        for session in list(self.voice_sessions.values()):
+            session.cancel()
+        for session in list(self.voice_sessions.values()):
+            session.worker.join(timeout=5)
+        self.voice_sessions.clear()
         for panel in list(self.client_windows.values()):
             panel.destroy()
         for proc, *_ in self.servers.values():

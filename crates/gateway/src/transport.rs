@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use accordcode_connections::{ConnectionLease, FileConnectionStore};
 use accordcode_domain::{
-    AccordError, ApiProtocol, Cancellation, ContentBlock, ErrorKind, EventSink, FinishReason,
+    AccordError, ApiProtocol, Auth, Cancellation, ContentBlock, ErrorKind, EventSink, FinishReason,
     MessageRole, ModelTransport, NormalizedRequest, Result, SecretStore, StreamEvent, Task,
 };
 use reqwest::{
@@ -514,32 +514,37 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         let deadline = tokio::time::Instant::now()
             .checked_add(Duration::from_millis(request.limits.timeout_ms))
             .ok_or_else(|| AccordError::invalid("Request timeout is too large"))?;
-        let connections = self.connections.clone();
-        let connection_id = request.model.connection_id.clone();
-        let acquisition_cancellation = cancellation.clone();
-        let acquisition = tokio::task::spawn_blocking(move || {
-            acquisition_cancellation.check()?;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(failure("Model request timed out"));
-            }
-            let lease = connections.acquire(&connection_id)?;
-            acquisition_cancellation.check()?;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(failure("Model request timed out"));
-            }
-            Ok(lease)
-        });
         let lease: ConnectionLease<S> = controlled(
-            async {
-                acquisition
-                    .await
-                    .map_err(|_| failure("Secure secret acquisition failed"))?
-            },
+            crate::plan_lease::acquire_checked(
+                &self.connections,
+                &request.model.connection_id,
+                cancellation.clone(),
+                deadline,
+            ),
             cancellation,
             deadline,
         )
         .await?;
         let profile = lease.profile();
+        let plan = matches!(profile.auth, Auth::ChatGptPlan(_));
+        if plan {
+            crate::probe::validate_plan_profile(profile)?;
+            let (catalog, _) = controlled(
+                crate::probe::fetch_plan_catalog(crate::probe::lease_access_token(&lease)?),
+                cancellation,
+                deadline,
+            )
+            .await?;
+            if !catalog
+                .models
+                .iter()
+                .any(|model| model.id == request.model.model_id)
+            {
+                return Err(AccordError::invalid(
+                    "Selected model is not visible to the selected ChatGPT account; refresh its model catalog.",
+                ));
+            }
+        }
         let settings = lease.model_override(&request.model.model_id);
         let mut adapted = ClientAdapters.adapt_with_override(profile, request, settings)?;
         if let Some(turn) = replay.as_deref_mut() {
@@ -555,7 +560,16 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         // inserted into the wire JSON on every exit.
         let wire_body = PrivateRequestBody(adapted.body);
         crate::headers::record_request(profile, lease.secret().expose());
-        let url = generation_url(&profile.base_url, profile.protocol, &adapted.path)?;
+        let url = if plan {
+            Url::parse("https://api.openai.com/v1/responses").expect("fixed official endpoint")
+        } else {
+            generation_url(&profile.base_url, profile.protocol, &adapted.path)?
+        };
+        let plan_client = if plan {
+            Some(crate::probe::plan_http_client()?)
+        } else {
+            None
+        };
         let credential = Zeroizing::new(if profile.protocol == ApiProtocol::AnthropicMessages {
             lease.secret().expose().to_vec()
         } else {
@@ -574,8 +588,9 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             if attempt > 0 {
                 delivery.retry()?;
             }
-            let mut builder = self
-                .client
+            let mut builder = plan_client
+                .as_ref()
+                .unwrap_or(&self.client)
                 .post(url.clone())
                 .header("accept", "text/event-stream")
                 .json(&wire_body.0);
@@ -609,7 +624,8 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
             let response = match result {
                 Ok(response) => response,
                 Err(error)
-                    if attempt == 0
+                    if !plan
+                        && attempt == 0
                         && error
                             .message
                             .starts_with("Model connection failed before response") =>
@@ -632,6 +648,11 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
                 break response;
             }
             let status = response.status();
+            if plan {
+                // OAuth quota and auth errors must never trigger replay, model
+                // switching, account switching or an alternate billing path.
+                return Err(crate::probe::plan_status_error(status));
+            }
             let transient = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             if attempt == 0 && transient {
                 let delay = response
@@ -678,7 +699,11 @@ impl<S: SecretStore + 'static> HttpModelTransport<S> {
         }
         let mut guard = Guard::default();
         let mut sse = SseDecoder::default();
-        let mut decoder = Decoder::new(profile.protocol);
+        let mut decoder = if plan {
+            Decoder::Responses(openai_responses::Decoder::plan())
+        } else {
+            Decoder::new(profile.protocol)
+        };
         let mut idle_deadline = None;
         loop {
             let read_limit = stream_read_deadline(deadline, first_token_deadline, idle_deadline);

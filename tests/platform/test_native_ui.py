@@ -129,7 +129,7 @@ def main():
             expect("document.querySelector('#settings').open && document.querySelectorAll('#settings-nav [data-page]').length >= 10")
             capture("native-settings.png")
             evaluate("document.querySelector('#settings-nav [data-page=connections]').click(); true")
-            expect("JSON.stringify([...document.querySelectorAll('.connection-tools a')].map(a=>a.getAttribute('href')))===JSON.stringify(['accordcode://connections/new','accordcode://connections/oauth','accordcode://clients'])")
+            expect("JSON.stringify([...document.querySelectorAll('.connection-tools a')].map(a=>a.getAttribute('href')))===JSON.stringify(['accordcode://connections/chatgpt','accordcode://connections/new','accordcode://connections/oauth','accordcode://clients'])")
             expect("document.querySelector('.connection-card code')?.textContent === 'fixture-model'")
             capture("native-connections.png")
             window.resize(390, 720)

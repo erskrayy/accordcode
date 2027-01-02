@@ -18,6 +18,7 @@
     archivedView: false,
     listRequest: 0,
     modelsRequest: 0,
+    planSelectionLost: false,
     disconnected: null,
     expandedProjects: new Map(),
     followOutput: true,
@@ -152,13 +153,22 @@
     return renderCodeBlock(json,"json","Input");
   }
 
+  const measured = n => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  const countValue = n => Number.isSafeInteger(n) && n >= 0;
+  const exactRate = n => Number.isInteger(n) ? n.toFixed(1) : String(n);
   function responseStatsText(metric) {
     if (!metric) return "";
     const fields = [];
-    if (!metric.estimated && Number.isFinite(metric.text_tokens_per_second) && metric.text_tokens_per_second > 0)
-      fields.push(metric.text_tokens_per_second.toFixed(1) + " " + t("output tok/s"));
-    if (Number.isFinite(metric.observed_ttft_ms) && metric.observed_ttft_ms >= 0)
-      fields.push("TTFT " + (metric.observed_ttft_ms / 1000).toFixed(2) + "s");
+    if (!metric.estimated && measured(metric.text_tokens_per_second))
+      fields.push(exactRate(metric.text_tokens_per_second) + " " + t("output tok/s"));
+    else if (!metric.estimated && measured(metric.tps))
+      fields.push(exactRate(metric.tps) + " " + t("output tok/s (request avg)"));
+    else if (measured(metric.local_chars_per_second))
+      fields.push(exactRate(metric.local_chars_per_second) + " " + t("chars/s"));
+    if (measured(metric.observed_ttft_ms))
+      fields.push("TTFT " + metric.observed_ttft_ms + " " + t("ms"));
+    if (!fields.length && countValue(metric.local_output_chars))
+      fields.push(formatTokens(metric.local_output_chars) + " " + t("output characters"));
     return fields.join(" · ");
   }
   function decorateThinking(details, metric = null, liveRate = null, active = false) {
@@ -179,21 +189,36 @@
       summary.append(rate);
     }
     const velocity = Number.isFinite(liveRate) ? liveRate : metric?.reasoning_chars_per_second;
-    rate.textContent = Number.isFinite(velocity) && velocity > 0 ? velocity.toFixed(1) + " " + t("chars/s") : "";
+    rate.textContent = measured(velocity) ? exactRate(velocity) + " " + t("chars/s") : "";
     rate.title = t("Observed reasoning character rate from the streamed text, not a token estimate.");
   }
   function appendResponseStats(container, metric) {
     if (!container) return;
     let stats = container.querySelector(".response-stats");
-    const label = responseStatsText(metric);
+    const fields = [];
+    for (const [key,label] of [["input_tokens","Input tokens"],["output_tokens","Output tokens"],
+      ["reasoning_tokens","Reasoning tokens"],["cached_input_tokens","Cached input"],
+      ["cache_write_tokens","Cache write tokens"],["local_input_bytes","Local input bytes"],
+      ["local_output_chars","Local output characters"],["request_elapsed_ms","Request duration (ms)"],["decode_ms","Decode time (ms)"]]) {
+      if (countValue(metric?.[key]) && (!metric.estimated || key.startsWith("local_") || key.endsWith("_ms"))) fields.push([t(label),formatTokens(metric[key])]);
+    }
+    if (measured(metric?.local_chars_per_second)) fields.push([t("Local output speed"),exactRate(metric.local_chars_per_second)+" "+t("chars/s")]);
+    if (measured(metric?.calculated_cost_usd) && !metric.estimated) fields.push([t("Calculated cost"),formatUsd(metric.calculated_cost_usd)]);
+    const label = responseStatsText(metric) || (fields.length ? t("Measurements") : "");
     if (!label) { stats?.remove(); return; }
     if (!stats) {
-      stats = document.createElement("div");
-      stats.className = "response-stats";
-      container.append(stats);
+      stats = document.createElement("details"); stats.className = "response-stats";
+      stats.append(document.createElement("summary"), document.createElement("dl")); container.append(stats);
     }
-    stats.textContent = label;
-    stats.title = t("Provider-reported output usage and observed first-token latency. No estimated token rates.");
+    stats.querySelector("summary").textContent = label;
+    const dl=stats.querySelector("dl"); dl.replaceChildren();
+    for (const [name,val] of fields) {
+      const dt=document.createElement("dt"),dd=document.createElement("dd"); dt.textContent=name;dd.textContent=val;dl.append(dt,dd);
+    }
+    if (!fields.length) {
+      const dt=document.createElement("dt"),dd=document.createElement("dd");
+      dt.textContent=t("Measurements"); dd.textContent=label;dl.append(dt,dd);
+    }
   }
 
 
@@ -305,89 +330,64 @@
   }
 
   function formatUsd(value) {
-    if (value == null) return "—";
-    return `$${Number(value).toFixed(4)}`;
+    return measured(value) ? "$" + String(value) : "—";
+  }
+  function formatTokens(value) {
+    return countValue(value) ? value.toLocaleString() : "—";
   }
 
-  function formatTokens(value) {
-    if (value == null) return "—";
-    return Number(value).toLocaleString();
+  // Never present a rounded percentage as exact. For a ratio not exactly
+  // representable in two decimal places, keep its raw counts in the panel.
+  function shortPercent(used, limit) {
+    const n = BigInt(used) * 10000n, d = BigInt(limit);
+    if (n % d) return null;
+    const parts = n / d, decimals = String(parts % 100n).padStart(2, "0").replace(/0+$/, "");
+    return String(parts / 100n) + (decimals ? "." + decimals : "") + "%";
   }
 
   function updateStats(detail) {
     state.detail = detail;
-    const context = detail?.context || {};
-    const known = context.used_tokens != null && context.limit_tokens > 0;
-    const percent = known ? Math.round(100 * context.used_tokens / context.limit_tokens) : null;
-    const estimateMark = context.estimated ? "~" : "";
-    const limitMark = context.limit_estimated ? "~" : "";
-    const ratioMark = context.estimated || context.limit_estimated ? "~" : "";
-    const usedLabel = context.used_tokens != null ? estimateMark + formatTokens(context.used_tokens) : "—";
-    const limitLabel = context.limit_tokens != null ? limitMark + formatTokens(context.limit_tokens) : "—";
+    const c = detail?.context || {}, cost = detail?.cost || {};
+    const used = !c.estimated && countValue(c.used_tokens) ? c.used_tokens : null;
+    const limit = !c.limit_estimated && countValue(c.limit_tokens) && c.limit_tokens > 0 ? c.limit_tokens : null;
+    const configured = c.configured_limit_tokens ?? (c.limit_estimated ? c.limit_tokens : null);
+    const known = used !== null && limit !== null;
+    const ratio = known ? used*100/limit : null;
+    const fraction = formatTokens(used)+" / "+formatTokens(limit);
+
     if (typeof window !== 'undefined') {
       const button = $("context-open");
-      $("context-percent").textContent = known ? `${ratioMark}${percent}%` : "—";
-      $("context-ring-fill").setAttribute('stroke-dasharray', `${known ? Math.max(0, Math.min(100, percent)) : 0} 100`);
+      $("context-percent").textContent = known ? fraction : (used !== null ? formatTokens(used) : "—");
+      $("context-ring-fill").setAttribute("stroke-dasharray", (known ? Math.min(100,ratio) : 0)+" 100");
       button.dataset.known = String(known);
-      button.title = `${t('Context')}: ${usedLabel} / ${limitLabel}${known ? ` (${ratioMark}${percent}%)` : ""}`;
-      const panel = $("context-panel");
-      panel.replaceChildren();
-      const heading = document.createElement('header');
-      heading.className = 'context-heading';
-      heading.textContent = t('Context');
-      const total = document.createElement('bdi');
-      total.textContent = `${usedLabel} / ${limitLabel}`;
-      heading.append(total);
-      panel.append(heading);
+      button.title = t("Context")+": "+fraction+" "+t("tokens");
+      const panel=$("context-panel"); panel.replaceChildren();
+      const heading=document.createElement("header"); heading.className="context-heading";heading.textContent=t("Context");
+      const amount=document.createElement("bdi"); amount.textContent=fraction;heading.append(amount);panel.append(heading);
       if (known) {
-        const gauge = document.createElement('div');
-        gauge.className = 'context-gauge';
-        gauge.setAttribute('role', 'meter');
-        gauge.setAttribute('aria-label', t('Context'));
-        gauge.setAttribute('aria-valuemin', '0');
-        gauge.setAttribute('aria-valuemax', '100');
-        gauge.setAttribute('aria-valuenow', String(Math.max(0, Math.min(100, percent))));
-        gauge.setAttribute('aria-valuetext', `${ratioMark}${percent}%`);
-        const fill = document.createElement('span');
-        fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
-        gauge.append(fill);
-        panel.append(gauge);
-        if (context.estimated || context.limit_estimated) {
-          const note = document.createElement('p');
-          note.className = 'context-note';
-          note.textContent = t(context.estimated ? 'Estimated context usage' : 'Provider reported usage') +
-            (context.limit_estimated ? ' · ' + t('Configured context limit') : '');
-          panel.append(note);
-        }
-      } else {
-        const note = document.createElement('p');
-        note.className = 'context-note';
-        note.textContent = t('Context: provider usage unavailable');
-        panel.append(note);
+        const gauge=document.createElement("div");gauge.className="context-gauge";
+        gauge.setAttribute("role","meter");gauge.setAttribute("aria-label",t("Context"));
+        gauge.setAttribute("aria-valuemin","0");gauge.setAttribute("aria-valuemax",String(limit));
+        gauge.setAttribute("aria-valuenow",String(Math.min(used,limit)));gauge.setAttribute("aria-valuetext",fraction+" "+t("tokens"));
+        const fill=document.createElement("span");fill.style.width=Math.min(100,ratio)+"%";gauge.append(fill);panel.append(gauge);
       }
-      for (const [key, label] of Object.entries({input_tokens: 'Input', output_tokens: 'Output', cached_input_tokens: 'Cached input', message_count: 'Messages', tool_count: 'Tool calls'})) {
-        const row = document.createElement('div');
-        row.className = 'context-row' + (key === 'message_count' ? ' context-group-start' : '');
-        const value = document.createElement('bdi');
-        row.textContent = t(label);
-        value.textContent = formatTokens(context[key]);
-        row.append(value);
-        panel.append(row);
+      const note=document.createElement("p");note.className="context-note";
+      note.textContent=t(used===null ? "Provider token count unavailable" : "Provider reported usage");panel.append(note);
+      for (const [key,title,val] of [["input_tokens","Input",c.estimated?null:c.input_tokens],
+        ["output_tokens","Output",c.estimated?null:c.output_tokens],["cached_input_tokens","Cached input",c.estimated?null:c.cached_input_tokens],
+        ["configured_limit_tokens","Configured context limit",configured],["local_history_bytes","Local history bytes",c.local_history_bytes],
+        ["local_input_bytes","Local input bytes",cost.local_input_bytes],["local_output_chars","Local output characters",cost.local_output_chars],
+        ["message_count","Messages",c.message_count],["tool_count","Tool calls",c.tool_count]]) {
+        const row=document.createElement("div"); row.className="context-row"+(key==="local_history_bytes"?" context-group-start":"");
+        row.textContent=t(title);const value=document.createElement("bdi");value.textContent=formatTokens(val);row.append(value);panel.append(row);
       }
     }
-    if (!detail) {
-      el.costStat.textContent = `${t('Cost')}: —`;
-      el.contextStat.textContent = `${t('Context')}: —`;
-      return;
-    }
-    const cost = detail.cost || {};
-    el.costStat.textContent = `${t('Cost')}: ${formatUsd(cost.known ? cost.total_usd : null)} (${formatTokens(cost.input_tokens)} ${t('in')} / ${formatTokens(cost.output_tokens)} ${t('out')})`;
-    if (context.used_tokens != null) {
-      const limit = context.limit_tokens != null ? ` / ${limitLabel}` : "";
-      el.contextStat.textContent = `${t('Context')}: ${usedLabel}${limit} ${t('tokens')}${known ? ` (${ratioMark}${percent}%)` : ""}`;
-    } else {
-      el.contextStat.textContent = t('Context: provider usage unavailable');
-    }
+    const billed = measured(cost.cost_usd) ? cost.cost_usd : null;
+    const calculated = cost.calculated_total_usd;
+    el.costStat.textContent = t(billed!==null ? "Cost" : measured(calculated) ? "Calculated cost" : "Cost")+": "+
+      formatUsd(billed ?? calculated);
+    el.contextStat.textContent = t("Context")+": "+(used!==null ? fraction+" "+t("tokens") :
+      countValue(c.local_history_bytes) ? formatTokens(c.local_history_bytes)+" "+t("local history bytes") : "—");
   }
 
   function updateSendButton() {
@@ -411,7 +411,7 @@
     if (locked || readOnly) hideSlash();
     el.sendBtn.hidden = state.streaming;
     el.stopBtn.hidden = !state.streaming;
-    $("fork").disabled = locked || !task;
+    $("fork").disabled = $("task-fork").disabled = locked || !task;
     $("task-menu-open").hidden = !state.admin || !task;
     $("task-menu-open").disabled = locked || !!state.disconnected;
     $("task-pin").textContent = t(task?.pinned ? "Unpin" : "Pin task");
@@ -434,7 +434,33 @@
     el.statusStat.textContent = t(busy ? "Generating…" : state.currentSession?.archived ? "Archived task" : "Ready");
   }
 
+  // Home uses only actual non-archived tasks in the active workspace. A project
+  // name and a task title are user data, so keep both out of HTML/localization.
+  function renderWelcome() {
+    const path = state.currentSession?.cwd || state.workspaceInfo?.workspace || workspace || "";
+    const short = path.split("/").filter(Boolean).pop() || path;
+    for (const id of ["project-crumb","intro-location"]) {
+      const field = $(id);
+      field.hidden = !path;
+      field.title = path;
+      field.textContent = short;
+    }
+    const items = state.archivedView ? [] : state.sessions.filter(s =>
+      s.id !== state.currentSession?.id && !s.archived && (s.name || s.first_message) && (!path || s.cwd === path)).slice(0,3);
+    const list = $("resume-list");
+    list.replaceChildren();
+    for (const session of items) {
+      const li = document.createElement("li"), button = document.createElement("button");
+      button.type = "button";
+      button.title = button.textContent = session.name || session.first_message;
+      button.addEventListener("click", () => navigate(session));
+      li.append(button); list.append(li);
+    }
+    $("resume-section").hidden = !items.length;
+  }
+
   function renderSessions() {
+    renderWelcome();
     updateControls();
     el.sessionList.innerHTML = "";
     if (!state.sessions.length) {
@@ -494,17 +520,24 @@
 
   function renderModels() {
     const previous = el.modelSelect.value;
+    const previousWasPlan = el.modelSelect.selectedOptions[0]?.parentNode.dataset.authKind === "chatgpt_plan";
     el.modelSelect.innerHTML = "";
     let count = 0;
     for (const connection of state.connections) {
       const group = document.createElement("optgroup");
       group.label = connection.name;
+      const chatgpt = connection.auth_kind === "chatgpt_plan";
+      if (chatgpt) group.dataset.authKind = "chatgpt_plan";
       if (connection.active) group.dataset.active = "true";
-      const models = new Set([...(connection.model_ids || []), ...(connection.models || []).map(m => m.id)]);
+      const models = new Set(chatgpt && connection.signed_in === false ? [] :
+        chatgpt && Array.isArray(connection.models) ? connection.models.map(m => m.id) :
+        [...(connection.model_ids || []), ...(connection.models || []).map(m => m.id)]);
       for (const modelId of models) {
         const option = document.createElement("option");
         option.value = JSON.stringify({ connection_id: connection.id, model: modelId });
-        option.textContent = modelId;
+        const modelMetadata = (connection.models || []).find(m => m.id === modelId);
+        option.textContent = chatgpt ? modelMetadata?.display_name || modelId : modelId;
+        option.title = modelId;
         group.appendChild(option);
         count++;
       }
@@ -528,13 +561,47 @@
     }
     if (!state.currentSession) {
       const options = [...el.modelSelect.options];
-      const preferred = options.find(o => o.value === previous) || options.find(o => o.parentNode.dataset.active === "true");
-      if (preferred) el.modelSelect.value = preferred.value;
+      const retained = options.find(o => o.value && o.value === previous);
+      if (previousWasPlan && !retained) state.planSelectionLost = true;
+      if (retained) {
+        el.modelSelect.value = retained.value;
+        state.planSelectionLost = false;
+      } else {
+        const preferred = !state.planSelectionLost && options.find(o => o.parentNode.dataset.active === "true");
+        if (preferred) el.modelSelect.value = preferred.value;
+        else if (state.planSelectionLost || options[0]?.parentNode.dataset.authKind === "chatgpt_plan") {
+          const missing = new Option(t("Choose an account and model"), "", true, true);
+          missing.disabled = true;
+          el.modelSelect.add(missing);
+        }
+      }
     }
     const selected = el.modelSelect.value && JSON.parse(el.modelSelect.value);
     const active = state.connections.find(c => c.id === selected?.connection_id);
     el.connectionSummary.textContent = active ? `${active.name} · ${selected.model}` : state.currentSession ? [state.currentSession.model, t("Unavailable")].filter(Boolean).join(" · ") : t("No connection");
     $("model-provider").textContent = active?.name || "";
+    const plan = active?.auth_kind === "chatgpt_plan";
+    let planStatus = $("chatgpt-plan-status");
+    if (plan && !planStatus) {
+      planStatus = document.createElement("div");
+      planStatus.id = "chatgpt-plan-status";
+      el.composer.after(planStatus);
+    }
+    if (planStatus) {
+      planStatus.hidden = !plan;
+      planStatus.replaceChildren();
+      if (plan) {
+        const label = document.createElement("span");
+        label.textContent = t("Using ChatGPT plan");
+        planStatus.append(label);
+        if (document.body.classList.contains("desktop") && !document.body.classList.contains("android-native")) {
+          const manage = document.createElement("a");
+          manage.textContent = t("Manage usage");
+          manage.href = "accordcode://connections/chatgpt/usage";
+          planStatus.append(manage);
+        }
+      }
+    }
     $("model-name").textContent = el.modelSelect.selectedOptions[0]?.textContent || t("Model");
     $("model-open").title = el.modelSelect.title = el.connectionSummary.textContent;
     // Connection refreshes can occur while the popup is open (window focus
@@ -959,7 +1026,11 @@
       box.className = "permission-box";
       box.dataset.requestId=tool.permission.request_id;
       const mcpApproval = !!tool.permission.one_time || ["mcp_call","mcp_list"].includes(tool.name);
-      box.innerHTML = `<strong>${escapeHtml(tool.name)}</strong>${renderToolDescription(tool.permission.description || t("Allow this action?"))}` +
+      const approvalDescription = tool.permission.description || t("Allow this action?");
+      // SSH can contain an actual multiline script, not a local diff. Render
+      // the entire server-issued approval text as plain preformatted content.
+      const reviewed = tool.name === "ssh_remote" ? `<pre class="tool-description">${escapeHtml(approvalDescription)}</pre>` : renderToolDescription(approvalDescription);
+      box.innerHTML = `<strong>${escapeHtml(tool.name)}</strong>${reviewed}` +
         '<div class="permission-actions">' +
         '<button type="button" class="allow" data-decision="allow">' + escapeHtml(t(mcpApproval ? 'Allow once' : 'Allow')) + '</button>' +
         '<button type="button" class="deny" autofocus data-decision="deny">' + escapeHtml(t('Deny')) + '</button>' +
@@ -1018,7 +1089,7 @@
     const data = await api("/models");
     if (request !== state.modelsRequest || token !== state.token) return;
     state.connections = data.connections || [];
-    if (resetDefault && !state.currentSession) el.modelSelect.value = "";
+    if (resetDefault && !state.currentSession) { el.modelSelect.value = ""; state.planSelectionLost = false; }
     renderModels();
   }
 
@@ -1112,6 +1183,8 @@
 
   async function createSession(keepComposer = false) {
     const selected = el.modelSelect.value ? JSON.parse(el.modelSelect.value) : null;
+    if (!selected && (state.planSelectionLost || state.connections.some(c => c.auth_kind === "chatgpt_plan")))
+      throw new Error(t("Choose an account and model"));
     const body = {};
     if (selected) {
       body.connection_id = selected.connection_id;
@@ -1312,7 +1385,8 @@
           data.metrics.connection_id === state.currentSession?.connection_id) {
         const m = data.metrics;
         updateStats({...state.detail, context: {...state.detail.context,
-          used_tokens: Number(m.input_tokens || 0) + Number(m.output_tokens || 0),
+          used_tokens: !m.estimated && countValue(m.input_tokens) && countValue(m.output_tokens) &&
+            countValue(m.input_tokens+m.output_tokens) ? m.input_tokens+m.output_tokens : null,
           input_tokens: m.estimated ? null : m.input_tokens,
           output_tokens: m.estimated ? null : m.output_tokens,
           cached_input_tokens: m.estimated ? null : m.cached_input_tokens,
@@ -1458,7 +1532,7 @@
     if (!fitsPrompt(text)) throw Error(t('The entire prompt must fit in 32 KiB.'));
     const original = el.promptInput.value;
     if (!state.currentSession && !el.modelSelect.value) {
-      reportError(new Error("Add an API connection and model in Connections first."));
+      reportError(new Error(t("Choose an account and model")));
       return;
     }
     if (!state.currentSession) {
@@ -1573,6 +1647,7 @@
   const modelSearch = $("model-search");
   const modePopup = $("mode-menu");
   const modeTrigger = $("mode-open");
+  const addPopup = $("add-menu"), addTrigger = $("add-open");
   const modelTrigger = $("model-open");
   function pickerRows(popup) { return [...popup.querySelectorAll("button:not(:disabled)")]; }
   function focusPickerRow(popup, preferSelected = false) {
@@ -1648,12 +1723,12 @@
       const heading = document.createElement("h3");
       heading.textContent = group.label;
       for (const option of group.children) {
-        if (!(group.label + " " + option.textContent).toLowerCase().includes(query)) continue;
+        if (!(group.label + " " + option.textContent + " " + option.title).toLowerCase().includes(query)) continue;
         if (!heading.parentNode) results.append(heading);
         const row = document.createElement("button");
         row.type = "button";
         row.textContent = option.textContent;
-        row.title = option.textContent;
+        row.title = option.title || option.textContent;
         row.disabled = option.disabled;
         row.setAttribute("aria-pressed", String(option.selected));
         const value = option.value;
@@ -1675,6 +1750,14 @@
       }
     }
     if (!results.childElementCount) results.textContent = t(query ? "No matches" : "No models configured");
+    if (state.connections.some(c => c.auth_kind === "chatgpt_plan") &&
+        document.body.classList.contains("desktop") && !document.body.classList.contains("android-native")) {
+      const manage = document.createElement("a");
+      manage.className = "chatgpt-usage-link";
+      manage.href = "accordcode://connections/chatgpt/usage";
+      manage.textContent = t("Manage usage");
+      results.append(manage);
+    }
   }
   modelSearch.addEventListener("input", drawModels);
   modelSearch.addEventListener("keydown", event => {
@@ -1693,6 +1776,15 @@
     modelTrigger.setAttribute("aria-expanded", String(event.newState === "open"));
     if (event.newState === "open") openModels();
   });
+  function drawAddMenu() {
+    $("add-plan").hidden = !modeAvailable("plan");
+    for (const id of ["add-extension-heading","add-plugins","add-skills","add-mcp","add-folder"]) $(id).hidden = !state.admin;
+    $("attach").disabled = el.promptInput.readOnly;
+    $("add-instructions").disabled = el.promptInput.readOnly;
+    positionPicker(addPopup, addTrigger, 240);
+  }
+  addPopup.addEventListener("beforetoggle", e => {addTrigger.setAttribute("aria-expanded",String(e.newState==="open"));if(e.newState==="open")drawAddMenu();});
+  pickerKeys(addPopup,addTrigger);
   function positionContextMenu() { positionPicker(contextPopup, contextTrigger); }
   function positionPicker(popup, trigger, preferredWidth = 285) {
     const rect = trigger.getBoundingClientRect();
@@ -1706,7 +1798,7 @@
     popup.style.width = width + "px";
     // Composer pickers open above their trigger in the usual dock position.
     // Prefer a leading edge aligned to the chip, clamped to the viewport.
-    const alignedLeft = popup === modePopup || popup === modelPopup ? rect.left : rect.right - width;
+    const alignedLeft = popup === modePopup || popup === modelPopup || popup === addPopup ? rect.left : rect.right - width;
     popup.style.left = Math.max(left + 8, Math.min(alignedLeft, right - width - 8)) + "px";
     popup.style.right = "auto";
     popup.style.top = above ? "auto" : (rect.bottom + 8) + "px";
@@ -1726,13 +1818,7 @@
     feedback.textContent = text;
     feedback.hidden = !text;
   }
-  function positionProjectMenu() {
-    const rect = projectTrigger.getBoundingClientRect();
-    const width = Math.min(316, window.innerWidth - 16);
-    projectPopup.style.width = width + "px";
-    projectPopup.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)) + "px";
-    projectPopup.style.bottom = Math.max(12, window.innerHeight - rect.top + 8) + "px";
-  }
+  function positionProjectMenu() { positionPicker(projectPopup,projectTrigger,316); }
   function renderProjectMenu() {
     const path = projectPath();
     $("project-current-name").textContent = path.split("/").filter(Boolean).pop() || "/";
@@ -1767,7 +1853,7 @@
     }
   });
   if (typeof window !== "undefined") {
-    window.addEventListener("resize", () => { if (popupIsOpen(projectPopup)) positionProjectMenu(); if (popupIsOpen(contextPopup)) positionContextMenu(); if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218); });
+    window.addEventListener("resize", () => { if (popupIsOpen(projectPopup)) positionProjectMenu(); if (popupIsOpen(contextPopup)) positionContextMenu(); if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218); if (popupIsOpen(addPopup)) positionPicker(addPopup,addTrigger,240); });
     // Old WebKit releases can render the application but lack the native top
     // layer. Keep account, project and other existing menus dismissible there.
     if (!hasPopovers) {
@@ -1783,6 +1869,7 @@
             if (popup === contextPopup) positionContextMenu();
             if (popup === modelPopup) openModels();
             if (popup === modePopup) openModes();
+            if (popup === addPopup) drawAddMenu();
             popup.classList.add("fallback-open");
             button.setAttribute("aria-expanded", "true");
           }
@@ -1827,6 +1914,7 @@
     if (!state.admin) return;
     const info = await api("/desktop/workspace");
     state.workspaceInfo = info;
+    renderWelcome();
     document.documentElement.dataset.toolScope = info.full_access === true ? "full" : "restricted";
     state.canWrite = info.sandbox !== "read-only";
     if (!state.streaming) syncModes();
@@ -1871,7 +1959,7 @@
       state.admin = caller.role === 'admin';
       state.canWrite = state.admin || caller.file_access;
       $('fork').hidden = $('profile').hidden = !state.admin;
-      $('settings-direct').hidden = $('settings-fallback').hidden = !state.admin;
+      $('settings-fallback').hidden = !state.admin;
       $('project-open').hidden = !state.admin;
       if ($("plugins-open")) $("plugins-open").hidden = !state.admin;
       if (state.admin) {
@@ -1938,7 +2026,10 @@
     el.appShell.classList.remove("collapsed");
     el.sidebar.classList.add("open");
   }
-  el.openSidebar.addEventListener("click", openSidebar);
+  el.openSidebar.addEventListener("click", () => {
+    const shown = getComputedStyle(el.sidebar).display !== "none";
+    if (shown) el.closeSidebar.click(); else openSidebar();
+  });
   el.closeSidebar.addEventListener("click", () => {
     el.sidebar.classList.remove("open");
     el.appShell.classList.add("collapsed");
@@ -1980,7 +2071,7 @@
     resizablePanel("sidebar-resize", el.sidebar, "--sidebar-width", 200, 320, 1);
     resizablePanel("environment-resize", $("environment"), "--environment-width", 240, 360, -1);
   }
-  el.modelSelect.addEventListener("change", () => exclusive(changeModel));
+  el.modelSelect.addEventListener("change", () => { if (el.modelSelect.value) state.planSelectionLost = false; exclusive(changeModel); });
   el.composer.addEventListener("submit", sendPrompt);
   el.stopBtn.addEventListener("click", stopGeneration);
   // Slash actions expose only desktop operations already supported by this client.
@@ -2107,6 +2198,15 @@
   function reportError(error) {
     $("feedback").textContent = error.message;
     el.statusStat.textContent = error.message;
+    const plan = state.connections.find(c => c.id === state.currentSession?.connection_id)?.auth_kind === "chatgpt_plan";
+    if (plan && /\b429\b|rate[- ]limit|usage limit|quota/i.test(error.message) &&
+        document.body.classList.contains("desktop") && !document.body.classList.contains("android-native")) {
+      const manage = document.createElement("a");
+      manage.href = "accordcode://connections/chatgpt/usage";
+      manage.className = "feedback-action";
+      manage.textContent = t("Manage usage");
+      $("feedback").append(" ", manage);
+    }
   }
 
   function preferredWorkMode() { return state.canWrite ? "write" : "plan"; }
@@ -2121,8 +2221,7 @@
         (option.value==='auto'&&!state.admin);
       // Keep read-only modes for an enforced read-only workspace or a running
       // historical plan, never advertise them as selectable normal work modes.
-      option.hidden = (state.canWrite && option.value === "plan") ||
-        (option.value === "auto" && (!state.admin || !state.canWrite));
+      option.hidden = option.value === "auto" && (!state.admin || !state.canWrite);
     }
     if (!state.streaming && !state.detail?.running &&
         ![...el.modeSelect.options].some(option => option.value === el.modeSelect.value &&
@@ -2162,6 +2261,7 @@
     hidePopup($("task-menu"));
     exclusive(() => editTask({archived: !state.currentSession.archived}));
   };
+  $("task-fork").onclick = () => { hidePopup($("task-menu")); if (!$("fork").disabled) $("fork").click(); };
   $("task-rename").onclick = () => {
     hidePopup($("task-menu"));
     if (!state.currentSession || !state.admin || state.streaming || state.pending) return;
@@ -2195,7 +2295,43 @@
       await loadSessions(false);
       await openSession(fork.id);
   });
-  $("attach").onclick = () => $("file").click();
+  $("attach").onclick = () => { if (!el.promptInput.readOnly) { hidePopup(addPopup); $("file").click(); } };
+  $("add-plan").onclick = () => { if (modeAvailable("plan")) { hidePopup(addPopup); setMode("plan"); } };
+  $("add-instructions").onclick = () => { if (!el.promptInput.readOnly) { hidePopup(addPopup); $("instructions").click(); } };
+  for (const [id,page] of [["add-plugins","plugins"],["add-skills","skills"],["add-mcp","mcp"]]) $(id).onclick=()=>{ if(state.admin){hidePopup(addPopup);settingsPage(page);} };
+  const voiceInput = $("voice-input");
+  let voiceState="idle", voiceSession=null;
+  function showVoiceState(value,message="") {
+    voiceState=value;
+    voiceInput.dataset.state=value;
+    voiceInput.setAttribute("aria-pressed",String(value==="recording"));
+    const label=t(value==="recording"?"Stop voice recording":value==="transcribing"?"Cancel transcription":"Voice input");
+    voiceInput.setAttribute("aria-label",label);voiceInput.title=message||label;
+    voiceInput.setAttribute("aria-busy",String(value==="transcribing"));
+  }
+  if (typeof window !== "undefined") window.addEventListener("accordcode:voice",e=>{
+    if(window.__accordcodeNativeVoice!==true)return;
+    const d=e.detail||{};
+    if(!["recording","transcribing","idle","error","result"].includes(d.state))return;
+    if(d.state==="result"){
+      const text=typeof d.text==="string"?d.text:"";
+      if(voiceSession===state.currentSession && !el.promptInput.readOnly && text){
+        const combined=el.promptInput.value+(el.promptInput.value?" ":"")+text;
+        if(fitsPrompt(combined.trim())){el.promptInput.value=combined;el.promptInput.oninput();el.promptInput.focus();}
+        else reportError(new Error(t("The entire prompt must fit in 32 KiB.")));
+      }else if(text)reportError(new Error(t("Voice result not inserted into a different or locked task.")));
+      showVoiceState("idle");voiceSession=null;
+    }else if(d.state==="error"){showVoiceState("idle");voiceSession=null;reportError(new Error(d.message||t("Voice input unavailable")));}
+    else{showVoiceState(d.state);if(d.state==="idle")voiceSession=null;}
+  });
+  voiceInput.onclick=e=>{
+    if(!e.isTrusted)return;
+    if(window.__accordcodeNativeVoice!==true){reportError(new Error(t("Voice input is available only in the native client.")));return;}
+    if(voiceState==="idle"&&el.promptInput.readOnly)return;
+    const action=voiceState==="recording"?"stop":voiceState==="transcribing"?"cancel":"start";
+    if(action==="start")voiceSession=state.currentSession;
+    const link=document.createElement("a");link.href="accordcode://voice/"+action;document.body.append(link);link.click();link.remove();
+  };
   $("file").onchange = async () => {
     const file = $("file").files[0];
     if (!file) return;
@@ -2304,10 +2440,12 @@
     let frame = 0;
     function fitViewport() {
       frame = 0;
-      const active = narrow.matches && (touch.matches || root.classList.contains("android-app")) &&
+      const active = (root.classList.contains("android-app") || (narrow.matches && touch.matches)) &&
         !document.body.classList.contains("desktop");
-      if (!active && !mobileChat()) return;
+      const compactDesktop = narrow.matches && document.body.classList.contains("desktop");
+      if (!active && !mobileChat() && !compactDesktop && !root.hasAttribute("data-compact-desktop")) return;
       root.toggleAttribute("data-mobile-chat", active);
+      root.toggleAttribute("data-compact-desktop", compactDesktop);
       if (active) {
         const vv = window.visualViewport;
         // adjustResize already shortened innerHeight on some hosts; never
@@ -2319,7 +2457,7 @@
       root.style.setProperty("--chat-transcript-height", el.messages.clientHeight + "px");
       if (state.followOutput) el.messages.scrollTop = el.messages.scrollHeight;
       updateLatest();
-      if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218);
+      if (popupIsOpen(modelPopup)) positionPicker(modelPopup, modelTrigger, 304); if (popupIsOpen(modePopup)) positionPicker(modePopup, modeTrigger, 218); if (popupIsOpen(addPopup)) positionPicker(addPopup,addTrigger,240);
       if (popupIsOpen(contextPopup)) positionContextMenu();
     }
     function queueFit() { if (!frame) frame = requestAnimationFrame(fitViewport); }
@@ -2331,7 +2469,7 @@
     // Android injects its host stylesheet and marker after this script starts.
     new MutationObserver(queueFit).observe(root, {attributes:true, attributeFilter:["class"]});
     if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => {
-      if (!mobileChat()) return;
+      if (!mobileChat() && !root.hasAttribute("data-compact-desktop")) return;
       root.style.setProperty("--chat-transcript-height", el.messages.clientHeight + "px");
       if (state.followOutput) el.messages.scrollTop = el.messages.scrollHeight;
     }).observe(el.messages);

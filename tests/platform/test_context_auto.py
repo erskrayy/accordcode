@@ -49,9 +49,14 @@ def browser_check(base, session_id):
         page.goto(base + "/#token=" + TOKEN)
         wait("!document.querySelector('#app-shell').hidden && !!document.querySelector('.session-item.active')")
         assert page.locator("#mode-select").input_value() == "write"
-        # No provider usage is available, but display includes a labelled estimate.
-        wait("document.querySelector('#context-percent').innerText.includes('%')")
-        assert "~" in page.locator("#context-percent").inner_text()
+        # The provider did not report usage. Show local history bytes and the
+        # configured budget separately; never fabricate a token percentage.
+        wait("document.querySelector('#context-percent').innerText==='—'")
+        page.locator("#context-open").click()
+        wait("document.querySelector('#context-panel').innerText.includes('Local history bytes') && document.querySelector('#context-panel').innerText.includes('Configured context limit')")
+        assert "%" not in page.locator("#context-percent").inner_text()
+        assert page.locator("#context-panel .context-gauge").count()==0
+        page.locator("#context-open").click()
         page.locator("#mode-select").select_option("auto")
         assert page.locator("#mode-select").input_value() == "auto"
         page.locator("#prompt-input").fill("/compact")
@@ -71,7 +76,7 @@ def browser_check(base, session_id):
         wait("!document.querySelector('#app-shell').hidden && !!document.querySelector('.session-item.active')")
         assert page.locator("#mode-select").input_value() == "write"
         browser.close()
-    print("Browser: context estimate, /compact, /new, Auto opt-in per session and reset on reload passed")
+    print("Browser: measured local context, /compact, /new, Auto opt-in per session and reset on reload passed")
 
 
 def main():
@@ -117,8 +122,9 @@ def main():
             path = f"/sessions/{sid}"
             detail = check(base, "GET", path)
             context = detail["context"]
-            assert context["used_tokens"] > 0 and context["estimated"] is True, context
-            assert context["limit_tokens"] == 64_000 and context["limit_estimated"] is True, context
+            assert context["used_tokens"] is None and context["input_tokens"] is None and context["output_tokens"] is None, context
+            assert context["local_history_bytes"] == len(b"[]"), context
+            assert context["limit_tokens"] is None and context["configured_limit_tokens"] == 64_000, context
             # Append fixture-only messages in the actual persisted SessionEvent format.
             log = storage / "sessions" / f"{sid}.jsonl"
             with log.open("a") as out:
@@ -134,7 +140,8 @@ def main():
             result = check(base, "POST", path + "/compact", {})
             after = check(base, "GET", path)
             assert result["compacted_messages"] > 0, result
-            assert after["context"]["used_tokens"] < before["context"]["used_tokens"], after["context"]
+            assert after["context"]["used_tokens"] is None and before["context"]["used_tokens"] is None
+            assert after["context"]["local_history_bytes"] < before["context"]["local_history_bytes"], after["context"]
             assert sum(m["role"] == "user" for m in after["messages"]) == 6
             assert any("first decision" in m.get("content", "") for m in after["messages"])
             assert not after["compacting"]
@@ -144,7 +151,7 @@ def main():
                 raise AssertionError("Unauthenticated compaction accepted")
             except urllib.error.HTTPError as exc:
                 assert exc.code == 401, exc
-            print("API: configured context estimate, deterministic compaction, retained transcript, auth check passed")
+            print("API: measured context bytes and configured limit, deterministic compaction, retained transcript, auth check passed")
             if "--browser" in sys.argv:
                 browser_check(base, sid)
         finally:

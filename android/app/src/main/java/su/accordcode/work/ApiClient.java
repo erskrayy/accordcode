@@ -33,6 +33,12 @@ final class ApiClient {
         return request("PUT", route, token, body);
     }
 
+    /** Only the native editor for the app-owned local engine may request a preview. */
+    JSONObject discover(String token,JSONObject draft) throws Exception {
+        if(!endpoint.local || token==null || token.isEmpty())throw new IOException("Local Linux connection required.");
+        return request("POST","/desktop/connections/discover",token,draft,true);
+    }
+
     JSONObject verifyServer() throws Exception {
         JSONObject info = get("/version", null);
         if (!"accordcode".equals(info.optString("name")) || !"v1".equals(info.optString("api_version"))) {
@@ -42,13 +48,17 @@ final class ApiClient {
     }
 
     private JSONObject request(String method, String route, String token, JSONObject body) throws Exception {
+        return request(method,route,token,body,false);
+    }
+    private JSONObject request(String method,String route,String token,JSONObject body,boolean preview) throws Exception {
         String url = endpoint.origin + "/api/v1" + route;
         if (!endpoint.contains(url) || !route.startsWith("/")) throw new IOException("Invalid API route.");
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection(java.net.Proxy.NO_PROXY);
         conn.setRequestMethod(method);
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(8000);
-        conn.setReadTimeout(route.endsWith("/test") || route.endsWith("/oauth/openrouter/finish") ? 40000 : 8000);
+        if(preview)conn.setRequestProperty("X-AccordCode-Native","model-discovery");
+        conn.setReadTimeout(preview || route.endsWith("/test") || route.endsWith("/oauth/openrouter/finish") ? 40000 : 8000);
         conn.setRequestProperty("Accept", "application/json");
         conn.setUseCaches(false);
         if (token != null) {
@@ -72,7 +82,7 @@ final class ApiClient {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 byte[] buffer = new byte[4096];
                 for (int n; (n = in.read(buffer)) != -1;) {
-                    if (out.size() + n > 65536) throw new IOException("Server response is too large.");
+                    if (out.size() + n > (preview?1024*1024:65536)) throw new IOException("Server response is too large.");
                     out.write(buffer, 0, n);
                 }
                 return new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));

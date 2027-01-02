@@ -135,6 +135,23 @@ pub struct ResponseMetrics {
     pub text_tokens_per_second: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_chars_per_second: Option<f64>,
+    /// Provenance boundary: older records may contain synthetic timing/cost.
+    #[serde(default)]
+    pub measurements_v1: bool,
+    /// Measured entire request duration, including time to first generated event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_elapsed_ms: Option<u64>,
+    /// Exact byte length of serialized normalized request, NOT provider wire bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_input_bytes: Option<u64>,
+    /// Exact Unicode scalar count of streamed assistant text (not reasoning or tools).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_output_chars: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_chars_per_second: Option<f64>,
+    /// Mathematical cost based on configured price and reported usage; never billing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calculated_cost_usd: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -337,6 +354,7 @@ impl SessionState {
     /// Provider metrics remain authoritative when available and scoped to the
     /// selected model. The fallback includes tool schema overhead and history;
     /// runtime instructions and attachment encodings can change the next request.
+    #[cfg(test)]
     pub fn display_context_usage(&self, connection_id: &str, model: &str) -> (u64, bool) {
         self.context_usage(connection_id, model).unwrap_or_else(|| {
             static SCHEMAS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -682,16 +700,99 @@ impl ResponseMetrics {
             observed_ttft_ms: None,
             text_tokens_per_second: None,
             reasoning_chars_per_second: None,
+            measurements_v1: false,
+            request_elapsed_ms: None,
+            local_input_bytes: None,
+            local_output_chars: None,
+            local_chars_per_second: None,
+            calculated_cost_usd: None,
         }
     }
 
+    pub fn exact_input_tokens(&self) -> Option<u64> {
+        (!self.estimated).then_some(self.input_tokens)
+    }
+    pub fn exact_output_tokens(&self) -> Option<u64> {
+        (!self.estimated).then_some(self.output_tokens)
+    }
+    pub fn exact_cached_input_tokens(&self) -> Option<u64> {
+        (!self.estimated && self.cached_input_tokens > 0).then_some(self.cached_input_tokens)
+    }
+    pub fn exact_cache_write_tokens(&self) -> Option<u64> {
+        (!self.estimated && self.cache_write_tokens > 0).then_some(self.cache_write_tokens)
+    }
+    pub fn exact_reasoning_tokens(&self) -> Option<u64> {
+        (!self.estimated).then_some(self.reasoning_tokens).flatten()
+    }
+    pub fn exact_ttft_ms(&self) -> Option<u64> {
+        self.measurements_v1
+            .then_some(self.observed_ttft_ms)
+            .flatten()
+    }
+    pub fn exact_tps(&self) -> Option<f64> {
+        (self.measurements_v1
+            && !self.estimated
+            && self.request_elapsed_ms.is_some_and(|ms| ms >= 100)
+            && self.tps.is_finite()
+            && self.tps > 0.0
+            && self.output_tokens > 0)
+            .then_some(self.tps)
+    }
+    pub fn exact_text_rate(&self) -> Option<f64> {
+        (self.measurements_v1 && !self.estimated)
+            .then_some(self.text_tokens_per_second)
+            .flatten()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+    pub fn calculated_cost(&self) -> Option<f64> {
+        (self.measurements_v1 && !self.estimated)
+            .then_some(self.calculated_cost_usd)
+            .flatten()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    }
+    /// Boundary for all UI/IPC representations. The on-disk serde format
+    /// intentionally keeps private safety estimates for compatibility.
+    pub fn public_json(&self) -> Value {
+        serde_json::json!({
+            "model":self.model, "connection_id":self.connection_id, "role":self.role,
+            "input_tokens":self.exact_input_tokens(), "output_tokens":self.exact_output_tokens(),
+            "cached_input_tokens":self.exact_cached_input_tokens(), "cache_write_tokens":self.exact_cache_write_tokens(),
+            "reasoning_tokens":self.exact_reasoning_tokens(),
+            "cost_usd":null, "calculated_cost_usd":self.calculated_cost(),
+            "ttft_ms":self.exact_ttft_ms(), "observed_ttft_ms":self.exact_ttft_ms(),
+            "decode_ms":(self.measurements_v1 && self.decode_ms >= 100).then_some(self.decode_ms),
+            "request_elapsed_ms":self.measurements_v1.then_some(self.request_elapsed_ms).flatten(),
+            "tps":self.exact_tps(), "text_tokens_per_second":self.exact_text_rate(),
+            "reasoning_chars_per_second":self.measurements_v1.then_some(self.reasoning_chars_per_second).flatten().filter(|v|v.is_finite()&&*v>0.0),
+            "local_input_bytes":self.measurements_v1.then_some(self.local_input_bytes).flatten(),
+            "local_output_chars":self.measurements_v1.then_some(self.local_output_chars).flatten(),
+            "local_chars_per_second":self.measurements_v1.then_some(self.local_chars_per_second).flatten().filter(|v|v.is_finite()&&*v>0.0),
+            "usage_reported":!self.estimated, "estimated":false
+        })
+    }
+
     pub fn tps_text(&self) -> String {
-        let speed = if self.decode_ms == 0 {
-            "—".to_owned()
+        let mut parts = Vec::new();
+        if let Some(rate) = self.exact_text_rate() {
+            parts.push(format!("{rate:.1} text tok/s"));
+        } else if let Some(rate) = self.exact_tps() {
+            parts.push(format!("{rate:.1} output tok/s (request avg)"));
+        } else if let Some(rate) = self
+            .measurements_v1
+            .then_some(self.local_chars_per_second)
+            .flatten()
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            parts.push(format!("{rate:.1} chars/s"));
+        }
+        if let Some(ttft) = self.exact_ttft_ms() {
+            parts.push(format!("TTFT {:.1}s", ttft as f64 / 1000.0));
+        }
+        if parts.is_empty() {
+            "Metrics unavailable".into()
         } else {
-            format!("{}{:.1}", if self.estimated { "~" } else { "" }, self.tps)
-        };
-        format!("{speed} t/s · TTFT {:.1}s", self.ttft_ms as f64 / 1000.0)
+            parts.join(" · ")
+        }
     }
 }
 
@@ -699,7 +800,6 @@ impl ResponseMetrics {
 pub struct CostSummary {
     pub total_usd: f64,
     pub known: bool,
-    pub requests: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
@@ -732,7 +832,6 @@ pub fn summarize_costs_with(
 ) -> CostSummary {
     let mut summary = CostSummary {
         known: true,
-        requests: metrics.len(),
         ..CostSummary::default()
     };
     for metric in metrics {
@@ -1751,6 +1850,14 @@ pub struct SessionMeta {
     pub cached_input_tokens: u64,
     pub cost_usd: f64,
     pub cost_known: bool,
+    #[serde(default)]
+    pub usage_complete: bool,
+    #[serde(default)]
+    pub calculated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub local_input_bytes: Option<u64>,
+    #[serde(default)]
+    pub local_output_chars: Option<u64>,
     pub has_council: bool,
     #[serde(default)]
     pub pinned: bool,
@@ -1761,6 +1868,28 @@ pub struct SessionMeta {
 }
 
 impl SessionMeta {
+    pub fn exact_input_tokens(&self) -> Option<u64> {
+        self.usage_complete.then_some(self.input_tokens)
+    }
+    pub fn exact_output_tokens(&self) -> Option<u64> {
+        self.usage_complete.then_some(self.output_tokens)
+    }
+    pub fn calculated_cost(&self) -> Option<f64> {
+        self.calculated_cost_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    }
+    pub fn public_json(&self) -> Value {
+        serde_json::json!({
+            "id":self.id,"updated_at":self.updated_at,"created_at":self.created_at,
+            "cwd":self.cwd,"model":self.model,"turns":self.turns,"first_message":self.first_message,
+            "name":self.name,"archived":self.archived,"pinned":self.pinned,"has_council":self.has_council,
+            "input_tokens":self.exact_input_tokens(),"output_tokens":self.exact_output_tokens(),
+            "cached_input_tokens":(self.usage_complete&&self.cached_input_tokens>0).then_some(self.cached_input_tokens),
+            "cost_usd":null,"cost_known":false,"calculated_cost_usd":self.calculated_cost(),
+            "local_input_bytes":self.local_input_bytes,"local_output_chars":self.local_output_chars,
+            "usage_complete":self.usage_complete
+        })
+    }
     fn from_state(
         id: &str,
         state: &SessionState,
@@ -1791,10 +1920,100 @@ impl SessionMeta {
             cached_input_tokens: costs.cached_input_tokens,
             cost_usd: costs.total_usd,
             cost_known: costs.known,
+            usage_complete: !state.metrics.is_empty() && state.metrics.iter().all(|m| !m.estimated),
+            calculated_cost_usd: (!state.metrics.is_empty())
+                .then(|| {
+                    state
+                        .metrics
+                        .iter()
+                        .try_fold(0.0, |sum, m| Some(sum + m.calculated_cost()?))
+                })
+                .flatten()
+                .filter(|v| v.is_finite()),
+            local_input_bytes: (!state.metrics.is_empty())
+                .then(|| {
+                    state.metrics.iter().try_fold(0u64, |sum, m| {
+                        sum.checked_add(m.measurements_v1.then_some(m.local_input_bytes).flatten()?)
+                    })
+                })
+                .flatten(),
+            local_output_chars: (!state.metrics.is_empty())
+                .then(|| {
+                    state.metrics.iter().try_fold(0u64, |sum, m| {
+                        sum.checked_add(
+                            m.measurements_v1
+                                .then_some(m.local_output_chars)
+                                .flatten()?,
+                        )
+                    })
+                })
+                .flatten(),
             has_council,
             pinned: preferences.pinned,
         }
     }
+}
+
+/// A price calculation is not billing. Missing normalized cache counters
+/// are indistinguishable from zero; do not calculate with differentiated
+/// rates unless the relevant buckets are actually reported as nonzero.
+pub(crate) fn calculated_usage_cost(
+    usage: &Usage,
+    price: Option<&crate::config::Price>,
+) -> Option<f64> {
+    let price = price?;
+    if [
+        Some(price.input_per_million),
+        Some(price.output_per_million),
+        price.cached_input_per_million,
+        price.cache_write_per_million,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| !v.is_finite() || v < 0.0)
+    {
+        return None;
+    }
+    if usage.input_tokens > 0
+        && ((price
+            .cached_input_per_million
+            .is_some_and(|p| p != price.input_per_million)
+            && usage.cached_input_tokens == 0)
+            || (price
+                .cache_write_per_million
+                .is_some_and(|p| p != price.input_per_million)
+                && usage.cache_write_tokens == 0))
+    {
+        return None;
+    }
+    if usage
+        .cached_input_tokens
+        .checked_add(usage.cache_write_tokens)?
+        > usage.input_tokens
+    {
+        return None;
+    }
+    usage_cost(usage, Some(price)).filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Count the exact JSON serialization bytes without retaining request data.
+pub(crate) fn serialized_json_bytes(value: &impl Serialize) -> Option<u64> {
+    struct Count(u64);
+    impl Write for Count {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| std::io::Error::other("byte count overflow"))?;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Count(0);
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.0)
 }
 
 pub fn usage_cost(usage: &Usage, price: Option<&crate::config::Price>) -> Option<f64> {
@@ -2012,6 +2231,123 @@ mod tests {
     }
 
     #[test]
+    fn public_metric_only_reports_known_counts_and_provenance() {
+        let mut metric = ResponseMetrics::new(
+            970,
+            500,
+            71,
+            24,
+            48.0,
+            "m".into(),
+            "assistant".into(),
+            Some(0.13),
+            true,
+        );
+        let raw = serde_json::to_value(&metric).unwrap();
+        assert_eq!(raw["input_tokens"], 71);
+        assert_eq!(raw["cost_usd"], 0.13);
+        let visible = metric.public_json();
+        for field in [
+            "input_tokens",
+            "output_tokens",
+            "ttft_ms",
+            "observed_ttft_ms",
+            "tps",
+            "cost_usd",
+            "calculated_cost_usd",
+            "local_input_bytes",
+        ] {
+            assert!(visible[field].is_null(), "{field}: {visible}");
+        }
+        metric.measurements_v1 = true;
+        metric.observed_ttft_ms = Some(1100);
+        metric.request_elapsed_ms = Some(1700);
+        metric.local_input_bytes = Some(440);
+        metric.local_output_chars = Some(30);
+        metric.local_chars_per_second = Some(30.0);
+        let visible = metric.public_json();
+        assert_eq!(visible["ttft_ms"], 1100);
+        assert_eq!(visible["local_input_bytes"], 440);
+        assert_eq!(visible["local_output_chars"], 30);
+        assert_eq!(visible["local_chars_per_second"], 30.0);
+        assert!(visible["output_tokens"].is_null());
+        assert!(visible["tps"].is_null());
+        metric.estimated = false;
+        metric.calculated_cost_usd = Some(0.005);
+        let visible = metric.public_json();
+        assert_eq!(visible["input_tokens"], 71);
+        assert_eq!(visible["output_tokens"], 24);
+        assert!(visible["cached_input_tokens"].is_null());
+        assert!(visible["cost_usd"].is_null());
+        assert_eq!(visible["calculated_cost_usd"], 0.005);
+        assert_eq!(visible["tps"], 48.0);
+    }
+
+    #[test]
+    fn byte_count_exact_and_price_calculation_refuses_unknown_cache_breakdown() {
+        let value = serde_json::json!({"unicode":"Привет! 🌎","escape":"newline\n"});
+        assert_eq!(
+            serialized_json_bytes(&value),
+            Some(serde_json::to_vec(&value).unwrap().len() as u64)
+        );
+        let usage = Usage {
+            input_tokens: 50,
+            output_tokens: 20,
+            ..Default::default()
+        };
+        let mut price = crate::config::Price {
+            input_per_million: 1.0,
+            output_per_million: 2.0,
+            cached_input_per_million: None,
+            cache_write_per_million: None,
+        };
+        let cost = calculated_usage_cost(&usage, Some(&price)).unwrap();
+        assert!((cost - 0.00009).abs() < 1e-12);
+        price.cached_input_per_million = Some(0.1);
+        assert_eq!(calculated_usage_cost(&usage, Some(&price)), None);
+        let usage = Usage {
+            cached_input_tokens: 10,
+            ..usage
+        };
+        assert!(calculated_usage_cost(&usage, Some(&price)).is_some());
+    }
+
+    #[test]
+    fn session_public_aggregates_never_include_partial_estimates() {
+        let mut state = SessionState::default();
+        let mut known = ResponseMetrics::new(
+            100,
+            300,
+            30,
+            10,
+            20.0,
+            "m".into(),
+            "assistant".into(),
+            None,
+            false,
+        );
+        known.measurements_v1 = true;
+        known.local_input_bytes = Some(100);
+        known.local_output_chars = Some(5);
+        known.calculated_cost_usd = Some(0.003);
+        state.metrics.push(known.clone());
+        let meta = SessionMeta::from_state("session", &state, 0, SessionPreferences::default());
+        let public = meta.public_json();
+        assert_eq!(public["input_tokens"], 30);
+        assert_eq!(public["local_input_bytes"], 100);
+        assert_eq!(public["calculated_cost_usd"], 0.003);
+        known.estimated = true;
+        state.metrics.push(known);
+        let meta = SessionMeta::from_state("session", &state, 0, SessionPreferences::default());
+        let public = meta.public_json();
+        assert!(public["input_tokens"].is_null());
+        assert!(public["output_tokens"].is_null());
+        assert!(public["calculated_cost_usd"].is_null());
+        assert_eq!(public["local_input_bytes"], 200);
+        assert_eq!(public["local_output_chars"], 10);
+    }
+
+    #[test]
     fn speed_label_distinguishes_ttft_and_estimated_tokens() {
         let mut metric = super::ResponseMetrics::new(
             1250,
@@ -2024,13 +2360,19 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(metric.tps_text(), "20.0 t/s · TTFT 1.2s");
+        assert_eq!(metric.tps_text(), "Metrics unavailable");
+        metric.measurements_v1 = true;
+        metric.request_elapsed_ms = Some(1000);
+        metric.observed_ttft_ms = Some(1250);
+        assert_eq!(
+            metric.tps_text(),
+            "20.0 output tok/s (request avg) · TTFT 1.2s"
+        );
         metric.estimated = true;
-        assert_eq!(metric.tps_text(), "~20.0 t/s · TTFT 1.2s");
-        metric.decode_ms = 0;
-        assert_eq!(metric.tps_text(), "— t/s · TTFT 1.2s");
+        assert_eq!(metric.tps_text(), "TTFT 1.2s");
+        metric.request_elapsed_ms = None;
         metric.estimated = false;
-        assert_eq!(metric.tps_text(), "— t/s · TTFT 1.2s");
+        assert_eq!(metric.tps_text(), "TTFT 1.2s");
     }
 
     use super::*;
@@ -2562,7 +2904,7 @@ mod tests {
 
     #[test]
     fn metrics_text_uses_ttft_and_omits_output_tokens() {
-        let metrics = ResponseMetrics::new(
+        let mut metrics = ResponseMetrics::new(
             1500,
             400,
             10,
@@ -2573,7 +2915,10 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(metrics.tps_text(), "42.0 t/s · TTFT 1.5s");
+        metrics.measurements_v1 = true;
+        metrics.observed_ttft_ms = Some(1500);
+        metrics.text_tokens_per_second = Some(42.0);
+        assert_eq!(metrics.tps_text(), "42.0 text tok/s · TTFT 1.5s");
     }
 
     #[test]

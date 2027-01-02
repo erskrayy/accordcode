@@ -15,15 +15,16 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   const text = async (label,value) => cdp.evaluate(`(()=>{ const field=[...document.querySelectorAll('#settings-body label')].find(e=>e.firstChild.textContent.trim()===${JSON.stringify(label)});const input=field.querySelector('input,textarea');input.value=${JSON.stringify(value)};input.dispatchEvent(new Event('input'));})()`);
   // Unslop composer regression: the idle control is compact and disabled;
   // valid text enables it, a multiline draft expands it, and clearing restores it.
-  await wait("empty prompt disabled", "document.querySelector('#send-btn').disabled && document.querySelector('#composer').getBoundingClientRect().height <= 60");
+  const idleHeight = await cdp.evaluate("document.querySelector('#composer').getBoundingClientRect().height");
+  await wait("empty prompt disabled", "document.querySelector('#send-btn').disabled && document.querySelector('#composer').getBoundingClientRect().height <= 90");
   await cdp.evaluate(`(()=>{const input=document.querySelector('#prompt-input');input.value='   ';input.dispatchEvent(new Event('input'));})()`);
   await wait("whitespace prompt disabled", "document.querySelector('#send-btn').disabled");
   await cdp.evaluate(`(()=>{const input=document.querySelector('#prompt-input');input.value='Review the fixture';input.dispatchEvent(new Event('input'));})()`);
   await wait("valid prompt enabled", "!document.querySelector('#send-btn').disabled");
   await cdp.evaluate(`(()=>{const input=document.querySelector('#prompt-input');input.value='Line 1\\nLine 2\\nLine 3';input.dispatchEvent(new Event('input'));})()`);
-  await wait("multiline composer expands", "document.querySelector('#composer').getBoundingClientRect().height > 60");
+  await wait("multiline composer expands", `document.querySelector('#composer').getBoundingClientRect().height > ${idleHeight + 10}`);
   await cdp.evaluate(`(()=>{const input=document.querySelector('#prompt-input');input.value='';input.dispatchEvent(new Event('input'));})()`);
-  await wait("cleared prompt compact and disabled again", "document.querySelector('#send-btn').disabled && document.querySelector('#composer').getBoundingClientRect().height <= 60");
+  await wait("cleared prompt compact and disabled again", "document.querySelector('#send-btn').disabled && document.querySelector('#composer').getBoundingClientRect().height <= 90");
   await wait("desktop entry","document.body.classList.contains('desktop')");
   if (await cdp.evaluate("innerWidth >= 761")) {
     await cdp.evaluate("document.querySelector('#sidebar-resize').dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}))");
@@ -57,8 +58,9 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await wait("settings has actual tabs","['work','appearance','agent','usage','connections','mcp','plugins','skills','hooks','trust','help'].every(page=>document.querySelector('#settings-nav [data-page='+page+']'))");
   await capture("settings");
   await cdp.evaluate("document.querySelector('#settings-close').click()");
-  await cdp.evaluate("document.querySelector('#settings-direct').click()");
-  await wait("direct settings open","document.getElementById('settings').open");
+  await wait("no duplicate sidebar settings button","!document.querySelector('#settings-direct')");
+  await cdp.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:',',ctrlKey:true,bubbles:true}))");
+  await wait("settings shortcut opens","document.getElementById('settings').open");
   await cdp.evaluate("document.querySelector('#settings-close').click()");
   await cdp.evaluate("document.querySelector('#project-open').click()");
   await wait("project contextual menu opens","document.querySelector('#project-menu').matches(':popover-open')");
@@ -70,16 +72,13 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await wait("Git branch loaded","document.querySelector('#branch-open').textContent==='desktop-fixture' && !document.querySelector('#branch-open').hidden");
   await page("connections");
   await wait("default connection and model", "document.querySelector('.connection-card strong small')?.textContent === 'Default' && document.querySelector('.connection-card code')?.textContent === 'mock-model'");
-  await wait("desktop provider links resolve only to native actions", "JSON.stringify([...document.querySelectorAll('.connection-tools a')].map(a=>a.getAttribute('href')))===JSON.stringify(['accordcode://connections/new','accordcode://connections/oauth','accordcode://clients'])");
+  await wait("desktop provider links resolve only to native actions", "JSON.stringify([...document.querySelectorAll('.connection-tools a')].map(a=>a.getAttribute('href')))===JSON.stringify(['accordcode://connections/chatgpt','accordcode://connections/new','accordcode://connections/oauth','accordcode://clients'])");
   await capture("connections");
   await cdp.send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:false});
   await wait("narrow provider settings fit", "document.querySelector('#settings').scrollWidth<=391 && document.querySelector('#settings-body').scrollWidth<=document.querySelector('#settings-body').clientWidth+1");
   await capture("connections-narrow");
   await cdp.send("Emulation.setDeviceMetricsOverride", {width:1260,height:760,deviceScaleFactor:1,mobile:false});
-  for (const slug of ["open_code", "default"]) {
-    await cdp.evaluate(`(()=>{const s=document.querySelector('.connection-card select');s.value='${slug}';s.dispatchEvent(new Event('change'));})()`);
-    await wait("saved client header " + slug, `!document.querySelector('#settings').inert && document.querySelector('.connection-card select')?.value === '${slug}'`);
-  }
+  await wait("retired User-Agent controls absent", "!document.querySelector('.connection-card select') && !document.querySelector('#settings-body').textContent.includes('User-Agent')");
   await page("trust");
   await wait("workspace trust details","[...document.querySelectorAll('#settings-body button')].some(b=>b.textContent==='Trust current folder')");
   await click("Trust current folder");
@@ -94,8 +93,8 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await wait("shared light palette","getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()==='#265e90'");
   await capture("appearance-light");
   await cdp.send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:false});
-  await wait("narrow full screen settings fit", "document.querySelector('#settings').clientWidth===390 && document.querySelector('#settings').scrollWidth<=391 && document.querySelector('#settings').scrollHeight<=845");
-  await wait("narrow 48px control", "document.querySelector('#settings-close').getBoundingClientRect().height>=48 && document.querySelector('#settings-nav button').getBoundingClientRect().height>=48");
+  await wait("narrow desktop settings fit", "document.querySelector('#settings').getBoundingClientRect().width<=390 && document.querySelector('#settings').scrollWidth<=391 && document.querySelector('#settings').scrollHeight<=845");
+  await wait("narrow mouse controls remain compact", "document.querySelector('#settings-close').getBoundingClientRect().height>=28 && document.querySelector('#settings-nav button').getBoundingClientRect().height>=28");
   await capture("appearance-narrow");
   await cdp.send("Emulation.setDeviceMetricsOverride", {width:844,height:390,deviceScaleFactor:1,mobile:false});
   await cdp.send("Emulation.setTouchEmulationEnabled",{enabled:true,maxTouchPoints:1});
@@ -106,7 +105,7 @@ export async function settingsSmoke(cdp, waitFor, fixtureSource) {
   await cdp.evaluate("if(window.fixtureTheme)document.documentElement.dataset.theme=window.fixtureTheme;else delete document.documentElement.dataset.theme;delete window.fixtureTheme");
   await wait("winter preference defaults on", "document.querySelector('[name=winter_decorations]')?.checked===true");
   await cdp.evaluate("document.querySelector('[name=winter_decorations]').click();document.querySelector('#settings-save').click()");
-  await wait("winter decorations disabled", "document.documentElement.dataset.season==='none' && !document.querySelector('#settings').open && getComputedStyle(document.querySelector('.winter-weather')).display==='none'");
+  await wait("winter decorations disabled", "document.documentElement.dataset.season==='none' && !document.querySelector('#settings').open && getComputedStyle(document.querySelector('.winter-pixels')).display==='none'");
   await cdp.evaluate("document.querySelector('#settings-open').click()");
   await page("appearance");
   await wait("off preference persisted", "document.querySelector('[name=winter_decorations]')?.checked===false");

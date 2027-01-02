@@ -30,6 +30,17 @@ fn request(
     token: Option<&str>,
     body: Option<&str>,
 ) -> (u16, String) {
+    request_with_headers(port, method, path, token, body, &[])
+}
+
+fn request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -41,6 +52,9 @@ fn request(
     );
     if let Some(token) = token {
         head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("Content-Type: application/json\r\n\r\n");
     stream.write_all(head.as_bytes()).unwrap();
@@ -625,6 +639,126 @@ fn server_health_auth_web_devices_and_limits() {
         assert_eq!(status, 400);
         assert!(!body.contains("fixture-not-a-real-key"));
     }
+    // Actual native preview route: fabricated credentials and provider only.
+    let discover = "/api/v1/desktop/connections/discover";
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/tenant/v1", upstream.local_addr().unwrap());
+    let preview=serde_json::json!({"name":"fixture","base_url":base,"protocol":"open_ai_chat_completions","api_key":"draft-fixture-key"}).to_string();
+    let native = [("X-AccordCode-Native", "model-discovery")];
+    assert_eq!(
+        request_with_headers(port, "POST", discover, None, Some(&preview), &native).0,
+        401
+    );
+    assert_eq!(
+        request_with_headers(
+            port,
+            "POST",
+            discover,
+            Some(device_token),
+            Some(&preview),
+            &native
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        request(port, "POST", discover, Some(token), Some(&preview)).0,
+        403
+    );
+    for header in ["Origin", "Referer", "Sec-Fetch-Site"] {
+        assert_eq!(
+            request_with_headers(
+                port,
+                "POST",
+                discover,
+                Some(token),
+                Some(&preview),
+                &[native[0], (header, "https://evil.invalid")]
+            )
+            .0,
+            403
+        );
+    }
+    let fixture = std::thread::spawn(move || {
+        for (status, body) in [
+            (
+                "200 OK",
+                r#"{"data":[{"id":"model-a","display_name":"Model A"},{"id":"draft-fixture-key"},{"id":"model-b","display_name":"draft-fixture-key"}]}"#,
+            ),
+            ("404 Not Found", r#"{"error":"missing"}"#),
+            ("429 Too Many Requests", r#"{"error":"draft-fixture-key"}"#),
+            ("302 Found", r#"{}"#),
+        ] {
+            let (mut stream, _) = upstream.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut raw = Vec::new();
+            while !raw.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).unwrap();
+                raw.push(byte[0]);
+                assert!(raw.len() < 8192);
+            }
+            let request = String::from_utf8(raw).unwrap();
+            assert!(
+                request.starts_with("GET /tenant/v1/models HTTP/1.1\r\n"),
+                "{request}"
+            );
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer draft-fixture-key\r\n")
+            );
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nLocation: /v1/models\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+        upstream.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            upstream.accept().is_err(),
+            "unexpected fallback or redirect probe"
+        );
+    });
+    let (status, body) =
+        request_with_headers(port, "POST", discover, Some(token), Some(&preview), &native);
+    assert_eq!(status, 200, "{body}");
+    let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({"ok":true,"models":[{"id":"model-a","display_name":"Model A"},{"id":"model-b","display_name":null}]})
+    );
+    for code in ["models_unsupported", "rate_limited", "provider_error"] {
+        let (status, body) =
+            request_with_headers(port, "POST", discover, Some(token), Some(&preview), &native);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"ok":false,"code":code})
+        );
+        assert!(!body.contains("draft-fixture-key"));
+    }
+    fixture.join().unwrap();
+    let (_, body) = request(port, "GET", add_connection, Some(token), None);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["connections"],
+        list["connections"]
+    );
+    let retired = format!("{add_connection}/fixture/user-agent");
+    assert_eq!(
+        request(
+            port,
+            "POST",
+            &retired,
+            Some(token),
+            Some(r#"{"user_agent":"codex"}"#)
+        )
+        .0,
+        404
+    );
     let (status, _) = request(port, "GET", "/api/v1/unknown", Some(token), None);
     assert_eq!(status, 404);
     drop(guard);

@@ -96,7 +96,10 @@ struct PendingProviderOAuth {
     models: Vec<String>,
 }
 
+include!("plan_oauth.rs");
+
 struct AppState {
+    plan_pending: tokio::sync::Mutex<Option<PlanFlow>>,
     oauth_local: bool,
     oauth_pending: tokio::sync::Mutex<Option<PendingProviderOAuth>>,
     harnesses: super::harness::Harnesses,
@@ -598,6 +601,152 @@ fn parse_connection(mut value: Value, editing: bool) -> std::result::Result<NewC
     })
 }
 
+/// A preview is an explicit native/local operation, not a way for a page
+/// or remote agent to cause an authenticated request to an arbitrary host.
+fn parse_discovery(
+    mut value: Value,
+) -> std::result::Result<(NewConnection, Option<ConnectionId>), Resp> {
+    let fields = value
+        .as_object_mut()
+        .ok_or_else(|| bad_request("Expected discovery fields"))?;
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "name" | "base_url" | "protocol" | "api_key" | "profile_id"
+        )
+    }) {
+        return Err(bad_request("Unexpected discovery fields"));
+    }
+    let id = match fields.remove("profile_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(connection_id(&id)?),
+        _ => return Err(bad_request("Invalid profile ID")),
+    };
+    fields.insert("model_ids".into(), json!(["preview"]));
+    Ok((parse_connection(value, true)?, id))
+}
+
+fn discovery_result(code: &'static str) -> Value {
+    json!({"ok":false,"code":code})
+}
+
+fn clean_discovery_label(value: &str, secret: &SecretValue) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.len() <= 256
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        && !std::str::from_utf8(secret.expose())
+            .ok()
+            .is_some_and(|key| !key.is_empty() && value.contains(key))
+}
+
+async fn run_connection_discovery<S: accordcode_domain::SecretStore + 'static>(
+    store: Arc<accordcode_connections::FileConnectionStore<S>>,
+    input: NewConnection,
+    id: Option<ConnectionId>,
+) -> Value {
+    use accordcode_domain::{Auth, ClientProfile, ConnectionProfile};
+    let checked = ConnectionProfile {
+        id: "preview".to_owned().try_into().expect("fixed ID"),
+        name: input.name.clone(),
+        base_url: input.base_url.clone(),
+        protocol: input.protocol,
+        client_profile: ClientProfile::Default,
+        auth: Auth::ApiKey("preview-key".to_owned().try_into().expect("fixed ID")),
+        model_ids: input.model_ids.clone(),
+        headers: Default::default(),
+        model_cache: None,
+    };
+    if accordcode_connections::validate_profile(&checked).is_err() {
+        return discovery_result("invalid_endpoint");
+    }
+    let snapshot = if let Some(id) = &id {
+        let s = store.clone();
+        let id = id.clone();
+        let old = match tokio::task::spawn_blocking(move || s.get(&id)).await {
+            Ok(Ok(Some(old))) if matches!(old.auth, Auth::ApiKey(_)) => old,
+            Ok(Ok(_)) => return discovery_result("invalid_profile"),
+            _ => return discovery_result("secret_unavailable"),
+        };
+        Some(old)
+    } else {
+        None
+    };
+    let same = snapshot
+        .as_ref()
+        .is_some_and(|p| p.base_url == input.base_url && p.protocol == input.protocol);
+    if input.key.is_none() && !same {
+        return discovery_result("key_required");
+    }
+    let lease = if input.key.is_none() {
+        let Some(id) = id else {
+            return discovery_result("key_required");
+        };
+        let s = store.clone();
+        match tokio::task::spawn_blocking(move || s.acquire(&id)).await {
+            Ok(Ok(l)) if snapshot.as_ref() == Some(l.profile()) => Some(l),
+            Ok(Ok(_)) => return discovery_result("profile_changed"),
+            _ => return discovery_result("secret_unavailable"),
+        }
+    } else {
+        None
+    };
+    // Headers and compatibility profile are bound to the reviewed saved
+    // endpoint. Never forward old custom headers to another provider or path.
+    let profile = if same {
+        snapshot.as_ref().expect("same snapshot")
+    } else {
+        &checked
+    };
+    let key = match (&input.key, &lease) {
+        (Some(k), _) => k,
+        (_, Some(l)) => l.secret(),
+        _ => return discovery_result("key_required"),
+    };
+    match accordcode_gateway::fetch_exact_catalog_with_key(
+        &checked.base_url,
+        checked.protocol,
+        profile.client_profile,
+        &profile.headers,
+        key,
+    )
+    .await
+    {
+        Ok((fetch, _)) => {
+            let models = fetch
+                .models
+                .into_iter()
+                .filter(|m| clean_discovery_label(&m.id, key))
+                .filter(|m| {
+                    !profile
+                        .headers
+                        .values()
+                        .any(|v| !v.is_empty() && m.id.contains(v))
+                })
+                .take(1024)
+                .map(|m| {
+                    let name = m.display_name.filter(|v| {
+                        clean_discovery_label(v, key)
+                            && !profile
+                                .headers
+                                .values()
+                                .any(|h| !h.is_empty() && v.contains(h))
+                    });
+                    json!({"id":m.id,"display_name":name})
+                })
+                .collect::<Vec<_>>();
+            if models.is_empty() {
+                discovery_result("empty_catalog")
+            } else {
+                json!({"ok":true,"models":models})
+            }
+        }
+        Err(e) => discovery_result(discovery_failure_code(&e)),
+    }
+}
+
 fn connection_id(value: &str) -> std::result::Result<ConnectionId, Resp> {
     ConnectionId::try_from(value.to_owned()).map_err(accord_error)
 }
@@ -618,6 +767,14 @@ fn discovery_failure_code(error: &AccordError) -> &'static str {
         "timeout"
     } else if message.starts_with("Service unavailable") {
         "unreachable"
+    } else if message.starts_with("Service returned HTTP 429 ") {
+        "rate_limited"
+    } else if message.starts_with("Model list response contained no models") {
+        "empty_catalog"
+    } else if message.starts_with("Use an absolute HTTPS URL")
+        || message.starts_with("Invalid connection URL")
+    {
+        "invalid_endpoint"
     } else if error.kind == ErrorKind::Storage {
         "secret_unavailable"
     } else {
@@ -1027,9 +1184,27 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         if method != hyper::Method::POST {
             return Err(bad_request("Use POST"));
         }
+        if segments
+            .as_slice()
+            .starts_with(&["api", "v1", "desktop", "oauth", "chatgpt"])
+            && (headers
+                .get("x-accordcode-native")
+                .and_then(|v| v.to_str().ok())
+                != Some("chatgpt-oauth")
+                || headers.contains_key("origin")
+                || headers.contains_key("referer")
+                || headers.keys().any(|k| k.as_str().starts_with("sec-fetch-")))
+        {
+            return Err(forbidden(
+                "ChatGPT sign-in requires the native Connections dialog",
+            ));
+        }
         let mut body = read_json(req, 16 * 1024).await?;
         let parts = segments.as_slice();
         match parts {
+            ["api", "v1", "desktop", "oauth", "chatgpt", action] => {
+                return plan_oauth(&state, action, body).await;
+            }
             ["api", "v1", "desktop", "oauth", "openrouter", "begin"] => {
                 let obj = body
                     .as_object_mut()
@@ -1389,11 +1564,32 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 let list = store.list()?.into_iter().map(|p| json!({
                     "id": p.id.as_str(), "name": p.name, "base_url": p.base_url, "protocol": p.protocol,
                     "model_ids": p.model_ids, "active": active.as_ref() == Some(&p.id),
-                    "editable": matches!(p.auth,accordcode_domain::Auth::ApiKey(_))
+                    "editable": matches!(p.auth,accordcode_domain::Auth::ApiKey(_)),
+                    "auth_kind":accordcode_gateway::plan_lease::kind(&p.auth),
+                    "signed_in":accordcode_gateway::plan_lease::signed_in(&p.auth)
                 })).collect::<Vec<_>>();
                 Ok::<Value, AccordError>(json!({"connections":list,"active_connection":active.map(|id|id.as_str().to_owned())}))
             }).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not load connections"))?.map_err(accord_error)?;
             Ok(json_response(StatusCode::OK, output))
+        }
+        ["api", "v1", "desktop", "connections", "discover"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            if !state.oauth_local
+                || headers
+                    .get("x-accordcode-native")
+                    .and_then(|v| v.to_str().ok())
+                    != Some("model-discovery")
+                || headers.contains_key("origin")
+                || headers.contains_key("referer")
+                || headers.keys().any(|k| k.as_str().starts_with("sec-fetch-"))
+            {
+                return Err(forbidden(
+                    "Model discovery requires the native Connections dialog on the local administrator server",
+                ));
+            }
+            let (input, id) = parse_discovery(read_json(req, 20 * 1024).await?)?;
+            let result = run_connection_discovery(state.platform.store.clone(), input, id).await;
+            Ok(json_response(StatusCode::OK, result))
         }
         ["api", "v1", "desktop", "connections", id] if method == hyper::Method::PUT => {
             caller.require_admin()?;
@@ -1409,40 +1605,21 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             }).await.map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR,"storage","Could not update connection"))?.map_err(accord_error)?;
             Ok(json_response(StatusCode::OK, output))
         }
-        ["api", "v1", "desktop", "connections", id, "user-agent"]
-            if method == hyper::Method::POST =>
-        {
-            caller.require_admin()?;
-            let id = connection_id(id)?;
-            let body = read_json(req, 1024).await?;
-            let preset = body["user_agent"]
-                .as_str()
-                .ok_or_else(|| accord_error(AccordError::invalid("Expected user_agent preset")))?
-                .to_owned();
-            let store = Arc::clone(&state.platform.store);
-            let saved = tokio::task::spawn_blocking(move || {
-                crate::connections::set_user_agent(&store, &id, &preset)
-            })
-            .await
-            .map_err(|_| {
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "storage",
-                    "Could not update User-Agent",
-                )
-            })?
-            .map_err(accord_error)?;
-            Ok(json_response(
-                StatusCode::OK,
-                json!({"id":saved.profile.id.as_str(),"user_agent":saved.profile.user_agent_preset()}),
-            ))
-        }
         ["api", "v1", "desktop", "connections", id, "activate"]
             if method == hyper::Method::POST =>
         {
             caller.require_admin()?;
             let id = connection_id(id)?;
             let store = Arc::clone(&state.platform.store);
+            if store
+                .get(&id)
+                .map_err(accord_error)?
+                .is_some_and(|p| matches!(p.auth, accordcode_domain::Auth::ChatGptPlan(_)))
+            {
+                accordcode_gateway::refresh_catalog(store.clone(), &id)
+                    .await
+                    .map_err(accord_error)?;
+            }
             let active_id = id.as_str().to_owned();
             tokio::task::spawn_blocking(move || store.select_connection(&id))
                 .await
@@ -1463,15 +1640,20 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             caller.require_admin()?;
             let id = connection_id(id)?;
             let store = Arc::clone(&state.platform.store);
-            let lease = tokio::task::spawn_blocking(move || store.acquire(&id))
-                .await
-                .map_err(|_| {
-                    error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "storage",
-                        "Could not read connection credential",
-                    )
-                })?;
+            if store
+                .get(&id)
+                .map_err(accord_error)?
+                .is_some_and(|p| matches!(p.auth, accordcode_domain::Auth::ChatGptPlan(_)))
+            {
+                let output = match accordcode_gateway::refresh_catalog(store.clone(), &id).await {
+                    Ok(f) => {
+                        json!({"ok":true,"code":"ok","models":f.models.iter().map(|m|&m.id).collect::<Vec<_>>(),"missing_models":[]})
+                    }
+                    Err(e) => json!({"ok":false,"code":discovery_failure_code(&e)}),
+                };
+                return Ok(json_response(StatusCode::OK, output));
+            }
+            let lease = accordcode_gateway::plan_lease::acquire(&store, &id).await;
             let lease = match lease {
                 Ok(lease) => lease,
                 Err(error) => {
@@ -1578,7 +1760,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                     }
                     json_response(
                         StatusCode::OK,
-                        json!({"sessions": sessions, "archived": archived}),
+                        json!({"sessions":sessions.iter().map(|m|m.public_json()).collect::<Vec<_>>(), "archived": archived}),
                     )
                 })
                 .map_err(accord_error)
@@ -1592,7 +1774,10 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .platform
                 .create_session(name, connection_id, model)
                 .map(|(id, meta)| {
-                    json_response(StatusCode::CREATED, json!({"id": id, "session": meta}))
+                    json_response(
+                        StatusCode::CREATED,
+                        json!({"id": id, "session": meta.public_json()}),
+                    )
                 })
                 .map_err(accord_error)
         }
@@ -1667,7 +1852,10 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .sessions
                 .metadata(&transcript)
                 .map_err(accord_error)?;
-            Ok(json_response(StatusCode::OK, json!({"session":meta})))
+            Ok(json_response(
+                StatusCode::OK,
+                json!({"session":meta.public_json()}),
+            ))
         }
         ["api", "v1", "sessions", id] if method == hyper::Method::GET => {
             check_id(id)?;
@@ -2252,9 +2440,12 @@ fn openapi_spec() -> Value {
                         "model": {"type": "string"},
                         "turns": {"type": "integer"},
                         "first_message": {"type": "string"},
-                        "input_tokens": {"type": "integer"},
-                        "output_tokens": {"type": "integer"},
-                        "cost_usd": {"type": "number"},
+                        "input_tokens": {"type": ["integer","null"]},
+                        "output_tokens": {"type": ["integer","null"]},
+                        "cost_usd": {"type": ["number","null"], "description":"Authoritative monetary charge. Null when not reported by provider."},
+                        "calculated_cost_usd": {"type": ["number","null"], "description":"Calculated from provider-reported usage and explicit price; not a provider bill."},
+                        "local_input_bytes": {"type": ["integer","null"]},
+                        "local_output_chars": {"type": ["integer","null"]},
                         "cost_known": {"type": "boolean"},
                         "has_council": {"type": "boolean"},
                         "pinned": {"type": "boolean"},
@@ -2307,8 +2498,8 @@ fn openapi_spec() -> Value {
             "/desktop/mcp/test":{"post":{"summary":"Explicitly launch the confirmed current revision of an MCP stdio server and list tools (admin)","responses":{"200":{"description":"Discovered tools"},"400":{"description":"Configuration or discovery failed"}}}},
             "/models": {"get": {"summary": "Configured models without secrets", "responses": {"200": {"description": "OK"}, "401": {"description": "Unauthorized"}}}},
             "/desktop/connections": {"get":{"summary":"List editable connection metadata (administrator only; no secrets)","responses":{"200":{"description":"OK"}}},"post": {"summary": "Create API connection in secure local vault (administrator only; never returns credentials)", "responses": {"201": {"description":"Created"}, "400": {"description":"Invalid request"}, "403":{"description":"Administrator required"}}}},
+            "/desktop/connections/discover": {"post":{"summary":"Preview provider models without saving credentials or connection metadata (native local administrator only)","responses":{"200":{"description":"Sanitized list of model IDs and optional display names, or failure code"},"400":{"description":"Invalid discovery form"},"401":{"description":"Unauthorized"},"403":{"description":"Local native administrator required"}}}},
             "/desktop/connections/{id}": {"put":{"summary":"Edit connection metadata and optionally replace API key (administrator only)","responses":{"200":{"description":"Updated"}}}},
-            "/desktop/connections/{id}/user-agent": {"post":{"summary":"Set User-Agent compatibility preset (administrator only)","responses":{"200":{"description":"OK"}}}},
             "/desktop/connections/{id}/activate": {"post":{"summary":"Activate saved connection (administrator only)","responses":{"200":{"description":"OK"}}}},
             "/desktop/connections/{id}/test": {"post":{"summary":"Read-only provider model discovery (no inference; administrator only)","responses":{"200":{"description":"Sanitized verification result"}}}},
             "/sessions": {
@@ -2502,6 +2693,7 @@ pub async fn run(options: ServerOptions) -> Result<()> {
     let state = Arc::new(AppState {
         oauth_local: options.host.is_loopback(),
         oauth_pending: tokio::sync::Mutex::new(None),
+        plan_pending: tokio::sync::Mutex::new(None),
         harnesses: super::harness::Harnesses::new(options.host.is_loopback()),
         platform,
         admin_token_hash: hash_token(&token),
@@ -2797,6 +2989,132 @@ mod connection_edit_tests {
         assert!(connection_id("../secret").is_err());
         assert!(connection_id("test_123").is_ok());
     }
+    #[derive(Default)]
+    struct PreviewVault(std::sync::Mutex<std::collections::HashMap<SecretRef, SecretValue>>);
+    impl accordcode_domain::SecretStore for PreviewVault {
+        fn read(&self, id: &SecretRef) -> Result<Option<SecretValue>> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|key| SecretValue::from_bytes(key.expose().to_vec()))
+                .transpose()
+        }
+        fn write(&self, id: &SecretRef, key: &SecretValue) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(id.clone(), SecretValue::from_bytes(key.expose().to_vec())?);
+            Ok(())
+        }
+        fn delete(&self, id: &SecretRef) -> Result<()> {
+            self.0.lock().unwrap().remove(id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_stored_credentials_are_bound_to_exact_saved_endpoint_and_protocol() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Isolated fixture keyring, no OS/user credentials.
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            accordcode_connections::FileConnectionStore::open(
+                temp.path().join("store"),
+                PreviewVault::default(),
+            )
+            .unwrap(),
+        );
+        let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/tenant/v1", provider.local_addr().unwrap());
+        let other = format!("http://{}/other/v1", provider.local_addr().unwrap());
+        let key = SecretValue::from_bytes(b"saved-preview-key".to_vec()).unwrap();
+        let saved = store
+            .create(
+                "Saved".into(),
+                base.clone(),
+                ApiProtocol::OpenAiChatCompletions,
+                vec!["saved-model".into()],
+                &key,
+            )
+            .unwrap();
+        let mut profile = saved.profile;
+        profile
+            .headers
+            .insert("X-Custom".into(), "stored-secret-header".into());
+        store
+            .edit_if_current(&store.get(&profile.id).unwrap().unwrap(), &profile, None)
+            .unwrap();
+        let id = profile.id.clone();
+        let form = |url: &str, protocol: &str, key: Option<&str>| {
+            let mut value = json!({"name":"Preview","base_url":url,"protocol":protocol,"profile_id":id.as_str()});
+            if let Some(key) = key {
+                value["api_key"] = json!(key);
+            }
+            parse_discovery(value).ok().unwrap()
+        };
+        let (input, idarg) = form(&other, "open_ai_chat_completions", None);
+        assert_eq!(
+            run_connection_discovery(store.clone(), input, idarg).await,
+            discovery_result("key_required")
+        );
+        let (input, idarg) = form(&base, "anthropic_messages", None);
+        assert_eq!(
+            run_connection_discovery(store.clone(), input, idarg).await,
+            discovery_result("key_required")
+        );
+        let worker = tokio::spawn(async move {
+            for (path, key, custom) in [
+                ("/tenant/v1/models", "saved-preview-key", true),
+                ("/other/v1/models", "new-preview-key", false),
+            ] {
+                let (mut sock, _) = provider.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    bytes.push(sock.read_u8().await.unwrap());
+                    assert!(bytes.len() < 8192);
+                }
+                let data = String::from_utf8(bytes).unwrap();
+                assert!(data.starts_with(&format!("GET {path} ")));
+                assert!(
+                    data.to_ascii_lowercase()
+                        .contains(&format!("authorization: bearer {key}\r\n"))
+                );
+                assert_eq!(
+                    data.to_ascii_lowercase()
+                        .contains("x-custom: stored-secret-header"),
+                    custom
+                );
+                let body = r#"{"data":[{"id":"model","display_name":"stored-secret-header"}]}"#;
+                sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let (input, idarg) = form(&base, "open_ai_chat_completions", None);
+        let actual = run_connection_discovery(store.clone(), input, idarg).await;
+        assert_eq!(
+            actual,
+            json!({"ok":true,"models":[{"id":"model","display_name":null}]})
+        );
+        let (input, idarg) = form(&other, "open_ai_chat_completions", Some("new-preview-key"));
+        assert_eq!(
+            run_connection_discovery(store.clone(), input, idarg).await["ok"],
+            true
+        );
+        worker.await.unwrap();
+        let lease = store.acquire(&id).unwrap();
+        assert_eq!(lease.profile().base_url, base);
+        assert_eq!(lease.profile().model_ids, ["saved-model"]);
+        assert_eq!(lease.secret().expose(), b"saved-preview-key");
+    }
+
     #[test]
     fn discovery_diagnostics_do_not_forward_untrusted_message() {
         for (message, code) in [

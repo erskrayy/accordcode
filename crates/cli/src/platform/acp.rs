@@ -430,7 +430,8 @@ fn acp_tool_id(prompt_id: &str, value: &Value, field: &str) -> String {
 
 fn tool_kind(name: &str) -> &'static str {
     match name {
-        "read_file" | "glob" | "list" | "grep" => "read",
+        "read_file" | "read_files" | "file_outline" | "file_stat" | "git_inspect" | "glob"
+        | "list" | "grep" => "read",
         "edit_file" | "write_file" | "apply_patch" | "delete_file" | "move_file" => "edit",
         "bash" => "execute",
         "web_search" | "web_fetch" => "fetch",

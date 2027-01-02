@@ -62,6 +62,12 @@ Endpoints (all under `/api/v1`, versioned; full schema at
 
 Session detail returns metadata even for archived sessions. Archiving does not delete messages or snapshots. An active generation must stop before its session can be archived; restore an archived session before sending. Reading an old transcript from a different folder is supported, but resuming requires opening its original workspace so tools operate on the correct project.
 
+### Measured usage and local units
+
+The API exposes nullable exact provider token counts; missing provider usage is never synthesized from character counts. In historical sessions, unknown totals remain null instead of zero or estimated numbers. `context.used_tokens` refers only to the last matching provider-reported input and output, while `limit_tokens` requires a provider model catalog limit. `configured_limit_tokens` is the explicit safety budget, not the model's verified limit. `local_history_bytes` is the UTF-8 length of the local normalized history JSON.
+
+`local_input_bytes` and `local_output_chars` are measured normalized request bytes and received response text characters; they do not represent provider tokens. `observed_ttft_ms`, `request_elapsed_ms`, `text_tokens_per_second`, and `local_chars_per_second` are measured when available. `tps` is a request-average rate from reported output tokens and measured elapsed time, not pure decoding throughput. Missing values are null. No tokenizer-dependent guess is presented as exact. `calculated_cost_usd` (or `calculated_total_usd` for a session aggregate) is a calculation from explicitly configured pricing and reported usage, not provider billing; the charge fields `cost_usd` / `total_usd` are null if not available. Internal safety estimates remain private and continue to protect context and budgets.
+
 ### Modes, permissions and streaming
 
 `mode` values: `plan` (read-only), `write` (confirm tool writes and `bash` via

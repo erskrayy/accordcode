@@ -43,10 +43,14 @@ export interface SessionMeta {
   model: string;
   turns: number;
   first_message: string;
-  input_tokens: number;
-  output_tokens: number;
-  cached_input_tokens: number;
-  cost_usd: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cached_input_tokens: number | null;
+  cost_usd: number | null;
+  calculated_cost_usd?: number | null;
+  local_input_bytes?: number | null;
+  local_output_chars?: number | null;
+  usage_complete?: boolean;
   cost_known: boolean;
   has_council: boolean;
   pinned: boolean;
@@ -74,8 +78,23 @@ export interface SessionDetail {
   turn: number;
   messages: SessionMessage[];
   todos: unknown[];
-  cost: { input_tokens: number; output_tokens: number; cached_input_tokens: number; total_usd: number; known: boolean };
-  context: { used_tokens: number | null; limit_tokens: number | null; estimated: boolean };
+  cost: {
+    input_tokens: number | null;
+    output_tokens: number | null;
+    cached_input_tokens: number | null;
+    total_usd: number | null;
+    known: boolean;
+    calculated_total_usd?: number | null;
+    local_input_bytes?: number | null;
+    local_output_chars?: number | null;
+  };
+  context: {
+    used_tokens: number | null;
+    limit_tokens: number | null;
+    estimated: boolean;
+    configured_limit_tokens?: number | null;
+    local_history_bytes?: number | null;
+  };
   running: { prompt_id: string; mode: string; started_at: number } | null;
 }
 

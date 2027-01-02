@@ -130,6 +130,7 @@ fn basic_refresh_keeps_extended_metadata_only_for_unchanged_models() {
     let cache = ModelCache {
         fetched_at: 5,
         models: vec![ModelInfo {
+            display_name: None,
             id: "fixture".into(),
             context_window: None,
             price_in: None,
@@ -166,6 +167,7 @@ fn catalog_is_atomic_survives_restart_and_invalidates_on_endpoint_change() {
     let cache = ModelCache {
         fetched_at: 5,
         models: vec![ModelInfo {
+            display_name: None,
             id: model.clone(),
             context_window: None,
             price_in: None,
@@ -824,6 +826,31 @@ fn metadata_backup_rejects_symlinks_and_invalid_documents() {
 }
 
 #[test]
+fn legacy_user_agent_metadata_remains_backup_compatible() {
+    let source_dir = TestDirectory::new();
+    let target_dir = TestDirectory::new();
+    let source = FileConnectionStore::open(source_dir.data(), FakeSecretStore::default()).unwrap();
+    let mut profile = create(&source, FIRST);
+    profile
+        .headers
+        .insert("user-Agent".into(), "codex_cli_rs (AccordCode)".into());
+    source.save(&profile, None).unwrap();
+    let backup = source_dir.0.join("legacy.json");
+    source.backup(&backup).unwrap();
+    let bytes = fs::read(&backup).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains(std::str::from_utf8(FIRST).unwrap()));
+    let target = FileConnectionStore::open(target_dir.data(), FakeSecretStore::default()).unwrap();
+    target.restore(&backup).unwrap();
+    let restored = target.list().unwrap().remove(0);
+    assert_eq!(restored.headers, profile.headers);
+    assert!(!restored.has_custom_headers());
+    assert!(
+        target.acquire(&restored.id).is_err(),
+        "no key exported to restored metadata"
+    );
+}
+
+#[test]
 fn metadata_backup_rejects_custom_headers() {
     let directory = TestDirectory::new();
     let secrets = FakeSecretStore::default();
@@ -1012,4 +1039,125 @@ fn conditional_connection_edit_keeps_key_and_rejects_stale_updates() {
         SECOND
     );
     assert!(store.edit_if_current(&saved, &changed, None).is_err());
+}
+
+#[test]
+fn chatgpt_registration_records_are_scoped_nonexportable_and_unusable_as_api_keys() {
+    let dir = TestDirectory::new();
+    let vault = FakeSecretStore::default();
+    let store = FileConnectionStore::open(dir.data(), vault.clone()).unwrap();
+    let api = create(&store, FIRST);
+    store.select_connection(&api.id).unwrap();
+    let a: ConnectionId = "acctA".to_owned().try_into().unwrap();
+    let b: ConnectionId = "acctB".to_owned().try_into().unwrap();
+    // Opaque fixtures for the store boundary; OIDC exchange tests use signed tokens.
+    let pa = store
+        .set_plan_record(
+            &a,
+            None,
+            "A".into(),
+            vec!["one".into()],
+            true,
+            &key(b"recordA"),
+        )
+        .unwrap();
+    let pb = store
+        .set_plan_record(
+            &b,
+            None,
+            "B".into(),
+            vec!["two".into()],
+            true,
+            &key(b"recordB"),
+        )
+        .unwrap();
+    assert_eq!(store.selected_connection().unwrap(), Some(api.id.clone()));
+    assert_eq!(store.plan_record(&a).unwrap().1.expose(), b"recordA");
+    assert_eq!(store.plan_record(&b).unwrap().1.expose(), b"recordB");
+    assert!(store.acquire(&a).is_err());
+    assert!(store.put(&pa).is_err());
+    assert!(store.delete(&a).is_err());
+    let mut substitute = pa.clone();
+    if let Auth::ChatGptPlan(reference) = &pa.auth {
+        substitute.auth = Auth::ApiKey(reference.clone());
+    }
+    assert!(validate_profile(&substitute).is_err());
+    let mut redirected = pa.clone();
+    redirected.base_url = "https://attacker.invalid/".into();
+    assert!(validate_profile(&redirected).is_err());
+    let backup = dir.0.join("meta.json");
+    store.backup(&backup).unwrap();
+    let text = fs::read_to_string(backup).unwrap();
+    assert!(!text.contains("acctA") && !text.contains("acctB") && !text.contains("recordA"));
+    assert!(text.contains(api.id.as_str()));
+    store.refresh_plan_record(&pa, &key(b"renewedA")).unwrap();
+    assert_eq!(store.plan_record(&a).unwrap().1.expose(), b"renewedA");
+    assert_eq!(store.plan_record(&b).unwrap().1.expose(), b"recordB");
+    store.select_connection(&a).unwrap();
+    let out = store
+        .set_plan_record(
+            &a,
+            Some(&pa.auth),
+            "A".into(),
+            vec![],
+            false,
+            &key(b"retainedRegistration"),
+        )
+        .unwrap();
+    assert!(store.selected_connection().unwrap().is_none());
+    assert!(
+        store
+            .set_plan_record(
+                &a,
+                Some(&pa.auth),
+                "A".into(),
+                vec![],
+                true,
+                &key(b"staleCallback")
+            )
+            .is_err()
+    );
+    assert!(store.refresh_plan_record(&pa, &key(b"oldRefresh")).is_err());
+    assert_eq!(store.get(&b).unwrap(), Some(pb));
+    assert_ne!(pa.auth, out.auth);
+    assert_eq!(store.acquire(&api.id).unwrap().secret().expose(), FIRST);
+}
+
+#[test]
+fn chatgpt_host_identifier_is_stable_across_reopen_and_never_follows_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = TestDirectory::new();
+    let store = FileConnectionStore::open(dir.data(), FakeSecretStore::default()).unwrap();
+    let host = "urn:uuid:7260ada1-9cfc-4251-884a-f93d36d676ad";
+    let next = "urn:uuid:459e8d85-54a5-4e31-b68d-33529ebb2026";
+    assert_eq!(store.plan_host_id(host).unwrap(), host);
+    assert_eq!(store.plan_host_id(next).unwrap(), host);
+    let path = dir.data().join(".chatgpt-host");
+    fs::remove_file(&path).unwrap();
+    symlink(dir.0.join("missing"), path).unwrap();
+    assert!(store.plan_host_id(next).is_err());
+}
+
+#[test]
+fn chatgpt_refresh_lock_serializes_only_the_same_registration_across_instances() {
+    let dir = TestDirectory::new();
+    let vault = FakeSecretStore::default();
+    let a = FileConnectionStore::open(dir.data(), vault.clone()).unwrap();
+    let b = FileConnectionStore::open(dir.data(), vault).unwrap();
+    let one: ConnectionId = "one".to_owned().try_into().unwrap();
+    let two: ConnectionId = "two".to_owned().try_into().unwrap();
+    let first = a.plan_lock(&one).unwrap();
+    let _independent = b.plan_lock(&two).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let join = std::thread::spawn(move || {
+        let _next = b.plan_lock(&one).unwrap();
+        tx.send(()).unwrap();
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(100))
+            .is_err()
+    );
+    drop(first);
+    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    join.join().unwrap();
 }

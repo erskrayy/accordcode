@@ -102,6 +102,8 @@ pub enum ClientProfile {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Auth {
     ApiKey(SecretRef),
+    /// Per-user ChatGPT plan OAuth registration held in the local secure store.
+    ChatGptPlan(SecretRef),
 }
 
 /// Explicit prices in USD per million tokens. Missing fields stay unknown.
@@ -155,6 +157,8 @@ impl ModelMetadata {
 pub struct ModelInfo {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_in: Option<f64>,
@@ -186,49 +190,23 @@ pub struct ConnectionProfile {
     pub model_cache: Option<ModelCache>,
 }
 
-// Only fixed, public compatibility strings may travel in a metadata backup.
-const USER_AGENTS: [(&str, &str); 3] = [
-    ("codex", "codex_cli_rs (AccordCode)"),
-    ("claude_code", "claude-cli (AccordCode)"),
-    ("open_code", "opencode (AccordCode)"),
-];
+/// Recognize only the retired built-in compatibility labels. Older metadata
+/// stays readable and backup-compatible, but these historical values are
+/// ignored for outbound requests. All other explicitly saved headers retain
+/// their original behavior and values.
+pub fn is_retired_user_agent_header(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("user-agent")
+        && matches!(
+            value,
+            "codex_cli_rs (AccordCode)" | "claude-cli (AccordCode)" | "opencode (AccordCode)"
+        )
+}
 
 impl ConnectionProfile {
-    pub fn user_agent_preset(&self) -> &'static str {
-        let Some((_, value)) = self
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-        else {
-            return "default";
-        };
-        USER_AGENTS
-            .iter()
-            .find(|(_, ua)| *ua == value)
-            .map_or("custom", |(name, _)| name)
-    }
-
     pub fn has_custom_headers(&self) -> bool {
-        !self.headers.is_empty()
-            && (self.headers.len() != 1 || matches!(self.user_agent_preset(), "default" | "custom"))
-    }
-
-    pub fn set_user_agent_preset(&mut self, preset: &str) -> Result<()> {
-        if self.user_agent_preset() == "custom" {
-            return Err(AccordError::invalid(
-                "Remove the custom User-Agent before choosing a preset",
-            ));
-        }
-        let value = USER_AGENTS.iter().find(|(name, _)| *name == preset);
-        if preset != "default" && value.is_none() {
-            return Err(AccordError::invalid("Unknown User-Agent preset"));
-        }
         self.headers
-            .retain(|key, _| !key.eq_ignore_ascii_case("user-agent"));
-        if let Some((_, ua)) = value {
-            self.headers.insert("user-agent".into(), (*ua).into());
-        }
-        Ok(())
+            .iter()
+            .any(|(name, value)| !is_retired_user_agent_header(name, value))
     }
 }
 

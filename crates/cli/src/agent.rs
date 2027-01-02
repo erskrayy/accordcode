@@ -216,7 +216,7 @@ pub fn system_prompt(cwd: &str, extra: Option<&str>, trusted: bool) -> String {
          Use the available tools to inspect and modify files. Prefer read_file with line ranges over dumping whole files.\n\
          Search before reading; limit command output, batch independent searches, and avoid redundant tool calls.\n\
          Run focused tests first and expand when needed. Preserve failures and complete the user's task.\n\
-         Use apply_patch for coordinated exact replacements across files. Use edit_file for targeted search-replace changes; use write_file only for new files or intentional full rewrites, and delete_file/move_file for removing or renaming files.\n\
+         Use read_files for several ordinary file ranges, file_outline to locate declaration lines, file_stat for exact artifacts and hashes, grep with regex=true for regex searches, and git_inspect for any version-control inspection (never change history). Verify heuristic outlines by reading exact lines. Use apply_patch for coordinated exact replacements across files. Use edit_file for targeted search-replace changes; use write_file only for new files or intentional full rewrites, and delete_file/move_file for removing or renaming files.\n\
          Use list to inspect directory structure and todo_write to track a concise task list.\n\
          Tool calls must follow the provided JSON schemas. Continue working until the task is complete, then answer clearly.\n\
          Give short, natural progress updates only at meaningful transitions. The interface already shows tool activity; do not restate every command. Lead the final answer with the concrete result or blocker, use concise Markdown when helpful, and include only relevant diagnostics or next steps. Never ask the user to paste passwords, private keys or tokens into chat or put them in the project; use a supported, explicitly approved credential mechanism instead."
@@ -436,7 +436,14 @@ fn request_history(messages: &[Message]) -> Vec<Message> {
     history
 }
 
-const LOCAL_READS: [&str; 4] = ["read_file", "glob", "grep", "list"];
+const LOCAL_READS: [&str; 6] = [
+    "read_file",
+    "read_files",
+    "file_outline",
+    "glob",
+    "grep",
+    "list",
+];
 
 fn scout_task(input: &Value) -> Result<&str> {
     input["task"]
@@ -775,12 +782,7 @@ pub async fn run(
         if ratio >= 0.8 && !warned_80 {
             warned_80 = true;
             events(AgentEvent::Notice {
-                text: format!(
-                    "Context is at {:.0}% ({}/{} estimated tokens). Use /compact or /clear soon.",
-                    ratio * 100.0,
-                    estimated_context,
-                    context_window
-                ),
+                text: "Context may be near its limit. Use /compact or /clear soon.".into(),
                 tone: crate::tui_theme::Tone::Warning,
             })?;
         }
@@ -882,11 +884,14 @@ pub async fn run(
             temperature: run.temperature,
             reasoning_effort: run.config.reasoning_effort,
         };
-        let started = Instant::now();
+        let mut local_input_bytes = crate::session::serialized_json_bytes(&request);
+        let mut started = Instant::now();
         let mut first_token: Option<Instant> = None;
-        let mut last_token: Option<Instant> = None;
         let mut output_chars = 0u64;
         let mut observed_first = None::<Instant>;
+        let mut observed_last = None::<Instant>;
+        let mut saw_reasoning = false;
+        let mut saw_tools = false;
         let mut text_rate = crate::session::StreamRate::default();
         let mut reasoning_rate = crate::session::StreamRate::default();
         let mut usage_from_gateway: Option<Usage> = None;
@@ -910,12 +915,12 @@ pub async fn run(
                                 let now = Instant::now();
                                 if !delta.is_empty() {
                                     observed_first.get_or_insert(now);
+                                    observed_last = Some(now);
                                 }
                                 text_rate.observe(&delta, now);
                                 if first_token.is_none() {
                                     first_token = Some(now);
                                 }
-                                last_token = Some(now);
                                 output_chars =
                                     output_chars.saturating_add(delta.chars().count() as u64);
                                 text.push_str(&delta);
@@ -923,11 +928,14 @@ pub async fn run(
                             }
                             StreamEvent::VendorReasoningDelta { text: delta } => {
                                 let now = Instant::now();
-                                observed_first.get_or_insert(now);
+                                saw_reasoning = true;
+                                if !delta.is_empty() {
+                                    observed_first.get_or_insert(now);
+                                    observed_last = Some(now);
+                                }
                                 if first_token.is_none() {
                                     first_token = Some(now);
                                 }
-                                last_token = Some(now);
                                 reasoning_rate.observe(&delta, now);
                                 output_chars =
                                     output_chars.saturating_add(delta.chars().count() as u64);
@@ -937,13 +945,16 @@ pub async fn run(
                             }
                             StreamEvent::ReasoningDelta { text: delta, .. } => {
                                 let now = Instant::now();
-                                observed_first.get_or_insert(now);
+                                saw_reasoning = true;
+                                if !delta.is_empty() {
+                                    observed_first.get_or_insert(now);
+                                    observed_last = Some(now);
+                                }
                                 if first_token.is_none() {
                                     first_token = Some(now);
                                 }
-                                last_token = Some(now);
-                                // Empty vendor-private activity markers update latency
-                                // but do not constitute a warning or stored thought.
+                                // Empty vendor-private activity markers prevent fallback,
+                                // but never count as observed output or stored thought.
                                 if !delta.is_empty() {
                                     reasoning_rate.observe(&delta, now);
                                     output_chars =
@@ -958,11 +969,10 @@ pub async fn run(
                                 name,
                             } => {
                                 let now = Instant::now();
-                                observed_first.get_or_insert(now);
+                                saw_tools = true;
                                 if first_token.is_none() {
                                     first_token = Some(now);
                                 }
-                                last_token = Some(now);
                                 let entry = tool_calls.entry(block_index).or_insert_with(|| {
                                     (String::new(), String::new(), String::new())
                                 });
@@ -984,11 +994,11 @@ pub async fn run(
                                 let now = Instant::now();
                                 if !partial_json.is_empty() {
                                     observed_first.get_or_insert(now);
+                                    observed_last = Some(now);
                                 }
                                 if first_token.is_none() {
                                     first_token = Some(now);
                                 }
-                                last_token = Some(now);
                                 let entry = tool_calls.entry(block_index).or_insert_with(|| {
                                     (String::new(), String::new(), String::new())
                                 });
@@ -1049,7 +1059,15 @@ pub async fn run(
             run.model.model_id = id;
             request.model = run.model.clone();
             context_window = window.max(1000);
+            local_input_bytes = crate::session::serialized_json_bytes(&request);
+            started = Instant::now();
+            usage_from_gateway = None;
+            observed_first = None;
+            observed_last = None;
+            saw_reasoning = false;
+            saw_tools = false;
         };
+        let request_elapsed_ms = started.elapsed().as_millis() as u64;
         if deepseek_turn.mode() == accordcode_gateway::DeepSeekReplayMode::Compatibility
             && !compatibility_notice
         {
@@ -1098,17 +1116,17 @@ pub async fn run(
             reasoning_tokens: None,
             cache_write_tokens: 0,
         });
-        let ttft_ms = first_token
+        let ttft_ms = observed_first
             .map(|time| time.saturating_duration_since(started).as_millis() as u64)
-            .unwrap_or_else(|| started.elapsed().as_millis() as u64);
-        let decode_ms = match (first_token, last_token) {
+            .unwrap_or(0);
+        let decode_ms = match (observed_first, observed_last) {
             (Some(first), Some(last)) if last > first => {
                 last.duration_since(first).as_millis() as u64
             }
             _ => 0,
         };
-        let tps = if decode_ms > 0 {
-            usage.output_tokens as f64 / (decode_ms as f64 / 1000.0)
+        let tps = if !estimated && request_elapsed_ms >= 100 {
+            usage.output_tokens as f64 / (request_elapsed_ms as f64 / 1000.0)
         } else {
             0.0
         };
@@ -1131,14 +1149,29 @@ pub async fn run(
         metrics.reasoning_tokens = usage.reasoning_tokens;
         metrics.observed_ttft_ms =
             observed_first.map(|time| time.saturating_duration_since(started).as_millis() as u64);
+        metrics.measurements_v1 = true;
+        metrics.request_elapsed_ms = Some(request_elapsed_ms);
+        metrics.local_input_bytes = local_input_bytes;
+        metrics.local_output_chars = Some(text.chars().count() as u64);
+        metrics.local_chars_per_second = text_rate.chars_per_second();
         metrics.reasoning_chars_per_second = reasoning_rate.chars_per_second();
         metrics.text_tokens_per_second = crate::session::text_output_rate(
             &usage,
             !estimated,
-            !reasoning.is_empty(),
-            !tool_calls.is_empty(),
+            saw_reasoning,
+            saw_tools,
             &text_rate,
         );
+        // Model-name builtin prices are budget heuristics; arbitrary proxies
+        // and ChatGPT plans do not necessarily bill at those prices.
+        if !estimated {
+            let configured = run
+                .config
+                .prices
+                .get(&format!("{}:{}", run.connection_id, run.model.model_id))
+                .or_else(|| run.config.prices.get(&run.model.model_id));
+            metrics.calculated_cost_usd = crate::session::calculated_usage_cost(&usage, configured);
+        }
         {
             let mut budget = run.budget.lock().unwrap();
             budget.add(usage.input_tokens.saturating_add(usage.output_tokens), cost);
@@ -1724,6 +1757,10 @@ fn tool_enabled(run: &AgentRun, name: &str) -> bool {
         && !run.config.project_denies(name)
         && !(name == "list" && run.config.project_denies("glob"))
         && !(name == "apply_patch" && run.config.project_denies("edit_file"))
+        && !(matches!(
+            name,
+            "read_files" | "file_outline" | "file_stat" | "git_inspect"
+        ) && run.config.project_denies("read_file"))
         && run
             .config_store
             .as_ref()
@@ -1765,7 +1802,15 @@ fn auto_safe_input(runtime: &ToolRuntime, name: &str, input: &Value) -> bool {
         path(raw).is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir() || m.is_file()))
     };
     match name {
-        "read_file" | "read" => input["path"].as_str().is_some_and(regular_read),
+        "read_file" | "read" | "file_outline" | "file_stat" => {
+            input["path"].as_str().is_some_and(regular_read)
+        }
+        "read_files" => input["files"].as_array().is_some_and(|files| {
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|file| file["path"].as_str().is_some_and(regular_read))
+        }),
         "glob" | "grep" | "list" => {
             // Glob patterns remain relative to the verified base. Reject
             // parent escapes and absolute patterns instead of guessing.

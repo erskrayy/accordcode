@@ -198,7 +198,7 @@ def test_connections(scenario):
             for dialog in Gtk.Window.list_toplevels():
                 if not isinstance(dialog,Gtk.Dialog) or not dialog.is_visible():
                     continue
-                entries = [x for x in descendants(dialog) if isinstance(x,Gtk.Entry)]
+                entries = [x for x in descendants(dialog) if isinstance(x,Gtk.Entry) and not isinstance(x,Gtk.SearchEntry)]
                 assert len(entries) == 4
                 entry_by_hint = {x.get_placeholder_text():x for x in entries}
                 endpoint = entry_by_hint["https://…"]
@@ -217,7 +217,6 @@ def test_connections(scenario):
                         assert all(not x.get_sensitive() for x in entries)
                         dialog.response(Gtk.ResponseType.OK)
                     else:
-                        models.set_text("fixture/new")
                         assert endpoint.get_sensitive()
                         if scenario == "add":
                             name, = [x for x in entries if x not in (endpoint,models,key)]
@@ -229,7 +228,8 @@ def test_connections(scenario):
                             if scenario == "new-key":
                                 key.set_text("fixture-new-key")
                         else:
-                            endpoint.set_text("https://provider.invalid/v2")
+                            endpoint.set_text("https://provider.invalid/v1")
+                        models.set_text("fixture/new")
                         dialog.response(Gtk.ResponseType.OK)
                 elif scenario == "new-origin" and messages:
                     dialog.response(Gtk.ResponseType.CANCEL)

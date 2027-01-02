@@ -38,8 +38,7 @@ use crate::{
     session::SessionMeta,
     session::{
         CouncilToolTrace, ResponseMetrics, SessionEvent, SessionLog, SessionState, SessionStore,
-        TranscriptEntry, TranscriptKind, human_tokens, metric_cost, new_session_id,
-        summarize_costs_with, truncate_trace_output, unix_seconds,
+        TranscriptEntry, TranscriptKind, new_session_id, truncate_trace_output, unix_seconds,
     },
     terminal::clean_text,
     terminal_input::{
@@ -126,6 +125,10 @@ impl AccessMode {
             Self::Write => Some(
                 [
                     "read_file",
+                    "read_files",
+                    "file_outline",
+                    "file_stat",
+                    "git_inspect",
                     "bash",
                     "edit_file",
                     "apply_patch",
@@ -222,7 +225,6 @@ struct Pending {
     cancel: Cancellation,
     replies: mpsc::UnboundedReceiver<Reply>,
     started: Instant,
-    tokens_estimate: u64,
     generated_chars: u64,
     chunks: VecDeque<(Instant, usize)>,
     metrics: Option<ResponseMetrics>,
@@ -2406,21 +2408,18 @@ impl App {
                     })
                 });
                 let (window, known) = self.context_window();
-                let mut text = match metric {
-                    Some(metric) => {
-                        let total = metric.input_tokens.saturating_add(metric.output_tokens);
+                let mut text = match metric
+                    .and_then(|m| Some((m, m.exact_input_tokens()?, m.exact_output_tokens()?)))
+                {
+                    Some((metric, input, output)) => {
+                        let total = input.saturating_add(output);
                         let limit = if known {
-                            format!(
-                                " / {} ({:.1}%)",
-                                window,
-                                total as f64 / window as f64 * 100.0
-                            )
+                            format!(" / {window} ({:.1}%)", total as f64 / window as f64 * 100.0)
                         } else {
                             " · model limit unavailable".to_owned()
                         };
                         let mut usage = format!(
-                            "Last provider request: {total}{limit} tokens\nUsage: input {} · output {}",
-                            metric.input_tokens, metric.output_tokens
+                            "Last provider request: {total}{limit} tokens\nUsage: input {input} · output {output}"
                         );
                         if metric.cached_input_tokens > 0 {
                             usage
@@ -2430,42 +2429,29 @@ impl App {
                             usage
                                 .push_str(&format!(" · cache write {}", metric.cache_write_tokens));
                         }
-                        if metric.cached_input_tokens == 0 && metric.cache_write_tokens == 0 {
-                            usage.push_str(" · cache breakdown unavailable or zero");
-                        } else {
+                        if metric.cached_input_tokens > 0 || metric.cache_write_tokens > 0 {
                             usage.push_str(" (cache included in input)");
                         }
                         if let Some(tokens) = metric.reasoning_tokens {
                             usage.push_str(&format!("\nreasoning {tokens} (included in output)"));
                         }
                         usage.push_str(&format!(
-                            "\nProvider reported · {} · request cost {}",
+                            "\nProvider reported · {} · calculated request cost {}",
                             metric.tps_text(),
-                            metric_cost(metric, Some(&self.config.prices))
-                                .map_or_else(|| "$?".into(), crate::pricing::format_usd)
+                            metric.calculated_cost().map_or_else(
+                                || "unavailable".into(),
+                                crate::pricing::format_calculated_usd
+                            )
                         ));
                         usage
                     }
                     None => "Context: unavailable — provider usage not reported for this request."
                         .to_owned(),
                 };
-                if let Some(profile) = &profile
-                    && let Some(model) = profile.model_ids.first()
-                    && let (total, true) = self
-                        .session_state
-                        .display_context_usage(profile.id.as_str(), model)
-                {
-                    text = format!("Estimated context: ~{total} tokens (no provider usage)");
-                    text.push_str(&format!(
-                        " / {}{window} (~{:.1}%)",
-                        if known { "" } else { "~" },
-                        total as f64 * 100. / window as f64
-                    ));
-                }
                 if !known {
-                    text.push_str(&format!(
-                        "\nConfigured fallback: {window} tokens (unverified)"
-                    ));
+                    text.push_str(
+                        "\nModel context limit: unavailable (configured budget kept internal)",
+                    );
                 }
                 text.push_str("\nNext request may differ. Provider does not report exact per-category usage for system instructions, tools, images, or conversation.");
                 self.output(text);
@@ -2521,129 +2507,117 @@ impl App {
             }
             "/cost" => {
                 let metrics = &self.session_state.metrics;
-                let mut total_in = 0u64;
-                let mut total_out = 0u64;
-                let mut cost_known = true;
-                let mut by_model: std::collections::BTreeMap<String, (u64, u64, Option<f64>)> =
-                    std::collections::BTreeMap::new();
-                let mut by_role: std::collections::BTreeMap<String, (u64, u64)> =
-                    std::collections::BTreeMap::new();
-                for metric in metrics {
-                    total_in = total_in.saturating_add(metric.input_tokens);
-                    total_out = total_out.saturating_add(metric.output_tokens);
-                    if metric_cost(metric, Some(&self.config.prices)).is_none() {
-                        cost_known = false;
-                    }
-                    let entry = by_model
-                        .entry(metric.model.clone())
-                        .or_insert((0, 0, Some(0.0)));
-                    entry.0 = entry.0.saturating_add(metric.input_tokens);
-                    entry.1 = entry.1.saturating_add(metric.output_tokens);
-                    if let Some(cost) = metric_cost(metric, Some(&self.config.prices)) {
-                        if let Some(existing) = &mut entry.2 {
-                            *existing += cost;
-                        }
-                    } else {
-                        entry.2 = None;
-                    }
-                    let role = by_role.entry(metric.role.clone()).or_default();
-                    role.0 = role.0.saturating_add(metric.input_tokens);
-                    role.1 = role.1.saturating_add(metric.output_tokens);
-                }
-                let summary = summarize_costs_with(metrics, Some(&self.config.prices));
-                let reported: Vec<_> = metrics.iter().filter(|metric| !metric.estimated).collect();
-                let estimated: Vec<_> = metrics.iter().filter(|metric| metric.estimated).collect();
-                let mut text = format!(
-                    "Session cost: {}in {} · {}out {} tokens · {}{}\n",
-                    if estimated.is_empty() { "" } else { "~" },
-                    human_tokens(total_in),
-                    if estimated.is_empty() { "" } else { "~" },
-                    human_tokens(total_out),
-                    if estimated.is_empty() || !cost_known {
-                        ""
-                    } else {
-                        "~"
-                    },
-                    crate::pricing::format_total_cost(summary.total_usd, cost_known)
-                );
-                for (label, group) in [("Provider reported", reported), ("Estimated", estimated)] {
-                    if !group.is_empty() {
-                        let input = group
-                            .iter()
-                            .map(|metric| metric.input_tokens)
-                            .fold(0, u64::saturating_add);
-                        let output = group
-                            .iter()
-                            .map(|metric| metric.output_tokens)
-                            .fold(0, u64::saturating_add);
-                        text.push_str(&format!(
-                            "{label}: {} requests · in {} · out {} tokens\n",
-                            group.len(),
-                            human_tokens(input),
-                            human_tokens(output)
-                        ));
-                    }
-                }
-                let mut counts = metrics
+                let measured: Vec<_> = metrics
                     .iter()
-                    .filter_map(|metric| metric.reasoning_tokens)
+                    .filter(|m| {
+                        m.exact_input_tokens().is_some() && m.exact_output_tokens().is_some()
+                    })
+                    .collect();
+                let complete = measured.len() == metrics.len() && !metrics.is_empty();
+                let input = measured
+                    .iter()
+                    .filter_map(|m| m.exact_input_tokens())
+                    .fold(0, u64::saturating_add);
+                let output = measured
+                    .iter()
+                    .filter_map(|m| m.exact_output_tokens())
+                    .fold(0, u64::saturating_add);
+                let cost = calculated_total(metrics).map_or_else(
+                    || "unavailable".into(),
+                    crate::pricing::format_calculated_usd,
+                );
+                let mut text = format!("Calculated session cost: {cost}\n");
+                if !measured.is_empty() {
+                    text.push_str(&format!(
+                        "Provider reported: {} requests · in {input} · out {output} tokens{}\n",
+                        measured.len(),
+                        if complete { "" } else { " (partial subtotal)" }
+                    ));
+                }
+                if !complete {
+                    text.push_str(&format!(
+                        "Token usage unavailable for {} requests\n",
+                        metrics.len() - measured.len()
+                    ));
+                }
+                let mut counts = measured
+                    .iter()
+                    .filter_map(|m| m.reasoning_tokens)
                     .peekable();
                 if counts.peek().is_some() {
                     let reported = counts.clone().count();
                     let tokens = counts.fold(0u64, u64::saturating_add);
-                    text.push_str(&format!("Reasoning: {tokens} (included in output; reported for {reported}/{} requests)\n", metrics.len()));
+                    text.push_str(&format!("Reasoning: {tokens} (included in output; reported for {reported}/{} requests)\n",metrics.len()));
                 }
-                if metrics.iter().any(|metric| metric.estimated) {
-                    text.push_str("Model and role totals include estimated usage.\n");
-                }
-                if summary.cached_input_tokens > 0 || summary.cache_write_tokens > 0 {
+                let cache_read = measured
+                    .iter()
+                    .map(|m| m.cached_input_tokens)
+                    .fold(0, u64::saturating_add);
+                let cache_write = measured
+                    .iter()
+                    .map(|m| m.cache_write_tokens)
+                    .fold(0, u64::saturating_add);
+                if cache_read > 0 || cache_write > 0 {
                     text.push_str(&format!(
-                        "Cache tokens: read {} · write {}\n",
-                        human_tokens(summary.cached_input_tokens),
-                        human_tokens(summary.cache_write_tokens)
+                        "Reported cache tokens: read {cache_read} · write {cache_write}\n"
                     ));
                 }
-                text.push_str("By model:\n");
-                for (model, (input, output, cost)) in by_model {
-                    text.push_str(&format!(
-                        "  {} · in {} · out {} · {}\n",
-                        model,
-                        human_tokens(input),
-                        human_tokens(output),
-                        cost.map_or_else(|| "$?".to_owned(), crate::pricing::format_usd)
-                    ));
+                let mut by_model: std::collections::BTreeMap<&str, Vec<&ResponseMetrics>> =
+                    Default::default();
+                let mut by_role: std::collections::BTreeMap<&str, Vec<&ResponseMetrics>> =
+                    Default::default();
+                for m in metrics {
+                    by_model.entry(&m.model).or_default().push(m);
+                    by_role.entry(&m.role).or_default().push(m);
                 }
-                text.push_str("By role:\n");
-                for (role, (input, output)) in by_role {
-                    text.push_str(&format!(
-                        "  {} · in {} · out {}\n",
-                        role,
-                        human_tokens(input),
-                        human_tokens(output)
-                    ));
+                for (title, groups) in [("By model", by_model), ("By role", by_role)] {
+                    text.push_str(&format!("{title}:\n"));
+                    for (name, group) in groups {
+                        let total = group.iter().try_fold((0u64, 0u64), |(i, o), m| {
+                            Some((
+                                i.saturating_add(m.exact_input_tokens()?),
+                                o.saturating_add(m.exact_output_tokens()?),
+                            ))
+                        });
+                        let usage = total.map_or_else(
+                            || "token usage unavailable".to_owned(),
+                            |(i, o)| format!("in {i} · out {o}"),
+                        );
+                        text.push_str(&format!("  {} · {usage}\n", clean_text(name)));
+                    }
                 }
                 if !metrics.is_empty() {
                     text.push_str("Requests (latest 10, costs calculated from rates):\n");
                     for (index, m) in metrics.iter().enumerate().rev().take(10) {
-                        let source = if m.estimated {
-                            "Estimated"
+                        let exact = m.exact_input_tokens().zip(m.exact_output_tokens());
+                        let usage = exact.map_or_else(
+                            || "token usage unavailable".into(),
+                            |(i, o)| format!("in {i} · out {o} tokens"),
+                        );
+                        let local = if m.measurements_v1 {
+                            match (m.local_input_bytes, m.local_output_chars) {
+                                (Some(bytes), Some(chars)) => {
+                                    format!(" · local input {bytes} bytes · output {chars} chars")
+                                }
+                                (Some(bytes), None) => format!(" · local input {bytes} bytes"),
+                                (None, Some(chars)) => format!(" · local output {chars} chars"),
+                                _ => String::new(),
+                            }
                         } else {
-                            "Provider reported"
+                            String::new()
                         };
-                        let price = metric_cost(m, Some(&self.config.prices))
-                            .map_or_else(|| "$?".into(), crate::pricing::format_usd);
+                        let price = m.calculated_cost().map_or_else(
+                            || "unavailable".into(),
+                            crate::pricing::format_calculated_usd,
+                        );
                         text.push_str(&format!(
-                            "  #{} {} · {source} · in {} · out {} · {} · {}\n",
+                            "  #{} {} · {usage}{local} · {} · calculated cost {price}\n",
                             index + 1,
                             clean_text(&m.model),
-                            m.input_tokens,
-                            m.output_tokens,
-                            m.tps_text(),
-                            price
+                            m.tps_text()
                         ));
                     }
-                }
-                if metrics.is_empty() {
+                } else {
                     text.push_str("  (no model requests recorded yet)");
                 }
                 self.output(text.trim_end().to_owned());
@@ -2727,20 +2701,26 @@ impl App {
                         profile.model_ids.first().map_or("(none)", String::as_str)
                     ));
                 }
-                let costs =
-                    summarize_costs_with(&self.session_state.metrics, Some(&self.config.prices));
-                let approximate = self
-                    .session_state
-                    .metrics
-                    .iter()
-                    .any(|metric| metric.estimated);
+                let requests = self.session_state.metrics.len();
+                let usage = self.session_state.metrics.iter().try_fold(0u64, |sum, m| {
+                    Some(
+                        sum.saturating_add(m.exact_input_tokens()?)
+                            .saturating_add(m.exact_output_tokens()?),
+                    )
+                });
+                let usage = usage
+                    .filter(|_| !self.session_state.metrics.is_empty())
+                    .map_or_else(
+                        || "token usage unavailable".into(),
+                        |n| format!("{n} tokens (provider reported)"),
+                    );
+                let cost = calculated_total(&self.session_state.metrics).map_or_else(
+                    || "unavailable".into(),
+                    crate::pricing::format_calculated_usd,
+                );
                 lines.push(format!(
-                    "Session spend: {}{} · {} requests · {}{} tokens",
-                    if approximate && costs.known { "~" } else { "" },
-                    crate::pricing::format_total_cost(costs.total_usd, costs.known),
-                    costs.requests,
-                    if approximate { "~" } else { "" },
-                    human_tokens(costs.input_tokens.saturating_add(costs.output_tokens))
+                    "Calculated session cost: {cost} · {} requests · {usage}",
+                    requests
                 ));
                 let profile = self
                     .store
@@ -3939,7 +3919,7 @@ impl App {
         let transport = Arc::clone(&self.transport);
         let extra = match self.mode {
             _ if review || isolated => None,
-            AccessMode::Plan => Some("Plan mode: read-only. Inspect files with read_file/glob/grep, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()),
+            AccessMode::Plan => Some("Plan mode: read-only. Inspect files with read_file/read_files/file_outline/glob/grep and Git with git_inspect, produce a concrete ordered plan and do not modify files or run shell commands.".to_owned()),
             _ => self.mode.system_prompt(&self.cwd),
         };
         let system = agent::base_system_prompt(&self.cwd, extra.as_deref());
@@ -4020,7 +4000,6 @@ impl App {
             cancel,
             replies,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -5152,12 +5131,20 @@ impl App {
                     height: 1,
                 },
             );
-            let cost = crate::pricing::format_total_cost(meta.cost_usd, meta.cost_known);
+            let cost = meta.calculated_cost().map_or_else(
+                || "cost unavailable".into(),
+                |n| format!("calc {}", crate::pricing::format_calculated_usd(n)),
+            );
             let kind = if meta.has_council { "Council" } else { "Chat" };
             let mut subtitle = format!(
-                "  {kind} · {} · {} tok · {} {} · {} · {}",
+                "  {kind} · {} · {} · {} {} · {} · {}",
                 cost,
-                human_tokens(meta.input_tokens.saturating_add(meta.output_tokens)),
+                meta.exact_input_tokens()
+                    .zip(meta.exact_output_tokens())
+                    .map_or_else(
+                        || "tokens unavailable".into(),
+                        |(i, o)| format!("{} tok", i.saturating_add(o))
+                    ),
                 meta.turns,
                 if meta.turns == 1 { "turn" } else { "turns" },
                 clean_text(&meta.model),
@@ -5246,30 +5233,23 @@ impl App {
             turns.push_str(" · Council");
         }
         push_preview_kv(&mut lines, "Turns", &turns, width);
-        let mut tokens = format!(
-            "{} · in {} · out {}",
-            human_tokens(
-                preview
-                    .meta
-                    .input_tokens
-                    .saturating_add(preview.meta.output_tokens)
-            ),
-            human_tokens(preview.meta.input_tokens),
-            human_tokens(preview.meta.output_tokens)
+        let mut tokens = preview
+            .meta
+            .exact_input_tokens()
+            .zip(preview.meta.exact_output_tokens())
+            .map_or_else(
+                || "Unavailable".into(),
+                |(i, o)| format!("{} · in {i} · out {o}", i.saturating_add(o)),
+            );
+        if preview.meta.usage_complete && preview.meta.cached_input_tokens > 0 {
+            tokens.push_str(&format!(" · cached {}", preview.meta.cached_input_tokens));
+        }
+        push_preview_kv(&mut lines, "Tokens (reported)", &tokens, width);
+        let cost = preview.meta.calculated_cost().map_or_else(
+            || "Unavailable".into(),
+            crate::pricing::format_calculated_usd,
         );
-        if preview.meta.cached_input_tokens > 0 {
-            tokens.push_str(&format!(
-                " · cached {}",
-                human_tokens(preview.meta.cached_input_tokens)
-            ));
-        }
-        push_preview_kv(&mut lines, "Tokens", &tokens, width);
-        let mut cost =
-            crate::pricing::format_total_cost(preview.meta.cost_usd, preview.meta.cost_known);
-        if !preview.meta.cost_known {
-            cost.push_str(" · some models have no price");
-        }
-        push_preview_kv(&mut lines, "Cost", &cost, width);
+        push_preview_kv(&mut lines, "Calculated cost", &cost, width);
         lines.push(Line::from(""));
         lines.push(Line::styled("Conversation", tui_theme::accent_bold()));
         if preview.messages.is_empty() {
@@ -5722,26 +5702,18 @@ impl App {
             }
             let (window, provider_limit) =
                 crate::models::context_window(&profile, &model, self.config.context_window);
-            let (n, estimated) = self
+            let usage = self
                 .session_state
-                .display_context_usage(profile.id.as_str(), &model);
-            let used = if n >= 10_000 {
-                human_tokens(n)
-            } else {
-                n.to_string()
+                .reported_context_usage(profile.id.as_str(), &model);
+            let compact_label = usage.map_or_else(|| "ctx —".into(), |n| format!("ctx {n}"));
+            let context_label = match (usage, provider_limit) {
+                (Some(n), true) => format!(
+                    "{compact_label}/{window} ({:.1}%)",
+                    n as f64 * 100.0 / window as f64
+                ),
+                (Some(_), false) => format!("{compact_label}/—"),
+                _ => compact_label.clone(),
             };
-            let compact_label = format!("ctx {}{used}", if estimated { "~" } else { "" });
-            let context_label = format!(
-                "{compact_label}/{}{} ({}{:.1}%)",
-                if provider_limit { "" } else { "~" },
-                human_tokens(window),
-                if estimated || !provider_limit {
-                    "~"
-                } else {
-                    ""
-                },
-                n as f64 * 100. / window as f64
-            );
             let mut with_context = full.clone();
             with_context.push(Span::styled(
                 format!(" · {context_label}"),
@@ -6120,9 +6092,8 @@ impl App {
                     let seconds = first.elapsed().as_secs_f64();
                     (seconds >= 0.2 && pending.chunks.len() > 1).then(|| {
                         format!(
-                            " · ~{:.1} t/s",
+                            " · {:.1} chars/s (local)",
                             pending.chunks.iter().skip(1).map(|c| c.1).sum::<usize>() as f64
-                                / 4.
                                 / seconds
                         )
                     })
@@ -6148,12 +6119,11 @@ impl App {
                 if !pending.reasoning.is_empty() {
                     let key = CollapseKey::PendingReasoning;
                     let is_expanded = block_expanded_in(&expanded, &key);
-                    let reasoning_tokens =
-                        human_tokens(pending.reasoning.chars().count().div_ceil(4) as u64);
+                    let reasoning_chars = pending.reasoning.chars().count();
                     let header = format!(
-                        "{} thinking… · ~{} tok",
+                        "{} thinking… · {} chars (local)",
                         if is_expanded { "▾" } else { "▸" },
-                        reasoning_tokens
+                        reasoning_chars
                     );
                     lines.push(RenderLine {
                         line: Line::from(vec![
@@ -7029,9 +6999,9 @@ impl App {
                 ),
             ]));
             if !phase.reasoning.is_empty() {
-                let tokens = human_tokens(phase.reasoning.chars().count().div_ceil(4) as u64);
+                let chars = phase.reasoning.chars().count();
                 left_lines.push(Line::styled(
-                    format!("▾ thinking · ~{tokens} tok"),
+                    format!("▾ thinking · {chars} chars (local)"),
                     tui_theme::muted().add_modifier(Modifier::ITALIC),
                 ));
             }
@@ -7209,7 +7179,6 @@ fn push_chunk(pending: &mut Pending, chars: usize) {
     let now = Instant::now();
     pending.chunks.push_back((now, chars));
     pending.generated_chars = pending.generated_chars.saturating_add(chars as u64);
-    pending.tokens_estimate = pending.generated_chars.div_ceil(4);
     let cutoff = now - Duration::from_millis(2500);
     while pending.chunks.len() > 2
         && pending
@@ -7737,9 +7706,9 @@ fn push_council_phase(
 
     if !reasoning.trim().is_empty() {
         let is_open = expanded.get(&reasoning_key).copied().unwrap_or(true);
-        let tokens = human_tokens(reasoning.chars().count().div_ceil(4) as u64);
+        let chars = reasoning.chars().count();
         let header = format!(
-            "{} thinking · ~{tokens} tok",
+            "{} thinking · {chars} chars (local)",
             if is_open { "▾" } else { "▸" }
         );
         out.push(RenderLine {
@@ -8004,9 +7973,9 @@ fn render_transcript_entry(
             if let Some(reasoning) = reasoning.as_ref().filter(|value| !value.trim().is_empty()) {
                 let key = CollapseKey::AssistantReasoning(entry_index);
                 let is_expanded = block_expanded_in(expanded, &key);
-                let tokens = human_tokens(reasoning.chars().count().div_ceil(4) as u64);
+                let chars = reasoning.chars().count();
                 let header = format!(
-                    "{} thinking · ~{tokens} tok",
+                    "{} thinking · {chars} chars (local)",
                     if is_expanded { "▾" } else { "▸" }
                 );
                 lines.push(RenderLine {
@@ -8552,10 +8521,23 @@ async fn choose_image() -> std::result::Result<Option<std::path::PathBuf>, &'sta
     Ok(Some(path))
 }
 
+/// Calculated, not billed; only complete, explicitly recorded rates may
+/// contribute to a displayed session total. Missing values remain unknown.
+fn calculated_total(metrics: &[ResponseMetrics]) -> Option<f64> {
+    if metrics.is_empty() {
+        return None;
+    }
+    metrics.iter().try_fold(0.0, |sum, m| {
+        // Legacy estimated costs are intentionally ignored by calculated_cost.
+        let total = sum + m.calculated_cost()?;
+        total.is_finite().then_some(total)
+    })
+}
+
 fn footer_cost(
     profile: &ConnectionProfile,
     metrics: &[ResponseMetrics],
-    prices: &std::collections::BTreeMap<String, crate::config::Price>,
+    _prices: &std::collections::BTreeMap<String, crate::config::Price>,
 ) -> Option<String> {
     let model = profile.model_ids.first()?;
     let metadata = profile
@@ -8572,15 +8554,8 @@ fn footer_cost(
     {
         return None;
     }
-    let costs = summarize_costs_with(metrics, Some(prices));
-    costs.known.then(|| {
-        let prefix = if metrics.iter().any(|metric| metric.estimated) {
-            "~"
-        } else {
-            ""
-        };
-        format!("{prefix}{}", crate::pricing::format_usd(costs.total_usd))
-    })
+    calculated_total(metrics)
+        .map(|total| format!("calc {}", crate::pricing::format_calculated_usd(total)))
 }
 
 fn composer_height(editor: &Editor, width: u16, available: u16) -> u16 {
@@ -9545,7 +9520,6 @@ mod tests {
             cancel: Cancellation::default(),
             replies: receiver,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -9569,7 +9543,7 @@ mod tests {
         assert!(rendered.contains("thinking…"));
         assert!(rendered.contains("plan the read"));
 
-        let metrics = ResponseMetrics::new(
+        let mut metrics = ResponseMetrics::new(
             120,
             400,
             30,
@@ -9580,6 +9554,9 @@ mod tests {
             Some(0.001),
             false,
         );
+        metrics.measurements_v1 = true;
+        metrics.observed_ttft_ms = Some(120);
+        metrics.request_elapsed_ms = Some(520);
         sender
             .send(Reply::Event(AgentEvent::TextDelta("Answer".to_owned())))
             .unwrap();
@@ -9658,7 +9635,7 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert!(rendered.contains("1 command, 1 thought"));
-        assert!(rendered.contains("200.0 t/s"));
+        assert!(rendered.contains("200.0 output tok/s"));
     }
     #[test]
     fn base64_and_selection_text_work_on_logical_lines() {
@@ -9962,7 +9939,6 @@ mod tests {
             cancel: Cancellation::default(),
             replies: receiver,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -10096,7 +10072,6 @@ mod tests {
             cancel: cancel.clone(),
             replies: receiver,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -10447,7 +10422,7 @@ mod tests {
     #[tokio::test]
     async fn metrics_and_command_output_render_cleanly() {
         let mut app = test_app().await;
-        let metrics = ResponseMetrics::new(
+        let mut metrics = ResponseMetrics::new(
             1500,
             400,
             10,
@@ -10458,6 +10433,9 @@ mod tests {
             None,
             false,
         );
+        metrics.measurements_v1 = true;
+        metrics.observed_ttft_ms = Some(1500);
+        metrics.request_elapsed_ms = Some(1900);
         app.session_state.transcript.push(TranscriptEntry {
             turn: 1,
             kind: TranscriptKind::Assistant {
@@ -10478,7 +10456,7 @@ mod tests {
             1
         );
         let rendered = rendered_text(&app, 80);
-        assert!(rendered.contains("88.8 t/s · TTFT 1.5s"));
+        assert!(rendered.contains("88.8 output tok/s (request avg) · TTFT 1.5s"));
         assert!(rendered.contains("TTFT"));
         assert!(!rendered.contains(" out "));
         assert!(rendered.contains("  │ Permission rules:"));
@@ -10604,7 +10582,6 @@ mod tests {
             cancel: Cancellation::default(),
             replies,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -10773,7 +10750,6 @@ mod tests {
             cancel: Cancellation::default(),
             replies,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -10818,7 +10794,6 @@ mod tests {
             cancel: Cancellation::default(),
             replies,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -10888,7 +10863,6 @@ mod tests {
             cancel: Cancellation::default(),
             replies,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -10957,7 +10931,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_token_estimate_is_cumulative_across_small_chunks() {
+    fn streaming_character_count_is_cumulative_across_small_chunks() {
         let (_, replies) = mpsc::unbounded_channel();
         let mut pending = Pending {
             request: String::new(),
@@ -10966,7 +10940,6 @@ mod tests {
             cancel: Cancellation::default(),
             replies,
             started: Instant::now(),
-            tokens_estimate: 0,
             generated_chars: 0,
             chunks: VecDeque::new(),
             metrics: None,
@@ -10974,9 +10947,9 @@ mod tests {
         for _ in 0..40 {
             push_chunk(&mut pending, 1);
         }
-        assert_eq!(pending.tokens_estimate, 10);
+        assert_eq!(pending.generated_chars, 40);
         pending.chunks.pop_front();
-        assert_eq!(pending.tokens_estimate, 10);
+        assert_eq!(pending.generated_chars, 40);
     }
 
     #[tokio::test]
@@ -11270,7 +11243,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reasoning_headers_abbreviate_large_token_counts() {
+    async fn reasoning_headers_do_not_invent_token_counts() {
         let mut app = test_app().await;
         app.session_state.transcript.push(TranscriptEntry {
             turn: 1,
@@ -11284,6 +11257,8 @@ mod tests {
         });
         let rendered = rendered_text(&app, 120);
         assert!(rendered.contains("1 thought"));
+        assert!(!rendered.contains("2500 tok"));
+        assert!(!rendered.contains("~2.5k"));
     }
 
     #[test]
@@ -11372,6 +11347,7 @@ mod tests {
             output_tokens: 10,
             model: "test".into(),
             estimated: true,
+            cost_usd: Some(999.99),
             ..Default::default()
         });
         app.execute_chat_command_args("/cost", "").unwrap();
@@ -11385,9 +11361,11 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Estimated: 1 requests · in 50 · out 10"),
+            text.contains("Token usage unavailable for 1 requests"),
             "{text}"
         );
+        assert!(!text.contains("in 50 · out 10"), "{text}");
+        assert!(!text.contains("999.99"), "{text}");
         app.execute_chat_command_args("/context", "").unwrap();
         let text = rendered_text(&app, 120);
         assert!(text.contains("Context: unavailable"), "{text}");
@@ -11465,6 +11443,8 @@ mod tests {
                 output_tokens: 56,
                 cached_input_tokens: 500,
                 reasoning_tokens: Some(21),
+                measurements_v1: true,
+                observed_ttft_ms: Some(150),
                 ..Default::default()
             },
         });
@@ -11502,15 +11482,15 @@ mod tests {
                 ..Default::default()
             },
         });
-        assert!(rendered_screen(&app, 40, 24).contains("ctx ~112"));
+        assert!(rendered_screen(&app, 40, 24).contains("ctx —"));
         app.execute_chat_command_args("/context", "").unwrap();
-        assert!(rendered_text(&app, 120).contains("Estimated context: ~112"));
+        assert!(rendered_text(&app, 120).contains("Context: unavailable"));
     }
 
     #[tokio::test]
     async fn footer_shows_session_spend_and_status_reports_it() {
         let mut app = test_app().await;
-        let metrics = ResponseMetrics::new(
+        let mut metrics = ResponseMetrics::new(
             1000,
             500,
             1_000_000,
@@ -11521,6 +11501,8 @@ mod tests {
             Some(0.45),
             false,
         );
+        metrics.measurements_v1 = true;
+        metrics.calculated_cost_usd = Some(0.45);
         app.session_state.metrics.push(metrics.clone());
         let footer = app
             .footer_summaries()
@@ -11531,7 +11513,10 @@ mod tests {
         assert!(!footer.contains('$'), "{footer}");
         app.execute_chat_command_args("/status", "").unwrap();
         let status = rendered_text(&app, 120);
-        assert!(status.contains("Session spend: $0.4500"), "{status}");
+        assert!(
+            status.contains("Calculated session cost: $0.4500"),
+            "{status}"
+        );
         assert!(status.contains("1 requests"), "{status}");
     }
 
@@ -11545,6 +11530,8 @@ mod tests {
         let metrics = vec![ResponseMetrics {
             model: "test-model".to_owned(),
             cost_usd: Some(0.0),
+            measurements_v1: true,
+            calculated_cost_usd: Some(0.0),
             ..Default::default()
         }];
         let prices = std::collections::BTreeMap::new();
@@ -11556,7 +11543,7 @@ mod tests {
         assert_eq!(footer_cost(&profile, &[], &prices), None);
         assert_eq!(
             footer_cost(&profile, &metrics, &prices).as_deref(),
-            Some("$0.0000")
+            Some("calc $0.0000")
         );
         let unknown = vec![ResponseMetrics {
             model: "test-model".to_owned(),
@@ -11587,17 +11574,22 @@ mod tests {
         log.append(&user).unwrap();
         let usage = SessionEvent::UsageRecord {
             turn: 1,
-            metrics: ResponseMetrics::new(
-                1000,
-                500,
-                1000,
-                500,
-                10.0,
-                "deepseek-flash".to_owned(),
-                "planner".to_owned(),
-                Some(0.0015),
-                false,
-            ),
+            metrics: {
+                let mut metrics = ResponseMetrics::new(
+                    1000,
+                    500,
+                    1000,
+                    500,
+                    10.0,
+                    "deepseek-flash".to_owned(),
+                    "planner".to_owned(),
+                    Some(0.0015),
+                    false,
+                );
+                metrics.measurements_v1 = true;
+                metrics.calculated_cost_usd = Some(0.0015);
+                metrics
+            },
         };
         log.append(&usage).unwrap();
         let plan = SessionEvent::CouncilPhase {
@@ -11632,7 +11624,7 @@ mod tests {
         for needle in [
             "Council",
             "Tokens",
-            "Cost",
+            "Calculated cost",
             "$0.0015",
             "Planner",
             "Fix parser",

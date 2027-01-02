@@ -44,8 +44,14 @@ permitted = {"android.permission.INTERNET", "android.permission.ACCESS_NETWORK_S
              "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
              "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK"}
 requested = set(re.findall(r"uses-permission: name='([^']+)'", permissions))
-require(requested <= permitted and {"android.permission.INTERNET",
-        "android.permission.FOREGROUND_SERVICE", "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK"} <= requested,
+required = {"android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE",
+            "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK"}
+# Since 10029, user-initiated on-device dictation is the only new permission.
+# Runtime permission checks still gate microphone access; no service records audio.
+if int(package[2]) >= 10029:
+    permitted.add("android.permission.RECORD_AUDIO")
+    required.add("android.permission.RECORD_AUDIO")
+require(requested <= permitted and required <= requested,
         f"Unexpected Android permissions: {requested ^ permitted}")
 signed = tool("apksigner", "verify", "--verbose", "--print-certs", args.apk)
 fingerprints = re.findall(r"Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)", signed)

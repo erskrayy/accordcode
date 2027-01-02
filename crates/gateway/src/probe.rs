@@ -6,8 +6,8 @@ use std::{
 
 use accordcode_connections::{ConnectionLease, FileConnectionStore, validate_profile};
 use accordcode_domain::{
-    AccordError, ApiProtocol, ClientAdapter, ClientProfile, ConnectionId, ErrorKind, ModelCache,
-    ModelInfo, Result, SecretStore, SecretValue,
+    AccordError, ApiProtocol, Auth, ClientAdapter, ClientProfile, ConnectionId, ErrorKind,
+    ModelCache, ModelInfo, Result, SecretStore, SecretValue,
 };
 use reqwest::{Client, StatusCode, header::HeaderValue};
 use serde_json::Value;
@@ -101,6 +101,45 @@ pub async fn fetch_catalog_with_key(
     custom_headers: &BTreeMap<String, String>,
     key: &SecretValue,
 ) -> Result<(ModelFetch, BTreeMap<String, ModelMetadata>)> {
+    fetch_catalog(
+        base_url,
+        protocol,
+        client_profile,
+        custom_headers,
+        key,
+        false,
+    )
+    .await
+}
+
+/// Discovery from a reviewed native form: use exactly the generation base
+/// path, including any tenant prefix, and do not probe unrelated subpaths.
+pub async fn fetch_exact_catalog_with_key(
+    base_url: &str,
+    protocol: ApiProtocol,
+    client_profile: ClientProfile,
+    custom_headers: &BTreeMap<String, String>,
+    key: &SecretValue,
+) -> Result<(ModelFetch, BTreeMap<String, ModelMetadata>)> {
+    fetch_catalog(
+        base_url,
+        protocol,
+        client_profile,
+        custom_headers,
+        key,
+        true,
+    )
+    .await
+}
+
+async fn fetch_catalog(
+    base_url: &str,
+    protocol: ApiProtocol,
+    client_profile: ClientProfile,
+    custom_headers: &BTreeMap<String, String>,
+    key: &SecretValue,
+    exact: bool,
+) -> Result<(ModelFetch, BTreeMap<String, ModelMetadata>)> {
     let profile = accordcode_domain::ConnectionProfile {
         id: "probe".to_owned().try_into().unwrap(),
         name: "probe".to_owned(),
@@ -117,19 +156,50 @@ pub async fn fetch_catalog_with_key(
         validate_native_claude(&profile)?;
     }
     let headers = crate::headers::effective_headers(&profile);
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15));
+    let endpoints = if exact {
+        // Never send this reviewed credential through an environment proxy.
+        // Resolve HTTP localhost only to loopback, even if DNS/hosts is misconfigured.
+        builder = builder.no_proxy().referer(false);
+        let mut endpoint =
+            Url::parse(base_url).map_err(|_| AccordError::invalid("Invalid connection URL"))?;
+        let (prefix, explicit) = crate::transport::provider_base_path(&endpoint, protocol)?;
+        let prefix = if !explicit && prefix.is_empty() {
+            "/v1"
+        } else {
+            prefix.as_str()
+        };
+        endpoint.set_path(&format!("{prefix}/models"));
+        if endpoint.scheme() == "http" && endpoint.host_str() == Some("localhost") {
+            let port = endpoint.port_or_known_default().unwrap_or(80);
+            builder = builder.resolve_to_addrs(
+                "localhost",
+                &[
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+                ],
+            );
+        }
+        vec![endpoint]
+    } else {
+        model_endpoints(&profile)?
+    };
+    let client = builder
         .build()
         .map_err(|_| failure("Cannot initialize model discovery"))?;
-    let endpoints = model_endpoints(&profile)?;
     let mut unauthorized = false;
     let mut not_found = false;
     let mut last_error: Option<String> = None;
     for url in endpoints {
         let header_map = auth_headers(protocol, key, &headers)?;
-        let diagnostics = crate::headers::record_profile(&profile, &header_map);
+        let diagnostics = if exact {
+            crate::headers::redact_headers(&header_map)
+        } else {
+            crate::headers::record_profile(&profile, &header_map)
+        };
         let mut request = client.get(url.clone());
         for (name, value) in &header_map {
             if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
@@ -187,7 +257,31 @@ pub async fn fetch_catalog_with_key(
         }
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| failure("Model list response is not valid JSON"))?;
-        let models = parse_models(&value)?;
+        let mut models = parse_models(&value)?;
+        if exact {
+            let labels: BTreeMap<String, String> = entries(&value)?
+                .iter()
+                .filter_map(|item| {
+                    let id = item
+                        .get("id")
+                        .or_else(|| item.get("name"))
+                        .or_else(|| item.get("model"))?
+                        .as_str()?
+                        .trim();
+                    let label = item
+                        .get("display_name")
+                        .or_else(|| item.get("name"))?
+                        .as_str()?;
+                    if !valid_catalog_label(label) {
+                        return None;
+                    }
+                    Some((id.to_owned(), label.to_owned()))
+                })
+                .collect();
+            for model in &mut models {
+                model.display_name = labels.get(&model.id).cloned();
+            }
+        }
         if models.is_empty() {
             return Err(failure("Model list response contained no models"));
         }
@@ -211,6 +305,229 @@ pub async fn fetch_catalog_with_key(
     Err(failure(
         last_error.as_deref().unwrap_or("Model discovery failed"),
     ))
+}
+
+/// ChatGPT plan OAuth has its own catalog format and fixed public API origin.
+const PLAN_MODELS: &str = "https://api.openai.com/v1/models";
+pub(crate) const PLAN_BASE: &str = "https://api.openai.com/v1";
+
+pub(crate) fn validate_plan_profile(profile: &accordcode_domain::ConnectionProfile) -> Result<()> {
+    if !matches!(profile.auth, Auth::ChatGptPlan(_))
+        || profile.base_url != PLAN_BASE
+        || profile.protocol != ApiProtocol::OpenAiResponses
+        || profile.client_profile != ClientProfile::Default
+        || !profile.headers.is_empty()
+    {
+        return Err(AccordError::invalid(
+            "Invalid ChatGPT plan profile; fixed OpenAI Responses origin required",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn plan_http_client() -> Result<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .https_only(true)
+        .referer(false)
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("AccordCode/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| failure("Cannot initialize ChatGPT plan transport"))
+}
+
+pub(crate) fn plan_status_error(status: StatusCode) -> AccordError {
+    let detail = match status.as_u16() {
+        401 => "Authorization rejected for selected account; check its grant or sign in again.",
+        403 => "ChatGPT plan usage denied for selected account, workspace or region.",
+        429 => "ChatGPT plan usage limit reached. See https://chatgpt.com/settings/usage.",
+        503 => "ChatGPT plan usage unavailable; credentials retained. Try again later.",
+        400 => "ChatGPT plan rejected an unsupported model, input or tool capability.",
+        _ => "ChatGPT plan request failed; no billing or account fallback attempted.",
+    };
+    failure(&format!(
+        "ChatGPT plan HTTP {}: {}",
+        status.as_u16(),
+        detail
+    ))
+}
+
+pub(crate) fn plan_stream_error(code: Option<&str>) -> AccordError {
+    match code {
+        Some("subscription_sharing_usage_limit_exceeded") => {
+            plan_status_error(StatusCode::TOO_MANY_REQUESTS)
+        }
+        Some(
+            "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable",
+        ) => plan_status_error(StatusCode::SERVICE_UNAVAILABLE),
+        Some("subscription_sharing_invalid_user") => plan_status_error(StatusCode::UNAUTHORIZED),
+        Some(
+            "subscription_sharing_user_not_eligible"
+            | "subscription_sharing_route_not_supported"
+            | "chatpass_v2_scope_not_authorized"
+            | "chatpass_v2_invalid_authorization_context",
+        ) => plan_status_error(StatusCode::FORBIDDEN),
+        Some("subscription_sharing_unsupported_capability") => {
+            plan_status_error(StatusCode::BAD_REQUEST)
+        }
+        _ => failure("ChatGPT plan stream failed; details withheld, no fallback attempted"),
+    }
+}
+
+fn valid_catalog_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+fn parse_plan_models(value: &Value) -> Result<Vec<ModelInfo>> {
+    let list = value
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| failure("ChatGPT plan model catalog missing models array"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut models = Vec::new();
+    for item in list {
+        if item.get("visibility").and_then(Value::as_str) != Some("list") {
+            continue;
+        }
+        let Some(slug) = item.get("slug").and_then(Value::as_str) else {
+            continue;
+        };
+        if !valid_catalog_label(slug) || slug.trim() != slug || !seen.insert(slug) {
+            continue;
+        }
+        let display_name = item
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|s| valid_catalog_label(s))
+            .map(str::to_owned);
+        let context_window = ["context_window", "context_length", "max_input_tokens"]
+            .iter()
+            .filter_map(|field| item.get(field).and_then(Value::as_u64))
+            .find(|window| (1_000..=100_000_000).contains(window));
+        models.push(ModelInfo {
+            id: slug.to_owned(),
+            display_name,
+            context_window,
+            price_in: None,
+            price_out: None,
+            free: false,
+        });
+    }
+    if models.is_empty() {
+        return Err(failure(
+            "No visible ChatGPT plan models available for this account",
+        ));
+    }
+    Ok(models)
+}
+
+/// Only the selected OAuth credential is sent to the documented model-list endpoint.
+/// No generic API-key discovery, alternate addresses, redirects or retry paths.
+pub async fn fetch_plan_catalog(
+    access_token: &str,
+) -> Result<(ModelFetch, BTreeMap<String, ModelMetadata>)> {
+    fetch_plan_catalog_at(plan_http_client()?, PLAN_MODELS, access_token).await
+}
+
+// Private helper, with production callers above fixing the destination.
+// A local HTTP test fixture can exercise exact credentials and error responses.
+async fn fetch_plan_catalog_at(
+    client: Client,
+    endpoint: &str,
+    access_token: &str,
+) -> Result<(ModelFetch, BTreeMap<String, ModelMetadata>)> {
+    if access_token.is_empty() || access_token.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err(AccordError::invalid("Invalid ChatGPT plan access token"));
+    }
+    let mut authorization =
+        HeaderValue::from_str(&Zeroizing::new(format!("Bearer {access_token}")))
+            .map_err(|_| AccordError::invalid("Invalid ChatGPT plan credential"))?;
+    authorization.set_sensitive(true);
+    let response = client
+        .get(endpoint)
+        .header("authorization", authorization)
+        .header("accept", "application/json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|_| failure("ChatGPT plan model discovery unavailable"))?;
+    if !response.status().is_success() {
+        return Err(plan_status_error(response.status()));
+    }
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| failure("Cannot read ChatGPT plan catalog"))?
+    {
+        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+            return Err(failure("ChatGPT plan catalog too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| failure("Invalid ChatGPT plan model catalog JSON"))?;
+    let models = parse_plan_models(&value)?;
+    if models.iter().any(|m| {
+        m.id.contains(access_token)
+            || m.display_name
+                .as_ref()
+                .is_some_and(|label| label.contains(access_token))
+    }) {
+        return Err(failure(
+            "ChatGPT plan catalog contained credential material",
+        ));
+    }
+    let catalog = models
+        .iter()
+        .map(|m| {
+            (
+                m.id.clone(),
+                ModelMetadata {
+                    context_window: m.context_window,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let headers = BTreeMap::from([
+        ("authorization".to_owned(), "<redacted>".to_owned()),
+        (
+            "user-agent".to_owned(),
+            concat!("AccordCode/", env!("CARGO_PKG_VERSION")).to_owned(),
+        ),
+        ("accept".to_owned(), "application/json".to_owned()),
+    ]);
+    Ok((
+        ModelFetch {
+            models,
+            url: PLAN_MODELS.to_owned(),
+            headers,
+        },
+        catalog,
+    ))
+}
+
+pub async fn plan_model_ids(access_token: &str) -> Result<Vec<String>> {
+    Ok(fetch_plan_catalog(access_token)
+        .await?
+        .0
+        .models
+        .into_iter()
+        .map(|m| m.id)
+        .collect())
+}
+
+pub(crate) fn lease_access_token<S: SecretStore>(lease: &ConnectionLease<S>) -> Result<&str> {
+    std::str::from_utf8(lease.secret().expose())
+        .map_err(|_| AccordError::invalid("Invalid ChatGPT plan credential"))
 }
 
 fn entries(value: &Value) -> Result<&Vec<Value>> {
@@ -345,6 +662,7 @@ fn parse_list(list: &[Value]) -> Result<Vec<ModelInfo>> {
         });
         models.push(ModelInfo {
             id,
+            display_name: None,
             context_window,
             price_in,
             price_out,
@@ -389,24 +707,25 @@ pub async fn refresh_catalog<S: SecretStore + 'static>(
     store: Arc<FileConnectionStore<S>>,
     id: &ConnectionId,
 ) -> Result<ModelFetch> {
-    let reader = store.clone();
-    let id = id.clone();
-    let (lease, snapshot) = tokio::task::spawn_blocking(move || reader.begin_discovery(&id))
-        .await
-        .map_err(|_| failure("Cannot acquire model discovery credentials"))??;
+    let (lease, snapshot) = crate::plan_lease::begin_discovery(&store, id).await?;
     let profile = lease.profile();
     let fetched_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| failure("Invalid system time"))?
         .as_secs();
-    let (fetch, catalog) = fetch_catalog_with_key(
-        &profile.base_url,
-        profile.protocol,
-        profile.client_profile,
-        &profile.headers,
-        lease.secret(),
-    )
-    .await?;
+    let (fetch, catalog) = if matches!(profile.auth, Auth::ChatGptPlan(_)) {
+        validate_plan_profile(profile)?;
+        fetch_plan_catalog(lease_access_token(&lease)?).await?
+    } else {
+        fetch_catalog_with_key(
+            &profile.base_url,
+            profile.protocol,
+            profile.client_profile,
+            &profile.headers,
+            lease.secret(),
+        )
+        .await?
+    };
     drop(lease);
     let cache = ModelCache {
         models: fetch.models.clone(),
@@ -422,6 +741,12 @@ pub async fn refresh_catalog<S: SecretStore + 'static>(
 pub async fn check_connection<S: SecretStore>(lease: &ConnectionLease<S>) -> Result<()> {
     let profile = lease.profile();
     validate_profile(profile)?;
+    if matches!(profile.auth, Auth::ChatGptPlan(_)) {
+        validate_plan_profile(profile)?;
+        return fetch_plan_catalog(lease_access_token(lease)?)
+            .await
+            .map(|_| ());
+    }
     if !ClientAdapters.supports(profile.protocol, profile.client_profile) {
         validate_native_claude(profile)?;
     }
@@ -442,6 +767,12 @@ pub async fn check_connection_detailed<S: SecretStore>(
 ) -> Result<ModelFetch> {
     let profile = lease.profile();
     validate_profile(profile)?;
+    if matches!(profile.auth, Auth::ChatGptPlan(_)) {
+        validate_plan_profile(profile)?;
+        return fetch_plan_catalog(lease_access_token(lease)?)
+            .await
+            .map(|(fetch, _)| fetch);
+    }
     if !ClientAdapters.supports(profile.protocol, profile.client_profile) {
         validate_native_claude(profile)?;
     }
@@ -459,6 +790,170 @@ pub async fn check_connection_detailed<S: SecretStore>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plan_catalog_only_exposes_visible_slugs_in_provider_order() {
+        let data = json!({"models":[
+            {"visibility":"list","slug":"gpt-b","display_name":"GPT B","context_window":32768},
+            {"visibility":"hidden","slug":"private","display_name":"Hidden"},
+            {"visibility":"list","slug":"gpt-a","display_name":"GPT A","id":"not-the-slug","pricing":{"prompt":"0","completion":"0"}},
+            {"visibility":"list","slug":"gpt-b","display_name":"Duplicate"},
+            {"visibility":"list","slug":"bad\n"},
+            {"slug":"undetermined"}
+        ]});
+        let models = parse_plan_models(&data).unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gpt-b", "gpt-a"]
+        );
+        assert_eq!(models[0].display_name.as_deref(), Some("GPT B"));
+        assert_eq!(models[0].context_window, Some(32768));
+        assert!(!models[1].free);
+        assert_eq!(models[1].price_in, None);
+        assert!(parse_plan_models(&json!({"data":[{"id":"api-model"}]})).is_err());
+        assert!(
+            parse_plan_models(&json!({"models":[{"slug":"hidden","visibility":"hidden"}]}))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_catalog_http_fixture_isolates_selected_bearer_and_never_switches_after_rejection()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Fixture uses test-only network destination with fabricated tokens.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/models", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (token, status, body) in [
+                (
+                    "test-account-a",
+                    "200 OK",
+                    r#"{"models":[{"visibility":"list","slug":"model-a"}]}"#,
+                ),
+                (
+                    "test-account-b",
+                    "200 OK",
+                    r#"{"models":[{"visibility":"list","slug":"model-b"}]}"#,
+                ),
+                (
+                    "test-account-a",
+                    "401 Unauthorized",
+                    r#"{"detail":"sensitive test-account-a"}"#,
+                ),
+                (
+                    "test-account-b",
+                    "429 Too Many Requests",
+                    r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    assert!(bytes.len() < 8192);
+                    bytes.push(stream.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(bytes).unwrap();
+                assert!(request.starts_with("GET /v1/models "));
+                let lower = request.to_ascii_lowercase();
+                assert!(lower.contains(&format!("authorization: bearer {token}\r\n")));
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            // No hidden replay/account switch after the final quota error.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
+        let (a, _) = fetch_plan_catalog_at(client.clone(), &endpoint, "test-account-a")
+            .await
+            .unwrap();
+        let (b, _) = fetch_plan_catalog_at(client.clone(), &endpoint, "test-account-b")
+            .await
+            .unwrap();
+        assert_eq!(a.models[0].id, "model-a");
+        assert_eq!(b.models[0].id, "model-b");
+        assert!(!format!("{a:?}").contains("test-account-a"));
+        let error = fetch_plan_catalog_at(client.clone(), &endpoint, "test-account-a")
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("401") && !error.message.contains("test-account-a"));
+        let error = fetch_plan_catalog_at(client, &endpoint, "test-account-b")
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("429"));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn plan_profile_cannot_change_origin_or_headers() {
+        let profile = accordcode_domain::ConnectionProfile {
+            id: "p".to_owned().try_into().unwrap(),
+            name: "ChatGPT".to_owned(),
+            base_url: PLAN_BASE.to_owned(),
+            protocol: ApiProtocol::OpenAiResponses,
+            client_profile: ClientProfile::Default,
+            auth: Auth::ChatGptPlan("p".to_owned().try_into().unwrap()),
+            model_ids: vec!["model".to_owned()],
+            headers: Default::default(),
+            model_cache: None,
+        };
+        assert!(validate_plan_profile(&profile).is_ok());
+        for origin in [
+            "https://example.test/v1",
+            "http://api.openai.com/v1",
+            "https://api.openai.com:444/v1",
+            "https://api.openai.com/v1?foo=bar",
+        ] {
+            let mut changed = profile.clone();
+            changed.base_url = origin.to_owned();
+            assert!(validate_plan_profile(&changed).is_err());
+        }
+        let mut changed = profile.clone();
+        changed.headers.insert("X-Custom".into(), "value".into());
+        assert!(validate_plan_profile(&changed).is_err());
+        let mut changed = profile.clone();
+        changed.protocol = ApiProtocol::OpenAiChatCompletions;
+        assert!(validate_plan_profile(&changed).is_err());
+        let mut changed = profile.clone();
+        changed.client_profile = ClientProfile::Codex;
+        assert!(validate_plan_profile(&changed).is_err());
+    }
+
+    #[test]
+    fn plan_failures_distinguish_auth_quota_and_temporary_unavailability() {
+        let unauthorized = plan_status_error(StatusCode::UNAUTHORIZED);
+        let quota = plan_status_error(StatusCode::TOO_MANY_REQUESTS);
+        assert!(unauthorized.message.contains("401"));
+        assert!(quota.message.contains("429"));
+        assert!(quota.message.contains("chatgpt.com"));
+        assert!(
+            plan_status_error(StatusCode::SERVICE_UNAVAILABLE)
+                .message
+                .contains("retained")
+        );
+        assert!(
+            plan_stream_error(Some("subscription_sharing_usage_limit_exceeded"))
+                .message
+                .contains("429")
+        );
+        assert!(
+            !plan_stream_error(Some("token-secret"))
+                .message
+                .contains("token-secret")
+        );
+    }
 
     #[test]
     fn catalog_requires_explicit_units_and_keeps_unknowns() {

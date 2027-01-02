@@ -811,12 +811,14 @@ async fn run_command(options: &RemoteOptions) -> Result<()> {
             } else {
                 for session in value["sessions"].as_array().into_iter().flatten() {
                     println!(
-                        "{}\t{}\t{}\tturns={}\t${:.4}\t{}",
+                        "{}\t{}\t{}\tturns={}\tcalculated-cost={}\t{}",
                         session["id"].as_str().unwrap_or_default(),
                         session["model"].as_str().unwrap_or_default(),
                         session["cwd"].as_str().unwrap_or_default(),
                         session["turns"].as_u64().unwrap_or(0),
-                        session["cost_usd"].as_f64().unwrap_or(0.0),
+                        session["calculated_cost_usd"]
+                            .as_f64()
+                            .map_or_else(|| "—".to_owned(), crate::pricing::format_calculated_usd),
                         session["first_message"].as_str().unwrap_or_default(),
                     );
                 }

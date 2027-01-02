@@ -1,20 +1,23 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
-use accordcode_domain::ConnectionProfile;
+use accordcode_domain::{ConnectionProfile, is_retired_user_agent_header};
 
 static LAST_HEADERS: Mutex<Option<BTreeMap<String, String>>> = Mutex::new(None);
 
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// A normalized API request always originates from AccordCode. A saved
-/// compatibility profile is neither a login nor a signed client identity.
-/// Native proxy traffic keeps the actual client's headers in routing.rs.
+/// Normalized requests use AccordCode's own identity by default. Retired
+/// built-in labels are ignored; explicit genuine custom headers still apply.
+/// Native proxy traffic keeps actual client headers in routing.rs.
 pub fn effective_headers(profile: &ConnectionProfile) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::from([(
         "user-agent".to_owned(),
         format!("AccordCode/{CLIENT_VERSION}"),
     )]);
     for (name, value) in &profile.headers {
+        if is_retired_user_agent_header(name, value) {
+            continue;
+        }
         let lower = name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -75,11 +78,9 @@ pub(crate) fn record_profile(
         if matches!(
             name.as_str(),
             "user-agent" | "originator" | "version" | "x-app" | "anthropic-version" | "accept"
-        ) && !profile
-            .headers
-            .keys()
-            .any(|key| key.eq_ignore_ascii_case(name))
-        {
+        ) && !profile.headers.iter().any(|(key, saved)| {
+            key.eq_ignore_ascii_case(name) && !is_retired_user_agent_header(key, saved)
+        }) {
             safe.insert(name.clone(), value.clone());
         }
     }
@@ -106,21 +107,34 @@ mod tests {
     };
 
     #[test]
-    fn user_agent_presets_are_explicit_and_preserve_custom_headers() {
+    fn retired_labels_are_inert_but_genuine_custom_headers_are_preserved() {
         let mut p = profile(ClientProfile::Codex);
-        for preset in ["codex", "claude_code", "open_code"] {
-            p.set_user_agent_preset(preset).unwrap();
-            assert_eq!(p.user_agent_preset(), preset);
+        for old in [
+            "codex_cli_rs (AccordCode)",
+            "claude-cli (AccordCode)",
+            "opencode (AccordCode)",
+        ] {
+            p.headers.insert("User-Agent".into(), old.into());
             assert!(!p.has_custom_headers());
-            assert!(effective_headers(&p)["user-agent"].contains("(AccordCode)"));
+            assert_eq!(
+                effective_headers(&p)["user-agent"],
+                format!("AccordCode/{CLIENT_VERSION}")
+            );
+            assert_eq!(p.headers["User-Agent"], old);
+            p.headers.insert("X-Custom".into(), "Value-Exactly".into());
+            assert!(p.has_custom_headers());
+            assert_eq!(effective_headers(&p)["x-custom"], "Value-Exactly");
+            p.headers.remove("X-Custom");
         }
-        assert!(p.set_user_agent_preset("bad").is_err());
-        p.set_user_agent_preset("default").unwrap();
-        assert!(effective_headers(&p)["user-agent"].starts_with("AccordCode/"));
-        p.headers.insert("User-Agent".into(), "custom".into());
-        assert!(p.set_user_agent_preset("codex").is_err());
+        // Never strip a real custom UA merely because its text contains a
+        // former provider label or the header uses different casing.
+        p.headers
+            .insert("User-Agent".into(), "opencode (AccordCode) extra".into());
         assert!(p.has_custom_headers());
-        assert_eq!(effective_headers(&p)["user-agent"], "custom");
+        assert_eq!(
+            effective_headers(&p)["user-agent"],
+            "opencode (AccordCode) extra"
+        );
     }
 
     fn profile(profile: ClientProfile) -> ConnectionProfile {

@@ -290,27 +290,44 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
   }
   function usagePage() {
     if (!usage) return ensureExtra("usage");
-    const fmt = value => value == null ? "—" : Number(value).toLocaleString(document.documentElement.lang);
-    const usd = value => value == null ? "—" : new Intl.NumberFormat(document.documentElement.lang,{style:"currency",currency:"USD",maximumFractionDigits:4}).format(value);
+    const fmt = value => value == null || !Number.isFinite(Number(value)) ? "—" : Number(value).toLocaleString(document.documentElement.lang);
+    const usd = value => value == null || !Number.isFinite(Number(value)) ? "—" : new Intl.NumberFormat(document.documentElement.lang,{style:"currency",currency:"USD",maximumFractionDigits:8}).format(value);
     hint("Usage from retained local session records, not subscription quota or billing.");
+    if (getConnections().some(p => p.auth_kind === "chatgpt_plan") &&
+        document.body.classList.contains("desktop") && !document.body.classList.contains("android-native")) {
+      const plan = card(t("ChatGPT plan usage"), t("Eligible usage shares the selected ChatGPT account’s plan and limits across apps."));
+      const manage = node("a", t("Manage usage"));
+      manage.href = "accordcode://connections/chatgpt/usage";
+      controls(plan, manage);
+    }
     const summary = node("section"); summary.className = "usage-summary";
     for (const [title,value] of [
-      ["Sessions",fmt(usage.sessions)],["Requests",fmt(usage.requests)],["Input tokens",fmt(usage.input_tokens)],
-      ["Output tokens",fmt(usage.output_tokens)],["Cached input",fmt(usage.cached_input_tokens)],
-      ["Known cost",usd(usage.known_cost_usd)],["Unknown-cost requests",fmt(usage.unknown_cost_requests)],
-      ["Estimated requests",fmt(usage.estimated_requests)]
+      ["Sessions",fmt(usage.sessions)],["Requests",fmt(usage.requests)],
+      ["Input tokens",fmt(usage.input_tokens)],["Output tokens",fmt(usage.output_tokens)],
+      ["Reported input subtotal",fmt(usage.reported_input_tokens)],
+      ["Reported output subtotal",fmt(usage.reported_output_tokens)],
+      ["Requests without token reports",fmt(usage.unreported_requests)],
+      ["Reported cached input",fmt(usage.reported_cached_input_tokens)],
+      ["Local request bytes",fmt(usage.local_input_bytes)],["Local response characters",fmt(usage.local_output_chars)],
+      ["Calculated cost",usd(usage.calculated_cost_usd)]
     ]) { const cell = node("section");cell.append(node("small",t(title)),node("strong",value));summary.append(cell); }
     body.append(summary);
     heading("Recent sessions");
     const table = node("section");table.className = "usage-table";
-    const max = Math.max(1,...(usage.recent_sessions||[]).map(s=> Number(s.input_tokens||0)+Number(s.output_tokens||0)));
+    const total = s => s.input_tokens != null && s.output_tokens != null ? Number(s.input_tokens)+Number(s.output_tokens) : null;
+    const max = Math.max(1,...(usage.recent_sessions||[]).map(s=>total(s)??0));
     for (const session of usage.recent_sessions || []) {
-      const tokens = Number(session.input_tokens||0)+Number(session.output_tokens||0);
+      const tokens = total(session);
       const row = node("section");row.className="usage-row";row.title = session.id;
       const date = session.updated_at ? new Date(session.updated_at*1000).toLocaleDateString() : "—";
-      row.append(node("strong", session.model||session.id),node("small",date+" · "+fmt(session.requests)+" "+t("Requests")+" · "+fmt(tokens)+" "+t("tokens")));
-      const bar = node("progress");bar.value=tokens;bar.max=max;bar.setAttribute("aria-label",t("Tokens"));
-      row.append(bar);table.append(row);
+      const units = tokens != null ? fmt(tokens)+" "+t("tokens") :
+        session.local_output_chars != null ? fmt(session.local_output_chars)+" "+t("characters") : t("Provider usage unavailable");
+      row.append(node("strong", session.model||session.id),node("small",date+" · "+fmt(session.requests)+" "+t("Requests")+" · "+units));
+      if (tokens != null) {
+        const bar = node("progress");bar.value=tokens;bar.max=max;bar.setAttribute("aria-label",t("Tokens"));
+        row.append(bar);
+      }
+      table.append(row);
     }
     if (!usage.recent_sessions?.length) hint("No recorded usage yet.");
     body.append(table);
@@ -496,7 +513,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     if (page === "agent") {
       hint("Global agent defaults apply to subsequent tasks. Project and model constraints still take precedence.");
       row("Effective reasoning effort", setText(agent.reasoning_effort));
-      row("Effective context window", setText(agent.context_window));
+      row("Configured context limit", setText(agent.context_window));
       let effort = agent.global_reasoning_effort || "auto";
       let windowSize = agent.global_context_window ?? agent.context_window;
       const label = node("label", t("Reasoning effort"));
@@ -763,10 +780,11 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
       }
       const tools = node("section");
       tools.className = "connection-tools";
-      if (desktop) tools.append(link("Add API connection", "connections/new"), link("Sign in with OpenRouter", "connections/oauth"), link("Provider accounts (native clients)", "clients"));
+      if (desktop) tools.append(link("Continue with ChatGPT", "connections/chatgpt"), link("Add API connection", "connections/new"), link("Sign in with OpenRouter", "connections/oauth"), link("Provider accounts (native clients)", "clients"));
       else if (native) tools.append(link("Manage connections…", "connections"));
       else hint("Manage API connections in the terminal with /connections.");
       body.append(tools);
+      if (desktop) hint("Eligible usage shares the selected ChatGPT account’s plan and limits across apps.");
       if (notice) hint(notice);
       if (!profiles.length) hint("No connection");
       for (const profile of profiles) {
@@ -775,13 +793,14 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
         box.classList.add("connection-card");
         const title = box.firstChild;
         if (profile.active) title.append(node("small", t("Default")));
+        const chatgpt = profile.auth_kind === "chatgpt_plan";
         const protocol = {
           open_ai_chat_completions: "OpenAI Chat Completions",
           open_ai_responses: "OpenAI Responses",
           anthropic_messages: "Anthropic Messages",
         }[profile.protocol] || profile.protocol;
-        const meta = node("div", protocol + " · ");
-        meta.append(node("code", profile.default_model || "—"));
+        const meta = node("div", (chatgpt ? t("ChatGPT plan") : protocol) + " · ");
+        meta.append(node("code", chatgpt && profile.signed_in === false ? t("Signed out") : profile.default_model || "—"));
         box.append(meta);
         const test = action("Check models", async () => {
           test.disabled = true;
@@ -791,32 +810,26 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
             result.textContent = data.ok ? t("Models available") :
               data.missing_models?.length ? t("Missing models") + " · " + data.missing_models.join(", ") :
               t("Check failed") + " · " + data.code;
+            // In particular, a ChatGPT account saved before its catalog could
+            // load should become usable here as soon as the retry succeeds.
+            if (data.ok && chatgpt) await refreshModels();
           } catch (error) { result.textContent = errorText(error); }
           finally { test.disabled = false; }
         });
         const result = node("output");
-        const buttons = [test];
-        if (!profile.active) buttons.push(action("Make default", () => transact(async () => {
+        const buttons = chatgpt && profile.signed_in === false ? [] : [test];
+        if (!profile.active && (!chatgpt || profile.signed_in !== false)) buttons.push(action("Make default", () => transact(async () => {
           await api(path + "/activate", {method:"POST"});
           await refreshModels(true);
         })));
-        if (profile.user_agent && profile.user_agent !== "custom") {
-          const label = node("label", "User-Agent");
-          const select = node("select");
-          for (const [value,name] of Object.entries({default:"AccordCode",codex:"Codex",claude_code:"Claude Code",open_code:"OpenCode"}))
-            select.add(new Option(name, value));
-          select.value = profile.user_agent;
-          select.onchange = () => transact(async () => {
-            await api(path + "/user-agent", {method:"POST",body:{user_agent:select.value}});
-            await refreshModels();
-          });
-          label.append(select);
-          buttons.unshift(label);
-        } else if (profile.user_agent === "custom") buttons.unshift(node("small", t("Custom User-Agent")));
+        if (chatgpt && desktop && /^[a-f0-9]{32}$/.test(profile.id)) {
+          buttons.push(link(profile.signed_in === false ? "Continue with ChatGPT" : "Sign in again", "connections/chatgpt/reauth/" + profile.id));
+          if (profile.signed_in !== false) buttons.push(link("Sign out", "connections/chatgpt/signout/" + profile.id));
+          buttons.push(link("Manage usage", "connections/chatgpt/usage"));
+        }
         controls(box, ...buttons);
         box.append(result);
       }
-      if (profiles.some(p => p.user_agent)) hint("Changes apply immediately. User-Agent changes only the client name sent to the provider. Your API key and protocol stay the same.");
     } else if (page === "help") {
       row("New task", "Ctrl + N");
       row("Search tasks", "Ctrl + K");

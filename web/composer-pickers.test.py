@@ -43,8 +43,8 @@ def main(browser):
         inside(p, "#mode-menu", size)
         check(mode.get_attribute("aria-expanded") == "true", label + " mode a11y expanded")
         mode_rows = modes.locator("button")
-        check(mode_rows.all_text_contents() == ["Confirm edits", "Auto · safe local edits"],
-              label + " preserves hidden plan and available auto")
+        check(mode_rows.all_text_contents() == ["Plan · read only","Confirm edits", "Auto · safe local edits"],
+              label + " shows permitted read-only Plan and available Auto")
         p.wait_for_function("document.activeElement?.dataset.modeValue === 'write'")
         check(modes.locator('[aria-pressed=true]').get_attribute("data-mode-value") == "write",
               label + " selected mode check")
@@ -62,8 +62,8 @@ def main(browser):
         mode.click(); p.wait_for_function("document.activeElement?.dataset.modeValue === 'auto'")
         check(modes.locator('[aria-pressed=true]').get_attribute("data-mode-value") == "auto",
               label + " selection retained on reopen")
-        p.keyboard.press("Home"); p.keyboard.press("Enter")
-        check(p.locator("#mode-select").input_value() == "write", label + " home navigates to confirm")
+        p.keyboard.press("Home"); p.keyboard.press("ArrowDown"); p.keyboard.press("Enter")
+        check(p.locator("#mode-select").input_value() == "write", label + " home and down navigate to confirm")
         trigger = p.locator("#model-open")
         trigger.click()
         menu = p.locator("#model-menu")
@@ -101,9 +101,9 @@ def main(browser):
         ctx.close()
     # These are API-backed policy scenarios, not visual mock menu choices.
     for full, role, write, expected in [
-        (True, "admin", True, ["Ask · Full", "Auto · Full"]),
+        (True, "admin", True, ["Plan · read only","Ask · Full", "Auto · Full"]),
         (False, "device", False, ["Plan · read only"]),
-        (False, "device", True, ["Confirm edits"]),
+        (False, "device", True, ["Plan · read only","Confirm edits"]),
     ]:
         ctx, p, errors, posts = fixture.start(browser, WEB, None, (800, 640), touch=False, desktop=True,
                                              full_access=full, role=role, file_access=write)

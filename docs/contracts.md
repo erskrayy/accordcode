@@ -78,7 +78,7 @@ SSE обязателен по Content-Type. Decoder работает с байт
 
 Tool ID/name/arguments объединяются отдельно по upstream index/item_id. ToolEnd выдаётся после проверки JSON object; пустые аргументы нормализуются в `{}`. Anthropic/Responses отдают tool deltas сразу; Chat ждёт finish_reason, чтобы не выдать неполные ID/name, затем выдаёт сохранённые fragments каждого tool. Взаимное чередование разных Chat tools не сохраняется, порядок fragments каждого — сохраняется. Usage выдаётся один раз перед Finished: Anthropic input включает обычные + cache creation + cache read tokens; Chat prompt/completion; Responses input/output. Отсутствующая финальная Chat usage допускается: output оценивается по числу символов reasoning/content/tool-аргументов, input оценивает агент.
 
-Не представимые domain возможности явно Unsupported: Anthropic redacted thinking и Responses thinking/reasoning blocks, refusal, audio, встроенные server tools, annotations, несколько Chat choices, устаревший function_call. Anthropic `thinking`/`thinking_delta`/`signature_delta` и OpenAI Chat delta поля `reasoning_content`/`reasoning` декодируются в `StreamEvent::ReasoningDelta` (текст ответа не искажается), а повторный идентичный usage-чанк допускается; конфликтующий usage — ошибка. OpenAI не имеет эквивалента ToolResult.is_error: true отклоняется до HTTP; Anthropic сохраняет флаг. Частично сформированный tool при Length не выдаёт ToolEnd/Finished, возвращается ошибка. HttpModelTransport вызывает ClientAdapters для профиля текущего подключения. Default использует прежние кодировщики и декодеры для трёх протоколов. Все четыре профиля используют общий кодировщик выбранного протокола и User-Agent AccordCode по умолчанию. Сохраняются пользовательские заголовки. В `stream_private` добавлены события повтора, проверка текста на возврат ключа и фильтрация аргументов инструментов и reasoning. Обычный ModelTransport сохраняет свой контракт событий.
+Не представимые domain возможности явно Unsupported: Anthropic redacted thinking и Responses thinking/reasoning blocks, refusal, audio, встроенные server tools, annotations, несколько Chat choices, устаревший function_call. Anthropic `thinking`/`thinking_delta`/`signature_delta` и OpenAI Chat delta поля `reasoning_content`/`reasoning` декодируются в `StreamEvent::ReasoningDelta` (текст ответа не искажается), а повторный идентичный usage-чанк допускается; конфликтующий usage — ошибка. OpenAI не имеет эквивалента ToolResult.is_error: true отклоняется до HTTP; Anthropic сохраняет флаг. Частично сформированный tool при Length не выдаёт ToolEnd/Finished, возвращается ошибка. HttpModelTransport вызывает ClientAdapters для профиля текущего подключения. Default использует прежние кодировщики и декодеры для трёх протоколов. Все четыре профиля используют общий кодировщик выбранного протокола и User-Agent AccordCode по умолчанию. Сохраняются пользовательские заголовки, кроме трёх удалённых встроенных значений User-Agent; старые значения остаются читаемыми в метаданных. В `stream_private` добавлены события повтора, проверка текста на возврат ключа и фильтрация аргументов инструментов и reasoning. Обычный ModelTransport сохраняет свой контракт событий.
 
 Публичные domain DTO/порты и CONTRACT_VERSION=1 сохранены. Потребители (локальный server, profiles, CLI-чат) используют `accordcode_gateway::HttpModelTransport` через ModelTransport с сохранением cancellation/lease/sink semantics. Transport не является lossless native Claude passthrough; native Claude идёт через LocalGateway.
 
@@ -228,3 +228,28 @@ Removal and persistence pin directories and reject symlinks, multiply linked
 files and unsafe ownership/permissions. Revisions are opaque change detectors,
 not signatures or permission grants. Enabling imported Markdown does not grant
 tools permission to execute code.
+
+## Native workspace tool pack (10031)
+The engine advertises four additional structured read-only tools in the existing
+provider tool schema. No protocol version change is required. They are supported
+by CLI, desktop and any compatible embedded engine rebuilt from the same source.
+
+| Tool | Inputs / bounded result |
+| --- | --- |
+| `read_files` | `{files:[{path,offset?,limit?}]}`: 1–8 project UTF-8 files, defaults 120 lines per file, 300 maximum; 4 MiB per file, 48 KiB aggregate, numbered ranges and explicit next offsets. Missing/binary files are reported separately; any forbidden batch path denies the batch. Images, PDF and notebooks remain single-file reads. |
+| `file_outline` | `{path,offset?,max_results?}`: lexical declaration/heading candidates with line numbers, at most 300 rows and 20 KiB. It is not a semantic parser or LSP. |
+| `file_stat` | `{path,sha256?}`: exact byte size, executable bit, modification timestamp; optional streaming SHA-256 up to 512 MiB with cancellation and concurrent-write detection. No file content sent. |
+| `git_inspect` | `{action:"status"|"diff_summary"|"diff"|"history",path?,staged?,limit?}`: fixed read-only argv via the read-only, networkless Bubblewrap routine. Diff requires one existing regular file; summary can be scoped; history limit 1–30. External config includes, filters, linked worktrees and external object alternates are refused; no unsandboxed fallback, no write commands. |
+
+`grep` retains literal matching as default. With `regex:true` the bounded
+Rust regex engine runs in-process, without external commands; case sensitivity,
+glob filter and output limits remain unchanged. Recursive content search now
+filters per-file read/grep deny rules before opening files; restricted searches
+never invoke PATH ripgrep. No lookaround or backreferences in Rust regex syntax.
+
+New project reads are limited to the primary workspace and refuse sensitive,
+symlinked and hard-linked paths. All inherit read_file deny rules, including
+relative/canonical spellings and whole-tool or CLI restrictions. Git broad
+summaries fail closed with any scoped read_file deny. Scout allows only bounded
+local reads; Git subprocesses and file hashing do not join its parallel read set.
+All returned content remains untrusted data.

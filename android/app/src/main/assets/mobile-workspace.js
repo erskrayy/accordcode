@@ -81,6 +81,9 @@
     composer.appendChild(options);
     options.addEventListener('keydown', e => { if(e.key==='Enter' && e.target.matches('input,select')) e.preventDefault(); });
   }
+  if (composer && options?.querySelector(':scope > .composer-actions')) {
+    composer.classList.add('android-compact-composer');
+  }
   if (!document.getElementById('android-project-home') && shell && main) {
     const home = link('android-project-home','accordcode://workspaces','Workspaces',null);
     home.textContent='';
@@ -133,6 +136,75 @@
     }
     const observer=new MutationObserver(refreshReview);
     observer.observe(changes,{childList:true,subtree:true});refreshReview();
+  }
+  // The Android back action dismisses local UI layers first. Never send a
+  // synthetic global Escape: that key is also the running-agent stop command.
+  window.__accordAndroidBack = function(dismissTransient) {
+    if (dismissTransient) {
+      const dialog = [...document.querySelectorAll('dialog[open]')].pop();
+      if (dialog) { dialog.close(); return 'handled'; }
+      const popups = [...document.querySelectorAll('.popup')].filter(p =>
+        typeof p.hidePopover === 'function' ? p.matches(':popover-open') : p.classList.contains('fallback-open'));
+      if (popups.length) {
+        const popup = popups[popups.length - 1];
+        if (typeof popup.hidePopover === 'function') popup.hidePopover();
+        else popup.classList.remove('fallback-open');
+        for (const trigger of document.querySelectorAll('[popovertarget]'))
+          if (trigger.getAttribute('popovertarget') === popup.id) trigger.setAttribute('aria-expanded','false');
+        if (popup.contains(document.activeElement)) document.activeElement.blur();
+        return 'handled';
+      }
+      const commands = document.getElementById('slash-menu');
+      if (commands && !commands.hidden) {
+        const input = document.getElementById('prompt-input');
+        // Target only the command menu's own handler, without bubbling to the
+        // document handler that stops generation.
+        input?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:false,cancelable:true}));
+        if (!commands.hidden) {commands.hidden=true;input?.removeAttribute('aria-activedescendant');}
+        return 'handled';
+      }
+      if (sidebar.classList.contains('open') && !sidebar.classList.contains('android-project-list')) {
+        const close = document.getElementById('close-sidebar');
+        if (close) close.click(); else sidebar.classList.remove('open');
+        return 'handled';
+      }
+      if (shell?.classList.contains('inspecting')) {
+        document.querySelector('#details')?.click();
+        return 'handled';
+      }
+      if (sidebar.classList.contains('android-search-open')) {
+        sidebar.classList.remove('android-search-open');
+        if (sidebar.contains(document.activeElement)) document.activeElement.blur();
+        return 'handled';
+      }
+    }
+    const input = document.getElementById('prompt-input');
+    return input?.value.trim() || document.querySelector('.draft-badge') ? 'draft' : 'leave';
+  };
+  // On narrow phones show the live exact counts in two lines rather than
+  // replacing them with an unexplained ring or an estimated percent.
+  const context = document.getElementById('context-open');
+  const count = document.getElementById('context-percent');
+  if (context && count && !document.getElementById('android-context-counts')) {
+    const stack = document.createElement('span');
+    stack.id = 'android-context-counts'; stack.setAttribute('aria-hidden','true');
+    context.classList.add('android-context-stacked');
+    const used = document.createElement('span'), limit = document.createElement('span');
+    stack.append(used, limit); context.append(stack);
+    const refresh = () => {
+      // The detail panel includes an exact known limit even when used tokens
+      // are unknown. Copy its displayed values, never estimate or round.
+      const exact = document.querySelector('#context-panel .context-heading bdi');
+      const values = (exact?.textContent || count.textContent).trim().split(' / ');
+      used.textContent = values[0] || '—';
+      limit.textContent = '/ ' + (values[1] || '—');
+      if (context.title) context.setAttribute('aria-label',context.title);
+    };
+    const observer = new MutationObserver(refresh);
+    observer.observe(count,{childList:true,subtree:true,characterData:true});
+    const panel = document.getElementById('context-panel');
+    if (panel) observer.observe(panel,{childList:true,subtree:true,characterData:true});
+    refresh();
   }
   document.documentElement.classList.add('android-workspace-ready');
   return true;

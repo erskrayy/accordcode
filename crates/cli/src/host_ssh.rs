@@ -33,7 +33,7 @@ fn literal_alias(s: &str) -> bool {
 
 pub(crate) fn validate(input: &Value) -> Result<(), String> {
     let bad = || {
-        "Invalid SSH request: list_aliases needs no additional fields; run needs a literal host and one printable command".to_owned()
+        "Invalid SSH request: list_aliases needs no additional fields; run needs a literal host and one reviewable command".to_owned()
     };
     let fields = input.as_object().ok_or_else(bad)?;
     match input["action"].as_str() {
@@ -50,10 +50,11 @@ pub(crate) fn validate(input: &Value) -> Result<(), String> {
                 return Err(bad());
             }
             let command = input["command"].as_str().ok_or_else(bad)?;
-            // No multiline/terminal/bidi controls in an approval preview.
+            // Allow newlines and tabs for scripts/heredocs; show them verbatim in
+            // the approval. Reject CR, terminal escapes and bidi controls.
             if command.trim().is_empty()
                 || command.len() > 8192
-                || command.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                || command.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
             {
                 return Err(bad());
             }
@@ -320,7 +321,9 @@ mod tests {
         for command in [
             "sudo id",
             "bash -c 'sudo id'",
-            "id\nrm -rf x",
+            "echo before\nsudo id",
+            "echo\rhidden",
+            "echo \x1b[2J",
             "echo \u{202e}something",
             "",
         ] {
@@ -329,6 +332,15 @@ mod tests {
         assert!(validate(&json!({"action":"run","host":"vps","command":"uptime","args":["-o","StrictHostKeyChecking=no"]})).is_err());
         assert!(validate(&json!({"action":"list_aliases","host":"vps"})).is_err());
         assert!(validate(&json!({"action":"run","host":"vps","command":"uptime; df -h"})).is_ok());
+        let script = "f=$(mktemp)\ncat > \"$f\" <<'EOF'\nprint('hello')\nEOF\npython3 \"$f\"\nrm -f -- \"$f\"";
+        assert!(validate(&json!({"action":"run","host":"vps","command":script})).is_ok());
+        let temp = tempfile::tempdir().unwrap();
+        let snap = shell_env::Snapshot::fixture(temp.path(), &temp.path().join("no-agent"));
+        let cmd = command_for(temp.path(), &snap, "vps", script);
+        assert_eq!(
+            cmd.as_std().get_args().last(),
+            Some(std::ffi::OsStr::new(script))
+        );
     }
 
     #[test]

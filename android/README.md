@@ -233,3 +233,24 @@ hold the initial setup wake lock.
 Host tests exercise permission-denial, stale preference and foreground-service
 failure paths; physical HyperOS and One UI device testing is still required
 to verify their background and thermal behavior.
+
+### Android shell build 10030
+This is an Android-only shell update over the signed QA 10029 APK. The embedded
+Debian engine (build 10029), prepared image, native libraries and firmware are
+unchanged. Back dismisses open dialogs, pickers, command suggestions and drawer
+before leaving a workspace; leaving with unsent drafts requires confirmation.
+The compact context control shows measured token counts and the known limit,
+including unknown values, without inventing estimates. Settings exposes the
+actual Android versionCode independently of the Debian engine build.
+
+For a reproducible QA build, stage the immutable payload from the independently
+verified 10029 QA APK and preserve the package and QA certificate, as described
+in the release procedure. Never re-sign as production or replace the engine
+marker solely to match the Android shell versionCode.
+
+For the private QA variant, copy this source tree to a clean staging directory,
+then run `python3 android/restore-qa-10029-payload.py /path/to/10029-QA.apk /path/to/staging`.
+Set the staging manifest's package to `su.accordcode.agent.harnessqa` and name to
+`0.0.1-qa` (keep versionCode 10030), and use the established owner QA signing
+configuration. The script only accepts the exact previously verified 10029 QA
+APK and refuses conflicting runtime files. It does not retrieve signing keys.

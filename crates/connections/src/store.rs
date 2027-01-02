@@ -41,7 +41,8 @@ fn random_id() -> Result<String> {
 
 fn secret_ref(profile: &ConnectionProfile) -> Result<&SecretRef> {
     match &profile.auth {
-        Auth::ApiKey(reference) => Ok(reference),
+        Auth::ApiKey(reference) if !reference.as_str().starts_with("siwc-") => Ok(reference),
+        Auth::ChatGptPlan(reference) if reference.as_str().starts_with("siwc-") => Ok(reference),
         _ => Err(AccordError {
             kind: ErrorKind::Unsupported,
             message: "Unsupported connection authentication".to_owned(),
@@ -55,7 +56,18 @@ pub fn validate_profile(profile: &ConnectionProfile) -> Result<()> {
             "Connection name must not be blank or contain controls",
         ));
     }
-    if profile.model_ids.is_empty()
+    let plan = matches!(profile.auth, Auth::ChatGptPlan(_));
+    if plan
+        && (profile.base_url != "https://api.openai.com/v1"
+            || profile.protocol != ApiProtocol::OpenAiResponses
+            || profile.client_profile != ClientProfile::Default
+            || !profile.headers.is_empty())
+    {
+        return Err(AccordError::invalid(
+            "ChatGPT plan connections use only the official Responses endpoint without custom headers",
+        ));
+    }
+    if (!plan && profile.model_ids.is_empty())
         || profile.model_ids.iter().any(|model| {
             model.trim().is_empty() || model.trim() != model || model.chars().any(char::is_control)
         })
@@ -620,6 +632,11 @@ fn write_private_backup(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl<S: SecretStore> FileConnectionStore<S> {
+    pub fn shared(&self) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(&self.inner),
+        })
+    }
     pub fn open(directory: impl AsRef<Path>, secrets: S) -> Result<Self> {
         let directory = directory.as_ref();
         DirBuilder::new()
@@ -817,8 +834,28 @@ impl<S: SecretStore> FileConnectionStore<S> {
                 "Secret cleanup is pending; run retry_cleanup before backup",
             ));
         }
-        validate_backup_headers(&state.document)?;
-        let bytes = serde_json::to_vec_pretty(&state.document)
+        let mut clean = state.document.clone();
+        let private_ids: HashSet<_> = clean
+            .connections
+            .iter()
+            .filter(|p| matches!(p.auth, Auth::ChatGptPlan(_)))
+            .map(|p| p.id.clone())
+            .collect();
+        clean.connections.retain(|p| !private_ids.contains(&p.id));
+        clean.catalogs.retain(|id, _| !private_ids.contains(id));
+        clean
+            .model_overrides
+            .retain(|id, _| !private_ids.contains(id));
+        if clean
+            .selected_connection
+            .as_ref()
+            .is_some_and(|id| private_ids.contains(id))
+        {
+            clean.selected_connection = None;
+        }
+        clean.version = clean.required_version();
+        validate_backup_headers(&clean)?;
+        let bytes = serde_json::to_vec_pretty(&clean)
             .map_err(|_| storage_error("Cannot serialize connection metadata backup"))?;
         if bytes.len() > 32 * 1024 * 1024 {
             return Err(storage_error("Connection backup exceeds 32 MiB"));
@@ -845,6 +882,15 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .map_err(|_| storage_error("Invalid connection backup JSON; target unchanged"))?;
         document.validate()?;
         validate_backup_headers(&document)?;
+        if document
+            .connections
+            .iter()
+            .any(|p| matches!(p.auth, Auth::ChatGptPlan(_)))
+        {
+            return Err(AccordError::invalid(
+                "ChatGPT registrations must be authorized on this host",
+            ));
+        }
         if !document.pending_cleanup.is_empty() {
             return Err(storage_error(
                 "Backup contains a pending cleanup journal; target unchanged",
@@ -953,6 +999,9 @@ impl<S: SecretStore> FileConnectionStore<S> {
             return Err(storage_error(
                 "Catalog snapshot is older than current cache",
             ));
+        }
+        if matches!(profile.auth, Auth::ChatGptPlan(_)) {
+            profile.model_ids = cache.models.iter().map(|m| m.id.clone()).collect();
         }
         profile.model_cache = Some(cache);
         next.catalogs.insert(expected.id.clone(), catalog);
@@ -1100,6 +1149,11 @@ impl<S: SecretStore> FileConnectionStore<S> {
     /// Disconnect future leases before attempting vault cleanup. Existing leases
     /// retain their own copy, just as during rotation. No remote revocation.
     pub fn sign_out(&self, expected: &ConnectionProfile) -> Result<()> {
+        if matches!(expected.auth, Auth::ChatGptPlan(_)) {
+            return Err(AccordError::invalid(
+                "Use Connections to revoke ChatGPT plan access",
+            ));
+        }
         let (mut state, _lock) = self.locked_state()?;
         let mut next = state.document.clone();
         let profile = next
@@ -1132,6 +1186,15 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .iter()
             .find(|entry| entry.id == profile.id)
             .cloned();
+        if matches!(profile.auth, Auth::ChatGptPlan(_))
+            || previous
+                .as_ref()
+                .is_some_and(|p| matches!(p.auth, Auth::ChatGptPlan(_)))
+        {
+            return Err(AccordError::invalid(
+                "ChatGPT account credentials and connection metadata are managed by OAuth",
+            ));
+        }
         if expected.is_some() && previous.as_ref() != expected {
             return Err(storage_error(
                 "Connection changed; review the current connection and retry",
@@ -1244,6 +1307,11 @@ impl<S: SecretStore> FileConnectionStore<S> {
                 kind: ErrorKind::NotFound,
                 message: "Connection not found".to_owned(),
             })?;
+        if matches!(profile.auth, Auth::ChatGptPlan(_)) {
+            return Err(AccordError::invalid(
+                "ChatGPT account requires an authorized plan lease",
+            ));
+        }
         let secret = self
             .inner
             .secrets
@@ -1251,6 +1319,16 @@ impl<S: SecretStore> FileConnectionStore<S> {
             .map_err(|_| storage_error("Secure secret store is unavailable"))?
             .ok_or_else(|| storage_error("Connection key is missing; supply a new key"))?;
         validate_key(&secret)?;
+        self.make_lease(state, profile, secret)
+    }
+
+    fn make_lease(
+        &self,
+        state: &mut State,
+        profile: ConnectionProfile,
+        secret: SecretValue,
+    ) -> Result<ConnectionLease<S>> {
+        let connection_id = &profile.id;
         let lease_lock = self.acquire_lease_shared()?;
         let connection_lock = self.acquire_connection_lease_shared(connection_id)?;
         *state.active.entry(connection_id.clone()).or_default() += 1;
@@ -1269,6 +1347,8 @@ impl<S: SecretStore> FileConnectionStore<S> {
         })
     }
 }
+
+include!("plan_store.rs");
 
 impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
     fn list(&self) -> Result<Vec<ConnectionProfile>> {
@@ -1309,6 +1389,11 @@ impl<S: SecretStore> ConnectionStore for FileConnectionStore<S> {
             .iter()
             .position(|profile| &profile.id == connection_id)
         {
+            if matches!(next.connections[index].auth, Auth::ChatGptPlan(_)) {
+                return Err(AccordError::invalid(
+                    "Disconnect ChatGPT from Connections first; do not silently discard its registration",
+                ));
+            }
             let removed = next.connections.remove(index);
             next.model_overrides.remove(connection_id);
             next.catalogs.remove(connection_id);

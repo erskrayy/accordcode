@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 pub type Store = FileConnectionStore<SecretToolStore>;
 
 const FRAME_LIMIT: u64 = 65_536;
-const HELP: &str = "Usage: accordcode connections <storage-directory> [list | add | edit <id> | rekey <id> | delete <id> | activate <id> | user-agent <id> <default|codex|claude_code|open_code> | model <id> <model-id> | check <id> | test <id> | retry-cleanup | backup <path> | restore <path>]";
+const HELP: &str = "Usage: accordcode connections <storage-directory> [list | add | edit <id> | rekey <id> | delete <id> | activate <id> | model <id> <model-id> | check <id> | test <id> | retry-cleanup | backup <path> | restore <path>]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,13 +47,6 @@ fn load(store: &Store, id: &ConnectionId) -> Result<ConnectionProfile> {
     store
         .get(id)?
         .ok_or_else(|| AccordError::invalid("Unknown connection ID"))
-}
-
-pub fn set_user_agent(store: &Store, id: &ConnectionId, preset: &str) -> Result<SaveOutcome> {
-    let old = load(store, id)?;
-    let mut edited = old.clone();
-    edited.set_user_agent_preset(preset)?;
-    store.edit_if_current(&old, &edited, None)
 }
 
 fn saved(outcome: SaveOutcome) -> &'static str {
@@ -110,6 +103,13 @@ async fn apply(store: &Store, request: Request) -> Result<String> {
             Ok(saved(store.save(&profile, None)?).to_owned())
         }
         "check" | "test" => {
+            if matches!(profile.auth, accordcode_domain::Auth::ChatGptPlan(_)) {
+                let list = accordcode_gateway::refresh_catalog(store.shared(), &id).await?;
+                return Ok(format!(
+                    "OK · {} models available for this ChatGPT registration",
+                    list.models.len()
+                ));
+            }
             let lease = store.acquire(&id)?;
             let fetch = accordcode_gateway::check_connection_detailed(&lease).await?;
             drop(lease);
@@ -147,7 +147,6 @@ fn snapshot(store: &Store, message: &str) -> Result<Value> {
                 "base_url": profile.base_url,
                 "protocol": profile.protocol,
                 "client_profile": profile.client_profile,
-                "user_agent": profile.user_agent_preset(),
                 "model_ids": profile.model_ids,
             })
         })
@@ -427,12 +426,6 @@ pub async fn operate(store: &Store, arguments: &[&str]) -> Result<()> {
                 .map_err(|_| AccordError::invalid("Invalid connection ID"))?;
             apply(store, request).await?
         }
-        ["user-agent", id, preset] => saved(set_user_agent(
-            store,
-            &ConnectionId::try_from((*id).to_owned())?,
-            preset,
-        )?)
-        .to_owned(),
         ["model", id, model] => {
             let request =
                 serde_json::from_value(json!({"op": "model", "id": id, "model_id": model}))

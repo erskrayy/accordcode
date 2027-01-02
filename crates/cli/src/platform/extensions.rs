@@ -262,40 +262,93 @@ pub(crate) fn hooks(platform: &Platform, body: Value) -> Result<Value> {
 
 /// Retained local AccordCode metrics, not a provider/account invoice or quota.
 /// Rolled-back/deleted history and native clients are outside this accounting.
-#[derive(Default, serde::Serialize)]
+#[derive(Default)]
 struct Usage {
     requests: u64,
-    estimated_requests: u64,
-    input_tokens: u64,
-    output_tokens: u64,
-    cached_input_tokens: u64,
-    cache_write_tokens: u64,
-    known_cost_usd: f64,
-    unknown_cost_requests: u64,
+    reported_requests: u64,
+    reported_input_tokens: u64,
+    reported_output_tokens: u64,
+    known_cached_input_tokens: u64,
+    known_cache_write_tokens: u64,
+    local_input_bytes: Option<u64>,
+    local_output_chars: Option<u64>,
+    calculated_cost: Option<f64>,
 }
-
 impl Usage {
     fn add(&mut self, metric: &crate::session::ResponseMetrics) {
         self.requests += 1;
-        self.estimated_requests += u64::from(metric.estimated);
-        self.input_tokens = self.input_tokens.saturating_add(metric.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(metric.output_tokens);
-        self.cached_input_tokens = self
-            .cached_input_tokens
-            .saturating_add(metric.cached_input_tokens);
-        self.cache_write_tokens = self
-            .cache_write_tokens
-            .saturating_add(metric.cache_write_tokens);
-        // Prefer recorded prices. Estimate from the supported built-in pricing
-        // where possible; never call an endpoint to infer account charges.
-        if let Some(cost) = crate::session::metric_cost(metric, None)
-            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        if let (Some(input), Some(output)) =
+            (metric.exact_input_tokens(), metric.exact_output_tokens())
         {
-            self.known_cost_usd = (self.known_cost_usd + cost).min(f64::MAX);
-        } else {
-            self.unknown_cost_requests += 1;
+            self.reported_requests += 1;
+            self.reported_input_tokens = self.reported_input_tokens.saturating_add(input);
+            self.reported_output_tokens = self.reported_output_tokens.saturating_add(output);
+            self.known_cached_input_tokens = self
+                .known_cached_input_tokens
+                .saturating_add(metric.cached_input_tokens);
+            self.known_cache_write_tokens = self
+                .known_cache_write_tokens
+                .saturating_add(metric.cache_write_tokens);
         }
+        let total = |prev: Option<u64>, next: Option<u64>| {
+            if self.requests == 1 {
+                next
+            } else {
+                prev.zip(next).and_then(|(a, b)| a.checked_add(b))
+            }
+        };
+        self.local_input_bytes = total(
+            self.local_input_bytes,
+            metric
+                .measurements_v1
+                .then_some(metric.local_input_bytes)
+                .flatten(),
+        );
+        self.local_output_chars = total(
+            self.local_output_chars,
+            metric
+                .measurements_v1
+                .then_some(metric.local_output_chars)
+                .flatten(),
+        );
+        self.calculated_cost = if self.requests == 1 {
+            metric.calculated_cost()
+        } else {
+            self.calculated_cost
+                .zip(metric.calculated_cost())
+                .map(|(a, b)| a + b)
+                .filter(|v| v.is_finite())
+        };
     }
+    fn value(&self) -> Value {
+        let complete = self.requests == self.reported_requests;
+        json!({
+            "requests": self.requests,
+            "reported_requests": self.reported_requests,
+            "unreported_requests":self.requests-self.reported_requests,
+            "input_tokens": complete.then_some(self.reported_input_tokens),
+            "output_tokens": complete.then_some(self.reported_output_tokens),
+            "reported_input_tokens": (self.reported_requests>0).then_some(self.reported_input_tokens),
+            "reported_output_tokens": (self.reported_requests>0).then_some(self.reported_output_tokens),
+            "cached_input_tokens": null,
+            "cache_write_tokens": null,
+            "reported_cached_input_tokens":(self.known_cached_input_tokens>0).then_some(self.known_cached_input_tokens),
+            "reported_cache_write_tokens":(self.known_cache_write_tokens>0).then_some(self.known_cache_write_tokens),
+            "local_input_bytes":self.local_input_bytes,
+            "local_output_chars":self.local_output_chars,
+            "known_cost_usd":null,
+            "calculated_cost_usd":self.calculated_cost,
+            "unknown_cost_requests":self.requests,
+            "estimated_requests":self.requests-self.reported_requests
+        })
+    }
+}
+pub(super) fn public_usage(metrics: &[crate::session::ResponseMetrics]) -> Value {
+    let mut usage = Usage::default();
+    for metric in metrics {
+        usage.add(metric);
+    }
+    usage.value()
 }
 
 pub(crate) fn usage(platform: &Platform) -> Result<Value> {
@@ -329,21 +382,21 @@ pub(crate) fn usage(platform: &Platform) -> Result<Value> {
             session_usage.add(metric);
         }
         if recent.len() < 10 && session_usage.requests > 0 {
-            let mut row = serde_json::to_value(&session_usage).map_err(|_| bad_request())?;
+            let mut row = session_usage.value();
             row["id"] = json!(session.id);
             row["model"] = json!(session.model);
             row["updated_at"] = json!(session.updated_at);
             recent.push(row);
         }
     }
-    let mut result = serde_json::to_value(&totals).map_err(|_| bad_request())?;
+    let mut result = totals.value();
     result["sessions"] = json!(seen.len().saturating_sub(unreadable));
     result["unreadable_sessions"] = json!(unreadable);
     result["earliest_session_at"] = json!(earliest);
     result["last_updated_at"] = json!(last);
     result["recent_sessions"] = json!(recent);
     result["note"] = json!(
-        "Retained local API sessions, active and archived. Includes estimated token records, excludes native-client usage, deleted/rolled-back metrics and unreadable sessions. Known cost is recorded or price-estimated where available, not an invoice or remaining quota."
+        "Tokens are counted only from provider reports. Totals stay unavailable when records are missing; reported subtotals cover only responses with usage. Local bytes/characters are measured, not token estimates. Calculated prices are not invoices or quotas. Native-client, deleted and rolled-back sessions are excluded."
     );
     Ok(result)
 }
@@ -498,14 +551,17 @@ mod tests {
             estimated: true,
             ..Default::default()
         });
-        assert_eq!(usage.requests, 2);
-        assert_eq!(usage.estimated_requests, 1);
-        assert_eq!(usage.input_tokens, 15);
-        assert_eq!(usage.output_tokens, 10);
-        assert_eq!(usage.cached_input_tokens, 4);
-        assert_eq!(usage.cache_write_tokens, 2);
-        assert_eq!(usage.known_cost_usd, 0.01);
-        assert_eq!(usage.unknown_cost_requests, 1);
+        let result = usage.value();
+        assert_eq!(result["requests"], 2);
+        assert_eq!(result["reported_requests"], 1);
+        assert_eq!(result["input_tokens"], Value::Null);
+        assert_eq!(result["output_tokens"], Value::Null);
+        assert_eq!(result["reported_input_tokens"], 10);
+        assert_eq!(result["reported_output_tokens"], 3);
+        assert_eq!(result["reported_cached_input_tokens"], 4);
+        assert_eq!(result["reported_cache_write_tokens"], 2);
+        assert_eq!(result["known_cost_usd"], Value::Null);
+        assert_eq!(result["calculated_cost_usd"], Value::Null);
     }
 
     #[test]

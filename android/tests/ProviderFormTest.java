@@ -29,6 +29,10 @@ public final class ProviderFormTest {
         no(()->ProviderForm.route("../secret"));no(()->ProviderForm.route("a/b"));no(()->ProviderForm.route("a?b"));no(()->ProviderForm.route("a%2Fb"));
         yes(ProviderForm.protocolIndex("anthropic_messages")==2);yes(ProviderForm.protocolIndex("oauth")==-1);
         yes(ProviderForm.verification("missing_model").contains("Saved"));yes(!ProviderForm.verification("DUMMY-SECRET").contains("DUMMY-SECRET"));
+        yes(ProviderForm.sameEndpoint("https://a.test/v1","responses","https://a.test/v1","responses"));
+        yes(!ProviderForm.sameEndpoint("https://a.test/new","responses","https://a.test/v1","responses"));
+        yes(!ProviderForm.sameEndpoint("https://a.test/v1","chat","https://a.test/v1","responses"));
+        yes(!ProviderForm.discoveryFailure("DUMMY-SECRET").contains("DUMMY-SECRET"));
         System.out.println("ANDROID_PROVIDER_FORM_TEST_OK "+checks);
     }
 }

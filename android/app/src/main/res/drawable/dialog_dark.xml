@@ -1,7 +1,7 @@
 <inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:insetLeft="16dp" android:insetRight="16dp" android:insetTop="12dp" android:insetBottom="12dp">
+    android:insetLeft="12dp" android:insetRight="12dp" android:insetTop="12dp" android:insetBottom="12dp">
     <shape android:shape="rectangle">
         <solid android:color="#191c20"/>
-        <corners android:radius="28dp"/>
+        <corners android:radius="10dp"/>
     </shape>
 </inset>

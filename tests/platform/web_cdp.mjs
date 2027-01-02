@@ -130,10 +130,10 @@ await cdp.evaluate(`(() => {
 })()`);
 await waitFor(cdp, "streamed assistant reply", "[...document.querySelectorAll('.message.assistant .content')].some(e => e.textContent.includes('Mock reply: Hello browser stream'))");
 await waitFor(cdp, "generation finished", "document.getElementById('stop-btn').hidden && document.getElementById('send-btn').disabled && !document.getElementById('prompt-input').readOnly");
-await waitFor(cdp, "usage updated without an invented price", "document.getElementById('cost-stat').textContent === 'Cost: — (10 in / 5 out)'");
+await waitFor(cdp, "usage updated without an invented price", "document.getElementById('cost-stat').textContent === 'Cost: —'");
 
 await cdp.evaluate("document.querySelector('#context-open').click()");
-await waitFor(cdp, "context breakdown", `document.querySelector('#context-panel').innerText.includes('Input') && document.querySelector('#context-panel').offsetWidth > 0`);
+await waitFor(cdp, "context breakdown", `[...document.querySelectorAll('#context-panel .context-row')].some(row=>row.firstChild.textContent==='Input' && row.querySelector('bdi')?.textContent==='10') && [...document.querySelectorAll('#context-panel .context-row')].some(row=>row.firstChild.textContent==='Output' && row.querySelector('bdi')?.textContent==='5') && document.querySelector('#context-panel').offsetWidth > 0`);
 await cdp.evaluate("document.querySelector('#context-open').click()");
 
 // Tool permission prompt: approve through the Web UI.

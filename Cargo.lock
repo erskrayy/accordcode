@@ -22,6 +22,7 @@ dependencies = [
  "jsonschema",
  "nix",
  "ratatui",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

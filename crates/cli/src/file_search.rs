@@ -336,14 +336,13 @@ pub(crate) fn grep(
     runtime: &ToolRuntime,
     input: &Value,
     cancellation: &Cancellation,
+    deny: &[String],
 ) -> ToolOutcome {
     let Some(pattern) = input["pattern"]
         .as_str()
         .filter(|p| !p.is_empty() && p.len() <= 4096 && !p.contains(['\0', '\n', '\r']))
     else {
-        return ToolOutcome::error(
-            "grep requires a nonempty one-line literal pattern up to 4096 bytes",
-        );
+        return ToolOutcome::error("grep requires a nonempty one-line pattern up to 4096 bytes");
     };
     let base = match base_path(runtime, input) {
         Ok(path) => path,
@@ -351,11 +350,29 @@ pub(crate) fn grep(
     };
     let case_sensitive = input["case_sensitive"].as_bool().unwrap_or(true);
     let filter = input["glob"].as_str().filter(|value| !value.is_empty());
+    let regex = if input["regex"] == true {
+        match regex::RegexBuilder::new(pattern)
+            .case_insensitive(!case_sensitive)
+            .size_limit(2 * 1024 * 1024)
+            .dfa_size_limit(2 * 1024 * 1024)
+            .nest_limit(64)
+            .build()
+        {
+            Ok(regex) => Some(regex),
+            Err(error) => {
+                return ToolOutcome::error(format!("Invalid or oversized regex: {error}"));
+            }
+        }
+    } else {
+        None
+    };
     let max = input["max_results"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
     let notice = format!("Results limited to {max} or search budget; narrow the path or pattern.");
     // Do not launch a PATH-resolved executable in restricted modes. In-process
     // search cannot bypass sandbox or no-network through hostile executables.
-    if runtime.access.sandbox.is_none()
+    if regex.is_none()
+        && deny.is_empty()
+        && runtime.access.sandbox.is_none()
         && !runtime.access.full_access
         && !runtime.access.no_network
         && !runtime.read_only
@@ -381,6 +398,8 @@ pub(crate) fn grep(
         max,
         cancellation,
         &notice,
+        regex.as_ref(),
+        deny,
     )
 }
 
@@ -589,6 +608,8 @@ fn grep_rust(
     max: usize,
     cancellation: &Cancellation,
     notice: &str,
+    regex: Option<&regex::Regex>,
+    deny: &[String],
 ) -> ToolOutcome {
     let needle = if case_sensitive {
         pattern.to_owned()
@@ -629,6 +650,15 @@ fn grep_rust(
         if resolved != path {
             continue;
         }
+        // A recursive search must not bypass exact read_file denies.
+        if deny.iter().any(|rule| {
+            let item = serde_json::json!({"path":path});
+            crate::tools::rule_matches(rule, "read_file", &item)
+                || crate::tools::path_denied(rule, "read_file", &item, &runtime.root)
+                || crate::tools::path_denied(rule, "grep", &item, &runtime.root)
+        }) {
+            continue;
+        }
         let Ok(text) = load_text(path, MAX_TEXT_BYTES) else {
             continue;
         };
@@ -643,7 +673,9 @@ fn grep_rust(
                     break 'files;
                 }
             }
-            let matched = if case_sensitive {
+            let matched = if let Some(regex) = regex {
+                regex.is_match(line)
+            } else if case_sensitive {
                 line.contains(&needle)
             } else {
                 line.to_lowercase().contains(&needle)

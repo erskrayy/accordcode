@@ -91,6 +91,7 @@ async fn check_request(socket: &mut TcpStream, protocol: ApiProtocol, expected: 
             assert!(!headers.contains(forbidden));
         }
     }
+    assert!(headers.lines().any(|line| line == "x-test: private-header"));
     let credential = if protocol == AnthropicMessages {
         format!("x-api-key: {KEY}")
     } else {
@@ -118,14 +119,14 @@ async fn run(
     replies: &[(u16, &str)],
     cancel_on_message: bool,
 ) -> Vec<Event> {
-    run_with_preset(protocol, replies, cancel_on_message, None).await
+    run_with_saved_ua(protocol, replies, cancel_on_message, None).await
 }
 
-async fn run_with_preset(
+async fn run_with_saved_ua(
     protocol: ApiProtocol,
     replies: &[(u16, &str)],
     cancel_on_message: bool,
-    preset: Option<(&str, &str)>,
+    saved_ua: Option<(&str, Option<&str>)>,
 ) -> Vec<Event> {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -148,8 +149,8 @@ async fn run_with_preset(
         .unwrap()
         .profile;
     saved.client_profile = profile;
-    if let Some((slug, _)) = preset {
-        saved.set_user_agent_preset(slug).unwrap();
+    if let Some((value, _)) = saved_ua {
+        saved.headers.insert("User-Agent".into(), value.into());
     }
     saved
         .headers
@@ -214,7 +215,7 @@ async fn run_with_preset(
                 let (mut socket,_)=listener.accept().await.unwrap();
                 let (status,body)=replies.get(served).expect("unexpected request replay");
                 served+=1;
-                check_request(&mut socket,protocol,preset.map(|p| p.1)).await;
+                check_request(&mut socket,protocol,saved_ua.and_then(|p| p.1)).await;
                 let response=format!("HTTP/1.1 {status} Mock\r\nContent-Type: text/event-stream\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body}");
                 socket.write_all(response.as_bytes()).await.unwrap();
                 // Keep the body open until cancellation, without a timing race.
@@ -336,14 +337,27 @@ async fn cancellation_while_stream_is_open_is_terminal() {
 }
 
 #[tokio::test]
-async fn explicit_user_agents_reach_provider_without_changing_auth_or_protocol() {
-    for pair in [
-        ("codex", "codex_cli_rs (accordcode)"),
-        ("claude_code", "claude-cli (accordcode)"),
-        ("open_code", "opencode (accordcode)"),
+async fn retired_ua_is_never_sent_and_custom_ua_still_reaches_provider() {
+    for old in [
+        "codex_cli_rs (AccordCode)",
+        "claude-cli (AccordCode)",
+        "opencode (AccordCode)",
     ] {
-        let events =
-            run_with_preset(OpenAiChatCompletions, &[(200, CHAT)], false, Some(pair)).await;
+        let events = run_with_saved_ua(
+            OpenAiChatCompletions,
+            &[(200, CHAT)],
+            false,
+            Some((old, None)),
+        )
+        .await;
         assert_eq!(message(&events), "Привет 🌍");
     }
+    let events = run_with_saved_ua(
+        OpenAiChatCompletions,
+        &[(200, CHAT)],
+        false,
+        Some(("My-Actual-Custom/1", Some("my-actual-custom/1"))),
+    )
+    .await;
+    assert_eq!(message(&events), "Привет 🌍");
 }

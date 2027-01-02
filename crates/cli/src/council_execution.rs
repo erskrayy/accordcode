@@ -30,6 +30,8 @@ pub async fn run_council(
         true,
         Some(vec![
             "read_file".to_owned(),
+            "read_files".to_owned(),
+            "file_outline".to_owned(),
             "glob".to_owned(),
             "grep".to_owned(),
             "todo_write".to_owned(),
@@ -80,6 +82,8 @@ pub async fn run_council(
             true,
             Some(vec![
                 "read_file".to_owned(),
+                "read_files".to_owned(),
+                "file_outline".to_owned(),
                 "glob".to_owned(),
                 "grep".to_owned(),
             ]),
@@ -109,6 +113,8 @@ pub async fn run_council(
                 true,
                 Some(vec![
                     "read_file".to_owned(),
+                    "read_files".to_owned(),
+                    "file_outline".to_owned(),
                     "glob".to_owned(),
                     "grep".to_owned(),
                 ]),
@@ -213,6 +219,8 @@ pub async fn run_council(
             true,
             Some(vec![
                 "read_file".to_owned(),
+                "read_files".to_owned(),
+                "file_outline".to_owned(),
                 "glob".to_owned(),
                 "grep".to_owned(),
             ]),
@@ -294,6 +302,8 @@ pub async fn run_council(
 pub(crate) fn write_mode_tools() -> Vec<String> {
     [
         "read_file",
+        "read_files",
+        "file_outline",
         "edit_file",
         "apply_patch",
         "write_file",
@@ -639,53 +649,30 @@ fn format_report(reports: &BTreeMap<String, RoleReport>, request: &CouncilReques
         CouncilMode::Write => "write",
         CouncilMode::Plan => "plan",
     };
-    let mut lines = vec![format!(
-        "Council report · {mode} mode · spent {} tokens{}",
-        human_tokens(budget.spent_tokens),
-        if budget.max_tokens.is_some() || budget.max_usd.is_some() {
-            format!(
-                " / budget {}{}{}",
-                budget
-                    .max_tokens
-                    .map_or_else(String::new, |limit| format!("{} tok", human_tokens(limit))),
-                if budget.max_tokens.is_some() && budget.max_usd.is_some() {
-                    " · "
-                } else {
-                    ""
-                },
-                budget
-                    .max_usd
-                    .map_or_else(String::new, |limit| format!("${limit:.2}")),
-            )
-        } else {
-            String::new()
-        }
-    )];
+    let mut lines = vec![format!("Council report · {mode} mode")];
+    if let Some(limit) = budget.max_tokens {
+        lines.push(format!("Configured safety budget: {limit} tokens"));
+    }
+    if let Some(limit) = budget.max_usd {
+        lines.push(format!("Configured safety budget: ${limit}"));
+    }
     if request.mode == CouncilMode::Plan {
         lines.push("Plan mode: stopped after planning; no files were changed.".to_owned());
     }
-    if budget.spent_usd > 0.0 {
-        lines.push(format!(
-            "Cost: {}",
-            crate::pricing::format_usd(budget.spent_usd)
-        ));
-    }
     for (role, report) in reports {
         lines.push(format!(
-            "{} ({}): {} phase(s) · in {} · out {} · {} · {}",
-            role,
-            report.model,
-            report.phases,
-            human_tokens(report.input_tokens),
-            human_tokens(report.output_tokens),
-            report
-                .cost_usd
-                .map_or_else(|| "$?".to_owned(), crate::pricing::format_usd),
-            report
-                .last_metrics
-                .as_ref()
-                .map_or_else(String::new, ResponseMetrics::tps_text)
+            "{} ({}): {} phase(s)",
+            role, report.model, report.phases
         ));
+        if let Some(last) = &report.last_metrics {
+            let count = |v: Option<u64>| v.map_or_else(|| "—".into(), |v| v.to_string());
+            lines.push(format!(
+                "  Last recorded request: in {} · out {} tokens · {}",
+                count(last.exact_input_tokens()),
+                count(last.exact_output_tokens()),
+                last.tps_text()
+            ));
+        }
     }
     lines.join("\n")
 }

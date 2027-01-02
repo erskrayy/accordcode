@@ -1,5 +1,6 @@
 mod anthropic;
 mod deepseek_replay;
+pub mod plan_lease;
 pub use deepseek_replay::{DeepSeekReplayMode, DeepSeekTurn};
 pub mod headers;
 mod oauth;
@@ -26,5 +27,8 @@ pub use transport::HttpModelTransport;
 
 pub use probe::{
     ModelFetch, ModelMetadata, check_connection, check_connection_detailed, fetch_catalog_with_key,
-    fetch_models_with_key, parse_catalog, parse_models, refresh_catalog,
+    fetch_exact_catalog_with_key, fetch_models_with_key, fetch_plan_catalog, parse_catalog,
+    parse_models, plan_model_ids, refresh_catalog,
 };
+
+pub mod siwc;

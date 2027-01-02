@@ -222,15 +222,20 @@ final class EmbeddedLinux {
             RuntimeFiles.replace(partial,base);
         }finally{partial.delete();}
     }
+    private static long storageBudget(long image,long packages,boolean prepared,long retained){
+        return Math.max(2L*1024*1024*1024,image*(prepared?1:2)+packages*3+256*RuntimeManifest.MIB)-retained;
+    }
     String installSummary(){
         try{
             RuntimeManifest manifest=runtimeManifest();
             PreparedImage prepared=preparedImage(manifest,bundledEngineHash());
-            long mib=prepared==null?(manifest.image.size+manifest.packageBytes+RuntimeManifest.MIB-1)/RuntimeManifest.MIB:0;
+            long bytes=prepared==null?manifest.image.size+manifest.packageBytes:0;
+            long image=prepared==null?manifest.image.size:prepared.size;
+            long required=storageBudget(image,manifest.packageBytes,prepared!=null,0);
             android.app.ActivityManager.MemoryInfo memory=memoryInfo();
             int cap=VmMemoryPolicy.maximumSafe(memory.totalMem,memory.availMem,memory.threshold);
             int ram=VmMemoryPolicy.selected(memorySetting(),memory.totalMem,cap);
-            return "Debian ARM64"+(prepared==null?"":" · Fast image")+"\nDownload: "+mib+" MiB"+(prepared==null?"":" (bundled)")+"\nFree storage: at least 2 GiB\nDisk limit: 8 GiB\nRAM: "+(ram==0?"Not enough free memory":ram+" MiB");
+            return "Fresh install · "+bytes+" B to download"+(prepared==null?"":" (bundled)")+"\nFree space required: "+required+" B\nVirtual disk limit: 8 GiB\nGuest RAM: "+(ram==0?"—":ram+" MiB");
         }catch(Exception e){return "Linux setup unavailable: verified runtime files missing.";}
     }
     static String secret(){byte[] b=new byte[32];RNG.nextBytes(b);return RuntimeFiles.hex(b);}
@@ -245,7 +250,7 @@ final class EmbeddedLinux {
     }
     private void stage(LinuxFailure.Stage next){stage=next;}
     private RuntimeFiles.Progress progress(String label){
-        return (done,total)->{cancelled();report(label+" · "+(done/1048576)+" MiB"+(total>0?" / "+(total/1048576)+" MiB":""),total>0?(int)(done*100/total):-1);};
+        return (done,total)->{cancelled();report(label+" · "+done+" / "+(total>0?Long.toString(total):"—")+" B",total>0?(int)(done*100/total):-1);};
     }
     synchronized boolean start(Runnable ended){
         if(busy||ready||stopping)return false;
@@ -453,7 +458,7 @@ final class EmbeddedLinux {
         if(id==null||!id.matches("[A-Za-z0-9-]{1,128}"))throw new IOException("Linux failed: existing Linux seed identity is unavailable. Original disk preserved.");
         report("Validating existing verified bootstrap seed…",-1);
         long repairBudget=manifest.packageBytes*2+128*RuntimeManifest.MIB;
-        if(new StatFs(root.getPath()).getAvailableBytes()<repairBudget)throw new IOException("Linux needs "+((repairBudget+RuntimeManifest.MIB-1)/RuntimeManifest.MIB)+" MiB free to rebuild its bootstrap safely.");
+        if(new StatFs(root.getPath()).getAvailableBytes()<repairBudget)throw new IOException("Linux needs "+repairBudget+" B free to rebuild its bootstrap safely.");
         File stage=new File(root,"seed-repair-v3");mkdir(stage);
         File replacement=new File(root,"seed-repair.partial");
         Map<String,Long> limits=new LinkedHashMap<>();
@@ -558,9 +563,8 @@ final class EmbeddedLinux {
             File f=new File(pkgDir,pkg.filename);
             retained+=f.isFile()?Math.min(f.length(),pkg.size):Math.min(PinnedDownload.partial(f,pkg.hash).length(),pkg.size);
         }
-        long minimum=2L*1024*1024*1024;
-        long required=Math.max(minimum-retained,imageSize*(prepared==null?2:1)+manifest.packageBytes*3+256*RuntimeManifest.MIB-retained);
-        if(new StatFs(root.getPath()).getAvailableBytes()<required)throw new IOException("Linux needs "+((required+RuntimeManifest.MIB-1)/RuntimeManifest.MIB)+" MiB free space to continue setup.");
+        long required=storageBudget(imageSize,manifest.packageBytes,prepared!=null,retained);
+        if(new StatFs(root.getPath()).getAvailableBytes()<required)throw new IOException("Linux needs "+required+" B free space to continue setup.");
         stage(LinuxFailure.Stage.DOWNLOAD_IMAGE);report("Downloading verified Debian image…",-1);
         PinnedDownload.Transfer transfer=downloads;
         if(prepared==null)transfer.fetch(manifest.image.url,base,manifest.image.algorithm,manifest.image.hash,manifest.image.size,progress("Debian image"));
@@ -586,7 +590,7 @@ final class EmbeddedLinux {
             for(RuntimeManifest.Artifact pkg:manifest.packages){
                 cancelled();File file=new File(pkgDir,pkg.filename);final long prior=complete;final int number=++index;
                 RuntimeFiles.Progress packageProgress=(done,total)->{
-                    cancelled();report("Linux packages "+number+"/"+manifest.packages.size()+" · "+((prior+done)/RuntimeManifest.MIB)+" / "+((manifest.packageBytes+RuntimeManifest.MIB-1)/RuntimeManifest.MIB)+" MiB",(int)((prior+done)*100/manifest.packageBytes));};
+                    cancelled();report("Linux packages "+number+"/"+manifest.packages.size()+" · "+(prior+done)+" / "+manifest.packageBytes+" B",(int)((prior+done)*100/manifest.packageBytes));};
                 try{transfer.fetch(pkg.url,file,pkg.algorithm,pkg.hash,pkg.size,packageProgress);}
                 catch(PinnedDownload.Unavailable unavailable){if(pkg.fallback==null)throw unavailable;transfer.fetch(pkg.fallback,file,pkg.algorithm,pkg.hash,pkg.size,packageProgress);}
                 packages.put(pkg.filename,file);complete+=pkg.size;

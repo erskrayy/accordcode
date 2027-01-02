@@ -191,9 +191,16 @@ fn desktop_extensions_and_usage_are_real_and_admin_only() {
     assert_eq!(counts["requests"], 1);
     assert_eq!(counts["input_tokens"], 12);
     assert_eq!(counts["output_tokens"], 7);
-    assert_eq!(counts["cached_input_tokens"], 4);
-    assert_eq!(counts["cache_write_tokens"], 3);
-    assert_eq!(counts["known_cost_usd"], 0.03);
+    assert_eq!(counts["cached_input_tokens"], Value::Null);
+    assert_eq!(counts["cache_write_tokens"], Value::Null);
+    assert_eq!(counts["reported_cached_input_tokens"], 4);
+    assert_eq!(counts["reported_cache_write_tokens"], 3);
+    assert_eq!(counts["known_cost_usd"], Value::Null);
+    assert_eq!(counts["calculated_cost_usd"], Value::Null);
+    assert_eq!(counts["reported_requests"], 1);
+    assert_eq!(counts["unreported_requests"], 0);
+    assert_eq!(counts["local_input_bytes"], Value::Null);
+    assert_eq!(counts["local_output_chars"], Value::Null);
 
     let (_, body) = request(
         port,

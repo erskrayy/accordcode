@@ -49,7 +49,7 @@ sessions cannot use it.
    or report config values. If an alias lives in an included/system config,
    provide its name (not a key or password).
 2. `{"action":"run","host":"vps","command":"uptime"}` asks permission for
-   this exact destination and remote command, and launches the fixed host
+   this exact destination and remote command (including multiline scripts/heredocs), and launches the fixed host
    OpenSSH executable with ordinary owner rights and no-new-privileges.
    It uses the owner's existing trusted SSH configuration (which may run
    user-configured ProxyCommand / Match helpers) and existing authentication.

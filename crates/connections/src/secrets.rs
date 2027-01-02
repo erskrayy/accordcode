@@ -12,6 +12,24 @@ use zeroize::Zeroizing;
 use crate::store::storage_error;
 
 const MAX_KEY_BYTES: usize = 8191;
+const MAX_RECORD_BYTES: usize = 128 * 1024;
+// OAuth records are compact base64url-encoded JSON; never return a refresh token
+// through the generic API-key lease interface.
+pub(crate) fn validate_for_ref(reference: &SecretRef, value: &SecretValue) -> Result<()> {
+    if !reference.as_str().starts_with("siwc-") {
+        return validate_key(value);
+    }
+    let bytes = value.expose();
+    if bytes.is_empty()
+        || bytes.len() > MAX_RECORD_BYTES
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(storage_error("Invalid protected account record"));
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_key(value: &SecretValue) -> Result<()> {
     if value.expose().is_empty()
@@ -104,18 +122,26 @@ impl SecretToolStore {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|_| unavailable())?;
-        if let Some(value) = value {
-            let result = child
-                .stdin
-                .take()
-                .ok_or_else(unavailable)
-                .and_then(|mut input| input.write_all(value.expose()).map_err(|_| unavailable()));
-            if result.is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(unavailable());
-            }
+        // Drain output while the child is running: legitimate multi-token
+        // records may exceed a kernel pipe buffer. Keep the same hard deadline.
+        fn capture(
+            input: impl Read + Send + 'static,
+        ) -> thread::JoinHandle<std::io::Result<Zeroizing<Vec<u8>>>> {
+            thread::spawn(move || {
+                let mut out = Zeroizing::new(Vec::new());
+                input
+                    .take((MAX_RECORD_BYTES + 2) as u64)
+                    .read_to_end(&mut out)?;
+                Ok(out)
+            })
         }
+        let stdout = capture(child.stdout.take().ok_or_else(unavailable)?);
+        let stderr = capture(child.stderr.take().ok_or_else(unavailable)?);
+        let writer = value.map(|v| {
+            let bytes = Zeroizing::new(v.expose().to_vec());
+            let mut pipe = child.stdin.take().expect("piped credential input");
+            thread::spawn(move || pipe.write_all(&bytes))
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {
             match child.try_wait() {
@@ -128,20 +154,23 @@ impl SecretToolStore {
                 }
             }
         };
-        let mut stdout = Zeroizing::new(Vec::new());
-        let mut stderr = Zeroizing::new(Vec::new());
-        if let Some(output) = child.stdout.take() {
-            output
-                .take((MAX_KEY_BYTES + 2) as u64)
-                .read_to_end(&mut stdout)
-                .map_err(|_| unavailable())?;
+        if let Some(writer) = writer {
+            writer
+                .join()
+                .ok()
+                .and_then(|r| r.ok())
+                .ok_or_else(unavailable)?;
         }
-        if let Some(output) = child.stderr.take() {
-            output
-                .take((MAX_KEY_BYTES + 2) as u64)
-                .read_to_end(&mut stderr)
-                .map_err(|_| unavailable())?;
-        }
+        let stdout = stdout
+            .join()
+            .ok()
+            .and_then(|r| r.ok())
+            .ok_or_else(unavailable)?;
+        let stderr = stderr
+            .join()
+            .ok()
+            .and_then(|r| r.ok())
+            .ok_or_else(unavailable)?;
         Ok(ToolOutput {
             status,
             stdout,
@@ -172,13 +201,13 @@ impl SecretStore for SecretToolStore {
         }
         let value = SecretValue::from_bytes(output.stdout.to_vec())
             .map_err(|_| storage_error("Secure store returned an invalid API key"))?;
-        validate_key(&value)
+        validate_for_ref(reference, &value)
             .map_err(|_| storage_error("Secure store returned an invalid API key"))?;
         Ok(Some(value))
     }
 
     fn write(&self, reference: &SecretRef, value: &SecretValue) -> Result<()> {
-        validate_key(value)?;
+        validate_for_ref(reference, value)?;
         if !self
             .execute("store", reference, Some(value))?
             .status

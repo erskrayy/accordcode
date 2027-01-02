@@ -126,3 +126,34 @@ by default; use the checkbox or explicitly launch
 `accordcode-desktop --host-environment`. Normal Desktop workspaces recover user
 PATH for compatible commands without automatically exposing SSH credentials.
 See [Linux terminal execution](../docs/linux-terminal.md) for PTY usage and limits.
+
+### Voice dictation (optional, local)
+
+Tap the composer microphone to record, tap Stop to transcribe (maximum 60
+seconds), or Cancel to discard. Unfocusing/closing the workspace also cancels
+dictation. The result is inserted as editable draft text, never submitted.
+AccordCode uses the default **microphone** of local PulseAudio or PipeWire-Pulse
+(not a monitor source), and runs whisper.cpp locally. Audio stays in RAM;
+the host never sends audio to providers, the engine, or the network.
+
+Install PulseAudio utilities (`parec` and `pactl`; Arch package
+`libpulse`) and `whisper-cli` from your distribution or the
+[official whisper.cpp project](https://github.com/ggml-org/whisper.cpp).
+The CLI must be installed as a trusted executable in `/usr/bin`,
+`/usr/local/bin`, or `~/.local/bin`, rather than the opened workspace.
+The first microphone click prompts for the optional multilingual base model
+(142 MiB, SHA-256 verified against the pinned upstream revision). After
+one-time setup, dictation works offline.
+
+For manual setup, download the pinned
+[base model](https://huggingface.co/ggerganov/whisper.cpp/blob/0b364b566045a405be7225ee1e415a073e04da77/ggml-base.bin)
+as `ggml-base.bin` outside the project, in
+`${XDG_DATA_HOME:-~/.local/share}/accordcode/voice/`. Verify SHA-256:
+`60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe`.
+The native host rejects an altered or wrong-size model.
+
+Android uses the phone's on-device speech recognizer only, on Android 12+
+with an installed offline speech service/language. Grant microphone permission
+when prompted, then tap the microphone again. Android may finish a recording
+automatically after silence. There is no fallback to online speech recognition,
+and no microphone access for remote paired workspaces.

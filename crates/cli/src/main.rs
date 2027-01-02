@@ -28,6 +28,7 @@ mod tui_connections;
 mod tui_input;
 mod tui_theme;
 mod web_fetch;
+mod workspace_tools;
 
 use std::{
     ffi::OsString,
@@ -534,6 +535,10 @@ fn parse_options(arguments: &[OsString]) -> Result<Option<LaunchOptions>> {
         allowed.retain(|name| {
             !denied.contains(name)
                 && !(name == "apply_patch" && denied.iter().any(|d| d == "edit_file"))
+                && !(matches!(
+                    name.as_str(),
+                    "read_files" | "file_outline" | "file_stat" | "git_inspect"
+                ) && denied.iter().any(|d| d == "read_file"))
         });
     }
     Ok(Some(options))
@@ -1043,6 +1048,16 @@ fn tool_denials_take_priority_in_any_order() {
             .unwrap()
             .unwrap()
             .tools,
+        Some(vec![])
+    );
+    assert_eq!(
+        parse(&[
+            "--tools=read_files,file_outline,file_stat,git_inspect",
+            "--disallowed-tools=read_file"
+        ])
+        .unwrap()
+        .unwrap()
+        .tools,
         Some(vec![])
     );
     assert!(parse(&["--disallowed-tools=bash", "--disallowed-tools=grep"]).is_err());

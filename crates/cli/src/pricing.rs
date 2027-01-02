@@ -201,6 +201,7 @@ pub fn resolve_price(
         .or_else(|| builtin_price(model_id))
 }
 
+#[cfg(test)]
 pub fn format_usd(value: f64) -> String {
     if !value.is_finite() || value <= 0.0 {
         "$0.0000".to_owned()
@@ -211,6 +212,24 @@ pub fn format_usd(value: f64) -> String {
     }
 }
 
+/// Keep the full represented monetary calculation; small valid costs should
+/// not collapse into an upper bound or a fabricated zero.
+pub fn format_calculated_usd(value: f64) -> String {
+    if !value.is_finite() || value < 0.0 {
+        return "—".into();
+    }
+    let mut repr = value.to_string();
+    if let Some((_, fraction)) = repr.split_once('.') {
+        if fraction.len() < 4 {
+            repr.push_str(&"0".repeat(4 - fraction.len()));
+        }
+    } else if !repr.contains(['e', 'E']) {
+        repr.push_str(".0000");
+    }
+    format!("${repr}")
+}
+
+#[cfg(test)]
 pub fn format_total_cost(total: f64, known: bool) -> String {
     let mut text = format_usd(total);
     if !known {

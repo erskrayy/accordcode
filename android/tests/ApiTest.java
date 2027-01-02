@@ -25,6 +25,14 @@ public final class ApiTest {
         s.createContext("/api/v1/redirect",e->{e.getResponseHeaders().add("Location","/leak");reply(e,302,"{}");});
         s.createContext("/leak",e->{leaked.incrementAndGet();reply(e,200,"{}");});
         s.createContext("/api/v1/large",e->{reply(e,200," ".repeat(65537));});
+        AtomicInteger previews=new AtomicInteger();
+        s.createContext("/api/v1/desktop/connections/discover", e->{
+            JSONObject body=new JSONObject(new String(e.getRequestBody().readAllBytes(),StandardCharsets.UTF_8));
+            if(!"POST".equals(e.getRequestMethod()) || !"model-discovery".equals(e.getRequestHeaders().getFirst("X-AccordCode-Native")) ||
+                !"Bearer fixture_key".equals(e.getRequestHeaders().getFirst("Authorization")) || body.has("model_ids")
+                || !"https://fixture.invalid/v1".equals(body.optString("base_url"))) {reply(e,400,"{}");return;}
+            previews.incrementAndGet();reply(e,200,"{\"ok\":true,\"models\":[{\"id\":\"fixture-one\"}]}");
+        });
         s.start();
         try{
             ApiClient c=new ApiClient(Endpoint.parse("http://127.0.0.1:"+s.getAddress().getPort()));
@@ -41,7 +49,12 @@ public final class ApiTest {
             try{c.get("/redirect","dummy_token");throw new AssertionError("Expected HTTP 302");}
             catch(ApiClient.HttpFailure redirect){check(redirect.status==302,"typed redirect refusal");}
             check(leaked.get()==0&&requests.get()==2,"request/redirect count");
-            System.out.println("ANDROID_API_TEST_OK 9");
+            JSONObject draft=new JSONObject().put("name","Fixture").put("protocol","open_ai_chat_completions").put("base_url","https://fixture.invalid/v1").put("api_key","fixture_provider");
+            check("fixture-one".equals(c.discover("fixture_key",draft).getJSONArray("models").getJSONObject(0).getString("id")),"native catalog");
+            expectFailure(()->c.discover(null,draft));
+            expectFailure(()->new ApiClient(Endpoint.parse("https://remote.invalid")).discover("fixture_key",draft));
+            check(previews.get()==1,"only local explicit preview sent");
+            System.out.println("ANDROID_API_TEST_OK (catalog and client checks)");
         } finally{s.stop(0);}
     }
     static void expectFailure(Check action)throws Exception{

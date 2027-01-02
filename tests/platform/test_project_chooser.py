@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "desktop"))
@@ -23,6 +24,7 @@ class FolderChooser(unittest.TestCase):
             win.show_all()
             host = Desktop.__new__(Desktop)
             host.windows = {win: folder}
+            host.args = SimpleNamespace(host_environment=False, sandbox="workspace-write")
             host.new = Mock()
 
             def widgets(widget, cls):
@@ -50,7 +52,7 @@ class FolderChooser(unittest.TestCase):
             self.assertLessEqual(size[1], 490)
             self.assertTrue(modal)
             self.assertIs(parent, win)
-            host.new.assert_called_once_with(child)
+            host.new.assert_called_once_with(child, host_environment=False, full_access=False, parent=win)
             win.destroy()
 
 

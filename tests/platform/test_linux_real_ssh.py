@@ -145,7 +145,7 @@ LogLevel VERBOSE
 
 
 @contextlib.contextmanager
-def desktop_server(root, temp_root, work, provider, binary, fish, socket_path, grant):
+def desktop_server(root, temp_root, work, provider, binary, fish, socket_path, grant, fixture_system_config=False):
     # The actual OpenSSH client consults passwd's home path; replace only in
     # this process's private mount namespace, never touch the real home.
     home = pwd.getpwuid(os.getuid()).pw_dir
@@ -170,6 +170,14 @@ def desktop_server(root, temp_root, work, provider, binary, fish, socket_path, g
             "--die-with-parent", "--chdir", str(work), "--", str(binary), "serve",
             "--storage", str(store), "--cwd", str(work), "--port", "0",
             "--host", "127.0.0.1", "--token", TOKEN, "--sandbox", "workspace-write", "--desktop-environment"]
+    if fixture_system_config:
+        # Cloud test images can have distribution SSH config owned by an
+        # unmapped uid. Use an empty disposable system config in this
+        # fixture namespace; the strict local fixture config still applies.
+        system_config = root / "system-ssh-config"
+        system_config.write_text("# fixture only\n")
+        at = args.index("--")
+        args[at:at] = ["--ro-bind", str(system_config), "/etc/ssh/ssh_config"]
     # A package extracted without installation still needs Fish's standard data
     # directory. Only bind the public package data in this isolated fixture.
     fish_data = fish.parent.parent / "share/fish"

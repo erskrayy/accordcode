@@ -96,7 +96,12 @@ def desktop_api(base, token, session, work):
     assert reasoning[0]["reasoning_chars_per_second"] is None
     assert 0 < reasoning[-1]["reasoning_chars_per_second"] < 20, reasoning
     metric = [event["metrics"] for event in timed if event["type"] == "metrics"][-1]
-    assert metric["estimated"] is False and metric["reasoning_tokens"] == 12
+    assert metric["usage_reported"] is True and metric["reasoning_tokens"] == 12
+    assert metric["input_tokens"] == 10 and metric["output_tokens"] == 20
+    assert metric["cost_usd"] is None and metric["calculated_cost_usd"] is None
+    assert metric["local_input_bytes"] > 0 and metric["local_output_chars"] == len("Final answer from metrics fixture")
+    assert metric["request_elapsed_ms"] >= 100
+    assert metric["local_chars_per_second"] > 0
     assert metric["observed_ttft_ms"] >= 0
     assert 0 < metric["text_tokens_per_second"] < 80, metric
     assert 0 < metric["reasoning_chars_per_second"] < 20, metric

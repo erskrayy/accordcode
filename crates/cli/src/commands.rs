@@ -389,7 +389,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/cost",
-        description: "Session token and cost breakdown",
+        description: "Reported token usage and calculated price",
     },
     CommandSpec {
         name: "/sessions",
@@ -1414,6 +1414,7 @@ pub fn format_config(store: &Store, config: &AppConfig) -> String {
                         "      key: stored in OS keyring (ref {})\n",
                         reference.as_str()
                     )),
+                    accordcode_domain::Auth::ChatGptPlan(_) => out.push_str("      ChatGPT plan: select this account explicitly; manage sign-in in Connections\n"),
                     _ => out.push_str("      key: stored in OS keyring\n"),
                 }
                 if !profile.headers.is_empty() {

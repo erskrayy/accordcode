@@ -52,6 +52,51 @@ pub(crate) fn body(request: &NormalizedRequest) -> Result<Value> {
     Ok(body)
 }
 
+const TOOL_NAMESPACE: &str = "accordcode";
+
+fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// The direct ChatGPT plan preview disallows API-specific limits, sampling
+/// options and hosted tools. Replay text and local calls through the same
+/// namespace; the local runner still dispatches the original tool names.
+pub(crate) fn plan_body(request: &NormalizedRequest) -> Result<Value> {
+    let mut body = body(request)?;
+    let fields = body.as_object_mut().ok_or_else(invalid_stream)?;
+    fields.remove("max_output_tokens");
+    fields.remove("temperature");
+    if let Some(tools) = fields.get_mut("tools") {
+        if request
+            .tools
+            .iter()
+            .any(|tool| !valid_tool_name(&tool.name))
+        {
+            return Err(unsupported());
+        }
+        let inner = std::mem::take(tools);
+        *tools = json!([{"type":"namespace", "name":TOOL_NAMESPACE,
+            "description":"AccordCode local tools", "tools":inner}]);
+    }
+    for item in fields
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(invalid_stream)?
+    {
+        if item["type"] == "function_call" {
+            if !item["name"].as_str().is_some_and(valid_tool_name) {
+                return Err(unsupported());
+            }
+            item["namespace"] = json!(TOOL_NAMESPACE);
+        }
+    }
+    Ok(body)
+}
+
 struct Part {
     block_index: u32,
     text: String,
@@ -85,13 +130,15 @@ struct Item {
 }
 
 impl Item {
-    fn validate(&self, value: &Value) -> Result<()> {
+    fn validate(&self, value: &Value, plan: bool) -> Result<()> {
         if text(value, "id")? != self.id {
             return Err(invalid_stream());
         }
         match &self.content {
             ItemContent::Tool { tool, .. } => {
-                if text(value, "type")? != "function_call" {
+                if text(value, "type")? != "function_call"
+                    || (plan && value["namespace"].as_str() != Some(TOOL_NAMESPACE))
+                {
                     return Err(unsupported());
                 }
                 if !tool.ended
@@ -154,9 +201,17 @@ pub(crate) struct Decoder {
     items: BTreeMap<u32, Item>,
     next_block: u32,
     sequence: Option<u64>,
+    plan: bool,
 }
 
 impl Decoder {
+    pub(crate) fn plan() -> Self {
+        Self {
+            plan: true,
+            ..Default::default()
+        }
+    }
+
     fn block(&mut self) -> Result<u32> {
         let block = self.next_block;
         self.next_block = block.checked_add(1).ok_or_else(invalid_stream)?;
@@ -191,6 +246,14 @@ impl Decoder {
         match kind {
             "response.created" | "response.in_progress" | "response.queued" => {}
             "error" | "response.failed" => {
+                if self.plan {
+                    let code = value
+                        .pointer("/response/error/code")
+                        .or_else(|| value.pointer("/error/code"))
+                        .or_else(|| value.get("code"))
+                        .and_then(Value::as_str);
+                    return Err(crate::probe::plan_stream_error(code));
+                }
                 return Err(failure(
                     "OpenAI Responses stream reported an error; details withheld",
                 ));
@@ -217,6 +280,12 @@ impl Decoder {
                         ItemContent::Message(BTreeMap::new())
                     }
                     "function_call" => {
+                        if self.plan
+                            && (item["namespace"].as_str() != Some(TOOL_NAMESPACE)
+                                || !item["name"].as_str().is_some_and(valid_tool_name))
+                        {
+                            return Err(unsupported());
+                        }
                         let block_index = self.block()?;
                         let mut tool = ToolCall {
                             id: text(item, "call_id")?.to_owned(),
@@ -409,10 +478,15 @@ impl Decoder {
                 if item.ended {
                     return Err(invalid_stream());
                 }
-                item.validate(&value["item"])?;
+                item.validate(&value["item"], self.plan)?;
                 item.ended = true;
             }
             "response.completed" | "response.incomplete" => {
+                if self.plan && kind == "response.incomplete" {
+                    return Err(failure(
+                        "ChatGPT plan response incomplete; no completion received",
+                    ));
+                }
                 let response = &value["response"];
                 let expected_status = if kind == "response.completed" {
                     "completed"
@@ -433,7 +507,7 @@ impl Decoder {
                         .items
                         .get(&(output_index as u32))
                         .ok_or_else(invalid_stream)?;
-                    item.validate(output)?;
+                    item.validate(output, self.plan)?;
                 }
                 let reason = if kind == "response.incomplete" {
                     finish_reason(text(&response["incomplete_details"], "reason")?)?
@@ -470,5 +544,138 @@ impl Decoder {
             _ => return Err(unsupported()),
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use crate::sse::SseDecoder;
+    use accordcode_domain::{Message, MessageRole, ModelRef, RequestLimits, ToolDefinition};
+
+    #[test]
+    fn plan_body_excludes_preview_forbidden_fields_and_namespaces_tools() {
+        let request = NormalizedRequest {
+            model: ModelRef {
+                connection_id: "account-a".to_owned().try_into().unwrap(),
+                model_id: "model-from-account-a".into(),
+            },
+            system: Some("instructions".into()),
+            messages: vec![
+                Message {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::Text {
+                        text: "test".into(),
+                    }],
+                },
+                Message {
+                    role: MessageRole::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: "call-a".into(),
+                        name: "read_file".into(),
+                        input: json!({"path":"note.txt"}),
+                    }],
+                },
+                Message {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "call-a".into(),
+                        content: "contents".into(),
+                        is_error: false,
+                    }],
+                },
+            ],
+            tools: vec![ToolDefinition {
+                name: "read_file".into(),
+                description: "Read file".into(),
+                input_schema: json!({"type":"object"}),
+            }],
+            limits: RequestLimits {
+                max_output_tokens: 400,
+                timeout_ms: 1000,
+            },
+            temperature: Some(0.2),
+            reasoning_effort: Default::default(),
+        };
+        let wire = plan_body(&request).unwrap();
+        assert_eq!(wire["model"], "model-from-account-a");
+        assert_eq!(wire["instructions"], "instructions");
+        assert_eq!(wire["store"], false);
+        assert_eq!(wire["stream"], true);
+        assert!(wire["input"].is_array());
+        for forbidden in [
+            "background",
+            "conversation",
+            "max_output_tokens",
+            "max_tool_calls",
+            "metadata",
+            "moderation",
+            "multi_agent",
+            "prompt",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "temperature",
+            "top_logprobs",
+            "top_p",
+            "truncation",
+            "user",
+            "previous_response_id",
+        ] {
+            assert!(wire.get(forbidden).is_none());
+        }
+        assert_eq!(wire["tools"][0]["type"], "namespace");
+        assert_eq!(wire["tools"][0]["name"], TOOL_NAMESPACE);
+        assert_eq!(wire["tools"][0]["tools"][0]["name"], "read_file");
+        assert_eq!(wire["input"][1]["namespace"], TOOL_NAMESPACE);
+        assert_eq!(wire["input"][1]["name"], "read_file");
+        assert_eq!(wire["input"][2]["call_id"], "call-a");
+        // Ordinary OpenAI API requests still preserve sampling/output controls.
+        assert_eq!(body(&request).unwrap()["max_output_tokens"], 400);
+        assert!(body(&request).unwrap().get("temperature").is_some());
+    }
+
+    #[test]
+    fn plan_sse_namespaced_tools_and_completed_event() {
+        let source = include_str!("../../../tests/fixtures/protocols/openai_responses.sse")
+            .replace(
+                "\"type\":\"function_call\",",
+                "\"type\":\"function_call\",\"namespace\":\"accordcode\",",
+            );
+        let mut sse = SseDecoder::default();
+        let mut decoder = Decoder::plan();
+        let mut events = Vec::new();
+        for chunk in source.as_bytes().chunks(17) {
+            for frame in sse.push(chunk) {
+                events.extend(decoder.push(&frame.unwrap()).unwrap());
+            }
+        }
+        assert!(
+            events.iter().any(
+                |event| matches!(event, StreamEvent::ToolStart { name, .. } if name=="weather")
+            )
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Finished(FinishReason::ToolUse)))
+        );
+    }
+
+    #[test]
+    fn plan_stream_rejects_incomplete_unauthorized_namespace_and_quota_failure() {
+        let frame = |value: Value| Frame {
+            event: String::new(),
+            data: value.to_string(),
+        };
+        let mut decoder = Decoder::plan();
+        let error=decoder.push(&frame(json!({"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"secret"}}}))).unwrap_err();
+        assert!(error.message.contains("429") && !error.message.contains("secret"));
+        assert!(
+            Decoder::plan()
+                .push(&frame(json!({"type":"response.incomplete"})))
+                .is_err()
+        );
+        let call = json!({"type":"response.output_item.added","output_index":0,"item":{"id":"a","type":"function_call","namespace":"untrusted","name":"read_file","arguments":"","call_id":"c"}});
+        assert!(Decoder::plan().push(&frame(call)).is_err());
     }
 }
