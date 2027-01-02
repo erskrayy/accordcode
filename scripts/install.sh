@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 # Checkout and published client pins move independently.
 client_sha=1c1fd6d22d47ef5a381d59bbfe3e4a2720b479c7df76b79f49be34401866395e
-remote_client_sha=3cb46345c426e0359fa40860c810723565f4a4040fb0b646dbbcacbed3173b6d
+remote_client_sha=1c1fd6d22d47ef5a381d59bbfe3e4a2720b479c7df76b79f49be34401866395e
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 client="$work/release_client.py"
