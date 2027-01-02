@@ -79,6 +79,8 @@ pub async fn get(platform: &Platform) -> Result<Value> {
         "sandbox": sandbox,
         "no_network": platform.config.access.no_network,
         "full_access": platform.config.access.full_access,
+        "local_desktop_auto": platform.config.access.desktop_environment
+            && !platform.config.access.no_network && !platform.config.access.read_only(),
         "git":git
     }))
 }

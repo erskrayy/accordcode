@@ -78,6 +78,10 @@ class SingleWindow(unittest.TestCase):
                     av = workspace_view(win)
                     ready = "!document.querySelector('#app-shell').hidden && !!document.querySelector('#model-select option')"
                     self.expect(av, ready)
+                    self.expect(av, "document.querySelector('#mode-select').value==='auto'")
+                    self.evaluate(av, "document.querySelector('#mode-open').click();true")
+                    self.expect(av, "document.querySelectorAll('#mode-menu [data-mode-value=auto]').length===1 && !document.querySelector('#mode-menu [data-mode-value=native-full-auto]')")
+                    self.evaluate(av, "document.querySelector('#mode-open').click();true")
                     app.new_task(win)
                     self.expect(av, "!!document.querySelector('.session-item.active')")
                     aid = self.evaluate(av, "document.querySelector('.session-item.active').dataset.id")

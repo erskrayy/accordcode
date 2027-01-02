@@ -303,7 +303,7 @@ impl AppState {
             StatusCode::OK,
             json!({
                 "preferences": preferences, "preferences_recovered": recovered, "workspace": platform.cwd, "trusted": trusted,
-                "sandbox": sandbox, "full_access": platform.config.access.full_access, "local_desktop_auto": platform.config.access.desktop_environment && !platform.config.access.no_network && !platform.config.access.read_only(), "version": env!("CARGO_PKG_VERSION"), "username": std::env::var("USER").unwrap_or_else(|_| "Local".into())
+                "sandbox": sandbox, "full_access": platform.config.access.full_access, "version": env!("CARGO_PKG_VERSION"), "username": std::env::var("USER").unwrap_or_else(|_| "Local".into())
             }),
         ))
     }
