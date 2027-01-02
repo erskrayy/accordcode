@@ -355,10 +355,16 @@ class DesktopLifecycle(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("ACCORDCODE_TEST_ENGINE") and os.environ.get("ACCORDCODE_TEST_GTK") == "1", "Run under GTK display with built engine")
     def test_single_window_workspace_navigation(self):
+        env = {**os.environ, "ACCORDCODE_BIN": os.environ["ACCORDCODE_TEST_ENGINE"]}
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # The hosted runner's AppArmor can prohibit WebKit's nested
+            # sandbox. This subprocess only loads bundled local UI and inert
+            # synthetic HTML, with dummy provider metadata, never real pages.
+            # Do not export the override to the desktop launcher or other tests.
+            env["WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"] = "1"
         subprocess.run(
             [sys.executable, str(Path(__file__).with_name("test_single_window.py"))],
-            env={**os.environ, "ACCORDCODE_BIN": os.environ["ACCORDCODE_TEST_ENGINE"]},
-            check=True, timeout=120,
+            env=env, check=True, timeout=120,
         )
 
     def test_android_release_remains_paused(self):

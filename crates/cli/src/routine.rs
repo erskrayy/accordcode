@@ -15,6 +15,77 @@ pub(crate) struct RoutineCommand {
     pub(crate) timeout_ms: u64,
 }
 
+fn sensitive_component(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".config"
+            | ".accordcode"
+            | ".github"
+            | ".gitlab"
+            | ".netrc"
+            | ".npmrc"
+            | ".pki"
+            | ".local"
+            | ".cache"
+            | ".kube"
+            | ".docker"
+            | ".password-store"
+            | "credentials"
+            | "secrets"
+            | "credentials.json"
+            | "auth.json"
+            | "secrets.json"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+    ) || name.starts_with(".env")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+        || name.ends_with(".jks")
+        || name.ends_with(".keystore")
+}
+
+/// Find an existing, canonical, ordinary local directory owned by the current
+/// UID, without trusting arbitrary model-supplied roots or secret ancestors.
+pub(crate) fn absolute_owned_root(raw: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let absolute = Path::new(raw);
+    if !absolute.is_absolute() {
+        return None;
+    }
+    for part in absolute.components() {
+        match part {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name)
+                if !sensitive_component(&name.to_str()?.to_ascii_lowercase()) => {}
+            _ => return None,
+        }
+    }
+    for base in absolute.ancestors() {
+        if !crate::tools::safe_workspace(base) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(base) else {
+            continue;
+        };
+        if meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.uid() == nix::unistd::geteuid().as_raw()
+            && base.canonicalize().ok()?.as_path() == base
+            && workspace_path(base, raw).is_some()
+        {
+            return Some(base.to_path_buf());
+        }
+    }
+    None
+}
+
 pub(crate) fn workspace_path(root: &Path, raw: &str) -> Option<PathBuf> {
     use std::path::Component;
     let root = root.canonicalize().ok()?;
@@ -33,40 +104,7 @@ pub(crate) fn workspace_path(root: &Path, raw: &str) -> Option<PathBuf> {
             Component::CurDir => continue,
             Component::Normal(part) => {
                 let name = part.to_str()?.to_ascii_lowercase();
-                if matches!(
-                    name.as_str(),
-                    ".git"
-                        | ".ssh"
-                        | ".gnupg"
-                        | ".aws"
-                        | ".config"
-                        | ".accordcode"
-                        | ".github"
-                        | ".gitlab"
-                        | ".netrc"
-                        | ".npmrc"
-                        | ".pki"
-                        | ".local"
-                        | ".cache"
-                        | ".kube"
-                        | ".docker"
-                        | ".password-store"
-                        | "credentials"
-                        | "secrets"
-                        | "credentials.json"
-                        | "auth.json"
-                        | "secrets.json"
-                        | "id_rsa"
-                        | "id_ed25519"
-                        | "id_ecdsa"
-                ) || name.starts_with(".env")
-                    || name.ends_with(".pem")
-                    || name.ends_with(".key")
-                    || name.ends_with(".p12")
-                    || name.ends_with(".pfx")
-                    || name.ends_with(".jks")
-                    || name.ends_with(".keystore")
-                {
+                if sensitive_component(&name) {
                     return None;
                 }
                 target.push(part);
@@ -214,11 +252,12 @@ pub(crate) fn classify(root: &Path, input: &Value) -> Option<RoutineCommand> {
     if input.as_object()?.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "command" | "timeout_ms" | "tty" | "background" | "interactive"
+            "command" | "timeout_ms" | "tty" | "background" | "interactive" | "request_approval"
         )
-    }) || !["background", "interactive"]
-        .iter()
-        .all(|k| input.get(*k).is_none() || input[*k] == false)
+    }) || input["request_approval"] == true
+        || !["background", "interactive"]
+            .iter()
+            .all(|k| input.get(*k).is_none() || input[*k] == false)
         || root.canonicalize().ok()?.as_path() != root
         || !crate::tools::safe_workspace(root)
     {
@@ -416,5 +455,194 @@ mod tests {
         }
         assert!(classify(&root, &json!({"command":"pwd","interactive":true})).is_none());
         assert!(classify(&root, &json!({"command":"pwd","background":true})).is_none());
+    }
+}
+
+/// Cargo build/test commands may execute project code, so unlike inspections
+/// they must run in a disposable, offline workspace overlay. This parser does
+/// not authorize arbitrary shell. The optional tail/PIPESTATUS form is rebuilt
+/// from verified arguments rather than evaluated as user-supplied Bash.
+#[derive(Clone, Debug)]
+pub(crate) struct RoutineBuild {
+    pub(crate) args: Vec<String>,
+    pub(crate) tail: Option<u32>,
+    pub(crate) report_exit: bool,
+}
+
+pub(crate) fn classify_build(root: &Path, input: &Value) -> Option<RoutineBuild> {
+    if input.as_object()?.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "command" | "timeout_ms" | "tty" | "background" | "interactive" | "request_approval"
+        )
+    }) || input["request_approval"] == true
+        || input["interactive"] == true
+        || !["background", "interactive", "tty"]
+            .iter()
+            .all(|k| input.get(*k).is_none() || input[*k].is_boolean())
+        || root.canonicalize().ok()?.as_path() != root
+        || !crate::tools::safe_workspace(root)
+        || workspace_path(root, "Cargo.toml").is_none_or(|p| !p.is_file())
+    {
+        return None;
+    }
+    let raw = input["command"].as_str()?.trim();
+    let (main, tail, report_exit) = if let Some((main, suffix)) = raw.split_once("2>&1 | tail ") {
+        let suffix = suffix.trim();
+        let (count, report) = match suffix.split_once(';') {
+            Some((count, status)) if status.trim() == r#"echo "EXIT:${PIPESTATUS[0]}""# => {
+                (count.trim(), true)
+            }
+            Some(_) => return None,
+            None => (suffix, false),
+        };
+        let digits = count
+            .strip_prefix("-n ")
+            .or_else(|| count.strip_prefix('-'))?;
+        if !bounded_number(digits) {
+            return None;
+        }
+        let count = digits.parse::<u32>().ok()?;
+        if count == 0 || count > 1000 {
+            return None;
+        }
+        (main.trim(), Some(count), report)
+    } else {
+        (raw, None, false)
+    };
+    let list = words(main)?;
+    let (program, rest) = list.split_first()?;
+    if program != "cargo" && program != "/usr/bin/cargo" {
+        return None;
+    }
+    let (subcommand, flags) = rest.split_first()?;
+    if !matches!(subcommand.as_str(), "test" | "check" | "build" | "clippy") {
+        return None;
+    }
+    let mut args = vec![subcommand.clone(), "--offline".into()];
+    let mut iter = flags.iter();
+    let safe_value = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 160
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b','))
+    };
+    while let Some(flag) = iter.next() {
+        if flag == "--offline" {
+            continue;
+        }
+        if matches!(
+            flag.as_str(),
+            "--locked"
+                | "--frozen"
+                | "--quiet"
+                | "-q"
+                | "--workspace"
+                | "--all-targets"
+                | "--all-features"
+                | "--no-default-features"
+                | "--lib"
+                | "--bins"
+                | "--tests"
+                | "--doc"
+                | "--release"
+                | "--no-run"
+                | "--examples"
+                | "--benches"
+        ) {
+            args.push(flag.clone());
+        } else if matches!(
+            flag.as_str(),
+            "-p" | "--package" | "--test" | "--bin" | "--example" | "--features" | "-F"
+        ) {
+            let value = iter.next()?;
+            if !safe_value(value) || value.starts_with('-') {
+                return None;
+            }
+            args.extend([flag.clone(), value.clone()]);
+        } else if flag == "--" && subcommand == "test" {
+            args.push(flag.clone());
+            for value in iter {
+                if !matches!(
+                    value.as_str(),
+                    "--nocapture" | "--show-output" | "--ignored" | "--include-ignored" | "--exact"
+                ) && !value
+                    .strip_prefix("--test-threads=")
+                    .is_some_and(bounded_number)
+                    && (!safe_value(value) || value.starts_with('-'))
+                {
+                    return None;
+                }
+                args.push(value.clone());
+            }
+            break;
+        } else if subcommand == "test" && safe_value(flag) && !flag.starts_with('-') {
+            args.push(flag.clone());
+        } else {
+            return None;
+        }
+    }
+    Some(RoutineBuild {
+        args,
+        tail,
+        report_exit,
+    })
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn only_owned_non_system_directory_roots_expand() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        fs::create_dir(base.join("repo")).unwrap();
+        fs::create_dir(base.join(".ssh")).unwrap();
+        fs::write(base.join("repo/file"), "fixture").unwrap();
+        fs::write(base.join(".ssh/private"), "fixture").unwrap();
+        assert_eq!(
+            absolute_owned_root(base.join("repo/file").to_str().unwrap()),
+            Some(base.join("repo"))
+        );
+        assert!(absolute_owned_root(base.join(".ssh/private").to_str().unwrap()).is_none());
+        assert!(absolute_owned_root("/etc/passwd").is_none());
+        assert!(absolute_owned_root("/proc/self/environ").is_none());
+    }
+
+    #[test]
+    fn exact_background_cargo_test_with_tail_and_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
+        let parsed = classify_build(
+            &root,
+            &json!({
+                "background":true,
+                "command":r#"cargo test --locked 2>&1 | tail -25; echo "EXIT:${PIPESTATUS[0]}""#
+            }),
+        )
+        .unwrap();
+        assert_eq!(parsed.args, ["test", "--offline", "--locked"]);
+        assert_eq!(parsed.tail, Some(25));
+        assert!(parsed.report_exit);
+        for bad in [
+            "cargo test; rm -rf .",
+            "cargo test --config foo",
+            "cargo test --target-dir /home",
+            "cargo test 2>&1 | tail -25; curl example.com",
+            "cargo test 2>&1 | tail -25; echo $(id)",
+            "cargo test && git push",
+            "CARGO_HOME=/tmp cargo test",
+            "cargo test -- --test-threads=1; rm x",
+            "cargo clean",
+            "cargo install foo",
+            "cargo test --manifest-path ../Cargo.toml",
+        ] {
+            assert!(
+                classify_build(&root, &json!({"command":bad})).is_none(),
+                "{bad}"
+            );
+        }
     }
 }

@@ -101,7 +101,7 @@ def main(browser):
         ctx.close()
     # These are API-backed policy scenarios, not visual mock menu choices.
     for full, role, write, expected in [
-        (True, "admin", True, ["Plan · read only","Ask · Full", "Auto · Full"]),
+        (True, "admin", True, ["Plan · read only","Confirm edits", "Auto"]),
         (False, "device", False, ["Plan · read only"]),
         (False, "device", True, ["Plan · read only","Confirm edits"]),
     ]:

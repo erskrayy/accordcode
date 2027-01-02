@@ -2057,25 +2057,6 @@
       modePopup.append(row);
       if (focused === value) row.focus({preventScroll:true});
     }
-    // A genuine local native action, not an API flag or remote elevation.
-    if (state.admin && state.canWrite && state.workspaceInfo?.full_access === false &&
-        document.body.classList.contains("desktop") &&
-        !document.body.classList.contains("android-native") &&
-        !document.body.classList.contains("android-app") &&
-        !state.streaming && !state.detail?.running && !state.disconnected) {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "full-access-choice";
-      row.dataset.modeValue = "native-full-auto";
-      row.textContent = t("Auto · Full access…");
-      row.title = t("Open a folder with full local user access. Destructive and sensitive actions still ask.");
-      row.onclick = () => {
-        hidePopup(modePopup);
-        location.href = "accordcode://project/full-auto";
-      };
-      modePopup.append(row);
-      if (focused === row.dataset.modeValue) row.focus({preventScroll:true});
-    }
   }
   function openModes() {
     drawModes();
@@ -2492,7 +2473,7 @@
       ["/plan", "Plan · read only", () => setMode("plan"), idle && modeAvailable("plan")],
       ["/new", "New task", () => el.newChat.click(), idle && !el.newChat.disabled],
       ["/compact", "Compact history", () => exclusive(compactCurrentSession), idle && state.admin && !!state.currentSession && !state.currentSession.council],
-      ["/auto", state.workspaceInfo?.full_access ? "Auto · Full" : "Auto · workspace only", () => setMode("auto"), idle && modeAvailable("auto")],
+      ["/auto", "Auto", () => setMode("auto"), idle && modeAvailable("auto")],
       ["/model", "Model", () => $("model-open").click(), idle && !el.modelSelect.disabled],
       ["/permissions", "Permissions", () => { if (!popupIsOpen(modePopup)) modeTrigger.click(); }, idle && !el.modeSelect.disabled],
       ["/context", "Context", () => { const popup = $("context-panel"); if (!popupIsOpen(popup)) document.querySelector('[popovertarget="context-panel"]').click(); }, true],
@@ -2622,13 +2603,13 @@
     }
   }
 
-  function preferredWorkMode() { return state.canWrite ? (state.admin && state.workspaceInfo?.full_access === true ? "auto" : "write") : "plan"; }
+  function preferredWorkMode() { return state.canWrite ? (state.admin && (state.workspaceInfo?.local_desktop_auto || state.workspaceInfo?.full_access) ? "auto" : "write") : "plan"; }
 
   function syncModes() {
     const full = state.workspaceInfo?.full_access === true;
     for (const option of el.modeSelect.options) {
-      if(option.value==="write") option.textContent=t(full?"Ask · Full":"Confirm edits");
-      if(option.value==="auto") option.textContent=t(full?"Auto · Full":"Auto · workspace only");
+      if(option.value==="write") option.textContent=t("Confirm edits");
+      if(option.value==="auto") option.textContent=t("Auto");
       option.disabled=!!state.currentSession?.council ||
         ((option.value==='write'||option.value==='auto')&&!state.canWrite) ||
         (option.value==='auto'&&!state.admin);
@@ -2639,15 +2620,15 @@
     if (!state.streaming && !state.detail?.running &&
         ![...el.modeSelect.options].some(option => option.value === el.modeSelect.value &&
            !option.disabled && !option.hidden)) el.modeSelect.value = preferredWorkMode();
-    const shortMode = el.modeSelect.value === "auto" ? (full ? "Auto · Full" : "Auto")
-      : el.modeSelect.value === "write" ? (full ? "Ask · Full" : "Ask") : "Plan";
+    const shortMode = el.modeSelect.value === "auto" ? "Auto"
+      : el.modeSelect.value === "write" ? "Ask" : "Plan";
     $("mode-readout").textContent = t(shortMode);
     $("mode-label").textContent = el.modeSelect.selectedOptions[0]?.textContent || t("Mode");
-    el.modeSelect.title = full
-      ? t("Full user access. In Auto, ordinary local files in your home and selected project are automatic; destructive, sensitive and unknown actions ask. sudo is blocked.")
-      : el.modeSelect.value === "auto"
-        ? t("Auto works inside the selected workspace. Choose Full access to use ordinary files elsewhere.")
-        : t("Mode");
+    el.modeSelect.title = el.modeSelect.value === "auto"
+      ? (full || state.workspaceInfo?.local_desktop_auto
+        ? t("Auto: local files and routine tests. Destructive, sensitive and unknown actions ask.")
+        : t("Auto works inside the selected workspace."))
+      : t("Mode");
     modeTrigger.title = el.modeSelect.title;
     modeTrigger.setAttribute("aria-label", t("Mode") + ": " + $("mode-label").textContent);
     if (popupIsOpen(modePopup)) drawModes();

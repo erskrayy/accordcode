@@ -399,8 +399,6 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .composer-picker-menu button[aria-pressed=true]::after { content:"✓"; font-size:14px; line-height:1; }
 .composer-picker-menu button:hover:not(:disabled) { background:var(--state-hover); color:var(--text); }
 .composer-picker-menu button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
-
-}
 :root[data-reduced-motion=true] .composer-picker-menu { animation:none; }
 
 .connection-tools { display:flex; flex-wrap:wrap; gap:10px; margin-bottom:18px; }
@@ -797,9 +795,202 @@ body.desktop:has(#profile.direct-settings) .app-shell:not(.collapsed) .topbar #s
   :root[data-high-contrast=true]:is([data-theme=oled],[data-theme=glass]) body.desktop :is(.sidebar,.topbar){border-color:var(--divider)}
 }
 
-/* Keep the actual command readable; approval controls never scroll out of view. */
-.app-shell .permission-box[open]{width:min(720px,calc(100vw - 28px));max-width:calc(100vw - 28px);max-height:calc(100dvh - 40px);padding:16px;border-radius:16px;box-sizing:border-box;overflow:auto;gap:12px}
-.permission-box .code-block{margin:0;min-width:0;border:1px solid var(--divider);border-radius:11px}
-.permission-box .code-block .code-text{max-height:min(56dvh,440px);white-space:pre;overscroll-behavior:contain;overflow:auto}
-.permission-box .code-lang{position:sticky;top:0;z-index:1}
-.permission-box .permission-actions{position:sticky;bottom:0;background:var(--panel);padding-top:8px;justify-content:flex-end}
+/* Approval is one compact review surface, with a quiet safe-default action.
+   Keep the exact server-reviewed command and every decision accessible. */
+.app-shell .permission-box[open]{
+  width:min(630px,calc(100vw - 24px));max-width:calc(100vw - 24px);
+  max-height:calc(100dvh - 28px);margin:auto;padding:16px;
+  box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr);
+  gap:10px;overflow:auto;overscroll-behavior:contain;
+  border:1px solid var(--border);border-radius:16px;
+  background:var(--panel);color:var(--text);
+  box-shadow:0 20px 60px #0007,0 2px 9px #0003;
+}
+.permission-box::backdrop{background:#0009}
+.permission-box>strong,.permission-box .permission-title{
+  display:flex;align-items:center;gap:8px;min-width:0;
+  color:var(--text);font-size:15px;font-weight:550;line-height:1.4;
+  overflow-wrap:anywhere;margin:0;
+}
+.permission-box>strong::before{
+  content:"";width:8px;height:8px;border:1.5px solid var(--accent);
+  border-radius:50%;flex:none;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 10%,transparent);
+}
+.permission-box .tool-description{
+  color:var(--muted);font-size:13px;font-weight:400;
+  line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;
+  min-width:0;margin:0;
+}
+.permission-box .code-block{
+  margin:0;min-width:0;max-width:100%;
+  border:1px solid var(--divider);border-radius:10px;
+  background:var(--code-bg);overflow:hidden;
+}
+.permission-box .code-lang{
+  position:sticky;top:0;z-index:1;min-height:31px;
+  color:var(--muted);background:var(--panel-2);
+  border-bottom:1px solid var(--divider);font-size:11px;
+}
+.permission-box .code-block .code-text{
+  min-width:0;max-width:100%;max-height:min(44dvh,360px);
+  margin:0;white-space:pre;overflow:auto;overscroll-behavior:contain;
+  padding:10px 12px;font-size:var(--code-size);line-height:1.65;
+  scrollbar-width:thin;
+}
+.permission-box .diff{max-height:min(40dvh,320px);min-width:0;overflow:auto}
+.permission-box .permission-actions{
+  display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;
+  position:sticky;bottom:0;z-index:2;gap:6px;padding:9px 0 0;
+  border-top:1px solid var(--divider);background:var(--panel);
+}
+.app-shell .permission-box .permission-actions button{
+  display:inline-flex;justify-content:center;align-items:center;
+  min-width:72px;min-height:34px;padding:6px 12px;
+  border:1px solid transparent;border-radius:8px;
+  color:var(--muted);background:transparent;font-size:12px;
+  font-weight:500;line-height:1.35;white-space:normal;
+}
+.app-shell .permission-box .permission-actions button:not(:disabled):hover{
+  background:var(--state-hover);color:var(--text);
+}
+.app-shell .permission-box .permission-actions button.allow{
+  background:var(--accent);color:var(--accent-text);border-color:transparent;
+}
+.app-shell .permission-box .permission-actions button.allow:not(:disabled):hover{
+  background:color-mix(in srgb,var(--accent) 88%,var(--text));color:var(--accent-text);
+}
+.app-shell .permission-box .permission-actions button.deny{
+  background:var(--panel-2);color:var(--text);border-color:var(--border);
+}
+.app-shell .permission-box .permission-actions button.deny:not(:disabled):hover{
+  background:var(--state-hover);color:var(--text);border-color:var(--muted);
+}
+.app-shell .permission-box .permission-actions button[data-decision="deny_always"]{
+  color:var(--danger);
+}
+.app-shell .permission-box :is(button,input,select):focus-visible{
+  outline:2px solid var(--accent);outline-offset:-2px;
+}
+.app-shell .permission-box .permission-actions button:disabled{
+  opacity:.45;cursor:default;
+}
+:root[data-theme=glass] body.desktop .permission-box[open]{
+  background:linear-gradient(145deg,#191c23,#14161b 70%);border-color:#343b49;
+  box-shadow:0 20px 60px #000b,inset 0 1px 0 #ffffff0b;
+}
+:root[data-theme=glass] body.desktop .permission-box .permission-actions{background:#14161b}
+:root[data-theme=oled] body.desktop .permission-box[open]{
+  background:#0e1013;border-color:#2b3038;
+}
+:root[data-theme=oled] body.desktop .permission-box .permission-actions{background:#0e1013}
+:root[data-high-contrast=true] body.desktop .permission-box[open]{
+  background:var(--panel);border-color:var(--border);box-shadow:none;
+}
+:root[data-high-contrast=true] body.desktop .permission-box .permission-actions{background:var(--panel)}
+:root[data-high-contrast=true] .app-shell .permission-box .permission-actions button{
+  border-color:var(--border);color:var(--text);
+}
+:root[data-high-contrast=true] .app-shell .permission-box .permission-actions button.allow{
+  background:var(--accent);color:var(--bg);border-color:var(--accent);
+}
+:root[data-high-contrast=true] .permission-box>strong::before{box-shadow:none}
+@media(max-width:480px){
+  .app-shell .permission-box[open]{padding:12px;gap:8px;border-radius:13px}
+  .permission-box .permission-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+  .app-shell .permission-box .permission-actions button{width:100%;min-width:0;padding:6px 4px;min-height:32px}
+}
+@media(pointer:coarse){
+  .app-shell .permission-box .permission-actions button{min-height:48px}
+}
+@media(max-height:400px) and (pointer:fine){
+  .app-shell .permission-box[open]{padding:10px;gap:6px}
+  .permission-box .code-block .code-text{max-height:38dvh;padding:7px 9px}
+  .permission-box .permission-actions{padding-top:6px}
+}
+
+/* Dark Glass/OLED: one writing surface, quiet individual controls, and a
+   consistent selection state in every composer picker. No hidden choices. */
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-picker-menu{
+  border-radius:12px;padding:4px;
+  background:var(--panel-2);border:1px solid var(--border);
+  box-shadow:0 12px 30px #0008;
+}
+:root[data-theme=glass] body.desktop .composer-picker-menu{
+  background:linear-gradient(145deg,#20242c,#191c22);
+  border-color:#363d4a;box-shadow:0 12px 30px #000b,inset 0 1px 0 #ffffff09;
+}
+:root[data-theme=oled] body.desktop .composer-picker-menu{background:#111317}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-picker-menu button{
+  grid-template-columns:minmax(0,1fr) 16px;
+  min-height:32px;padding:6px 9px;gap:8px;border-radius:7px;
+  font-size:12px;font-weight:400;line-height:1.4;
+  color:var(--text);white-space:normal;overflow-wrap:anywhere;
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-picker-menu button[aria-pressed=true]{
+  color:var(--selected-text);background:var(--selected);font-weight:500;
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-picker-menu button[aria-pressed=true]::after{
+  font-size:13px;color:var(--accent);
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-picker-menu button:not(:disabled):not([aria-pressed=true]):hover{
+  background:var(--state-hover);
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-picker-menu button:focus-visible{
+  outline:2px solid var(--accent);outline-offset:-2px;
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop #model-search{
+  min-height:32px;border-radius:7px;background:var(--panel);
+  border-color:var(--divider);font-size:12px;
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer:focus-within{
+  border-color:color-mix(in srgb,var(--accent) 27%,var(--border));
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #mode-open{
+  color:var(--selected-text);background:color-mix(in srgb,var(--selected) 66%,transparent);
+  border-radius:7px;
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #mode-open:is(:hover,[aria-expanded=true]){
+  background:var(--selected);color:var(--selected-text);
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #reasoning-open{color:var(--muted)}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .options :is(#model-open,#reasoning-open,#context-open,#voice-input,#add-open){
+  border-radius:7px;
+}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .options #context-open .context-ring-track{stroke:var(--border)}
+:root:is([data-theme=oled],[data-theme=glass]) body.desktop .options button:focus-visible{
+  outline:2px solid var(--accent);outline-offset:-2px;
+}
+@media(min-width:761px) and (pointer:fine){
+  :root[data-theme=glass] body.desktop .composer{
+    background:linear-gradient(145deg,#20242b,#191c22);
+    border-color:#343a45;box-shadow:0 3px 14px #0004,inset 0 1px 0 #ffffff08;
+  }
+  :root[data-theme=oled] body.desktop .composer{background:#101216;border-color:#292e35;box-shadow:none}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer{
+    border-radius:16px;padding:8px 10px 6px;gap:3px;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer textarea{padding:5px 5px 8px;min-height:44px}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options{gap:3px}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .options :is(#model-open,#reasoning-open,#mode-open,#context-open,#voice-input,#add-open){height:29px;min-height:29px}
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .app-shell:not(.active-chat) .composer:has(#composer-project:not([hidden])){
+    padding-top:40px;
+    background:linear-gradient(to bottom,var(--panel) 0 32px,var(--panel-2) 32px);
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-actions #send-btn:not(:disabled){
+    background:var(--text);color:var(--bg);border-radius:50%;
+  }
+  :root:is([data-theme=oled],[data-theme=glass]) body.desktop .composer-actions #send-btn:not(:disabled):hover{
+    background:var(--accent);color:var(--accent-text);
+  }
+}
+:root[data-high-contrast=true]:is([data-theme=oled],[data-theme=glass]) body.desktop :is(.composer,.composer-picker-menu){
+  background:var(--panel-2);border-color:var(--border);box-shadow:none;backdrop-filter:none;
+}
+:root[data-high-contrast=true]:is([data-theme=oled],[data-theme=glass]) body.desktop .options #mode-open{
+  color:var(--selected-text);background:var(--selected);outline:1px solid var(--border);outline-offset:-1px;
+}
+@media(prefers-reduced-transparency:reduce){
+  :root[data-theme=glass] body.desktop :is(.composer,.composer-picker-menu,.permission-box[open]){
+    background:var(--panel);backdrop-filter:none;
+  }
+}

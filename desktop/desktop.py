@@ -538,6 +538,7 @@ class Desktop:
         self.servers = {}
         self.host_grants = {}
         self.full_grants = {}
+        self.full_access_confirmed = False
         self.windows = {}  # exactly one main window, pointing to its active folder
         self.docks = {}
         self.client_windows = {}
@@ -650,8 +651,8 @@ class Desktop:
     def choose(self, parent=None, auto_full=False):
         if parent is None and self.windows:
             parent = next((w for w in self.windows if w.is_active()), next(reversed(self.windows)))
-        current = Path.home() if auto_full else (self.windows.get(parent) or Path.home())
-        dialog = Gtk.Dialog(title="Open full-access workspace" if auto_full else "Open project", transient_for=parent, modal=True,
+        current = self.windows.get(parent) or Path.home()
+        dialog = Gtk.Dialog(title="Open project", transient_for=parent, modal=True,
                             destroy_with_parent=True, use_header_bar=True)
         style_native(dialog)
         dialog.set_resizable(True)
@@ -699,14 +700,6 @@ class Desktop:
         host_environment.set_active(self.args.host_environment and self.args.sandbox == "workspace-write")
         host_environment.set_sensitive(self.args.sandbox == "workspace-write")
         content.pack_start(host_environment, False, False, 0)
-        full_access = Gtk.CheckButton(label="Full access to my Linux files and network (local owner only)")
-        full_access.get_child().set_line_wrap(True)
-        full_access.get_child().set_max_width_chars(42)
-        full_access.set_sensitive(self.args.sandbox == "workspace-write")
-        full_access.set_active(auto_full and self.args.sandbox == "workspace-write")
-        full_access.set_tooltip_text("Off by default. Safe local edits and limited inspection need no prompt; unknown, sensitive, destructive and outside-project actions require one-time approval. No sudo; paired devices disabled.")
-        content.pack_start(full_access, False, False, 0)
-
         def navigate(raw):
             nonlocal current
             try:
@@ -767,10 +760,9 @@ class Desktop:
             except (OSError, RuntimeError, ValueError):
                 note.set_text("Choose an existing directory before opening.")
         allow_host = host_environment.get_active() and self.args.sandbox == "workspace-write"
-        allow_full = full_access.get_active() and self.args.sandbox == "workspace-write"
         dialog.destroy()
         if chosen is not None:
-            self.new(chosen, host_environment=allow_host, full_access=allow_full, parent=parent)
+            self.new(chosen, host_environment=allow_host, parent=parent)
 
     def show(self):
         if not self.windows:
@@ -891,8 +883,13 @@ class Desktop:
         if folder not in self.servers or self.servers[folder][0].poll() is not None:
             try:
                 allow_full = bool(getattr(self.args, "full_access", False) if full_access is None else full_access)
-                if allow_full and (self.args.sandbox != "workspace-write" or not self.confirm_full_access(parent)):
-                    return
+                if allow_full:
+                    if self.args.sandbox != "workspace-write":
+                        return
+                    if not self.full_access_confirmed:
+                        if not self.confirm_full_access(parent):
+                            return
+                        self.full_access_confirmed = True
                 self.start(folder, getattr(self.args, "host_environment", False) if host_environment is None else host_environment, allow_full)
             except OSError:
                 error(None, "Cannot start AccordCode. Check the workspace and connection storage.")
@@ -1986,10 +1983,6 @@ class Desktop:
             # WebView has its own policy and never reaches this handler.
             workspace_origin = (view.get_uri() or "").startswith(origin + "/")
             if workspace_origin:
-                if (kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION
-                        and uri.rstrip("/") == "accordcode://project/full-auto"):
-                    defer(self.choose, window, True)
-                    return True
                 if uri.rstrip("/") == "accordcode://notifications/settings":
                     defer(self.system_notification_settings, window)
                     return True
@@ -2238,7 +2231,7 @@ def main():
                     error(current, "Enable SSH access using the Open project dialog.")
                     return
                 app.new(folder, host_environment=app.host_grants.get(folder, False) if running else False,
-                        full_access=True if full else (None if running else False), parent=current)
+                        full_access=None, parent=current)
         open_project.connect("activate", open_existing)
         application.add_action(open_project)
     add_unix_signal = getattr(GLibUnix, "signal_add", None) or GLib.unix_signal_add

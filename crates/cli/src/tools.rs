@@ -291,7 +291,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "bash".to_owned(),
-            description: "Execute Bash in a real PTY (stdout/stderr merged). Use tty=false for separate piped streams. background=true starts a turn-local job (status, wait, cancel). interactive=true starts a persistent terminal (optional command; read, write text, status, wait, cancel using job_id). Interactive input is subject to normal permissions; never include passwords, OTPs or keys. Long output is capped with a private log path.".to_owned(),
+            description: "Execute Bash in a real PTY (stdout/stderr merged). Use tty=false for separate piped streams. background=true starts a turn-local job (status, wait, cancel). interactive=true starts a persistent terminal (optional command; read, write text, status, wait, cancel using job_id). Interactive input is subject to normal permissions; never include passwords, OTPs or keys. With request_approval=true, explicitly ask the owner before running (for example to retry an offline Auto build with host access). Long output is capped with a private log path.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -300,6 +300,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     "background": {"type":"boolean"},
                     "interactive": {"type":"boolean"},
                     "tty": {"type":"boolean"},
+                    "request_approval": {"type":"boolean"},
                     "job_id": {"type":"integer","minimum":1},
                     "action": {"type":"string","enum":["status","wait","cancel","read","write"]},
                     "text":{"type":"string","minLength":1,"maxLength":8192}
@@ -860,9 +861,16 @@ pub(crate) fn validate_data_tool(name: &str, input: &Value) -> Result<(), String
         if job_action {
             let valid = input["job_id"].as_u64().is_some_and(|id| id > 0)
                 && input["action"].as_str().is_some()
-                && !["command", "background", "interactive", "tty", "timeout_ms"]
-                    .iter()
-                    .any(|key| input.get(key).is_some())
+                && ![
+                    "command",
+                    "background",
+                    "interactive",
+                    "tty",
+                    "timeout_ms",
+                    "request_approval",
+                ]
+                .iter()
+                .any(|key| input.get(key).is_some())
                 && ((input["action"] == "write") == input.get("text").is_some());
             if !valid {
                 return Err(
@@ -1461,6 +1469,9 @@ pub struct ToolAccess {
     /// Local owner launch only. Real user files/network, private PID boundary.
     #[serde(default)]
     pub full_access: bool,
+    /// Internal, per-call-only sandbox for an automatically approved test/build.
+    #[serde(skip)]
+    pub(crate) auto_build: bool,
 }
 
 impl ToolAccess {
@@ -1511,6 +1522,7 @@ impl ToolAccess {
         let mut access = self.clone();
         access.host_environment = false;
         access.desktop_environment = false;
+        access.auto_build = false;
         if access.full_access {
             access.full_access = false;
             access.sandbox = Some(if plan {
@@ -1579,7 +1591,7 @@ impl ToolRuntime {
                 .any(|dir| target.starts_with(dir))
         {
             return Err(
-                "Path is outside the current workspace sandbox, not evidence that the file is absent on the host. Open its folder in Desktop or choose Auto · Full access; CLI can use --add-dir.".into(),
+                "Path is outside the current workspace sandbox, not evidence that the file is absent on the host. Use local Desktop Auto for ordinary user files, or open its folder; CLI can use --add-dir.".into(),
             );
         }
         if !target.is_dir() && !target.is_file() {
@@ -2438,6 +2450,7 @@ async fn bash(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation)
             key.as_str(),
             "command"
                 | "timeout_ms"
+                | "request_approval"
                 | "background"
                 | "interactive"
                 | "tty"
@@ -2457,6 +2470,7 @@ async fn bash(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation)
             || input.get("interactive").is_some()
             || input.get("tty").is_some()
             || input.get("timeout_ms").is_some()
+            || input.get("request_approval").is_some()
         {
             return ToolOutcome::error("Job actions cannot include launch flags");
         }
@@ -2500,7 +2514,7 @@ async fn bash(runtime: &ToolRuntime, input: &Value, cancellation: &Cancellation)
             .await
             .unwrap_or_else(|_| ToolOutcome::error("Background command failed"));
     }
-    if ["background", "interactive", "tty"]
+    if ["background", "interactive", "tty", "request_approval"]
         .iter()
         .any(|key| input.get(*key).is_some_and(|flag| !flag.is_boolean()))
     {

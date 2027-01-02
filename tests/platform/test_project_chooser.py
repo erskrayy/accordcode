@@ -52,7 +52,7 @@ class FolderChooser(unittest.TestCase):
             self.assertLessEqual(size[1], 490)
             self.assertTrue(modal)
             self.assertIs(parent, win)
-            host.new.assert_called_once_with(child, host_environment=False, full_access=False, parent=win)
+            host.new.assert_called_once_with(child, host_environment=False, parent=win)
             win.destroy()
 
 

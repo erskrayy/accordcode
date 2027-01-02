@@ -1,6 +1,6 @@
 (() => {
   const ru = new Map(Object.entries({
-    "Auto · Full access…":"Авто · полный доступ…", "Auto · workspace only":"Авто · только проект",
+    "Auto: local files and routine tests. Destructive, sensitive and unknown actions ask.":"Авто: локальные файлы и обычные тесты. Опасные, чувствительные и неизвестные действия требуют подтверждения.", "Auto works inside the selected workspace.":"Авто работает внутри выбранной папки.", "Auto · workspace only":"Авто · только проект",
     "Open a folder with full local user access. Destructive and sensitive actions still ask.":"Открыть папку с полным доступом пользователя. Опасные действия требуют подтверждения.",
     "Auto works inside the selected workspace. Choose Full access to use ordinary files elsewhere.":"Авто работает внутри выбранной папки. Для других файлов выберите полный доступ.",
     "Full user access. In Auto, ordinary local files in your home and selected project are automatic; destructive, sensitive and unknown actions ask. sudo is blocked.":"Полный доступ пользователя. В Авто обычные файлы домашней папки и проекта доступны без подтверждений; опасные, чувствительные и неизвестные действия требуют разрешения. sudo запрещён.",

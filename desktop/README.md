@@ -39,11 +39,27 @@ Override with --storage or ACCORDCODE_STORAGE. Use --sandbox read-only for
 read-only tools. Workspace-write retains the engine's approval checks.
 Opening a folder does not grant trust to its local instructions.
 
+**Auto** is a single local Desktop mode. Its ordinary structured file tools can
+work in the current project, the user's home, and other owned non-system
+directories without opening a new workspace or restarting the application.
+Sensitive paths, deletion, moves, overwrites, arbitrary shell/network actions
+still ask for exact one-time owner consent; elevated commands are prohibited.
+Recognized Cargo build/test/check commands (including background tests and
+limited tail/exit-status reporting) run offline in a disposable Bubblewrap
+overlay, so automatic tests cannot destroy the actual project. If cached
+dependencies are missing or an overlay is unavailable, the agent can request
+an exact approved retry with `request_approval:true`. No silent fallback.
+
+The historical `--full-access` launch remains available only for legacy
+full-access histories and inherits one consent across folders for that app
+lifetime. Normal Desktop launches need no such flag. The local Auto policy is
+not available to a paired device or a read-only/Plan context.
+
 | Shortcut | Action |
 | --- | --- |
 | Ctrl K | Search history |
 | Ctrl N | New chat |
-| Ctrl Shift N | New window |
+| Ctrl Shift N | New chat in the same window |
 | Ctrl O | Open another folder |
 | Ctrl , | Settings (including Connections) |
 | Ctrl Enter | Send even when Enter inserts a new line |
@@ -56,8 +72,7 @@ Select an existing profile or create a new one in Connections. Enter the API
 endpoint without credentials, the protocol, model IDs and key separately.
 The entire prompt, including inserted text files and filenames, must fit in 32 KiB of UTF-8.
 Drafts are kept per task in the current window until reload or disconnect.
-Settings are shared by windows using the same storage directory. Reopen other
-windows to pick up changes to language, theme, transcript and composer preferences.
+Settings are shared by the retained workspace views. Returning to a workspace refreshes its preferences.
 Historical multi-agent sessions are read-only. The optional limit under
 Дополнительно is checked after usage arrives. Unknown prices are excluded
 from dollar totals, so a dollar limit cannot guarantee a billing cap.

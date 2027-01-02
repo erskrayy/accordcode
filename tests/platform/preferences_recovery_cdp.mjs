@@ -19,7 +19,7 @@ try{
  await wait("document.querySelector('#profile')?.classList.contains('direct-settings')");
  await wait("document.documentElement.dataset.toolScope==='restricted'");
  await ev("document.querySelector('#mode-open').click()");
- await wait("document.querySelector('#mode-menu [data-mode-value=native-full-auto]')?.textContent.includes('Full access')");
+ await wait("document.querySelector('#mode-menu [data-mode-value=auto]')?.textContent==='Auto' && !document.querySelector('#mode-menu [data-mode-value=native-full-auto]')");
  await ev("document.querySelector('#mode-open').click()");
 
  await ev("document.querySelector('#profile').click()");

@@ -346,6 +346,9 @@ async fn build_shell(
     interactive: bool,
 ) -> Result<tokio::process::Command, String> {
     preflight(root, access)?;
+    if access.auto_build {
+        return build_auto_build_shell(root, access, command);
+    }
     let shell = if !access.no_network
         && (access.sandbox.is_none() || access.host_environment || access.desktop_environment)
     {
@@ -552,6 +555,145 @@ fn build_shell_from_snapshot(
     Ok(cmd)
 }
 
+/// Automatic test/build runs cannot mutate the host project or access the
+/// network. Cargo's cache and toolchain are visible only through known,
+/// private-owner, read-only or disposable overlays; credentials are not mounted.
+fn build_auto_build_shell(
+    root: &Path,
+    access: &ToolAccess,
+    command: &str,
+) -> Result<tokio::process::Command, String> {
+    preflight(root, access)?;
+    if access.full_access
+        || !access.no_network
+        || access.host_environment
+        || !access.extra_dirs.is_empty()
+        || access.read_only()
+    {
+        return Err("Invalid automatic build sandbox".into());
+    }
+    let plan = crate::routine::classify_build(root, &serde_json::json!({"command":command}))
+        .ok_or("Automatic build no longer matches the approved routine; request approval again")?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok());
+    if home
+        .as_ref()
+        .is_some_and(|p| root == p || p.starts_with(root))
+    {
+        return Err("Select the project folder instead of building from the home root".into());
+    }
+    let owned = |name: &str| -> Option<PathBuf> {
+        let path = home.as_ref()?.join(name);
+        let info = fs::symlink_metadata(&path).ok()?;
+        (path.canonicalize().ok()? == path
+            && info.uid() == getuid().as_raw()
+            && (info.is_dir() || info.is_file()))
+        .then_some(path)
+    };
+    let mut cmd = tokio::process::Command::new("/usr/bin/bwrap");
+    cmd.env_clear()
+        .env("HOME", "/tmp")
+        .env("LANG", "C.UTF-8")
+        .env("PATH", "/tmp/accordcode-bin:/usr/bin:/bin")
+        .env("CARGO_HOME", "/tmp/accordcode-cargo")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("RUSTUP_HOME", "/tmp/accordcode-rustup")
+        .env("CARGO_TERM_COLOR", "never");
+    for path in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc/ld.so.cache",
+    ] {
+        cmd.args(["--ro-bind-try", path, path]);
+    }
+    cmd.args([
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/run",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--dir",
+        "/tmp/accordcode-cargo",
+        "--dir",
+        "/tmp/accordcode-rustup",
+    ]);
+    let mut cargo = "/usr/bin/cargo";
+    if let Some(bin) = owned(".cargo/bin")
+        && bin.is_dir()
+        && bin.join("cargo").is_file()
+    {
+        cmd.arg("--ro-bind").arg(bin).arg("/tmp/accordcode-bin");
+        cargo = "/tmp/accordcode-bin/cargo";
+    }
+    for (name, destination) in [
+        (".rustup/toolchains", "/tmp/accordcode-rustup/toolchains"),
+        (
+            ".rustup/settings.toml",
+            "/tmp/accordcode-rustup/settings.toml",
+        ),
+    ] {
+        if let Some(path) = owned(name) {
+            cmd.arg("--ro-bind").arg(path).arg(destination);
+        }
+    }
+    for (name, destination) in [
+        (".cargo/registry", "/tmp/accordcode-cargo/registry"),
+        (".cargo/git", "/tmp/accordcode-cargo/git"),
+    ] {
+        if let Some(path) = owned(name).filter(|p| p.is_dir()) {
+            cmd.arg("--overlay-src")
+                .arg(path)
+                .arg("--tmp-overlay")
+                .arg(destination);
+        }
+    }
+    // Project writes, including tests which delete or replace files, land in
+    // the private overlay. Never fall back to a real writable bind.
+    cmd.arg("--overlay-src")
+        .arg(root)
+        .arg("--tmp-overlay")
+        .arg(root)
+        .arg("--chdir")
+        .arg(root);
+    let argv = plan
+        .args
+        .iter()
+        .map(|arg| quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut body =
+        format!("printf '[Auto: isolated offline build; changes discarded]\n'; {cargo} {argv}");
+    if let Some(lines) = plan.tail {
+        body.push_str(&format!(
+            " 2>&1 | /usr/bin/tail -n {lines}; code=${{PIPESTATUS[0]}}"
+        ));
+        if plan.report_exit {
+            body.push_str("; printf 'EXIT:%s\n' \"$code\"");
+        }
+        body.push_str("; exit \"$code\"");
+    }
+    cmd.args(["--", "/bin/bash", "--noprofile", "--norc", "-c",
+        r#"/usr/bin/grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || exit 126; exec /bin/bash --noprofile --norc -c "$1""#,
+        "accordcode-isolated-build", &body]);
+    cmd.current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    Ok(cmd)
+}
+
 /// Execute only a previously classified literal inspection, no shell
 /// interpolation or user PATH. The workspace bind is read-only and the
 /// network is unshared, even when the owner enabled Full access.
@@ -665,7 +807,7 @@ async fn shell_run(
     if crate::tools::requests_privilege_escalation(command) {
         return ToolOutcome::error("Privilege escalation commands are prohibited");
     }
-    let tty = args["tty"].as_bool().unwrap_or(true);
+    let tty = !access.auto_build && args["tty"].as_bool().unwrap_or(true);
     if interactive && !tty {
         return ToolOutcome::error("Interactive sessions require tty=true");
     }
@@ -674,7 +816,13 @@ async fn shell_run(
     }
     let timeout_ms = args["timeout_ms"]
         .as_u64()
-        .unwrap_or(if interactive { 1_800_000 } else { 30_000 })
+        .unwrap_or(if interactive {
+            1_800_000
+        } else if access.auto_build {
+            600_000
+        } else {
+            30_000
+        })
         .clamp(100, if interactive { 1_800_000 } else { 600_000 });
     let command = tokio::select! {
         _ = wait_cancel(token) => return ToolOutcome::error("Command cancelled before launch"),
@@ -1345,6 +1493,48 @@ mod tests {
         }
         let _ = agent.kill().await;
     }
+    #[test]
+    fn automatic_cargo_build_uses_disposable_overlay_and_no_host_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
+        let access = ToolAccess {
+            sandbox: Some(crate::tools::Sandbox::WorkspaceWrite),
+            no_network: true,
+            auto_build: true,
+            ..Default::default()
+        };
+        let cmd = build_auto_build_shell(
+            &root,
+            &access,
+            r#"cargo test --locked 2>&1 | tail -25; echo "EXIT:${PIPESTATUS[0]}""#,
+        )
+        .unwrap();
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(args.windows(4).any(|w| w
+            == [
+                "--overlay-src",
+                root.to_str().unwrap(),
+                "--tmp-overlay",
+                root.to_str().unwrap()
+            ]));
+        assert!(args.contains(&std::ffi::OsStr::new("--unshare-all")));
+        assert!(!args.contains(&std::ffi::OsStr::new("--share-net")));
+        assert!(!args.contains(&std::ffi::OsStr::new("--bind")));
+        assert!(
+            args.last()
+                .unwrap()
+                .to_string_lossy()
+                .contains("code=${PIPESTATUS[0]}")
+        );
+        assert!(
+            !cmd.as_std()
+                .get_envs()
+                .any(|(key, _)| key == "SSH_AUTH_SOCK")
+        );
+        assert!(build_auto_build_shell(&root, &access, "cargo test; rm -rf .").is_err());
+    }
+
     #[test]
     fn public_ca_mounts_include_arch_symlink_destination_read_only() {
         let mut cmd = tokio::process::Command::new("/usr/bin/bwrap");
