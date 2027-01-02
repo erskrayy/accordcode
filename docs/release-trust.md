@@ -4,6 +4,8 @@ This branch is based on QA 10020, commit `335f8bc08c6c0bba44ddbf0fa22b5d5be0b4a3
 
 ## Establish owner trust
 
+Android release publication is paused; the Android signing commands below are retained solely as historical reference. Linux release signing and updates are unchanged.
+
 Run commands in Bash from the repository root in an isolated trusted checkout. Use a private, backed-up offline key directory outside the checkout, build output and CI. The distribution key is independent of every APK signing keystore. Clients use RSA-3072 with SHA-256 and PKCS#1 v1.5 via OpenSSL or Java's Signature API. The 384-byte detached signature covers the exact manifest bytes, including the final LF. There is no runtime public-key override.
 
 If an owner-managed distribution key exists, use its exported RSA-3072 public key. Only for a new identity, the owner can initialize an encrypted distribution key on the offline machine as follows. The command refuses to overwrite an existing file.

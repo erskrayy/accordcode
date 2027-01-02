@@ -169,6 +169,9 @@ impl Default for DesktopPreferences {
 impl DesktopPreferences {
     fn parse(value: Value) -> std::result::Result<Self, Resp> {
         let invalid = || bad_request("Invalid desktop preferences");
+        if !value.is_object() {
+            return Err(invalid());
+        }
         let prefs: Self = serde_json::from_value(value).map_err(|_| invalid())?;
         if matches!(
             prefs.theme.as_str(),
@@ -194,6 +197,56 @@ impl DesktopPreferences {
             Err(invalid())
         }
     }
+
+    // Stored presentation preferences may come from an older/newer desktop
+    // build. An unknown field or invalid value must not disable Settings.
+    // Keep strict validation for API updates and imported external data.
+    fn recover(bytes: &[u8]) -> (Self, bool) {
+        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+            return (Self::default(), true);
+        };
+        if let Ok(prefs) = Self::parse(value.clone()) {
+            return (prefs, false);
+        }
+        let Some(fields) = value.as_object() else {
+            return (Self::default(), true);
+        };
+        let mut valid = serde_json::Map::new();
+        for (key, value) in fields {
+            let single = Value::Object([(key.clone(), value.clone())].into_iter().collect());
+            if Self::parse(single).is_ok() {
+                valid.insert(key.clone(), value.clone());
+            }
+        }
+        // Every accepted field was checked with the same parser. Keep the
+        // final validation as a guard if preferences later become dependent.
+        (Self::parse(Value::Object(valid)).unwrap_or_default(), true)
+    }
+
+    fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Preferences are a local regular file, never a symlink or FIFO.
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other(
+                "Desktop preferences must be a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(32 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 32 * 1024 {
+            return Err(std::io::Error::other("Desktop preferences exceed limit"));
+        }
+        Ok(Some(bytes))
+    }
 }
 
 impl AppState {
@@ -211,24 +264,35 @@ impl AppState {
             .load_config()
             .map_err(accord_error)?
             .is_directory_trusted(&platform.cwd);
-        let preferences = if let Some(value) = update {
+        let saved = DesktopPreferences::read(&path).map_err(|_| failure())?;
+        let (preferences, recovered) = if let Some(value) = update {
             let prefs = DesktopPreferences::parse(value)?;
             let mut tmp =
                 tempfile::NamedTempFile::new_in(&platform.storage).map_err(|_| failure())?;
             serde_json::to_writer(&mut tmp, &prefs).map_err(|_| failure())?;
             tmp.as_file().sync_all().map_err(|_| failure())?;
-            tmp.persist(&path).map_err(|_| failure())?;
-            prefs
-        } else {
-            match fs::read(&path) {
-                Ok(bytes) => DesktopPreferences::parse(
-                    serde_json::from_slice(&bytes).map_err(|_| failure())?,
-                )?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    DesktopPreferences::default()
-                }
-                Err(_) => return Err(failure()),
+            // Never mutate preferences on GET. If the user saves recovered
+            // settings, retain the original verbatim in a private backup.
+            if let Some(bytes) = saved
+                .as_ref()
+                .filter(|bytes| DesktopPreferences::recover(bytes).1)
+            {
+                let mut backup = tempfile::Builder::new()
+                    .prefix("desktop-preferences-recovery-")
+                    .suffix(".json")
+                    .tempfile_in(&platform.storage)
+                    .map_err(|_| failure())?;
+                backup.write_all(bytes).map_err(|_| failure())?;
+                backup.as_file().sync_all().map_err(|_| failure())?;
+                backup.keep().map_err(|_| failure())?;
             }
+            tmp.persist(&path).map_err(|_| failure())?;
+            (prefs, false)
+        } else {
+            saved
+                .as_deref()
+                .map(DesktopPreferences::recover)
+                .unwrap_or_default()
         };
         let sandbox = match platform.config.access.sandbox {
             Some(crate::tools::Sandbox::ReadOnly) => "read-only",
@@ -238,7 +302,7 @@ impl AppState {
         Ok(json_response(
             StatusCode::OK,
             json!({
-                "preferences": preferences, "workspace": platform.cwd, "trusted": trusted,
+                "preferences": preferences, "preferences_recovered": recovered, "workspace": platform.cwd, "trusted": trusted,
                 "sandbox": sandbox, "full_access": platform.config.access.full_access, "version": env!("CARGO_PKG_VERSION"), "username": std::env::var("USER").unwrap_or_else(|_| "Local".into())
             }),
         ))

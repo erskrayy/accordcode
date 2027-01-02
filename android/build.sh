@@ -2,6 +2,11 @@
 # Minimal dependency-free native Android build using the official installed Android SDK.
 set -euo pipefail
 cd "$(dirname -- "$0")"
+# Pause all signed APK release builds until Android development resumes.
+if [[ "${ACCORD_ANDROID_RELEASE:-0}" == 1 ]]; then
+  echo "Android releases are paused. No release APK will be built." >&2
+  exit 1
+fi
 sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
 api="${ANDROID_PLATFORM:-35}"
 tools="$sdk/build-tools/${ANDROID_BUILD_TOOLS:-35.0.0}"

@@ -1441,7 +1441,8 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
     marketSource="local"; manualOpen=false; catalogs.clear();
     mcpImportText="";mcpImportPreview=null;mcpResults.clear();
     workspaceInfo = usage = extensions = mcp = mcpDraft = mcpHealth = devices = pairing = connectionDetails = null; loadError = notice = ""; confirmation = null;
-    status.textContent = search.value = "";
+    search.value = "";
+    status.textContent = current.preferences_recovered ? t("Recovered compatible settings. The original is backed up when you save.") : "";
     draw();
     dialog.showModal();
     search.focus();

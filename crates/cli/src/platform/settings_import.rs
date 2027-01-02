@@ -140,9 +140,7 @@ fn snapshot_prefs(platform: &Platform) -> std::result::Result<DesktopPreferences
     let raw = read_local(&platform.storage, "desktop-preferences.json", 32 * 1024)
         .map_err(|e| bad_request(&e))?;
     match raw {
-        Some(t) => DesktopPreferences::parse(
-            serde_json::from_str(&t).map_err(|_| bad_request("Cannot read desktop preferences"))?,
-        ),
+        Some(t) => Ok(DesktopPreferences::recover(t.as_bytes()).0),
         None => Ok(DesktopPreferences::default()),
     }
 }

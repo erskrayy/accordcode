@@ -342,6 +342,7 @@
     "Required in write mode": "Требуются в режиме записи",
     "Plan mode is read-only. Write mode requires confirmation. Local instructions and executable extensions do not grant extra permissions.": "В режиме планирования доступно только чтение. Запись требует подтверждения. Локальные инструкции и расширения не выдают дополнительных разрешений.",
     "Changes to these preferences apply after saving.": "Изменения применяются после сохранения.",
+    "Recovered compatible settings. The original is backed up when you save.": "Совместимые настройки восстановлены. При сохранении будет создана резервная копия исходных настроек.",
     "System": "Системная",
     "Interface font": "Шрифт интерфейса",
     "Sans-serif": "Без засечек",

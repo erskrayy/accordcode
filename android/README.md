@@ -1,4 +1,6 @@
 # AccordCode Work — Android 0.0.1
+
+> **Release paused.** Android is archived development work for now; no APKs or signed Android update statements are published. The following instructions are historical/private QA only.
 > Current private Android 10037 QA: [native provider protocols and OAuth](PROVIDERS-10037.md), based on the [unified client and execution-only workspace](UNIFIED-CLIENT.md). The 10035 independent-chat instructions and older launcher instructions are historical.
 
 > This source targets the existing stable application ID. See [release signing and Android continuity](../docs/release-trust.md) before upgrading. Keep 1.x data and the separate harness QA installation intact.

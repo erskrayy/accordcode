@@ -13,6 +13,7 @@ sys.path.insert(0, str(release.ROOT / "android"))
 from continuity import continuity
 
 client = release.client
+ANDROID_RELEASES_PAUSED = True
 
 
 def statement(tag, apk, cert, code, meta, issued):
@@ -25,6 +26,10 @@ def statement(tag, apk, cert, code, meta, issued):
 
 
 def main():
+    # Android is temporarily outside the supported release channel.
+    # Keep the signer implementation for a future, explicitly reviewed re-enable.
+    if ANDROID_RELEASES_PAUSED:
+        raise SystemExit("Android releases are paused. No APK update statement will be signed.")
     parser = argparse.ArgumentParser()
     for flag in ("apk", "previous", "tools", "key"):
         parser.add_argument("--"+flag, required=True, type=Path)

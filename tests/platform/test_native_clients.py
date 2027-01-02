@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -342,6 +343,21 @@ class Graphical(Fixture):
                 panel.input.get_buffer().set_text("Test")
                 self.assertFalse(panel.send.get_sensitive())
             panel.destroy()
+
+class DesktopLifecycle(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("ACCORDCODE_TEST_ENGINE"), "Set to the built accordcode binary")
+    def test_existing_preferences_recover(self):
+        subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("test_preferences_recovery.py"))],
+            env={**os.environ, "ACCORDCODE_BIN": os.environ["ACCORDCODE_TEST_ENGINE"]},
+            check=True, timeout=60,
+        )
+
+    def test_android_release_remains_paused(self):
+        subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("test_android_release_paused.py"))],
+            check=True, timeout=30,
+        )
 
 
 if __name__ == "__main__":
