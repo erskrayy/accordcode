@@ -576,7 +576,11 @@ fn effect_key(name: &str, input: &Value) -> Option<(String, Value)> {
     }
     (tools::is_write_tool(name)
         || tools::is_mcp_tool(name)
-        || (name == "browser" && matches!(input["action"].as_str(), Some("click" | "navigate" | "back" | "forward" | "reload")))
+        || (name == "browser"
+            && matches!(
+                input["action"].as_str(),
+                Some("click" | "navigate" | "back" | "forward" | "reload")
+            ))
         || (name == "bash" && input["action"] == "write"))
         .then(|| (name.into(), input.clone()))
 }
@@ -1278,7 +1282,9 @@ pub async fn run(
             // Questions must complete before any other tool in the same model
             // response can execute. A mixed response gets an explicit error
             // for all other calls; only the first question may be displayed.
-            let question_batch = calls.iter().any(|(_, _, name, _, _)| name == crate::question::NAME);
+            let question_batch = calls
+                .iter()
+                .any(|(_, _, name, _, _)| name == crate::question::NAME);
             let mut question_seen = false;
             let mut waiting = std::collections::VecDeque::from(calls);
             let mut ready = std::collections::VecDeque::new();
@@ -1380,7 +1386,9 @@ pub async fn run(
                     let blocked_by_question = question_batch && (!is_question || question_seen);
                     question_seen |= is_question;
                     if blocked_by_question {
-                        tools::ToolOutcome::error("ask_user must be called alone. Reissue other tools after the user's explicit answer.")
+                        tools::ToolOutcome::error(
+                            "ask_user must be called alone. Reissue other tools after the user's explicit answer.",
+                        )
                     } else if !valid {
                         tools::ToolOutcome::error("Invalid tool arguments: expected a JSON object")
                     } else if key
@@ -1390,7 +1398,9 @@ pub async fn run(
                         tools::ToolOutcome::error(
                             "Possible replay blocked. Inspect the prior result and workspace before continuing.",
                         )
-                    } else if name != crate::question::NAME && !tools::TOOL_NAMES.contains(&name.as_str()) {
+                    } else if name != crate::question::NAME
+                        && !tools::TOOL_NAMES.contains(&name.as_str())
+                    {
                         tools::ToolOutcome {
                             output: format!(
                                 "Unknown tool: {name}. Available tools: {}",
@@ -1419,8 +1429,16 @@ pub async fn run(
                                 .unwrap_or_else(|| unavailable_tool_message(&name, run.read_only)),
                         )
                     } else if is_question {
-                        if run.config.permissions.deny.iter().any(|rule| rule_matches(rule, &name, &input)) {
-                            tools::ToolOutcome::error("Interactive questions are disabled by tool settings")
+                        if run
+                            .config
+                            .permissions
+                            .deny
+                            .iter()
+                            .any(|rule| rule_matches(rule, &name, &input))
+                        {
+                            tools::ToolOutcome::error(
+                                "Interactive questions are disabled by tool settings",
+                            )
                         } else {
                             crate::question::perform(&id, &input).await
                         }
@@ -1762,9 +1780,19 @@ fn price_for(run: &AgentRun, model_id: &str) -> Option<Price> {
 
 fn tool_enabled(run: &AgentRun, name: &str) -> bool {
     (tools::TOOL_NAMES.contains(&name)
-        || (name == crate::question::NAME && run.role == "assistant" && crate::question::available()))
-        && (name != crate::question::NAME || (run.role == "assistant" && crate::question::available()))
-        && (name != "browser" || (run.role == "assistant" && !run.read_only && run.config.is_directory_trusted(&run.cwd) && run.config_store.as_ref().is_some_and(|store| store.access.blocked(name).is_none())))
+        || (name == crate::question::NAME
+            && run.role == "assistant"
+            && crate::question::available()))
+        && (name != crate::question::NAME
+            || (run.role == "assistant" && crate::question::available()))
+        && (name != "browser"
+            || (run.role == "assistant"
+                && !run.read_only
+                && run.config.is_directory_trusted(&run.cwd)
+                && run
+                    .config_store
+                    .as_ref()
+                    .is_some_and(|store| store.access.blocked(name).is_none())))
         && (name != "ssh_remote"
             || (run.config.is_directory_trusted(&run.cwd)
                 && run
@@ -1929,7 +1957,17 @@ async fn check_permission_decision(
             || input["action"].as_str() == Some("write"));
     let runtime = tool_runtime(run);
     if name == "browser" {
-        return Ok(if run.role == "assistant" && !run.read_only && run.config.is_directory_trusted(&run.cwd) && runtime.access.blocked(name).is_none() { PermissionGrant::Approved } else { PermissionGrant::Denied });
+        return Ok(
+            if run.role == "assistant"
+                && !run.read_only
+                && run.config.is_directory_trusted(&run.cwd)
+                && runtime.access.blocked(name).is_none()
+            {
+                PermissionGrant::Approved
+            } else {
+                PermissionGrant::Denied
+            },
+        );
     }
     // Full access is a capability ceiling, never a blanket approval. Only
     // literal inspection commands are launched automatically, in a separate

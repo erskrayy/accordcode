@@ -922,7 +922,10 @@ fn sse_response(
                         continue;
                     }
                     last = event.id;
-                    if device.is_some() && (event.value["vendor_live_only"] == true || event.value["owner_only"] == true) {
+                    if device.is_some()
+                        && (event.value["vendor_live_only"] == true
+                            || event.value["owner_only"] == true)
+                    {
                         continue;
                     }
                     let kind = event
@@ -1427,7 +1430,9 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         ["api", "v1", "desktop", "git", "status"] if method == hyper::Method::GET => {
             caller.require_admin()?;
             if !state.oauth_local {
-                return Err(forbidden("Git inspection is only available to the local desktop administrator"));
+                return Err(forbidden(
+                    "Git inspection is only available to the local desktop administrator",
+                ));
             }
             super::workspace::git_status(&state.platform)
                 .await
@@ -1437,7 +1442,9 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         ["api", "v1", "desktop", "git", "compare"] if method == hyper::Method::GET => {
             caller.require_admin()?;
             if !state.oauth_local {
-                return Err(forbidden("Git inspection is only available to the local desktop administrator"));
+                return Err(forbidden(
+                    "Git inspection is only available to the local desktop administrator",
+                ));
             }
             super::workspace::git_compare(&state.platform)
                 .await
@@ -1447,7 +1454,9 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
         ["api", "v1", "desktop", "git", "diff"] if method == hyper::Method::POST => {
             caller.require_admin()?;
             if !state.oauth_local {
-                return Err(forbidden("Git inspection is only available to the local desktop administrator"));
+                return Err(forbidden(
+                    "Git inspection is only available to the local desktop administrator",
+                ));
             }
             let body = read_json(req, 8192).await?;
             super::workspace::git_diff(&state.platform, body)
@@ -1894,10 +1903,11 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .platform
                 .session_detail(id)
                 .map(|mut value| {
-                    if !matches!(&role, Role::Admin) {
-                        if let Some(running) = value.get_mut("running").and_then(Value::as_object_mut) {
-                            running.remove("pending_question");
-                        }
+                    if !matches!(&role, Role::Admin)
+                        && let Some(running) =
+                            value.get_mut("running").and_then(Value::as_object_mut)
+                    {
+                        running.remove("pending_question");
                     }
                     json_response(StatusCode::OK, value)
                 })
@@ -1938,7 +1948,9 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 None => crate::agent::Budget::empty(),
             };
             let question_ui = match body.get("question_ui") {
-                Some(value) => value.as_bool().ok_or_else(|| bad_request("question_ui must be a boolean"))?,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| bad_request("question_ui must be a boolean"))?,
                 None => false,
             };
             let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
@@ -2017,20 +2029,27 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 },
             ))
         }
-        ["api", "v1", "sessions", id, "questions", request_id]
-            if method == hyper::Method::POST =>
-        {
+        ["api", "v1", "sessions", id, "questions", request_id] if method == hyper::Method::POST => {
             // A paired device or approval ticket cannot answer the owner's
             // clarification. Re-resolve the exact active run after body read.
             caller.require_admin()?;
             check_id(id)?;
             check_id(request_id)?;
             let body = read_json(req, state.max_body.min(16 * 1024)).await?;
-            let closed = || error_response(StatusCode::NOT_FOUND, "not_found", "Question is no longer pending in this run");
+            let closed = || {
+                error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Question is no longer pending in this run",
+                )
+            };
             let run = state.platform.running(id).ok_or_else(closed)?;
             let questions = run.questions.as_ref().ok_or_else(closed)?;
             match questions.answer(request_id, body) {
-                Ok(()) => Ok(json_response(StatusCode::OK, json!({"ok":true,"request_id":request_id}))),
+                Ok(()) => Ok(json_response(
+                    StatusCode::OK,
+                    json!({"ok":true,"request_id":request_id}),
+                )),
                 Err(crate::question::AnswerError::Invalid) => Err(bad_request(
                     "Expected prompt_id and exactly one valid option_index or nonempty text (1–2000 characters)",
                 )),

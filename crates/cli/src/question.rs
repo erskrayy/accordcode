@@ -56,7 +56,8 @@ impl Question {
         let mut value: Self =
             serde_json::from_value(input.clone()).map_err(|_| "Invalid ask_user arguments")?;
         value.question = value.question.trim().to_owned();
-        if !valid_text(&value.question, MAX_PROMPT, true) || !(2..=5).contains(&value.options.len()) {
+        if !valid_text(&value.question, MAX_PROMPT, true) || !(2..=5).contains(&value.options.len())
+        {
             return Err("Question needs 1–1200 characters and two to five selectable options");
         }
         let mut labels = std::collections::HashSet::new();
@@ -68,7 +69,9 @@ impl Question {
                     && !valid_text(&choice.description, MAX_DETAIL, true))
                 || !labels.insert(choice.label.to_lowercase())
             {
-                return Err("Options must have unique nonempty labels (90 characters), optional descriptions (240 characters), and no control characters");
+                return Err(
+                    "Options must have unique nonempty labels (90 characters), optional descriptions (240 characters), and no control characters",
+                );
             }
         }
         Ok(value)
@@ -192,7 +195,9 @@ impl QuestionChannel {
         if self.cancel.is_cancelled() || self.done.load(Ordering::Acquire) {
             return None;
         }
-        inner.pending.as_ref()
+        inner
+            .pending
+            .as_ref()
             .filter(|p| Instant::now() < p.deadline && !p.sender.is_closed())
             .map(|p| self.event(p))
     }
@@ -201,8 +206,7 @@ impl QuestionChannel {
     /// token and session binding are enforced by the HTTP route before here.
     /// No permission decisions or tool configuration are ever altered.
     pub fn answer(&self, request_id: &str, input: Value) -> Result<(), AnswerError> {
-        let input: AnswerInput =
-            serde_json::from_value(input).map_err(|_| AnswerError::Invalid)?;
+        let input: AnswerInput = serde_json::from_value(input).map_err(|_| AnswerError::Invalid)?;
         if input.prompt_id != self.prompt_id {
             return Err(AnswerError::Closed);
         }
@@ -214,7 +218,11 @@ impl QuestionChannel {
             return Err(AnswerError::Closed);
         };
         if Instant::now() >= p.deadline || p.sender.is_closed() {
-            let status = if Instant::now() >= p.deadline { "expired" } else { "closed" };
+            let status = if Instant::now() >= p.deadline {
+                "expired"
+            } else {
+                "closed"
+            };
             if let Some(p) = inner.pending.take() {
                 self.cancel.cancel();
                 self.resolved(&p, status);
@@ -224,7 +232,13 @@ impl QuestionChannel {
         let answer = match (input.option_index, input.text) {
             (Some(index), None) => Answer::Option {
                 index,
-                answer: p.question.options.get(index).ok_or(AnswerError::Invalid)?.label.clone(),
+                answer: p
+                    .question
+                    .options
+                    .get(index)
+                    .ok_or(AnswerError::Invalid)?
+                    .label
+                    .clone(),
             },
             (None, Some(text)) if valid_text(text.trim(), MAX_ANSWER, true) => Answer::Text {
                 answer: text.trim().to_owned(),
@@ -241,7 +255,11 @@ impl QuestionChannel {
             event["status"] = json!("closed");
         }
         self.emit(event);
-        if sent { Ok(()) } else { Err(AnswerError::Closed) }
+        if sent {
+            Ok(())
+        } else {
+            Err(AnswerError::Closed)
+        }
     }
 
     pub fn dismiss(&self, status: &str) {
@@ -272,7 +290,9 @@ impl QuestionChannel {
             }
             if inner.count >= MAX_QUESTIONS {
                 self.cancel.cancel();
-                return ToolOutcome::error("Question limit reached; generation stopped without choosing for the user");
+                return ToolOutcome::error(
+                    "Question limit reached; generation stopped without choosing for the user",
+                );
             }
             let id = format!("question-{}", crate::platform::runner::random_hex());
             let deadline = Instant::now() + self.timeout;
@@ -313,16 +333,21 @@ impl QuestionChannel {
             return ToolOutcome::error("Question cancelled or expired; no answer assumed");
         }
         match reply {
-            Ok(answer) => ToolOutcome::ok(json!({
-                "status": "answered",
-                "response": answer,
-                "authorization": false,
-                "note": "The user answered a clarification, not a tool permission request."
-            }).to_string()),
+            Ok(answer) => ToolOutcome::ok(
+                json!({
+                    "status": "answered",
+                    "response": answer,
+                    "authorization": false,
+                    "note": "The user answered a clarification, not a tool permission request."
+                })
+                .to_string(),
+            ),
             Err(_) => {
                 self.cancel.cancel();
                 self.dismiss("closed");
-                ToolOutcome::error("Question closed; generation stopped without choosing for the user")
+                ToolOutcome::error(
+                    "Question closed; generation stopped without choosing for the user",
+                )
             }
         }
     }
@@ -373,14 +398,20 @@ mod tests {
 
     fn channel(timeout: Duration) -> Arc<QuestionChannel> {
         Arc::new(QuestionChannel::new(
-            "session-1".into(), "prompt-1".into(), Cancellation::default(),
-            Arc::new(AtomicBool::new(false)), EventHub::default(), timeout,
+            "session-1".into(),
+            "prompt-1".into(),
+            Cancellation::default(),
+            Arc::new(AtomicBool::new(false)),
+            EventHub::default(),
+            timeout,
         ))
     }
 
     async fn pending(channel: &QuestionChannel) -> Value {
         for _ in 0..100 {
-            if let Some(p) = channel.snapshot() {return p}
+            if let Some(p) = channel.snapshot() {
+                return p;
+            }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         panic!("question did not arrive");
@@ -396,29 +427,50 @@ mod tests {
             json!({"question":"q","options":[{"label":"A\u{202e}"},{"label":"B"}]}),
             json!({"question":" ".repeat(1201),"options":[{"label":"A"},{"label":"B"}]}),
             json!({"question":"q","options":[{"label":"A","grant":true},{"label":"B"}]}),
-        ] {assert!(Question::parse(&v).is_err());}
+        ] {
+            assert!(Question::parse(&v).is_err());
+        }
     }
 
     #[tokio::test]
     async fn exactly_one_answer_wrong_run_and_invalid_input_preserve_pending() {
         let channel = channel(Duration::from_secs(2));
         let c = channel.clone();
-        let task = tokio::spawn(async move {with_channel(Some(c),perform("call-1",&input())).await});
+        let task =
+            tokio::spawn(async move { with_channel(Some(c), perform("call-1", &input())).await });
         let p = pending(&channel).await;
         let id = p["request_id"].as_str().unwrap();
-        assert_eq!(p["session_id"],"session-1");
+        assert_eq!(p["session_id"], "session-1");
         assert!(!task.is_finished());
-        assert_eq!(channel.answer(id,json!({"prompt_id":"wrong","option_index":0})),Err(AnswerError::Closed));
-        assert_eq!(channel.answer(id,json!({"prompt_id":"prompt-1","option_index":9})),Err(AnswerError::Invalid));
-        assert_eq!(channel.answer(id,json!({"prompt_id":"prompt-1","option_index":0,"text":"both"})),Err(AnswerError::Invalid));
+        assert_eq!(
+            channel.answer(id, json!({"prompt_id":"wrong","option_index":0})),
+            Err(AnswerError::Closed)
+        );
+        assert_eq!(
+            channel.answer(id, json!({"prompt_id":"prompt-1","option_index":9})),
+            Err(AnswerError::Invalid)
+        );
+        assert_eq!(
+            channel.answer(
+                id,
+                json!({"prompt_id":"prompt-1","option_index":0,"text":"both"})
+            ),
+            Err(AnswerError::Invalid)
+        );
         assert!(!task.is_finished());
-        assert_eq!(channel.answer(id,json!({"prompt_id":"prompt-1","option_index":1})),Ok(()));
-        assert_eq!(channel.answer(id,json!({"prompt_id":"prompt-1","option_index":0})),Err(AnswerError::Closed));
-        let result=task.await.unwrap();
+        assert_eq!(
+            channel.answer(id, json!({"prompt_id":"prompt-1","option_index":1})),
+            Ok(())
+        );
+        assert_eq!(
+            channel.answer(id, json!({"prompt_id":"prompt-1","option_index":0})),
+            Err(AnswerError::Closed)
+        );
+        let result = task.await.unwrap();
         assert!(!result.is_error);
-        let value:Value=serde_json::from_str(&result.output).unwrap();
-        assert_eq!(value["response"]["answer"],"Б");
-        assert_eq!(value["authorization"],false);
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(value["response"]["answer"], "Б");
+        assert_eq!(value["authorization"], false);
         assert!(channel.snapshot().is_none());
     }
 
@@ -426,18 +478,29 @@ mod tests {
     async fn free_text_and_cancel_have_no_implicit_choice() {
         let channel = channel(Duration::from_secs(2));
         let c = channel.clone();
-        let task = tokio::spawn(async move {with_channel(Some(c),perform("call-1",&input())).await});
-        let p=pending(&channel).await;
-        let id=p["request_id"].as_str().unwrap();
-        assert_eq!(channel.answer(id,json!({"prompt_id":"prompt-1","text":"  Свой вариант  "})),Ok(()));
+        let task =
+            tokio::spawn(async move { with_channel(Some(c), perform("call-1", &input())).await });
+        let p = pending(&channel).await;
+        let id = p["request_id"].as_str().unwrap();
+        assert_eq!(
+            channel.answer(
+                id,
+                json!({"prompt_id":"prompt-1","text":"  Свой вариант  "})
+            ),
+            Ok(())
+        );
         assert!(task.await.unwrap().output.contains("Свой вариант"));
         let c = channel.clone();
-        let task = tokio::spawn(async move {with_channel(Some(c),perform("call-2",&input())).await});
-        let p=pending(&channel).await;
-        let id=p["request_id"].as_str().unwrap();
+        let task =
+            tokio::spawn(async move { with_channel(Some(c), perform("call-2", &input())).await });
+        let p = pending(&channel).await;
+        let id = p["request_id"].as_str().unwrap();
         channel.cancel.cancel();
         channel.dismiss("cancelled");
-        assert_eq!(channel.answer(id,json!({"prompt_id":"prompt-1","option_index":1})),Err(AnswerError::Closed));
+        assert_eq!(
+            channel.answer(id, json!({"prompt_id":"prompt-1","option_index":1})),
+            Err(AnswerError::Closed)
+        );
         assert!(task.await.unwrap().is_error);
     }
 
@@ -445,34 +508,54 @@ mod tests {
     async fn two_simultaneous_answers_can_only_consume_one_ticket() {
         let channel = channel(Duration::from_secs(2));
         let c = channel.clone();
-        let task = tokio::spawn(async move {with_channel(Some(c),perform("call-1",&input())).await});
+        let task =
+            tokio::spawn(async move { with_channel(Some(c), perform("call-1", &input())).await });
         let p = pending(&channel).await;
         let id = p["request_id"].as_str().unwrap().to_owned();
         let gate = Arc::new(std::sync::Barrier::new(3));
-        let attempts = (0..2).map(|index| {
-            let channel = channel.clone();
-            let id = id.clone();
-            let gate = gate.clone();
-            std::thread::spawn(move || {
-                gate.wait();
-                channel.answer(&id, json!({"prompt_id":"prompt-1","option_index":index}))
+        let attempts = (0..2)
+            .map(|index| {
+                let channel = channel.clone();
+                let id = id.clone();
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    channel.answer(&id, json!({"prompt_id":"prompt-1","option_index":index}))
+                })
             })
-        }).collect::<Vec<_>>();
+            .collect::<Vec<_>>();
         gate.wait();
-        let accepted = attempts.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>();
+        let accepted = attempts
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(accepted.iter().filter(|r| r.is_ok()).count(), 1);
-        assert_eq!(accepted.iter().filter(|r| **r == Err(AnswerError::Closed)).count(), 1);
+        assert_eq!(
+            accepted
+                .iter()
+                .filter(|r| **r == Err(AnswerError::Closed))
+                .count(),
+            1
+        );
         let result = task.await.unwrap();
         assert!(!result.is_error);
-        let events=channel.hub.since(0);
-        assert_eq!(events.iter().filter(|e| e.value["type"]=="question_resolved" && e.value["status"]=="answered").count(),1);
+        let events = channel.hub.since(0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(
+                    |e| e.value["type"] == "question_resolved" && e.value["status"] == "answered"
+                )
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn expires_and_stops_run() {
-        let channel=channel(Duration::from_millis(40));
-        let c=channel.clone();
-        let result=with_channel(Some(c),perform("call-1",&input())).await;
+        let channel = channel(Duration::from_millis(40));
+        let c = channel.clone();
+        let result = with_channel(Some(c), perform("call-1", &input())).await;
         assert!(result.is_error);
         assert!(channel.cancel.is_cancelled());
         assert!(channel.snapshot().is_none());

@@ -856,13 +856,19 @@ impl Platform {
         let done = Arc::new(AtomicBool::new(false));
         // Explicit web capability plus the authenticated owner. ACP, remote
         // CLI, and paired devices never receive a tool they cannot answer.
-        let questions = (question_ui && matches!(&role, Role::Admin) &&
-            matches!(mode, RunMode::Write | RunMode::Auto | RunMode::Plan)).then(|| Arc::new(
-            crate::question::QuestionChannel::new(
-                session_id.to_owned(), prompt_id.clone(), cancel.clone(),
-                done.clone(), hub.clone(), std::time::Duration::from_secs(self.question_timeout_seconds())
-            )
-        ));
+        let questions = (question_ui
+            && matches!(&role, Role::Admin)
+            && matches!(mode, RunMode::Write | RunMode::Auto | RunMode::Plan))
+        .then(|| {
+            Arc::new(crate::question::QuestionChannel::new(
+                session_id.to_owned(),
+                prompt_id.clone(),
+                cancel.clone(),
+                done.clone(),
+                hub.clone(),
+                std::time::Duration::from_secs(self.question_timeout_seconds()),
+            ))
+        });
         let run_state = Arc::new(RunState {
             hub: hub.clone(),
             prompt_id,
@@ -1286,7 +1292,8 @@ impl Platform {
                 cancellation.clone(),
                 &mut callback,
             ),
-        ).await;
+        )
+        .await;
         match result {
             Ok(result) => {
                 if result.interrupted || cancellation.is_cancelled() {

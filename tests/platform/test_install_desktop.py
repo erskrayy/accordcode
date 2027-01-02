@@ -5,6 +5,8 @@ The actual desktop Python host is staged and its real --version is checked.
 Run with GTK dependencies installed to exercise complete Linux generations.
 """
 import os
+import hashlib
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -128,6 +130,37 @@ dest.chmod(0o755)
             self.assertEqual(desktop_entry.resolve(), current.resolve() / "desktop/desktop.py")
         self.assertTrue(previous.exists())
         self.assertEqual(self.saved.read_text(), "original settings")
+
+    def test_piped_bootstrap_checks_published_client_pin(self):
+        # A local source-only update must not make the piped stable bootstrap
+        # compare an already-published client against the checkout's digest.
+        body = b"print('published client fixture')\n"
+        fixture = self.root / "published-client.py"
+        fixture.write_bytes(body)
+        curl = self.fake / "curl"
+        curl.write_text("""#!/usr/bin/env python3
+import os, pathlib, sys
+pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(
+    pathlib.Path(os.environ['BOOTSTRAP_FIXTURE']).read_bytes())
+""")
+        curl.chmod(0o755)
+        script = INSTALL.read_text()
+        local = re.search(r"(?m)^client_sha=([a-f0-9]{64})$", script)
+        self.assertIsNotNone(local)
+        self.assertEqual(local.group(1), hashlib.sha256(
+            (ROOT / "desktop/release_client.py").read_bytes()).hexdigest())
+        script, count = re.subn(r"(?m)^remote_client_sha=[a-f0-9]{64}$",
+                                "remote_client_sha=" + hashlib.sha256(body).hexdigest(),
+                                script)
+        self.assertEqual(count, 1)
+        env = dict(self.env, BOOTSTRAP_FIXTURE=str(fixture))
+        ok = run(["bash", "-s"], input=script, env=env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("published client fixture", ok.stdout)
+        fixture.write_bytes(b"print('tampered code')\n")
+        bad = run(["bash", "-s"], input=script, env=env)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertNotIn("tampered code", bad.stdout)
 
     def test_cli_source_upgrade_and_rollback(self):
         self.exercise(False)

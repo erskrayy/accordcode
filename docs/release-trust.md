@@ -138,3 +138,11 @@ bash android/tests/continuity.sh
 ```
 
 For a full rehearsal, use a throwaway clone and test distribution key, pin only the test public key, and commit inside that disposable clone. Run the build, comparison, signature and acceptance commands there. Discard the clone, test keys and all test-signed binaries afterward. Never ship this fixture client.
+
+### Installer client digest pins
+The checkout/bundle wrapper's `client_sha` authenticates the adjacent client
+and must match the source being packaged. The piped raw-main bootstrap instead
+uses `remote_client_sha`, which must match the client already published in
+the latest signed release. Keep this latter pin unchanged for source-only
+updates; advance it only after publishing and verifying the corresponding
+signed release. Both paths still verify the selected digest before execution.

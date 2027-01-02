@@ -348,7 +348,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
 
 pub fn description_for(name: &str, input: &Value) -> String {
     match name {
-        "browser" => format!("Native browser: {}", input["action"].as_str().unwrap_or("?")),
+        "browser" => format!(
+            "Native browser: {}",
+            input["action"].as_str().unwrap_or("?")
+        ),
         "mcp_list" | "mcp_call" => format!("MCP {name}: {input}"),
         "read_file" => format!(
             "{} {}",
@@ -802,7 +805,9 @@ fn wildcard_match(pattern: &str, value: &str) -> bool {
 
 /// Validate file/search/task/web contracts before approval or execution.
 pub(crate) fn validate_data_tool(name: &str, input: &Value) -> Result<(), String> {
-    if name == crate::native_browser::NAME { return crate::native_browser::validate(input); }
+    if name == crate::native_browser::NAME {
+        return crate::native_browser::validate(input);
+    }
     if !matches!(
         name,
         "read_file"
@@ -1499,8 +1504,15 @@ impl ToolAccess {
     }
 
     pub fn blocked(&self, tool: &str) -> Option<&'static str> {
-        if tool == crate::native_browser::NAME && (self.no_network || self.read_only() || !self.desktop_environment || !crate::native_browser::available()) {
-            Some("Browser control is available only in the trusted local Desktop process, not paired, read-only or no-network sessions")
+        if tool == crate::native_browser::NAME
+            && (self.no_network
+                || self.read_only()
+                || !self.desktop_environment
+                || !crate::native_browser::available())
+        {
+            Some(
+                "Browser control is available only in the trusted local Desktop process, not paired, read-only or no-network sessions",
+            )
         } else if tool == "ssh_remote"
             && (self.no_network
                 || self.read_only()
