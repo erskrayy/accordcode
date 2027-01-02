@@ -670,6 +670,50 @@ async fn redirects_never_send_credentials_to_another_origin() {
     assert!(target.requests().is_empty());
 }
 
+// Real loopback provider, with headers delivered before the old cutoff and
+// the first actual SSE event arriving after it. Kept opt-in to avoid making
+// every ordinary gateway test run wait over half a minute.
+#[tokio::test]
+#[ignore = "real 31-second first-token regression; run explicitly"]
+async fn compatible_provider_first_token_after_old_thirty_second_limit_succeeds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let setup = Setup::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        ApiProtocol::OpenAiChatCompletions,
+        ClientProfile::Default,
+    );
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = capture(&mut socket).await;
+        assert_eq!(request.path, "/v1/chat/completions");
+        assert_eq!(request.body["stream"], true);
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            CHAT.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        socket.write_all(CHAT.as_bytes()).await.unwrap();
+    });
+    let mut request = setup.request();
+    request.limits.timeout_ms = 90_000;
+    let mut events = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(70),
+        setup
+            .transport
+            .stream(&request, Cancellation::default(), &mut |event| {
+                events.push(event);
+                Ok(())
+            }),
+    )
+    .await
+    .expect("first-token regression exceeded its outer test deadline");
+    assert_terminal(&events, &result);
+    result.expect("compatible provider's first token after 31 seconds must succeed");
+    provider.await.unwrap();
+}
+
 #[tokio::test]
 async fn timeout_and_cancel_stop_io_release_lease_and_have_one_terminal() {
     for cancel in [false, true] {

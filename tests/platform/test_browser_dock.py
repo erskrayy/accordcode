@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"desktop"))
 try:
-    from desktop import Desktop, workspace_view, Gtk, GLib, Gdk, WebKit2
+    from desktop import Desktop, workspace_view, workspace_dock, Gtk, GLib, Gdk, WebKit2
     from browser_support import BrowserRequest
     DISPLAY=Gtk.init_check()[0]
 except (ImportError,ValueError):
@@ -82,7 +82,7 @@ class DockHost(unittest.TestCase):
                 self.expect(view,"!document.body.classList.contains('native-browser-docked') && getComputedStyle(document.querySelector('#environment')).display!=='none'")
                 self.assertTrue(panel.closed)
                 self.assertNotIn(work.resolve(),app.browsers)
-                self.assertIsNone(window.get_child().get_child2())
+                self.assertIsNone(workspace_dock(window).get_child2())
                 self.assertEqual(self.evaluate(view,"document.querySelector('#prompt-input').value"),"keep my draft")
                 app.open_browser(window);other=app.browsers[work.resolve()]
                 self.assertIsNot(panel,other)

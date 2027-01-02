@@ -31,7 +31,7 @@ class NativeShortcuts(unittest.TestCase):
             def get_focus(self): return None
         self.window=Window()
         self.host=SimpleNamespace(windows={self.window:"/fixture"}, browsers={},
-            new=lambda folder:calls.append(("new",folder)), choose=lambda _:calls.append("choose"),
+            new_task=lambda window:calls.append(("new",self.host.windows[window])), choose=lambda _:calls.append("choose"),
             open_browser=lambda _:calls.append("browser"), open_settings=lambda _:calls.append("settings"))
         self.ctrl=Gdk.ModifierType.CONTROL_MASK
         self.shift=Gdk.ModifierType.SHIFT_MASK

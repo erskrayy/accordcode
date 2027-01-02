@@ -258,6 +258,18 @@ class BrowserPanel:
     def visible(self):
         return not self.closed and self.parent.get_visible() and self.widget.get_mapped()
 
+    def suspend(self):
+        """Keep the page but revoke background access and pending approval."""
+        if self.closed:
+            return
+        self.share_pending = None
+        self._private()
+        if self.dialog is not None:
+            self.dialog.destroy()
+            self.dialog = None
+        if self.active_request is not None:
+            self._error(self.active_request, "Workspace is not active")
+
     def close(self):
         if not self.closed:
             self.widget.destroy()

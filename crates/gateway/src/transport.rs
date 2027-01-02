@@ -116,7 +116,7 @@ mod plan_media_tests {
     fn account_preview_wait_is_bounded_and_distinguishes_header_timeout() {
         let start = tokio::time::Instant::now();
         assert_eq!(first_token_budget(true), Duration::from_secs(90));
-        assert_eq!(first_token_budget(false), Duration::from_secs(30));
+        assert_eq!(first_token_budget(false), Duration::from_secs(60));
         assert_eq!(
             response_headers_deadline(
                 start + Duration::from_secs(180),
@@ -133,6 +133,43 @@ mod plan_media_tests {
                 start + first_token_budget(true)
             ),
             (start + Duration::from_secs(10), "Model request timed out")
+        );
+    }
+
+    #[test]
+    fn generic_provider_wait_budget_is_sixty_seconds_for_headers_and_first_token() {
+        let start = tokio::time::Instant::now();
+        let total = start + Duration::from_secs(180);
+        let first = start + first_token_budget(false);
+        assert_eq!(
+            response_headers_deadline(total, first),
+            (
+                start + Duration::from_secs(60),
+                "Provider response headers timed out before streaming"
+            )
+        );
+        assert_eq!(
+            stream_read_deadline(total, first, None),
+            (
+                start + Duration::from_secs(60),
+                "First provider token timed out"
+            )
+        );
+        // A shorter total request budget still wins.
+        let shorter = start + Duration::from_secs(20);
+        assert_eq!(
+            response_headers_deadline(shorter, first),
+            (shorter, "Model request timed out")
+        );
+        assert_eq!(
+            stream_read_deadline(shorter, first, None),
+            (shorter, "Model request timed out")
+        );
+        // Once the first token arrives, the separate idle deadline applies.
+        let idle = start + Duration::from_secs(95);
+        assert_eq!(
+            stream_read_deadline(total, first, Some(idle)),
+            (idle, "Provider stream stalled")
         );
     }
 
@@ -592,7 +629,7 @@ async fn controlled_until<T>(
 fn first_token_budget(plan: bool) -> Duration {
     // Reasoning and queueing in the account-backed preview can take longer
     // than generic API providers. The absolute request deadline still wins.
-    Duration::from_secs(if plan { 90 } else { 30 })
+    Duration::from_secs(if plan { 90 } else { 60 })
 }
 
 fn response_headers_deadline(

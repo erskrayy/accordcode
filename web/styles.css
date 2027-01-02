@@ -190,11 +190,11 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 #project-menu :is(button, a) { width: 100%; max-width: none; padding: 8px 10px; min-height: 33px; font-size: 13px; border-radius: 8px; justify-content: flex-start; text-align: left; }
 #project-menu :is(button, a):hover { background: var(--state-hover); }
 #project-menu h3 { margin: 8px 10px 4px; }
-#project-recent-section { border-top: 1px solid var(--divider); margin-top: 4px; }
-#project-recent a > span { min-width: 0; display: grid; gap: 3px; }
-#project-recent strong, #project-recent small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#project-recent strong { font-weight: 550; font-size: 13px; }
-#project-recent small { color: var(--muted); font-size: 11px; }
+:is(#project-recent-section,#project-opened-section) { border-top: 1px solid var(--divider); margin-top: 4px; }
+:is(#project-recent,#project-opened) a > span { min-width: 0; display: grid; gap: 3px; }
+:is(#project-recent,#project-opened) strong, :is(#project-recent,#project-opened) small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:is(#project-recent,#project-opened) strong { font-weight: 550; font-size: 13px; }
+:is(#project-recent,#project-opened) small { color: var(--muted); font-size: 11px; }
 #project-feedback { white-space: normal; font-size: 12px; padding: 5px 10px; margin: 0; color: var(--muted); }
 
 

@@ -1405,13 +1405,48 @@
   }
 
   function navigate(session) {
-    if (state.streaming || state.pending) return;
+    const desktopWorkspace = document.body.classList.contains('desktop') &&
+      !document.body.classList.contains('android-native') && !document.body.classList.contains('android-app');
+    if ((state.streaming || state.pending) && !desktopWorkspace) return;
     if (workspace && session.cwd !== workspace && document.body.classList.contains('desktop')) {
       location.href = `accordcode://resume/${encodeURIComponent(session.id)}`;
       return;
     }
+    if (state.streaming || state.pending) return;
     return exclusive(() => openSession(session.id));
   }
+
+  // The native host retains each isolated workspace view. Switching back must
+  // not reload it, detach its live SSE stream, or erase the composer draft.
+  let deferredWorkspaceSession = null;
+  function activateWorkspace(id) {
+    if (!state.token || el.appShell.hidden) {
+      deferredWorkspaceSession = id || null;
+      return;
+    }
+    loadModels().catch(reportError);
+    if (state.admin && loadPreferences && !$("settings").open) loadPreferences().catch(reportError);
+    if (!id || id === state.currentSession?.id) {
+      loadSessions().catch(reportError);
+      return;
+    }
+    if (state.pending || state.streaming) {
+      reportError(new Error(t("This workspace has an active task. Stop it before opening another conversation.")));
+      return;
+    }
+    exclusive(async () => {
+      const detail = await api(`/sessions/${encodeURIComponent(id)}`);
+      if (detail.cwd !== workspace) throw new Error(t("Task unavailable in this folder"));
+      await loadSessions(!!detail.session?.archived);
+      await openSession(id, false, detail);
+    });
+  }
+  if (typeof window !== "undefined") window.addEventListener("accordcode:workspace-activated", event => {
+    if (window.__accordcodeNativeVoice !== true || !workspace) return;
+    const id = event.detail?.session;
+    if (id != null && !/^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/.test(id)) return;
+    activateWorkspace(id);
+  });
 
   async function openSession(id, keepComposer = false, verifiedDetail = null) {
     const detail = verifiedDetail || await api(`/sessions/${encodeURIComponent(id)}`);
@@ -2162,25 +2197,40 @@
     $("project-current-path").textContent = path;
     $("project-copy").disabled = !path;
     const recent = $("project-recent");
+    const opened = $("project-opened");
     recent.replaceChildren();
+    opened.replaceChildren();
     const seen = new Set([path]);
-    // Each folder uses its latest persisted session as a safe native navigation key.
+    function projectLink(target, name, href) {
+      const link = document.createElement("a");
+      link.href = href;
+      link.title = name;
+      const details = document.createElement("span");
+      const title = document.createElement("strong");
+      title.textContent = name.split("/").filter(Boolean).pop() || "/";
+      const label = document.createElement("small"); label.textContent = name;
+      details.append(title, label); link.append(details);
+      target.append(link);
+    }
+    // Native host provides only opaque keys for already-open folders.
+    for (const project of Array.isArray(window.__accordcodeOpenProjects) ? window.__accordcodeOpenProjects : []) {
+      if (!project?.path?.startsWith("/") || seen.has(project.path) || !/^[0-9a-f]{64}$/.test(project.id)) continue;
+      seen.add(project.path);
+      projectLink(opened, project.path, "accordcode://workspace/" + project.id);
+    }
+    $("project-opened-section").hidden = !opened.children.length;
+    // Other recent folders use a persisted session ID as native navigation key.
     for (const session of [...state.sessions].sort((a,b)=>(b.updated_at || 0)-(a.updated_at || 0))) {
       if (!session.cwd?.startsWith("/") || seen.has(session.cwd) || !/^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/.test(session.id)) continue;
       seen.add(session.cwd);
-      const link = document.createElement("a");
-      link.href = "accordcode://folder/" + encodeURIComponent(session.id);
-      link.title = session.cwd;
-      const details = document.createElement("span");
-      const name = document.createElement("strong");
-      name.textContent = session.cwd.split("/").filter(Boolean).pop() || "/";
-      const label = document.createElement("small"); label.textContent = session.cwd;
-      details.append(name, label); link.append(details);
-      recent.append(link);
+      projectLink(recent, session.cwd, "accordcode://folder/" + encodeURIComponent(session.id));
       if (recent.children.length === 5) break;
     }
     $("project-recent-section").hidden = !recent.children.length;
   }
+  if (typeof window !== "undefined") window.addEventListener("accordcode:open-projects-changed", () => {
+    if (popupIsOpen(projectPopup)) renderProjectMenu();
+  });
   projectPopup.addEventListener("beforetoggle", event => {
     projectTrigger.setAttribute("aria-expanded", String(event.newState === "open"));
     if (event.newState === "open") {
@@ -2242,7 +2292,7 @@
       projectMenuStatus(t("Could not copy. Select and copy the path above."));
     } finally { $("project-copy").focus(); }
   };
-  for (const id of ["project-choose", "project-new-window", "project-recent"]) {
+  for (const id of ["project-choose", "project-new-task", "project-opened", "project-recent"]) {
     $(id).addEventListener("click", event => {
       // Don't prevent default; the GTK host requires an actual user gesture.
       if (event.target.closest("a")) hidePopup(projectPopup);
@@ -2322,6 +2372,11 @@
         setBusy(false);
       }
       showApp();
+      if (deferredWorkspaceSession) {
+        const requested = deferredWorkspaceSession;
+        deferredWorkspaceSession = null;
+        activateWorkspace(requested);
+      }
       scrollToBottom();
     } catch (error) {
       if (error.status === 401 || error.status === 403) {

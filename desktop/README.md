@@ -85,14 +85,20 @@ is written into API history.
 
 ## Native boundary
 
-GTK 3 and WebKitGTK 4.1 host the existing web workspace. Windows for one
-folder share an ephemeral context and a Rust server bound to 127.0.0.1 on
-a random port. The host reads a bounded startup handshake from a private pipe.
+GTK 3 and WebKitGTK 4.1 host the existing web workspace in one main
+window per storage profile. Each opened folder retains its own ephemeral
+WebView, isolated context and Rust server bound to 127.0.0.1 on a random
+port. Changing folders or opening a saved task switches the visible workspace
+inside that window without reloading the previous folder; running requests
+and unsent drafts remain in their originating view. Browser sharing is
+revoked when a workspace goes into the background. Repeated launches on
+the same graphical session bus restore the existing window. A private
+advisory lock also prevents duplicate hosts if the bus is unavailable. The host reads a bounded startup handshake from a private pipe.
 The page clears its bootstrap fragment and uses authenticated fetch. The bearer
 grants local admin access. The bundled frontend must be trusted.
 Navigation is restricted to the server and fixed, user-initiated host actions.
-Closing a project's last window stops its workspace server, unless that window
-is the last app window and remains available in the tray. Quit stops all servers.
+Closing the main window hides it in the tray. Quit stops all workspace servers.
+Native settings and permission dialogs remain attached to the main window.
 
 The Connections dialog reads profile metadata using `connections DIR list-json`.
 New API keys go through `add-stdin` to the OS keyring; the WebView has no key-entry

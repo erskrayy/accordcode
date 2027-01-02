@@ -1396,7 +1396,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
           !document.body.classList.contains("android-native") &&
           !document.body.classList.contains("android-app")) {
         shortcutGroup("Native desktop window", [
-          ["New window", "Ctrl + Shift + N"],
+          ["New task", "Ctrl + Shift + N"],
           ["Open project", "Ctrl + O"],
           ["Toggle browser", "Ctrl + B"],
           ["Focus browser address", "Ctrl + L", "When browser is open"],

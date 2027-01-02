@@ -36,7 +36,7 @@
       <div class="nav" hidden>
         <a href="accordcode://project"><svg viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg> Open folder</a>
         <a href="accordcode://clients"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 3h16v13H2zM5 7l3 3-3 3m5 0h4"/></svg> Local clients</a>
-        <a href="accordcode://new"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h12v10H2zM6 17h12V8"/></svg> New window</a>
+        <a href="accordcode://new"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h12v10H2zM6 17h12V8"/></svg> New task</a>
       </div>
       </div>
       <div class="workspace-project">          <button id="project-open" class="native" type="button" popovertarget="project-menu" aria-label="Project" aria-haspopup="true"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg><span id="folder">Project</span><svg aria-hidden="true" class="project-caret" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg></button>
@@ -44,7 +44,8 @@
             <div class="project-menu-current"><small data-ui>Current project</small><strong id="project-current-name"></strong><span id="project-current-path"></span></div>
             <button id="project-copy" type="button"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V2H2v11h3"/></svg> <span data-ui>Copy path</span></button>
             <a id="project-choose" href="accordcode://project"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg> <span data-ui>Change folder…</span></a>
-            <a id="project-new-window" href="accordcode://new"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="12" height="10" rx="1"/><path d="M6 17h12V8"/></svg> <span data-ui>New window in this folder</span></a>
+            <a id="project-new-task" href="accordcode://new"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="12" height="10" rx="1"/><path d="M6 17h12V8"/></svg> <span data-ui>New task in this folder</span></a>
+            <section id="project-opened-section" hidden><h3 data-ui>Open projects</h3><div id="project-opened"></div></section>
             <section id="project-recent-section" hidden><h3 data-ui>Recent projects</h3><div id="project-recent"></div></section>
             <p id="project-feedback" role="status" hidden></p>
           </div>

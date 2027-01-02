@@ -1,6 +1,9 @@
 #!/usr/bin/python3 -I
 """GTK host for AccordCode's authenticated, embedded workspace UI."""
 import argparse
+import hashlib
+import fcntl
+import stat
 from http.client import HTTPConnection, HTTPException
 import re
 import json
@@ -50,9 +53,15 @@ DATA = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share"))
 ICON = Path(__file__).resolve().parent.parent / "assets/accordcode-logo.png"
 
 
+def workspace_dock(window):
+    """The visible workspace; hidden projects keep their own isolated docks."""
+    child = window.get_child()
+    return child.get_visible_child() if isinstance(child, Gtk.Stack) else child
+
+
 def workspace_view(window):
     """Return only the privileged workspace view, never the isolated browser."""
-    child = window.get_child()
+    child = workspace_dock(window)
     return child.get_child1() if isinstance(child, Gtk.Paned) else child
 
 
@@ -529,7 +538,8 @@ class Desktop:
         self.servers = {}
         self.host_grants = {}
         self.full_grants = {}
-        self.windows = {}
+        self.windows = {}  # exactly one main window, pointing to its active folder
+        self.docks = {}
         self.client_windows = {}
         self.browsers = {}
         self.browser_endpoints = {}
@@ -545,7 +555,7 @@ class Desktop:
         self.tray = Indicator.Indicator.new("accordcode", str(ICON) if ICON.exists() else "accordcode",
                                            Indicator.IndicatorCategory.APPLICATION_STATUS)
         menu = Gtk.Menu()
-        for label, action in [("Show AccordCode", self.show), ("New window", self.new),
+        for label, action in [("Show AccordCode", self.show), ("New task", self.new_task),
                               ("Open project…", self.choose), ("Browser", self.tray_browser), ("Installed clients…", self.tray_clients),
                               ("Check for updates", self.check_updates),
                               ("Quit", Gtk.main_quit)]:
@@ -834,19 +844,49 @@ class Desktop:
             proc.stdout.close()
             raise
 
+    @staticmethod
+    def project_key(folder):
+        return hashlib.sha256(os.fsencode(folder)).hexdigest()
+
+    def sync_open_projects(self):
+        projects = [{"id": self.project_key(folder), "path": str(folder)}
+                    for folder in self.docks]
+        script = ('window.__accordcodeOpenProjects=' + json.dumps(projects) + ';'
+                  'window.dispatchEvent(new Event("accordcode:open-projects-changed"))')
+        for dock in self.docks.values():
+            view = dock.get_child1()
+            if view is not None and getattr(view, "_accord_ready", False):
+                view.evaluate_javascript(script, -1, None, None, None, None, None)
+
+    def switch_open_project(self, window, ident):
+        if window not in self.windows:
+            return False
+        for folder in tuple(self.docks):
+            if self.project_key(folder) == ident:
+                self.new(folder, parent=window)
+                break
+        return False
+
     def new(self, folder=None, resume="", host_environment=None, full_access=None, parent=None):
         if folder is None:
             if not self.windows:
                 return self.choose()
             folder = list(self.windows.values())[-1]
         folder = folder.resolve()
+        if self.windows:
+            main = next(iter(self.windows))
+            if self.windows[main] != folder and (self.oauth_busy or getattr(self, "mcp_auth_busy", False)
+                    or self.voice_setup_active or any(w.get_visible() and w.get_modal()
+                    and w.get_transient_for() is main for w in Gtk.Window.list_toplevels())):
+                main.present()
+                return
         active = folder in self.servers and self.servers[folder][0].poll() is None
         if active and full_access is not None and bool(full_access) != self.full_grants.get(folder, False):
             error(parent, "Access is fixed for a running workspace. Quit AccordCode from the tray before reopening with a different access scope.")
             return
         if (host_environment is not None and folder in self.servers and self.servers[folder][0].poll() is None
                 and bool(host_environment) != self.host_grants.get(folder, False)):
-            error(None, "SSH access is fixed for the running workspace. Close its windows or quit AccordCode from the tray before reopening with a different grant.")
+            error(None, "SSH access is fixed for the running workspace. Quit AccordCode from the tray before reopening with a different grant.")
             return
         if folder not in self.servers or self.servers[folder][0].poll() is not None:
             try:
@@ -858,42 +898,127 @@ class Desktop:
                 error(None, "Cannot start AccordCode. Check the workspace and connection storage.")
                 return
         proc, origin, token, context = self.servers[folder]
-        access_label = "  ·  Full access" if self.full_grants.get(folder, False) else ""
-        window = Gtk.Window(title=f"AccordCode 0.0.1  ·  {folder.name}{access_label}")
+        window = next(iter(self.windows), None)
+        if window is None:
+            window = Gtk.Window()
+            window.set_default_size(1260, 760)
+            stack = Gtk.Stack()
+            stack.set_transition_type(Gtk.StackTransitionType.NONE)
+            window.add(stack)
+            window.connect("focus-out-event", lambda *_: self.cancel_voice(window) or False)
+            window.connect("key-press-event", self.shortcut)
+            window.connect("delete-event", self.close)
+        else:
+            stack = window.get_child()
+            if self.windows[window] != folder:
+                self.cancel_voice(window)
+                old_panel = self.browsers.get(self.windows[window])
+                if old_panel is not None and not old_panel.closed:
+                    # Do not keep a browser grant active in a background project.
+                    old_panel.suspend()
+                client = self.client_windows.get(window)
+                if client is not None and client.folder != folder:
+                    client.hide()
+                    # ClientWindow sessions are pinned to their actual folder.
+                    # Never display a different project's client as the current one.
+                    self.client_windows.pop(window, None)
+                    self.client_windows[(window, client.folder)] = client
+        dock = self.docks.get(folder)
+        # One WebView, retained draft, transcript and running stream per folder.
+        # If the server was restarted, discard only its obsolete origin.
+        if dock is not None and getattr(dock, "_accord_origin", None) != origin:
+            stack.remove(dock)
+            dock.destroy()
+            self.docks.pop(folder)
+            dock = None
+        fresh = dock is None
+        if fresh:
+            view = WebKit2.WebView.new_with_context(context)
+            view._accord_browser_link_nonce = os.urandom(16).hex()
+            view._accord_ready = False
+            view._accord_pending_resume = None
+            view.get_user_content_manager().add_script(WebKit2.UserScript.new(
+                "window.__accordcodeNativeVoice = true;window.__accordcodeNativeNotifications="
+                + json.dumps(notification_capabilities()) + ";window.__accordcodeNativeBrowserSettings="
+                + json.dumps({"link_target":self.browser_link_target,"open":False}) + ";"
+                + browser_link_script(view._accord_browser_link_nonce), WebKit2.UserContentInjectedFrames.TOP_FRAME,
+                WebKit2.UserScriptInjectionTime.START, None, None))
+            def loaded(widget, event):
+                if event == WebKit2.LoadEvent.FINISHED:
+                    widget._accord_ready = True
+                    self.sync_open_projects()
+                    if workspace_view(window) is not widget:
+                        return
+                    panel = self.browsers.get(folder)
+                    if panel is not None and panel.parent is window:
+                        self._sync_browser_dock(window, True)
+                    self._sync_browser_settings(window)
+                    pending = widget._accord_pending_resume
+                    widget._accord_pending_resume = None
+                    if pending:
+                        self.activate_view(widget, pending)
+                elif event == WebKit2.LoadEvent.STARTED:
+                    widget._accord_ready = False
+                    if workspace_view(window) is widget:
+                        self.cancel_voice(window, False)
+            view.connect("load-changed", loaded)
+            view.connect("context-menu", lambda *_: True)
+            view.connect("permission-request", self.deny)
+            view.connect("decide-policy", self.policy, window, origin)
+            dock = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+            dock.set_wide_handle(True)
+            dock._accord_origin = origin
+            native_class(dock, "accord-dock-layout")
+            dock.pack1(view, resize=True, shrink=True)
+            stack.add(dock)
+            self.docks[folder] = dock
+            dock.show_all()
+        else:
+            view = dock.get_child1()
         self.windows[window] = folder
-        window.set_default_size(1260, 760)
-        view = WebKit2.WebView.new_with_context(context)
-        window._accord_browser_link_nonce=os.urandom(16).hex()
-        view.get_user_content_manager().add_script(WebKit2.UserScript.new(
-            "window.__accordcodeNativeVoice = true;window.__accordcodeNativeNotifications="
-            + json.dumps(notification_capabilities()) + ";window.__accordcodeNativeBrowserSettings="
-            + json.dumps({"link_target":self.browser_link_target,"open":False}) + ";"
-            + browser_link_script(window._accord_browser_link_nonce), WebKit2.UserContentInjectedFrames.TOP_FRAME,
-            WebKit2.UserScriptInjectionTime.START, None, None))
-        view.connect("load-changed", lambda _, event:
-                     self._sync_browser_dock(window, True) if event == WebKit2.LoadEvent.FINISHED
-                     and self.browsers.get(folder) is not None
-                     and self.browsers[folder].parent is window else None)
-        view.connect("load-changed", lambda _, event: self._sync_browser_settings(window)
-                     if event == WebKit2.LoadEvent.FINISHED else None)
-        view.connect("load-changed", lambda _, event: self.cancel_voice(window, False)
-                     if event == WebKit2.LoadEvent.STARTED else None)
-        window.connect("focus-out-event", lambda *_: self.cancel_voice(window) or False)
-        view.connect("context-menu", lambda *_: True)
-        view.connect("permission-request", self.deny)
-        view.connect("decide-policy", self.policy, window, origin)
-        window.connect("key-press-event", self.shortcut)
-        window.connect("delete-event", self.close)
-        dock = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        dock.set_wide_handle(True)
-        native_class(dock, "accord-dock-layout")
-        dock.pack1(view, resize=True, shrink=True)
-        window.add(dock)
-        window.show_all()
-        fragment = f"token={token}&desktop=1&workspace={quote(str(folder))}"
-        if resume:
-            fragment += "&resume=" + quote(resume)
-        view.load_uri(f"{origin}/#{fragment}")
+        stack.set_visible_child(dock)
+        window._accord_browser_link_nonce = view._accord_browser_link_nonce
+        access_label = "  ·  Full access" if self.full_grants.get(folder, False) else ""
+        window.set_title(f"AccordCode 0.0.1  ·  {folder.name}{access_label}")
+        stack.show()
+        window.show()
+        window.present()
+        if fresh:
+            fragment = f"token={token}&desktop=1&workspace={quote(str(folder))}"
+            if resume:
+                fragment += "&resume=" + quote(resume)
+            view.load_uri(f"{origin}/#{fragment}")
+        else:
+            # Do not reload a live view (would lose its draft/stream). A saved
+            # session ID is checked again by that view's own server.
+            if view._accord_ready:
+                self.activate_view(view, resume or view._accord_pending_resume)
+                view._accord_pending_resume = None
+                self._sync_browser_settings(window)
+            elif resume:
+                view._accord_pending_resume = resume
+        self.sync_open_projects()
+        return window
+
+    @staticmethod
+    def activate_view(view, resume):
+        payload = json.dumps({"session": resume or None})
+        view.evaluate_javascript(
+            'window.dispatchEvent(new CustomEvent("accordcode:workspace-activated",{detail:' + payload + '}))',
+            -1, None, None, None, None, None)
+
+    def new_task(self, window=None):
+        if window is None:
+            window = next(iter(self.windows), None)
+        if window is None:
+            self.choose()
+            return False
+        window.present()
+        view = workspace_view(window)
+        if view is not None:
+            view.evaluate_javascript('document.getElementById("new-chat")?.click()',
+                                     -1, None, None, None, None, None)
+        return False
 
     def connection_settings(self, window, new=False, preset=None):
         if window not in self.windows:
@@ -1017,12 +1142,14 @@ class Desktop:
             # its public page or sharing grant into another window.
             panel.present()
             return panel
-        dock = parent.get_child()
+        dock = workspace_dock(parent)
         if not isinstance(dock, Gtk.Paned):
             raise RuntimeError("Browser dock unavailable")
         def removed():
             if self.browsers.get(folder) is panel:
                 self.browsers.pop(folder, None)
+            if self.windows.get(parent) != folder:
+                return
             self._sync_browser_dock(parent, False)
             if parent in self.windows and not parent.in_destruction():
                 view = workspace_view(parent)
@@ -1102,6 +1229,9 @@ class Desktop:
     def clients(self, window, selected=None):
         if window not in self.windows:
             return
+        key = (window, self.windows[window])
+        if window not in self.client_windows and key in self.client_windows:
+            self.client_windows[window] = self.client_windows.pop(key)
         if window in self.client_windows:
             panel = self.client_windows[window]
             if selected and not panel.turn:
@@ -1110,7 +1240,11 @@ class Desktop:
             return
         panel = ClientWindow(window, BIN, self.args.storage, self.windows[window], self.args.sandbox, selected=selected)
         self.client_windows[window] = panel
-        panel.connect("destroy", lambda *_: self.client_windows.pop(window, None))
+        def removed(*_):
+            for key, value in list(self.client_windows.items()):
+                if value is panel:
+                    self.client_windows.pop(key, None)
+        panel.connect("destroy", removed)
 
     def open_recent(self, window, action, session_id):
         # Resolve only stored session IDs, never a path supplied by the WebView.
@@ -1194,10 +1328,10 @@ class Desktop:
         threading.Thread(target=work, daemon=True).start()
 
     def connections_changed(self):
-        # All windows share the connection store. Keep each session's model;
+        # All retained workspaces share the connection store. Keep each session's model;
         # the Web UI refreshes its catalog without selecting for the user.
-        for window in list(self.windows):
-            view = workspace_view(window)
+        for dock in self.docks.values():
+            view = dock.get_child1()
             if view is not None:
                 view.evaluate_javascript(
                     'window.dispatchEvent(new Event("accordcode:connections-changed"))',
@@ -1728,8 +1862,8 @@ class Desktop:
         accepted=dialog.run()==Gtk.ResponseType.OK;dialog.destroy();return accepted
 
     def _mcp_notify_change(self):
-        for window in list(self.windows):
-            view=workspace_view(window)
+        for dock in self.docks.values():
+            view=dock.get_child1()
             if view:view.evaluate_javascript('window.dispatchEvent(new Event("accordcode:mcp-changed"))',-1,None,None,None,None,None)
 
     def open_mcp_auth(self,window,server_id,expected_revision):
@@ -1838,6 +1972,14 @@ class Desktop:
         if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and uri.startswith(origin + "/"):
             return False
         decision.ignore()
+        if workspace_view(window) is not view or window not in self.windows:
+            return True
+        def defer(callback, *args):
+            def run():
+                if window in self.windows and workspace_view(window) is view:
+                    callback(*args)
+                return False
+            GLib.idle_add(run)
         if action.is_user_gesture():
             # Settings and ordinary public links originate only in the trusted
             # workspace WebView, by an actual user click. The isolated public
@@ -1846,57 +1988,61 @@ class Desktop:
             if workspace_origin:
                 if (kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION
                         and uri.rstrip("/") == "accordcode://project/full-auto"):
-                    GLib.idle_add(self.choose, window, True)
+                    defer(self.choose, window, True)
                     return True
                 if uri.rstrip("/") == "accordcode://notifications/settings":
-                    GLib.idle_add(self.system_notification_settings, window)
+                    defer(self.system_notification_settings, window)
                     return True
                 preference = re.fullmatch(r"accordcode://browser/preferences/(system|embedded)/?",uri)
                 if preference:
-                    GLib.idle_add(self.set_browser_link_target, window, preference[1])
+                    defer(self.set_browser_link_target, window, preference[1])
                     return True
                 if uri.rstrip("/")=="accordcode://browser/open":
-                    GLib.idle_add(self.show_browser,window)
+                    defer(self.show_browser,window)
                     return True
                 if uri.rstrip("/")=="accordcode://browser/reset":
-                    GLib.idle_add(self.reset_browser,window)
+                    defer(self.reset_browser,window)
                     return True
                 clicked=clicked_link_url(uri,getattr(window,"_accord_browser_link_nonce",None))
                 if clicked is not None:
-                    GLib.idle_add(self.open_clicked_public_link,window,clicked)
+                    defer(self.open_clicked_public_link,window,clicked)
                     return True
                 # Direct external navigation stays denied. WebKit's privileged
                 # evaluate_javascript can otherwise report a synthetic click as
                 # a user gesture; only the trusted DOM capture bridge qualifies.
             auth = re.fullmatch(r"accordcode://mcp-auth/([a-zA-Z0-9_][a-zA-Z0-9_-]{0,79})\?revision=([0-9a-f]{64})", uri)
             if auth and kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and (view.get_uri() or "").startswith(origin + "/"):
-                GLib.idle_add(self.open_mcp_auth,window,*auth.groups());return True
+                defer(self.open_mcp_auth,window,*auth.groups());return True
             voice = re.fullmatch(r"accordcode://voice/(start|stop|cancel)/?", uri)
             if voice and kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and (view.get_uri() or "").startswith(origin + "/"):
-                GLib.idle_add(self.voice_action, window, voice[1])
+                defer(self.voice_action, window, voice[1])
+                return True
+            opened = re.fullmatch(r"accordcode://workspace/([0-9a-f]{64})", uri)
+            if opened and workspace_origin and kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+                defer(self.switch_open_project, window, opened[1])
                 return True
             recent = re.fullmatch(r"accordcode://(resume|folder)/([a-zA-Z0-9_][a-zA-Z0-9_-]{0,127})", uri)
             if recent:
-                GLib.idle_add(self.open_recent, window, *recent.groups())
+                defer(self.open_recent, window, *recent.groups())
                 return True
             account = re.fullmatch(r"accordcode://connections/chatgpt/(reauth|signout)/([a-f0-9]{32})", uri)
             if account:
                 callback = self.open_chatgpt if account[1] == "reauth" else self.signout_chatgpt
-                GLib.idle_add(callback, window, account[2])
+                defer(callback, window, account[2])
                 return True
             preset = re.fullmatch(r"accordcode://connections/new/([a-z]+)", uri.rstrip("/"))
             if preset and preset[1] in API_PRESETS:
-                GLib.idle_add(self.connection_settings, window, True, preset[1])
+                defer(self.connection_settings, window, True, preset[1])
                 return True
             native_client = re.fullmatch(r"accordcode://clients/(claude|codex|opencode)", uri.rstrip("/"))
             if native_client:
-                GLib.idle_add(self.clients,window,native_client[1])
+                defer(self.clients,window,native_client[1])
                 return True
             actions = {"accordcode://quit": Gtk.main_quit,
                        "accordcode://minimize": window.iconify,
                        "accordcode://maximize": window.unmaximize if window.is_maximized() else window.maximize,
                        "accordcode://close": window.close,
-                       "accordcode://new": lambda: self.new(self.windows[window]),
+                       "accordcode://new": lambda: self.new_task(window),
                        "accordcode://settings": lambda: self.open_settings(window),
                        "accordcode://check-updates": lambda: self.check_updates(window),
                        "accordcode://connections/new": lambda: self.connection_settings(window, new=True),
@@ -1910,7 +2056,7 @@ class Desktop:
                        "accordcode://project": lambda: self.choose(window)}
             callback = actions.get(uri.rstrip("/"))
             if callback:
-                GLib.idle_add(callback)
+                defer(callback)
         return True
 
     def shortcut(self, window, event):
@@ -1924,7 +2070,7 @@ class Desktop:
         # Native commands are exact chords; never consume AltGr or unrelated
         # Ctrl+Shift variants such as Ctrl+Shift+B. GTK/WebKit handles text input.
         if masked == ctrl | shift and lower == Gdk.KEY_n:
-            self.new(self.windows[window])
+            self.new_task(window)
             return True
         zoom_in = key in (Gdk.KEY_plus, Gdk.KEY_KP_Add) or (key == Gdk.KEY_equal and masked == ctrl)
         if (masked == ctrl and (zoom_in or key in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract, Gdk.KEY_0, Gdk.KEY_KP_0))) or (
@@ -1961,23 +2107,12 @@ class Desktop:
 
     def close(self, window, event):
         self.cancel_voice(window)
-        panel = self.browsers.get(self.windows.get(window))
-        if panel is not None and panel.parent is window:
-            panel.close()
-        if len(self.windows) == 1:
-            window.hide()
-            return True
-        folder = self.windows.pop(window)
-        if folder not in self.windows.values():
-            self.host_grants.pop(folder, None)
-            self.full_grants.pop(folder, None)
-            endpoint = self.browser_endpoints.pop(folder, None)
-            if endpoint is not None:
-                endpoint.stop()
-            proc, *_ = self.servers.pop(folder)
-            stop_process(proc)
-            proc.stdout.close()
-        return False
+        for panel in list(self.browsers.values()):
+            panel.suspend()
+        for panel in self.client_windows.values():
+            panel.hide()
+        window.hide()
+        return True
 
     def stop(self):
         self.notification_stopping = True
@@ -2004,10 +2139,30 @@ class Desktop:
         self.full_grants.clear()
 
 
+def acquire_instance_lock(storage):
+    """Fallback against duplicate hosts when the session bus is unavailable.
+
+    The file is never used as an IPC or credential transport. Keep the
+    descriptor open for the host lifetime; the kernel releases it on exit.
+    """
+    fd = os.open(storage / ".desktop-instance.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise OSError("Unsafe instance lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser()
     desktop = Path.home() / "Desktop"
-    parser.add_argument("--cwd", type=Path, default=desktop if desktop.is_dir() else None)
+    parser.add_argument("--cwd", type=Path)
     parser.add_argument("--storage", type=Path, default=os.getenv("ACCORDCODE_STORAGE", DATA / "accordcode/connections"))
     parser.add_argument("--sandbox", choices=["workspace-write", "read-only"], default="workspace-write")
     parser.add_argument("--full-access", action="store_true", help="Show owner confirmation for full user file/network access (paired devices disabled, no sudo)")
@@ -2036,16 +2191,68 @@ def main():
         Gtk.Window.set_default_icon_from_file(str(ICON))
     else:
         Gtk.Window.set_default_icon_name("accordcode")
+    # One instance per storage/profile on the user's graphical session bus.
+    # A second launch restores the existing window; explicit paths use the
+    # primary owner's normal native permission checks, not a second process.
+    identity = "su.accordcode.Desktop.p" + hashlib.sha256(os.fsencode(args.storage)).hexdigest()[:32]
+    application = Gio.Application(application_id=identity)
+    try:
+        application.register(None)
+    except GLib.Error:
+        # A session bus is generally available with a desktop environment.
+        # Without it, normal in-process navigation still uses one window.
+        application = None
+    if application is not None and application.get_is_remote():
+        if args.cwd is not None or args.full_access or args.host_environment:
+            application.activate_action("open-project", GLib.Variant("(ssbb)", (
+                str(args.cwd.resolve()) if args.cwd is not None else "", args.sandbox,
+                args.full_access, args.host_environment)))
+        else:
+            application.activate()
+        return
+    try:
+        instance_lock = acquire_instance_lock(args.storage)
+    except BlockingIOError:
+        print("AccordCode is already running. Restore it from the tray.", file=sys.stderr)
+        return
+    except OSError:
+        parser.exit(1, "Cannot safely open AccordCode's desktop instance lock. Check private storage permissions.\n")
     app = Desktop(args)
+    if application is not None:
+        application.connect("activate", lambda *_: app.show())
+        open_project = Gio.SimpleAction.new("open-project", GLib.VariantType.new("(ssbb)"))
+        def open_existing(_action, parameter):
+            raw, sandbox, full, host = parameter.unpack()
+            current = next(iter(app.windows), None)
+            app.show()
+            if sandbox != args.sandbox:
+                error(current, "Quit AccordCode before changing the sandbox.")
+                return
+            folder = Path(raw) if raw else app.windows.get(current)
+            if folder is not None and folder.is_dir():
+                # Unspecified grants preserve running workspace permissions, but
+                # explicit elevation still passes native owner confirmation.
+                folder = folder.resolve()
+                running = folder in app.servers and app.servers[folder][0].poll() is None
+                if host and not app.host_grants.get(folder, False):
+                    error(current, "Enable SSH access using the Open project dialog.")
+                    return
+                app.new(folder, host_environment=app.host_grants.get(folder, False) if running else False,
+                        full_access=True if full else (None if running else False), parent=current)
+        open_project.connect("activate", open_existing)
+        application.add_action(open_project)
     add_unix_signal = getattr(GLibUnix, "signal_add", None) or GLib.unix_signal_add
     for sig in (signal.SIGTERM, signal.SIGINT):
         add_unix_signal(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
     try:
-        app.new(args.cwd)
+        app.new(args.cwd or (desktop if desktop.is_dir() else None))
         if app.windows:
             Gtk.main()
     finally:
-        app.stop()
+        try:
+            app.stop()
+        finally:
+            os.close(instance_lock)
 
 
 if __name__ == "__main__":
