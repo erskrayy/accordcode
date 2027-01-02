@@ -796,3 +796,10 @@ body.desktop:has(#profile.direct-settings) .app-shell:not(.collapsed) .topbar #s
   }
   :root[data-high-contrast=true]:is([data-theme=oled],[data-theme=glass]) body.desktop :is(.sidebar,.topbar){border-color:var(--divider)}
 }
+
+/* Keep the actual command readable; approval controls never scroll out of view. */
+.app-shell .permission-box[open]{width:min(720px,calc(100vw - 28px));max-width:calc(100vw - 28px);max-height:calc(100dvh - 40px);padding:16px;border-radius:16px;box-sizing:border-box;overflow:auto;gap:12px}
+.permission-box .code-block{margin:0;min-width:0;border:1px solid var(--divider);border-radius:11px}
+.permission-box .code-block .code-text{max-height:min(56dvh,440px);white-space:pre;overscroll-behavior:contain;overflow:auto}
+.permission-box .code-lang{position:sticky;top:0;z-index:1}
+.permission-box .permission-actions{position:sticky;bottom:0;background:var(--panel);padding-top:8px;justify-content:flex-end}

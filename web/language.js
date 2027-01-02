@@ -1,5 +1,9 @@
 (() => {
   const ru = new Map(Object.entries({
+    "Auto · Full access…":"Авто · полный доступ…", "Auto · workspace only":"Авто · только проект",
+    "Open a folder with full local user access. Destructive and sensitive actions still ask.":"Открыть папку с полным доступом пользователя. Опасные действия требуют подтверждения.",
+    "Auto works inside the selected workspace. Choose Full access to use ordinary files elsewhere.":"Авто работает внутри выбранной папки. Для других файлов выберите полный доступ.",
+    "Full user access. In Auto, ordinary local files in your home and selected project are automatic; destructive, sensitive and unknown actions ask. sudo is blocked.":"Полный доступ пользователя. В Авто обычные файлы домашней папки и проекта доступны без подтверждений; опасные, чувствительные и неизвестные действия требуют разрешения. sudo запрещён.",
     "Notifications":"Уведомления", "Agent notifications":"Уведомления агента", "Notification sound":"Звук уведомлений", "Sound volume":"Громкость звука", "System notification settings":"Системные настройки уведомлений", "Open settings":"Открыть настройки",
     "Notify when a task finishes or needs your attention while AccordCode is not focused.":"Уведомлять о завершении задачи или необходимости твоего внимания, когда окно AccordCode не в фокусе.",
     "Play a system notification sound when a desktop notification is delivered.":"Воспроизводить системный звук при получении уведомления.",

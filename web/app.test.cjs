@@ -70,3 +70,14 @@ assert.equal(toolCategory({name:"ssh_remote",input:{action:"list_aliases"}}),"to
   await parseSseStream({body}, "fixture", (id, event, data) => output.push({id,event,data}));
   assert.deepEqual(output, [{id:12, event:"notice", data:{text:"привет"}}]);
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+{
+  const {renderApprovalContent}=require('./app.js');
+  const command="cd /tmp/example && python3 - <<'EOF'\nimport os\nprint('<script>')\nEOF\n";
+  const html=renderApprovalContent({name:"bash",input:{command},permission:{description:"Auto mode requires one-time approval.\n"+command}});
+  require('node:assert/strict').match(html,/class="code-copy"/);
+  require('node:assert/strict').match(html,/<span class="syn-keyword">import<\/span>/);
+  require('node:assert/strict').match(html,/&lt;script&gt;/);
+  require('node:assert/strict').doesNotMatch(html,/<script>/);
+  require('node:assert/strict').match(html,/EOF\n<\/code>/);
+}

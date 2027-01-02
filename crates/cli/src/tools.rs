@@ -1579,7 +1579,7 @@ impl ToolRuntime {
                 .any(|dir| target.starts_with(dir))
         {
             return Err(
-                "Path is outside the sandbox. Include its directory with --add-dir.".into(),
+                "Path is outside the current workspace sandbox, not evidence that the file is absent on the host. Open its folder in Desktop or choose Auto · Full access; CLI can use --add-dir.".into(),
             );
         }
         if !target.is_dir() && !target.is_file() {

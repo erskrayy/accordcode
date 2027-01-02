@@ -637,11 +637,11 @@ class Desktop:
             error(window, "System notification settings are not available in this desktop environment.")
         return False
 
-    def choose(self, parent=None):
+    def choose(self, parent=None, auto_full=False):
         if parent is None and self.windows:
             parent = next((w for w in self.windows if w.is_active()), next(reversed(self.windows)))
-        current = self.windows.get(parent) or Path.home()
-        dialog = Gtk.Dialog(title="Open project", transient_for=parent, modal=True,
+        current = Path.home() if auto_full else (self.windows.get(parent) or Path.home())
+        dialog = Gtk.Dialog(title="Open full-access workspace" if auto_full else "Open project", transient_for=parent, modal=True,
                             destroy_with_parent=True, use_header_bar=True)
         style_native(dialog)
         dialog.set_resizable(True)
@@ -693,6 +693,7 @@ class Desktop:
         full_access.get_child().set_line_wrap(True)
         full_access.get_child().set_max_width_chars(42)
         full_access.set_sensitive(self.args.sandbox == "workspace-write")
+        full_access.set_active(auto_full and self.args.sandbox == "workspace-write")
         full_access.set_tooltip_text("Off by default. Safe local edits and limited inspection need no prompt; unknown, sensitive, destructive and outside-project actions require one-time approval. No sudo; paired devices disabled.")
         content.pack_start(full_access, False, False, 0)
 
@@ -775,7 +776,7 @@ class Desktop:
         style_native(warning)
         warning.format_secondary_text(
             "The agent can access or change all files readable/writable by your Linux account, "
-            "and use the network, including SSH. Safe local edits and limited read-only inspection run directly. Unknown commands, destructive actions, sensitive paths, and access outside the project require one-time approval. "
+            "and use the network, including SSH. Auto mode handles ordinary files in your project and home without repetitive prompts. Unknown commands, destructive actions and sensitive paths require one-time approval. "
             "No root escalation. Paired devices are disabled and full-access history is kept separately. "
             "Quit AccordCode from the tray and reopen without this option to revoke.")
         warning.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Enable full access", Gtk.ResponseType.OK)
@@ -1843,6 +1844,10 @@ class Desktop:
             # WebView has its own policy and never reaches this handler.
             workspace_origin = (view.get_uri() or "").startswith(origin + "/")
             if workspace_origin:
+                if (kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION
+                        and uri.rstrip("/") == "accordcode://project/full-auto"):
+                    GLib.idle_add(self.choose, window, True)
+                    return True
                 if uri.rstrip("/") == "accordcode://notifications/settings":
                     GLib.idle_add(self.system_notification_settings, window)
                     return True

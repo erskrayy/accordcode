@@ -17,6 +17,11 @@ try{
  await send('Page.enable');
  await send('Page.navigate',{url:base+'/#token='+token+'&desktop=1&workspace='+encodeURIComponent(workspace)});
  await wait("document.querySelector('#profile')?.classList.contains('direct-settings')");
+ await wait("document.documentElement.dataset.toolScope==='restricted'");
+ await ev("document.querySelector('#mode-open').click()");
+ await wait("document.querySelector('#mode-menu [data-mode-value=native-full-auto]')?.textContent.includes('Full access')");
+ await ev("document.querySelector('#mode-open').click()");
+
  await ev("document.querySelector('#profile').click()");
  await wait("document.querySelector('#settings').open && document.querySelector('#settings-nav [data-page=appearance]')");
  await wait("document.querySelector('#save-status').textContent.includes('Recovered compatible settings')");

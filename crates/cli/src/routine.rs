@@ -190,6 +190,26 @@ fn bounded_number(s: &str) -> bool {
         && s.parse::<u32>().is_ok_and(|v| v <= 100_000)
 }
 
+/// Rebase only literal inspection commands with all file operands absolute.
+/// No relative target can silently change meaning when Auto expands home scope.
+pub(crate) fn classify_absolute_inspection(home: &Path, input: &Value) -> Option<RoutineCommand> {
+    let parts = words(input["command"].as_str()?)?;
+    let (program, rest) = parts.split_first()?;
+    let name = program
+        .strip_prefix("/usr/bin/")
+        .or_else(|| program.strip_prefix("/bin/"))
+        .unwrap_or(program);
+    if !matches!(name, "ls" | "cat" | "head" | "tail" | "wc" | "stat")
+        || !rest.iter().any(|word| Path::new(word).is_absolute())
+        || !rest.iter().all(|word| {
+            Path::new(word).is_absolute() || word.starts_with('-') || bounded_number(word)
+        })
+    {
+        return None;
+    }
+    classify(home, input)
+}
+
 pub(crate) fn classify(root: &Path, input: &Value) -> Option<RoutineCommand> {
     if input.as_object()?.keys().any(|k| {
         !matches!(

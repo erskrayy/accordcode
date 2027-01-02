@@ -114,10 +114,25 @@
     if (/^Dockerfile(?:\.|$)/i.test(name)) return "shell";
     return extensionLanguages[name.split(".").pop()?.toLowerCase()] || "";
   }
-  function highlightCode(source, language) {
+  function highlightCode(source, language, mixed = true) {
     const text = String(source ?? "");
     const family = codeAliases[String(language || "").trim().toLowerCase().split(/\s+/)[0]];
     if (!family || text.length > 80000) return escapeHtml(text);
+    // Presentation only: preserve the precise shell text while coloring a
+    // literal Python heredoc. Never evaluate or reinterpret a command.
+    if (family === "shell" && mixed) {
+      const lines = text.split("\n");
+      const marker = lines[0].match(/(?:^|[\s;&])python(?:3(?:\.\d+)?)?\s+-\s*<<-?\s*(?:'([A-Za-z_][\w]*)'|"([A-Za-z_][\w]*)"|([A-Za-z_][\w]*))(?:\s|$)/);
+      if (marker) {
+        const delimiter = marker[1] || marker[2] || marker[3];
+        const end = lines.findIndex((line,index)=>index>0 && line.replace(/^\t+/, "")===delimiter);
+        if (end > 0) {
+          return highlightCode(lines[0],language,false)+"\n"+
+            highlightCode(lines.slice(1,end).join("\n"),"python",false)+(end>1?"\n":"")+
+            highlightCode(lines.slice(end).join("\n"),language,false);
+        }
+      }
+    }
     const comments = ["python","shell","config"].includes(family) ? String.raw`#[^\n]*` : family === "sql" ? String.raw`--[^\n]*|/\*[\s\S]*?\*/` : family === "json" ? "" : String.raw`//[^\n]*|/\*[\s\S]*?\*/`;
     const pattern = new RegExp((comments ? `(?:${comments})|` : "") + String.raw`(?:"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|` + "`(?:\\\\.|[^`\\\\])*`" + String.raw`)|\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|\b[A-Za-z_$][\w$]*\b`, "g");
     let output = "", offset = 0;
@@ -139,10 +154,10 @@
   const COPY_GLYPH = '<svg aria-hidden="true" viewBox="0 0 20 20"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M13 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h1"/></svg>';
   const COPIED_GLYPH = '<svg aria-hidden="true" viewBox="0 0 20 20"><path d="m4 10 4 4 8-8"/></svg>';
   const COPY_ERROR_GLYPH = '<svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>';
-  function renderCodeBlock(code, language, label = "") {
+  function renderCodeBlock(code, language, label = "", preserveExact = false) {
     const title = label || String(language || "").trim() || t("Code");
     const copyLabel = escapeHtml(t("Copy code"));
-    return `<div class="code-block"><div class="code-lang"><span>${escapeHtml(title)}</span><button type="button" class="code-copy" aria-label="${copyLabel}" title="${copyLabel}">${COPY_GLYPH}</button></div><pre class="code-text"><code>${highlightCode(String(code ?? "").replace(/\n$/, ""), language)}</code></pre></div>`;
+    return `<div class="code-block"><div class="code-lang"><span>${escapeHtml(title)}</span><button type="button" class="code-copy" aria-label="${copyLabel}" title="${copyLabel}">${COPY_GLYPH}</button></div><pre class="code-text"><code>${highlightCode(preserveExact ? String(code ?? "") : String(code ?? "").replace(/\n$/, ""), language)}</code></pre></div>`;
   }
   async function copyDisplayedCode(button) {
     // textContent retrieves the literal rendered code, including whitespace
@@ -1212,6 +1227,25 @@
     return renderPlan(view);
   }
 
+  function renderApprovalContent(tool) {
+    const description = String(tool.permission?.description || t("Allow this action?"));
+    if (tool.name === "bash") {
+      const command = tool.input?.command;
+      // Use the exact server-reviewed description. Separate the explanatory
+      // prefix only when the complete original command is the literal suffix.
+      if (typeof command === "string" && command && description.endsWith(command)) {
+        const note = description.slice(0, description.length-command.length).trim();
+        return (note ? '<p class="tool-description">'+escapeHtml(note)+'</p>' : '')+
+          renderCodeBlock(command,"bash", "Bash", true);
+      }
+      return renderCodeBlock(description,"bash","Bash",true);
+    }
+    if (tool.name === "ssh_remote") {
+      return '<pre class="tool-description">'+escapeHtml(description)+'</pre>';
+    }
+    return renderToolDescription(description);
+  }
+
   function upsertToolCard(tool, target = el.messages) {
     let card = target.querySelector(`[data-tool-key="${CSS.escape(tool.key||tool.id)}"]`);
     const plan=replaceSuccessfulPlanCard(tool,target,card);
@@ -1279,20 +1313,17 @@
       box.className = "permission-box";
       box.dataset.requestId=tool.permission.request_id;
       const mcpApproval = !!tool.permission.one_time || ["mcp_call","mcp_list"].includes(tool.name);
-      const approvalDescription = tool.permission.description || t("Allow this action?");
-      // SSH can contain an actual multiline script, not a local diff. Render
-      // the entire server-issued approval text as plain preformatted content.
-      const reviewed = tool.name === "ssh_remote" ? `<pre class="tool-description">${escapeHtml(approvalDescription)}</pre>` : renderToolDescription(approvalDescription);
+      const reviewed = renderApprovalContent(tool);
       box.innerHTML = `<strong>${escapeHtml(tool.name)}</strong>${reviewed}` +
         '<div class="permission-actions">' +
         '<button type="button" class="allow" data-decision="allow">' + escapeHtml(t(mcpApproval ? 'Allow once' : 'Allow')) + '</button>' +
         '<button type="button" class="deny" autofocus data-decision="deny">' + escapeHtml(t('Deny')) + '</button>' +
         (mcpApproval ? '' : '<button type="button" data-decision="allow_always">Always allow</button>' + '<button type="button" data-decision="deny_always">Always deny</button>') +
         '</div>';
-      box.querySelectorAll("button").forEach((button) => {
+      box.querySelectorAll("button[data-decision]").forEach((button) => {
         button.addEventListener("click", async () => {
           const requestId=box.dataset.requestId;
-          box.querySelectorAll("button").forEach(b=>b.disabled=true);
+          box.querySelectorAll("button[data-decision]").forEach(b=>b.disabled=true);
           try {
             await resolvePermission(permissionSession, permissionPrompt, requestId, button.dataset.decision);
             if(tool.permission?.request_id===requestId) {
@@ -1308,7 +1339,7 @@
               upsertToolCard(tool,target);
               return;
             }
-            box.querySelectorAll("button").forEach(b=>b.disabled=false);
+            box.querySelectorAll("button[data-decision]").forEach(b=>b.disabled=false);
             el.statusStat.textContent = `Permission failed: ${error.message}`;
           }
         });
@@ -1991,6 +2022,25 @@
       modePopup.append(row);
       if (focused === value) row.focus({preventScroll:true});
     }
+    // A genuine local native action, not an API flag or remote elevation.
+    if (state.admin && state.canWrite && state.workspaceInfo?.full_access === false &&
+        document.body.classList.contains("desktop") &&
+        !document.body.classList.contains("android-native") &&
+        !document.body.classList.contains("android-app") &&
+        !state.streaming && !state.detail?.running && !state.disconnected) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "full-access-choice";
+      row.dataset.modeValue = "native-full-auto";
+      row.textContent = t("Auto · Full access…");
+      row.title = t("Open a folder with full local user access. Destructive and sensitive actions still ask.");
+      row.onclick = () => {
+        hidePopup(modePopup);
+        location.href = "accordcode://project/full-auto";
+      };
+      modePopup.append(row);
+      if (focused === row.dataset.modeValue) row.focus({preventScroll:true});
+    }
   }
   function openModes() {
     drawModes();
@@ -2387,7 +2437,7 @@
       ["/plan", "Plan · read only", () => setMode("plan"), idle && modeAvailable("plan")],
       ["/new", "New task", () => el.newChat.click(), idle && !el.newChat.disabled],
       ["/compact", "Compact history", () => exclusive(compactCurrentSession), idle && state.admin && !!state.currentSession && !state.currentSession.council],
-      ["/auto", "Auto · safe local edits", () => setMode("auto"), idle && modeAvailable("auto")],
+      ["/auto", state.workspaceInfo?.full_access ? "Auto · Full" : "Auto · workspace only", () => setMode("auto"), idle && modeAvailable("auto")],
       ["/model", "Model", () => $("model-open").click(), idle && !el.modelSelect.disabled],
       ["/permissions", "Permissions", () => { if (!popupIsOpen(modePopup)) modeTrigger.click(); }, idle && !el.modeSelect.disabled],
       ["/context", "Context", () => { const popup = $("context-panel"); if (!popupIsOpen(popup)) document.querySelector('[popovertarget="context-panel"]').click(); }, true],
@@ -2517,13 +2567,13 @@
     }
   }
 
-  function preferredWorkMode() { return state.canWrite ? "write" : "plan"; }
+  function preferredWorkMode() { return state.canWrite ? (state.admin && state.workspaceInfo?.full_access === true ? "auto" : "write") : "plan"; }
 
   function syncModes() {
     const full = state.workspaceInfo?.full_access === true;
     for (const option of el.modeSelect.options) {
       if(option.value==="write") option.textContent=t(full?"Ask · Full":"Confirm edits");
-      if(option.value==="auto") option.textContent=t(full?"Auto · Full":"Auto · safe local edits");
+      if(option.value==="auto") option.textContent=t(full?"Auto · Full":"Auto · workspace only");
       option.disabled=!!state.currentSession?.council ||
         ((option.value==='write'||option.value==='auto')&&!state.canWrite) ||
         (option.value==='auto'&&!state.admin);
@@ -2539,9 +2589,9 @@
     $("mode-readout").textContent = t(shortMode);
     $("mode-label").textContent = el.modeSelect.selectedOptions[0]?.textContent || t("Mode");
     el.modeSelect.title = full
-      ? t("Full user access. Routine local reads and edits are automatic; destructive, sensitive, unknown and outside-project actions ask. sudo is blocked.")
+      ? t("Full user access. In Auto, ordinary local files in your home and selected project are automatic; destructive, sensitive and unknown actions ask. sudo is blocked.")
       : el.modeSelect.value === "auto"
-        ? t("Auto approves local reads and safe edits; other actions still ask.")
+        ? t("Auto works inside the selected workspace. Choose Full access to use ordinary files elsewhere.")
         : t("Mode");
     modeTrigger.title = el.modeSelect.title;
     modeTrigger.setAttribute("aria-label", t("Mode") + ": " + $("mode-label").textContent);
@@ -2946,6 +2996,6 @@
 
   // Exposed for lightweight Node-based unit checks without a browser.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { responseStatsText, escapeHtml, highlightCode, renderCodeBlock, renderToolDescription, renderToolInput, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt, parseSseStream, isReasoningNotice, toolCategory };
+    module.exports = { responseStatsText, escapeHtml, highlightCode, renderCodeBlock, renderToolDescription, renderToolInput, renderApprovalContent, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt, parseSseStream, isReasoningNotice, toolCategory };
   }
 })();
