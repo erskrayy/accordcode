@@ -46,6 +46,7 @@ pub struct PromptOptions {
     pub model: Option<String>,
     pub connection_id: Option<String>,
     pub budget: Budget,
+    pub question_ui: bool,
 }
 
 impl RunMode {
@@ -190,6 +191,7 @@ pub struct RunState {
     pub cancel: Cancellation,
     pub done: Arc<AtomicBool>,
     pub pending: Mutex<HashMap<String, PendingPermission>>,
+    pub questions: Option<Arc<crate::question::QuestionChannel>>,
     pub tools: Mutex<Vec<ToolState>>,
     pub started_at: u64,
     pub turn: u64,
@@ -230,6 +232,9 @@ impl RunState {
         let mut pending = self.pending.lock().unwrap();
         self.cancel.cancel();
         self.dismiss_pending(&mut pending);
+        if let Some(questions) = &self.questions {
+            questions.dismiss("cancelled");
+        }
     }
 
     fn set_tool_status(&self, response_index: u64, id: &str, status: &str) {
@@ -532,6 +537,7 @@ impl Platform {
                 "started_at": run.started_at,
                 "turn": run.turn,
                 "pending_permissions": run.pending.lock().unwrap().keys().cloned().collect::<Vec<_>>(),
+                "pending_question": run.questions.as_ref().and_then(|q| q.snapshot()),
             })),
         }))
     }
@@ -750,6 +756,7 @@ impl Platform {
             model,
             connection_id,
             budget,
+            question_ui,
         } = options;
         if prompt.trim().is_empty() {
             return Err(AccordError::invalid("Prompt must not be empty"));
@@ -844,12 +851,25 @@ impl Platform {
         let log = Arc::new(log);
         let hub = self.hub(session_id);
         hub.clear_vendor_previews();
+        let prompt_id = format!("prompt-{}", random_hex());
+        let cancel = Cancellation::default();
+        let done = Arc::new(AtomicBool::new(false));
+        // Explicit web capability plus the authenticated owner. ACP, remote
+        // CLI, and paired devices never receive a tool they cannot answer.
+        let questions = (question_ui && matches!(&role, Role::Admin) &&
+            matches!(mode, RunMode::Write | RunMode::Auto | RunMode::Plan)).then(|| Arc::new(
+            crate::question::QuestionChannel::new(
+                session_id.to_owned(), prompt_id.clone(), cancel.clone(),
+                done.clone(), hub.clone(), std::time::Duration::from_secs(self.question_timeout_seconds())
+            )
+        ));
         let run_state = Arc::new(RunState {
             hub: hub.clone(),
-            prompt_id: format!("prompt-{}", random_hex()),
-            cancel: Cancellation::default(),
-            done: Arc::new(AtomicBool::new(false)),
+            prompt_id,
+            cancel,
+            done,
             pending: Mutex::new(HashMap::new()),
+            questions,
             tools: Mutex::new(Vec::new()),
             started_at: unix_seconds(),
             turn,
@@ -884,6 +904,9 @@ impl Platform {
             let _mutation = hub.mutation.lock().unwrap();
             run_state.done.store(true, Ordering::Release);
             run_state.dismiss_pending(&mut run_state.pending.lock().unwrap());
+            if let Some(questions) = &run_state.questions {
+                questions.dismiss("closed");
+            }
             platform.runs.lock().unwrap().remove(&session_key);
             match result {
                 Ok((interrupted, ok, text)) => {
@@ -1254,14 +1277,16 @@ impl Platform {
             max_iterations: 50,
             temperature: None,
         };
-        let result = agent::run_chat(
-            &self.transport,
-            request,
-            None,
-            cancellation.clone(),
-            &mut callback,
-        )
-        .await;
+        let result = crate::question::with_channel(
+            run_state.questions.clone(),
+            agent::run_chat(
+                &self.transport,
+                request,
+                None,
+                cancellation.clone(),
+                &mut callback,
+            ),
+        ).await;
         match result {
             Ok(result) => {
                 if result.interrupted || cancellation.is_cancelled() {
@@ -1275,6 +1300,14 @@ impl Platform {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn question_timeout_seconds(&self) -> u64 {
+        std::env::var("ACCORDCODE_QUESTION_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| (1..=3600).contains(value))
+            .unwrap_or(600)
     }
 
     fn permission_timeout_seconds(&self) -> u64 {
@@ -1392,6 +1425,7 @@ mod tests {
             cancel: Cancellation::default(),
             done: Arc::new(AtomicBool::new(false)),
             pending: Mutex::new(HashMap::new()),
+            questions: None,
             tools: Mutex::new(Vec::new()),
             started_at: 0,
             turn: 1,

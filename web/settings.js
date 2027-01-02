@@ -25,7 +25,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
   const fields = {
     work: [
       ["send_enter", "Send with Enter"],
-      ["show_environment", "Show environment in wide windows"],
+      ["show_environment", "Show task details in wide windows"],
     ],
     appearance: [
       ["language", "Language", {en: "English", ru: "Русский"}],
@@ -79,7 +79,7 @@ function createSettings(api, apply, getConnections, refreshWorkspace = () => {},
   const descriptions = {
     default_mode:"Choose whether a new task starts in read-only planning or confirm-edits mode.",
     send_enter:"Send a message with Enter; Shift+Enter inserts a new line.",
-    show_environment:"Show project and context information beside a conversation.",
+    show_environment:"Show changes, results, agents and sources beside a conversation.",
     theme:"Match your operating system or choose a fixed color scheme.",
     language:"Language of the interface. Your messages remain unchanged.",
     font_size:"Set the base text size throughout the interface.",

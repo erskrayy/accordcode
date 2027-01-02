@@ -40,7 +40,7 @@ def start(browser, web, native, size, touch=True, desktop=False, fallback=False,
         # Match crates/cli/src/platform/web.rs: one combined embedded script.
         if path == "/app.js":
             return req.fulfill(content_type="application/javascript",
-                body="\n;".join((web/name).read_text() for name in ("language.js","settings.js","app.js")))
+                body="\n;".join((web/name).read_text() for name in ("language.js","settings.js","git.js","question.js","app.js")))
         if path in ("/","/index.html","/styles.css","/language.js","/app.js","/settings.js"):
             return req.fulfill(path=web / ("index.html" if path == "/" else path[1:]))
         values = {"/devices/me":{"role":role, "file_access":file_access}, "/desktop/preferences":{"username":"QA","preferences":PREFS},

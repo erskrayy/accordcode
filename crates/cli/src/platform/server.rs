@@ -922,7 +922,7 @@ fn sse_response(
                         continue;
                     }
                     last = event.id;
-                    if device.is_some() && event.value["vendor_live_only"] == true {
+                    if device.is_some() && (event.value["vendor_live_only"] == true || event.value["owner_only"] == true) {
                         continue;
                     }
                     let kind = event
@@ -954,7 +954,7 @@ fn sse_response(
                             continue;
                         }
                         last = event.id;
-                        if device.is_some() && event.value["vendor_live_only"] == true {
+                        if device.is_some() && (event.value["vendor_live_only"] == true || event.value["owner_only"] == true) {
                             continue;
                         }
                         let kind = event
@@ -1424,6 +1424,37 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .map(|value| json_response(StatusCode::OK, value))
                 .map_err(accord_error)
         }
+        ["api", "v1", "desktop", "git", "status"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            if !state.oauth_local {
+                return Err(forbidden("Git inspection is only available to the local desktop administrator"));
+            }
+            super::workspace::git_status(&state.platform)
+                .await
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "git", "compare"] if method == hyper::Method::GET => {
+            caller.require_admin()?;
+            if !state.oauth_local {
+                return Err(forbidden("Git inspection is only available to the local desktop administrator"));
+            }
+            super::workspace::git_compare(&state.platform)
+                .await
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
+        ["api", "v1", "desktop", "git", "diff"] if method == hyper::Method::POST => {
+            caller.require_admin()?;
+            if !state.oauth_local {
+                return Err(forbidden("Git inspection is only available to the local desktop administrator"));
+            }
+            let body = read_json(req, 8192).await?;
+            super::workspace::git_diff(&state.platform, body)
+                .await
+                .map(|value| json_response(StatusCode::OK, value))
+                .map_err(accord_error)
+        }
         ["api", "v1", "desktop", "workspace"]
             if method == hyper::Method::GET || method == hyper::Method::POST =>
         {
@@ -1862,7 +1893,14 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
             state
                 .platform
                 .session_detail(id)
-                .map(|value| json_response(StatusCode::OK, value))
+                .map(|mut value| {
+                    if !matches!(&role, Role::Admin) {
+                        if let Some(running) = value.get_mut("running").and_then(Value::as_object_mut) {
+                            running.remove("pending_question");
+                        }
+                    }
+                    json_response(StatusCode::OK, value)
+                })
                 .map_err(accord_error)
         }
         ["api", "v1", "sessions", id, "messages"] if method == hyper::Method::GET => {
@@ -1899,6 +1937,10 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                 .map_err(accord_error)?,
                 None => crate::agent::Budget::empty(),
             };
+            let question_ui = match body.get("question_ui") {
+                Some(value) => value.as_bool().ok_or_else(|| bad_request("question_ui must be a boolean"))?,
+                None => false,
+            };
             let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
             let connection_id = body
                 .get("connection_id")
@@ -1915,6 +1957,7 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                         model,
                         connection_id,
                         budget,
+                        question_ui,
                     },
                 )
                 .await
@@ -1973,6 +2016,26 @@ async fn route(req: Request<Incoming>, state: Arc<AppState>) -> std::result::Res
                     Role::Admin => None,
                 },
             ))
+        }
+        ["api", "v1", "sessions", id, "questions", request_id]
+            if method == hyper::Method::POST =>
+        {
+            // A paired device or approval ticket cannot answer the owner's
+            // clarification. Re-resolve the exact active run after body read.
+            caller.require_admin()?;
+            check_id(id)?;
+            check_id(request_id)?;
+            let body = read_json(req, state.max_body.min(16 * 1024)).await?;
+            let closed = || error_response(StatusCode::NOT_FOUND, "not_found", "Question is no longer pending in this run");
+            let run = state.platform.running(id).ok_or_else(closed)?;
+            let questions = run.questions.as_ref().ok_or_else(closed)?;
+            match questions.answer(request_id, body) {
+                Ok(()) => Ok(json_response(StatusCode::OK, json!({"ok":true,"request_id":request_id}))),
+                Err(crate::question::AnswerError::Invalid) => Err(bad_request(
+                    "Expected prompt_id and exactly one valid option_index or nonempty text (1–2000 characters)",
+                )),
+                Err(crate::question::AnswerError::Closed) => Err(closed()),
+            }
         }
         ["api", "v1", "sessions", id, "permissions", request_id]
             if method == hyper::Method::POST =>
@@ -2459,6 +2522,7 @@ fn openapi_spec() -> Value {
                         "text": {"type": "string", "maxLength": 32768, "description": "At most 32768 UTF-8 bytes"},
                         "mode": {"type": "string", "enum": ["plan", "write", "auto"]},
                         "budget": {"type": "string", "description": "Token count or dollar limit, e.g. 20000 or $2.50"},
+                        "question_ui": {"type": "boolean", "default": false, "description": "Authenticated desktop supports interactive ask_user cards"},
                         "model": {"type": "string"},
                         "connection_id": {"type": "string"}
                     },
@@ -2484,6 +2548,9 @@ fn openapi_spec() -> Value {
             "/desktop/extensions/skills": {"post":{"summary":"Delete standalone SKILL.md with id, confirm and revision (admin); adjacent resources are preserved","responses":{"200":{"description":"Skill document deleted"},"400":{"description":"Invalid, busy or stale request"}}}},
             "/desktop/extensions/agent": {"put":{"summary":"Update global reasoning and context preferences (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid request"}}}},
             "/desktop/extensions/hooks": {"post":{"summary":"Remove an existing hook after explicit confirmation (admin)","responses":{"200":{"description":"Saved settings"},"400":{"description":"Invalid or stale request"}}}},
+            "/desktop/git/status": {"get":{"summary":"Read-only local desktop Git status, exact changed-file counts; admin loopback only","responses":{"200":{"description":"Branch and changed files"},"400":{"description":"Repository unavailable"},"403":{"description":"Local administrator required"}}}},
+            "/desktop/git/compare": {"get":{"summary":"Compare committed HEAD against the existing local origin/main ref; never fetches","responses":{"200":{"description":"Changed files since local merge base"},"400":{"description":"Local base unavailable"}}}},
+            "/desktop/git/diff": {"post":{"summary":"Read-only changed-file Git diff page (staged, working, untracked or local base); admin loopback only","responses":{"200":{"description":"Bounded unified diff page"},"400":{"description":"Invalid or unavailable changed path"},"403":{"description":"Local administrator required"}}}},
             "/desktop/usage": {"get":{"summary":"Retained local API usage metrics, not provider quota (admin)","responses":{"200":{"description":"Local counters"}}}},
             "/desktop/preferences": {
                 "get": {"summary":"Desktop preferences and workspace metadata (admin)", "responses":{"200":{"description":"Preferences"}}},
@@ -2561,7 +2628,7 @@ fn openapi_spec() -> Value {
             "/sessions/{id}/events": {
                 "get": {
                     "summary": "Server-Sent Events stream",
-                    "description": "Events: text_delta, reasoning_delta, tool_start, tool_output, tool_result, permission_request, metrics, message_complete, notice, error, finished. Supports Last-Event-ID or ?since=N.",
+                    "description": "Events: text_delta, reasoning_delta, tool_start, tool_output, tool_result, permission_request, question_request, question_resolved, metrics, message_complete, notice, error, finished. Supports Last-Event-ID or ?since=N.",
                     "parameters": [
                         {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
                         {"name": "since", "in": "query", "schema": {"type": "integer"}}
@@ -2582,6 +2649,19 @@ fn openapi_spec() -> Value {
                     "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
                     "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"model": {"type": "string"}, "connection_id": {"type": "string"}}, "required": ["model"]}}}},
                     "responses": {"200": {"description": "OK"}}
+                }
+            },
+            "/sessions/{id}/questions/{request_id}": {
+                "post": {
+                    "summary": "Answer one pending clarification (desktop administrator only; not a permission grant)",
+                    "parameters": [
+                        {"name":"id","in":"path","required":true,"schema":{"type":"string"}},
+                        {"name":"request_id","in":"path","required":true,"schema":{"type":"string"}}
+                    ],
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["prompt_id"],"properties":{
+                        "prompt_id":{"type":"string"},"option_index":{"type":"integer","minimum":0,"maximum":4},"text":{"type":"string","minLength":1,"maxLength":2000}
+                    },"oneOf":[{"required":["option_index"]},{"required":["text"]}]}}}},
+                    "responses":{"200":{"description":"Answer accepted once"},"400":{"description":"Invalid answer"},"403":{"description":"Administrator required"},"404":{"description":"Question not pending in this run"}}
                 }
             },
             "/sessions/{id}/permissions/{request_id}": {

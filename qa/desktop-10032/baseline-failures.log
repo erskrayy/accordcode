@@ -1,0 +1,58 @@
+   Compiling accordcode v0.0.1 (<workspace>/baseline-check/crates/cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.55s
+     Running unittests src/main.rs (<workspace>/target-integrated/debug/deps/accordcode-34d43cf1ae3a9ec5)
+
+running 5 tests
+test background::crash_after_dispatch_cannot_replay_or_consume_queue ... FAILED
+test lsp::tests::lsp_local_stdio_roundtrip ... FAILED
+test tools::tests::read_file_pdf_page ... FAILED
+test shell_terminal::tests::git_inspection_uses_real_repo_and_disables_fsmonitor ... FAILED
+test tools::tests::sandbox_isolates_shell_network_and_background_commands ... FAILED
+
+failures:
+
+---- background::crash_after_dispatch_cannot_replay_or_consume_queue stdout ----
+
+thread 'background::crash_after_dispatch_cannot_replay_or_consume_queue' (295) panicked at crates/cli/src/background.rs:504:5:
+assertion `left == right` failed
+  left: "running"
+ right: "interrupted"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- lsp::tests::lsp_local_stdio_roundtrip stdout ----
+
+thread 'lsp::tests::lsp_local_stdio_roundtrip' (296) panicked at crates/cli/src/lsp.rs:292:18:
+called `Result::unwrap()` on an `Err` value: Custom { kind: Other, error: "Invalid or oversized LSP frame" }
+
+---- tools::tests::read_file_pdf_page stdout ----
+
+thread 'tools::tests::read_file_pdf_page' (298) panicked at crates/cli/src/tools.rs:2888:13:
+assertion failed: read(json!({"path":"demo.PDF"})).output.contains("no extractable")
+
+---- shell_terminal::tests::git_inspection_uses_real_repo_and_disables_fsmonitor stdout ----
+
+thread 'shell_terminal::tests::git_inspection_uses_real_repo_and_disables_fsmonitor' (297) panicked at crates/cli/src/shell_terminal.rs:1070:9:
+bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted
+
+[exit code 1]
+
+
+---- tools::tests::sandbox_isolates_shell_network_and_background_commands stdout ----
+
+thread 'tools::tests::sandbox_isolates_shell_network_and_background_commands' (299) panicked at crates/cli/src/tools.rs:3602:13:
+bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted
+
+[exit code 1]
+
+
+
+failures:
+    background::crash_after_dispatch_cannot_replay_or_consume_queue
+    lsp::tests::lsp_local_stdio_roundtrip
+    shell_terminal::tests::git_inspection_uses_real_repo_and_disables_fsmonitor
+    tools::tests::read_file_pdf_page
+    tools::tests::sandbox_isolates_shell_network_and_background_commands
+
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 320 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p accordcode --bin accordcode`

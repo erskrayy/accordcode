@@ -1,0 +1,23 @@
+ok 1 real authenticated Git branch
+ok 2 exact changed-file counts
+ok 3 unauthenticated Git status rejected
+ok 4 traversal rejected
+ok 5 clean path rejected
+ok 6 arbitrary command rejected
+ok 7 real staged unified diff with line numbers
+ok 8 local origin/main merge base comparison
+ok 9 Git index unchanged
+ok 10 real branch badge visible
+ok 11 actual desktop review lists five changed files
+ok 12 staged file diff rendered
+ok 13 working-tree diff rendered
+ok 14 local comparison shown in desktop
+ok 15 diff markup is literal text
+ok 16 large diff pagination available
+ok 17 bounded diff page rendering
+ok 18 file search filters
+ok 19 compact Git dialog stays within viewport
+ok 20 keyboard closes Git dialog
+ok 21 no unhandled UI errors
+ok 22 desktop review never changes index
+22 Git desktop checks passed

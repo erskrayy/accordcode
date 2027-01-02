@@ -1,0 +1,8 @@
+test_current_build_without_browser_rejected (test_browser_release_members.BrowserRelease.test_current_build_without_browser_rejected) ... ok
+test_legacy_and_new (test_browser_release_members.BrowserRelease.test_legacy_and_new) ... ok
+test_partial_or_unlisted_rejected (test_browser_release_members.BrowserRelease.test_partial_or_unlisted_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.007s
+
+OK

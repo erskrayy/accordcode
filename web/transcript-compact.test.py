@@ -29,7 +29,7 @@ def start(browser, width, height, touch=False, native=False):
             errors.append("Unexpected external request"); return req.abort()
         if path=="/app.js":
             return req.fulfill(content_type="application/javascript",
-                body="\n;".join((WEB/name).read_text() for name in ("language.js","settings.js","app.js")))
+                body="\n;".join((WEB/name).read_text() for name in ("language.js","settings.js","git.js","question.js","app.js")))
         if path in ("/","/index.html","/styles.css","/language.js","/settings.js"):
             return req.fulfill(path=WEB/("index.html" if path=="/" else path[1:]))
         if path=="/api/v1/desktop/preferences" and req.request.method=="PUT":

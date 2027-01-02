@@ -35,6 +35,8 @@ from native_rpc import (read_bootstrap, stop_process, openrouter_request,
                         VoiceSession, voice_event_script, VOICE_SETUP, install_voice_model)
 from update_check import check as check_release_update, update_instructions
 from release_client import TrustNotProvisioned
+from browser_support import BrowserEndpoint
+from browser_panel import BrowserPanel
 
 HOST_DIR = Path(__file__).resolve().parent
 PACKAGED_BIN = HOST_DIR.parent / "accordcode"
@@ -171,6 +173,10 @@ def settings(parent, origin, token, open_clients=None, new=False, on_changed=Non
         row_label.set_mnemonic_widget(widget)
         grid.attach(row_label, 0, row, 1, 1)
         grid.attach(widget, 1, row, 1, 1)
+    ua = native_class(Gtk.Label(label="AccordCode/0.0.1", xalign=0, selectable=True), "accord-muted")
+    ua.set_tooltip_text("Default API User-Agent, the real AccordCode identity. Existing explicit custom headers may override it.")
+    grid.attach(native_class(Gtk.Label(label="User-Agent", xalign=0), "accord-muted"), 0, len(fields), 1, 1)
+    grid.attach(ua, 1, len(fields), 1, 1)
 
     models_panel, models_body = native_section("MODELS")
     toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -497,6 +503,8 @@ class Desktop:
         self.full_grants = {}
         self.windows = {}
         self.client_windows = {}
+        self.browsers = {}
+        self.browser_endpoints = {}
         self.voice_sessions = {}
         self.voice_setup_active = False
         self.checking_update = False
@@ -505,7 +513,7 @@ class Desktop:
                                            Indicator.IndicatorCategory.APPLICATION_STATUS)
         menu = Gtk.Menu()
         for label, action in [("Show AccordCode", self.show), ("New window", self.new),
-                              ("Open project…", self.choose), ("Installed clients…", self.tray_clients),
+                              ("Open project…", self.choose), ("Browser", self.tray_browser), ("Installed clients…", self.tray_clients),
                               ("Check for updates", self.check_updates),
                               ("Quit", Gtk.main_quit)]:
             item = Gtk.MenuItem(label=label)
@@ -668,15 +676,45 @@ class Desktop:
         argv += ["--full-access"] if full_access else ["--sandbox", self.args.sandbox]
         if host_environment and self.args.sandbox == "workspace-write":
             argv.append("--host-environment")
-        proc = subprocess.Popen(argv,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
-                                env={k: v for k, v in os.environ.items() if k != "ACCORDCODE_API_TOKEN"})
+        old_endpoint = self.browser_endpoints.pop(folder, None)
+        if old_endpoint is not None:
+            old_endpoint.stop()
+        old_browser = self.browsers.pop(folder, None)
+        if old_browser is not None:
+            old_browser.window.destroy()
+        endpoint = None
+        try:
+            endpoint = BrowserEndpoint(
+                lambda request: self.dispatch_browser(folder, request),
+                GLib.idle_add,
+            )
+        except OSError:
+            # Browser automation may be unavailable in restricted container
+            # environments. Keep ordinary Desktop and manual browser usable.
+            pass
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ACCORDCODE_API_TOKEN", "ACCORDCODE_BROWSER_SOCKET")}
+        if endpoint is not None:
+            env["ACCORDCODE_BROWSER_SOCKET"] = endpoint.path
+        try:
+            proc = subprocess.Popen(argv,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, env=env)
+        except BaseException:
+            if endpoint is not None:
+                endpoint.stop()
+            raise
+        if endpoint is not None:
+            endpoint.pid = proc.pid
         try:
             url, token = read_bootstrap(proc.stdout)
             self.servers[folder] = proc, url, token, WebKit2.WebContext.new_ephemeral()
             self.host_grants[folder] = bool(host_environment and self.args.sandbox == "workspace-write")
             self.full_grants[folder] = bool(full_access)
+            if endpoint is not None:
+                self.browser_endpoints[folder] = endpoint
         except BaseException:
+            if endpoint is not None:
+                endpoint.stop()
             stop_process(proc)
             proc.stdout.close()
             raise
@@ -737,6 +775,56 @@ class Desktop:
             return
         settings(window, origin, token, None if new else lambda: self.clients(window),
                  new=new, on_changed=self.connections_changed)
+
+    def _browser_for(self, folder, parent):
+        panel = self.browsers.get(folder)
+        if panel is not None and not panel.closed:
+            panel.present()
+            return panel
+        def removed():
+            if self.browsers.get(folder) is panel:
+                self.browsers.pop(folder, None)
+        panel = BrowserPanel(parent, removed)
+        style_native(panel.window)
+        self.browsers[folder] = panel
+        return panel
+
+    def open_browser(self, window):
+        if window not in self.windows or not window.get_visible():
+            return False
+        try:
+            self._browser_for(self.windows[window], window)
+        except Exception:
+            error(window, "Cannot open the isolated browser. Check WebKitGTK support.")
+        return False
+
+    def tray_browser(self):
+        if self.windows:
+            window = next((w for w in self.windows if w.is_active()), next(reversed(self.windows)))
+            window.present()
+            self.open_browser(window)
+
+    def dispatch_browser(self, folder, request):
+        if not request.alive():
+            return False
+        # A browser belongs to this exact workspace server, never a different
+        # workspace, another browser, or a hidden session.
+        windows = [window for window, path in self.windows.items()
+                   if path == folder and window.get_visible()]
+        if not windows:
+            request.finish({"ok": False, "error": "Open the owning workspace before using its browser"})
+            return False
+        panel = self.browsers.get(folder)
+        try:
+            if (panel is None or panel.closed) and request.value["action"] == "navigate":
+                panel = self._browser_for(folder, next((w for w in windows if w.is_active()), windows[-1]))
+            if panel is None or panel.closed:
+                request.finish({"ok": False, "error": "Open the visible AccordCode browser first"})
+                return False
+            panel.dispatch(request)
+        except Exception:
+            request.finish({"ok": False, "error": "Isolated browser unavailable"})
+        return False
 
     def tray_clients(self):
         if self.windows:
@@ -1372,6 +1460,7 @@ class Desktop:
                        "accordcode://connections/chatgpt/usage": lambda: self.open_chatgpt_usage(window),
                        "accordcode://connections": lambda: self.connection_settings(window),
                        "accordcode://clients": lambda: self.clients(window),
+                       "accordcode://browser": lambda: self.open_browser(window),
                        "accordcode://project": lambda: self.choose(window)}
             callback = actions.get(uri.rstrip("/"))
             if callback:
@@ -1382,6 +1471,8 @@ class Desktop:
         if event.state & Gdk.ModifierType.CONTROL_MASK:
             action = {Gdk.KEY_N: lambda: self.new(self.windows[window]), Gdk.KEY_o: lambda: self.choose(window),
                       Gdk.KEY_w: window.close, Gdk.KEY_q: Gtk.main_quit,
+                      Gdk.KEY_b: lambda: self.open_browser(window),
+                      Gdk.KEY_B: lambda: self.open_browser(window),
                       Gdk.KEY_comma: lambda: self.open_settings(window)}.get(event.keyval)
             if action:
                 action()
@@ -1390,6 +1481,9 @@ class Desktop:
 
     def close(self, window, event):
         self.cancel_voice(window)
+        panel = self.browsers.get(self.windows.get(window))
+        if panel is not None and panel.parent is window:
+            panel.window.destroy()
         if len(self.windows) == 1:
             window.hide()
             return True
@@ -1397,12 +1491,20 @@ class Desktop:
         if folder not in self.windows.values():
             self.host_grants.pop(folder, None)
             self.full_grants.pop(folder, None)
+            endpoint = self.browser_endpoints.pop(folder, None)
+            if endpoint is not None:
+                endpoint.stop()
             proc, *_ = self.servers.pop(folder)
             stop_process(proc)
             proc.stdout.close()
         return False
 
     def stop(self):
+        for panel in list(self.browsers.values()):
+            panel.window.destroy()
+        for endpoint in list(self.browser_endpoints.values()):
+            endpoint.stop()
+        self.browser_endpoints.clear()
         for session in list(self.voice_sessions.values()):
             session.cancel()
         for session in list(self.voice_sessions.values()):

@@ -1,0 +1,9 @@
+test_bootstrap_digest_before_python_in_bash_and_fish (test_package_linux.PackageLinux.test_bootstrap_digest_before_python_in_bash_and_fish) ... ok
+test_dirty_and_interrupted_output (test_package_linux.PackageLinux.test_dirty_and_interrupted_output) ... ok
+test_exact_commit_reproducibility_and_offline (test_package_linux.PackageLinux.test_exact_commit_reproducibility_and_offline) ... ok
+test_wrong_owner_and_modified_artifact (test_package_linux.PackageLinux.test_wrong_owner_and_modified_artifact) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 1.364s
+
+OK

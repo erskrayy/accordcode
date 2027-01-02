@@ -1,0 +1,46 @@
+Chromium 159.0.8154.112
+ok 1 home offers only actual recent sessions
+ok 2 actual project belongs to home
+ok 3 compact expandable activity
+ok 4 compact measured token rate and total duration
+ok 5 plus menu contains real attachment and extension routes
+ok 6 plus Plan activates real read-only mode
+ok 7 small calculated cost not rounded to zero
+ok 8 exact locally measured input bytes
+ok 9 exact counts for nonterminating short percentage
+ok 10 exact history bytes coexist with token counts
+ok 11 permission menu keyboard focus
+ok 12 project menu retains actual path
+ok 13 inspector distinguishes calculated cost
+ok 14 settings render grouped preferences
+ok 15 marketplace renders real endpoint items
+ok 16 320 CSS pixel viewport fits
+ok 17 320 CSS pixel viewport chat stays usable
+ok 18 320px complete exact numeric count visible
+ok 19 400 CSS pixel viewport fits
+ok 20 400 CSS pixel viewport chat stays usable
+ok 21 400px complete exact numeric count visible
+ok 22 720 CSS pixel viewport fits
+ok 23 720 CSS pixel viewport chat stays usable
+ok 24 950 CSS pixel viewport fits
+ok 25 950 CSS pixel viewport chat stays usable
+ok 26 960 CSS pixel viewport fits
+ok 27 960 CSS pixel viewport chat stays usable
+ok 28 1280 CSS pixel viewport fits
+ok 29 1280 CSS pixel viewport chat stays usable
+ok 30 2048 CSS pixel viewport fits
+ok 31 2048 CSS pixel viewport chat stays usable
+ok 32 no unhandled JS errors or unexpected network requests
+ok 33 partial falls back to actual character rate
+ok 34 partial never invents usage percentage
+ok 35 partial local history count remains available
+ok 36 partial clean
+ok 37 legacy falls back to actual character rate
+ok 38 legacy never invents usage percentage
+ok 39 legacy local history count remains available
+ok 40 legacy clean
+ok 41 Russian home label
+ok 42 project is not translated
+ok 43 saved light theme
+ok 44 light Russian clean
+44 studio workspace checks passed

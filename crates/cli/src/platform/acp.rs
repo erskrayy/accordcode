@@ -169,6 +169,7 @@ fn spawn_prompt(state: Arc<AcpState>, id: Value, session_id: String, text: Strin
                     model: None,
                     connection_id: None,
                     budget: crate::agent::Budget::empty(),
+                    question_ui: false,
                 },
             )
             .await;

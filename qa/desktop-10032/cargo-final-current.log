@@ -1,0 +1,700 @@
+   Compiling accordcode v0.0.1 (<workspace>/accordcode/crates/cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.38s
+     Running unittests src/main.rs (<workspace>/target-integrated/debug/deps/accordcode-34d43cf1ae3a9ec5)
+
+running 329 tests
+test agent::linux_environment::tests::socket_status_never_claims_authentication ... ok
+test agent::tests::compact_keeps_tool_results_with_their_call ... ok
+test agent::tests::dollar_budget_rejects_non_finite_values ... ok
+test agent::linux_environment::tests::untrusted_workspace_does_not_probe_home_or_agent ... ok
+test agent::linux_environment::tests::distro_parsed_as_bounded_data_and_display_controls_removed ... ok
+test agent::linux_environment::tests::reports_metadata_but_no_key_material_or_config_or_environment_values ... ok
+test agent::tests::image_markers_load_png_and_keep_surrounding_text ... ok
+test agent::tests::manual_agent_keeps_parent_allowlist_and_sandbox ... ok
+test agent::tests::permission_policy_confirms_writes_only_in_confirmation_mode ... ok
+test agent::tests::mcp_requires_one_time_permission_even_in_auto_mode ... ok
+test agent::tests::recovered_command_is_blocked_even_with_new_timeout_or_id ... ok
+test agent::tests::recovered_host_ssh_effect_cannot_be_replayed_with_new_timeout ... ok
+test agent::tests::repeated_outputs_only_shrink_in_request ... ok
+test agent::tests::model_prompt_omits_skills_disabled_for_model_invocation ... ok
+test agent::tests::scout_only_accepts_bounded_plain_text ... ok
+test agent::tests::safe_auto_uses_workspace_preview_and_one_time_risky_approval ... ok
+test agent::tests::host_ssh_always_prompts_and_is_hidden_in_remote_or_plan ... ok
+test agent::tests::unavailable_tool_errors_explain_how_to_proceed ... ok
+test agent::tests::tool_arguments_must_be_json_objects ... ok
+test agent::tests::oversized_unicode_output_is_private_and_bounded ... ok
+test background::interrupted_task_can_be_reopened_once ... ok
+test background_requires_new_noninteractive_task ... ok
+test cli_tool_restrictions ... ok
+test background::clean_tasks_removes_terminal_tasks_and_keeps_running_tasks ... ok
+test background::failed_task_keeps_current_and_queued_prompts_for_resume ... ok
+test commands::command_palette_tests::agent_profiles_require_explicit_safe_names_and_tasks ... ok
+test commands::command_palette_tests::chat_hides_council_controls_and_duplicate_commands ... ok
+test commands::command_palette_tests::custom_commands_prioritize_project_and_expand_arguments ... ok
+test background::task_queue_and_worker_lifetime ... ok
+test commands::command_palette_tests::plugin_commands_and_agents_are_namespaced ... ok
+test commands::command_palette_tests::sessions_delete_requires_confirmation_and_removes_all_session_files ... ok
+test commands::command_palette_tests::portable_plugin_layouts ... ok
+test commands::command_palette_tests::skill_command_resolves_explicitly_disabled_skills_and_arguments ... ok
+test commands::new_alias_preserves_previous_session_semantics ... ok
+test commands::editor::tests::editor_guards ... ok
+test commands::plugins::lifecycle::tests::interrupted_cleanup_refuses_symlinks_and_retains_external_files ... ok
+test commands::plugins::lifecycle::tests::concurrent_installs_publish_one_complete_private_package ... ok
+test commands::plugins::lifecycle::tests::legacy_disable_file_is_supported_and_lock_blocks_changes ... ok
+test commands::plugins::lifecycle::tests::malformed_writes_and_unsafe_storage_leave_existing_data_intact ... ok
+test commands::plugins::lifecycle::tests::package_links_cannot_be_read_enabled_or_removed ... ok
+test commands::plugins::lifecycle::tests::readonly_package_directories_fail_before_hiding_the_plugin ... ok
+test commands::plugins::lifecycle::tests::recovery_cleans_only_reserved_transactions_and_never_exposes_partial_imports ... ok
+test commands::plugins::marketplace::tests::catalog_filters_unusable_components_and_pins_source ... ok
+test commands::plugins::marketplace::tests::live_marketplace ... ignored, live GitHub
+test commands::plugins::lifecycle::tests::removal_requires_matching_confirmation_and_current_revision ... ok
+test commands::plugins::remote::tests::bad_paths_corruption_and_duplicate_files_abort_staging ... ok
+test commands::plugins::remote::tests::catalog_sources_preserve_pins_and_reject_arbitrary_hosts_and_commands ... ok
+test commands::plugins::remote::tests::only_explicit_public_sources_are_remote ... ok
+test commands::plugins::remote::tests::selected_folder_keeps_markdown_and_manifest_but_no_links_or_scripts ... ok
+test agent::linux_environment::tests::desktop_path_restoration_and_ssh_grant_are_distinct ... ok
+test commands::plugins::tests::plugin_import_rejects_escapes_ambiguous_names_and_executable_only_packages ... ok
+test commands::plugins::tests::shared_marketplace_root_only_imports_selected_components ... ok
+test commands::plugins::tests::marketplace_install_and_toggle_are_shared_by_all_consumers ... ok
+test agent::tests::prompt_hook_reads_json_and_can_block ... ok
+test config::tests::directory_trust_matches_children_and_persists ... ok
+test connections::desktop_key_is_one_bounded_secret ... ok
+test agent::tests::hook_handles_large_stderr_and_stop_input ... ok
+test config::tests::scoped_preferences_require_trust_and_never_leak_to_user_settings ... ok
+test connections::tests::connection_help_includes_backup_and_restore ... ok
+test connections::tests::backup_and_restore_commands_use_metadata_only_storage ... ok
+test connections::tests::backup_command_preserves_non_utf8_paths ... ok
+test file_search::tests::globstar_matches_only_complete_components ... ok
+test fallback_requires_one_id_and_print ... ok
+test host_ssh::tests::aliases_are_literal_and_no_config_values_or_identity_files_are_read ... ok
+test host_ssh::tests::fixed_argv_and_environment_no_local_shell_or_agent_forwarding ... ok
+test host_ssh::tests::rejects_option_injection_extra_fields_and_privilege_escalation ... ok
+test isolated_task_arguments ... ok
+test launch_permission_modes ... ok
+test lsp::tests::lsp_rejects_oversized_frames ... ok
+test mcp::tests::config_defaults_validation_and_private_storage ... ok
+test mcp::tests::configuration_rejects_links_unsafe_permissions_and_traversal ... ok
+test mcp::tests::health_never_executes_and_disabled_servers_cannot_run ... ok
+test mcp::tests::configuration_revisions_confirmation_and_failure_preserve_previous_document ... ok
+test mcp::tests::pinned_directory_cannot_follow_a_replaced_storage_path ... ok
+test mcp::tests::sandboxed_stdio_fixture ... ignored, requires Linux Bubblewrap with working nested namespaces
+test mcp::tests::simultaneous_configuration_edits_cannot_overwrite_a_newer_revision ... ok
+test memory::tests::loads_global_parent_and_current_files_in_order ... ok
+test memory::tests::skips_directories_and_empty_files ... ok
+test memory::tests::truncates_oversized_files_and_stops_at_total_cap ... ok
+test models::context_window_tests::selected_model_limit_and_fallback_are_connection_scoped ... ok
+test commands::command_palette_tests::untracked_preview_is_bounded_and_stays_in_workspace ... ok
+test platform::extensions::tests::desktop_import_remains_disabled_and_does_not_copy_executable ... ok
+test platform::extensions::tests::draft_is_tool_free_and_bound_to_selected_api_model ... ok
+test platform::extensions::tests::hook_metadata_and_stale_index ... ok
+test platform::extensions::tests::strict_payloads_and_lock ... ok
+test platform::extensions::tests::usage_totals_separate_unknown_cost_and_estimated_counts ... ok
+test agent::tests::full_ask_routine_actions_are_scoped_and_risky_actions_still_prompt ... ok
+test platform::harness::tests::desktop_cannot_enable_harnesses ... ok
+test platform::harness::tests::install_error_outcome_is_fixed_and_cannot_claim_success ... ok
+test commands::review_scopes_and_bounds_git_input ... ok
+test platform::harness::tests::native_login_handoffs_allow_browser_round_trip_but_stay_bounded ... ok
+test platform::harness::tests::poll_drains_bounded_queue_and_closed ... ok
+test platform::harness::tests::strict_input_and_consumable_frames ... ok
+test commands::review_local_pr_ignores_dirty_checkout ... ok
+test platform::remote::tests::rejects_non_loopback_http_remote_url ... ok
+test mcp::tests::actual_stdio_initialize_paginate_and_call ... ok
+test commands::command_palette_tests::project_search_returns_literal_matches_and_validates_query ... ok
+test platform::remote::tests::remote_sse_decodes_unicode_at_every_byte_boundary ... ok
+test native_browser::tests::strict_actions ... ok
+test platform::runner::tests::approval_is_exact_once_and_cancellation_rejects_late_reply ... ok
+test platform::runner::tests::concurrent_broadcasts_follow_replay_sequence ... ok
+test platform::server::connection_edit_tests::discovery_diagnostics_do_not_forward_untrusted_message ... ok
+test platform::server::connection_edit_tests::edit_form_key_origin_and_validation ... ok
+test platform::remote::tests::remote_prompt_returns_failure_and_cancellation_to_cli ... ok
+test platform::server::full_access_launch_tests::full_access_requires_owner_launch_flag_and_is_order_independent ... ok
+test platform::server::connection_edit_tests::preview_stored_credentials_are_bound_to_exact_saved_endpoint_and_protocol ... ok
+test platform::workspace::git_view::tests::immediate_same_size_edits_are_not_lost ... ok
+test platform::workspace::git_view::tests::nul_stats_rename_and_binary ... ok
+AccordCode update refused: [Errno 2] No such file or directory: '/tmp/.tmpnIc5y2/manifest.json.sig'
+test platform::workspace::git_view::tests::packed_refs_rename_and_sensitive_paths ... ok
+test mcp::tests::malformed_oversized_and_cancellation ... ok
+test platform::workspace::git_view::tests::unborn_and_filtered_repo_fail_closed ... ok
+test pricing::tests::builtin_prices_cover_official_providers ... ok
+test pricing::tests::config_overrides_and_cost_formatting ... ok
+test pricing::tests::deepseek_prices_switch_between_off_peak_and_peak ... ok
+test question::tests::bounded_and_unique_question_fields ... ok
+test question::tests::exactly_one_answer_wrong_run_and_invalid_input_preserve_pending ... ok
+test platform::harness::tests::installer_job_confirmation_and_cancel ... ok
+test platform::remote::tests::remote_sse_rejects_bad_or_oversized_frames_without_delivery ... ok
+test question::tests::two_simultaneous_answers_can_only_consume_one_ticket ... ok
+test routine::tests::only_direct_literal_inspections_in_project ... ok
+test sandbox_launch_options ... ok
+test session::tests::append_only_events_reload_export_fork_and_torn_tail ... ok
+test session::tests::byte_count_exact_and_price_calculation_refuses_unknown_cache_breakdown ... ok
+test session::tests::context_display_estimates_when_usage_is_missing_or_model_changes ... ok
+test session::tests::context_usage_tracks_latest_chat_and_rewind ... ok
+test session::tests::delete_archived_protects_open_sessions_and_preserves_neighbors ... ok
+test session::tests::delete_archived_recovers_pending_partial_delete_without_reusing_id ... ok
+test session::tests::delete_archived_rejects_foreign_files_and_symlinks ... ok
+test session::tests::ephemeral_and_duplicate_sessions_do_not_write_history ... ok
+test session::tests::human_tokens_abbreviates_large_counts ... ok
+test session::tests::incomplete_snapshot_preserves_binary_files_on_restore ... ok
+test question::tests::free_text_and_cancel_have_no_implicit_choice ... ok
+test session::tests::latest_assistant_text_skips_empty_and_user_messages ... ok
+test session::tests::legacy_council_events_replay_into_single_clean_phase ... ok
+test session::tests::interrupted_batch_repairs_only_missing_ids_once ... ok
+test session::tests::legacy_council_is_readable_and_exportable_without_execution ... ok
+test session::tests::markdown_export_is_private_and_never_overwrites ... ok
+test session::tests::metrics_text_uses_ttft_and_omits_output_tokens ... ok
+test session::tests::old_metrics_without_connection_are_not_used_for_context ... ok
+test session::tests::old_tool_results_default_to_unknown_duration ... ok
+test session::tests::public_metric_only_reports_known_counts_and_provenance ... ok
+test session::tests::separate_stream_rates_are_observed_and_provider_scoped ... ok
+test session::tests::session_public_aggregates_never_include_partial_estimates ... ok
+test session::tests::speed_label_distinguishes_ttft_and_estimated_tokens ... ok
+test session::tests::usage_cost_computes_from_per_million_prices ... ok
+test session::tests::snapshot_restore_rejects_symlink_before_deleting_files ... ok
+test session_launch_flags ... ok
+test shell_env::tests::capture_discards_startup_noise_and_credentials ... ok
+test shell_env::tests::socket_requires_real_owned_socket ... ok
+test session::tests::workspace_snapshots_restore_code_and_dialog_rewind_truncates_history ... ok
+test shell_terminal::tests::fragmented_unicode_stays_on_its_own_stream ... ok
+test shell_terminal::tests::full_output_log_is_private_and_context_is_capped ... ok
+test shell_terminal::tests::public_ca_mounts_include_arch_symlink_destination_read_only ... ok
+test shell_terminal::tests::quote_preserves_apostrophes ... ok
+usage: accordcode update [-h] [--target TARGET] [--manifest MANIFEST]
+                         [--binary BINARY] [--json] [--check | --apply]
+accordcode update: error: unrecognized arguments: --source .
+test platform::workspace::git_view::tests::real_status_staged_working_untracked_deleted_and_large_diff ... ok
+test question::tests::expires_and_stops_run ... ok
+test shell_terminal::tests::ssh_agent_fixture_only_reaches_authorized_shell ... ok
+test skills::management::tests::confirmed_removal_preserves_resources_and_rejects_stale_content ... ok
+test skills::management::tests::replacing_workspace_root_with_symlink_cannot_redirect_confirmed_deletion ... ok
+test skills::tests::discovery_precedence_and_symlinks ... ok
+test skills::tests::multiline_and_control_characters ... ok
+test skills::tests::parses_and_rejects_invalid_frontmatter ... ok
+test terminal::context_status_tests::context_requires_provider_usage_and_limit ... ok
+test stdin_print_input ... ok
+test terminal::json_schema_options ... ok
+test terminal::print_formats_and_stream_privacy ... ok
+test terminal_input::tests::ctrl_c_after_escape_is_not_swallowed ... ok
+test terminal_input::tests::flushes_lone_escape_and_parses_utf8 ... ok
+test terminal_input::tests::interrupted_sequences_cannot_swallow_interrupt ... ok
+test terminal_input::tests::invalid_utf8_does_not_block_following_input ... ok
+test terminal_input::tests::parses_bracketed_paste_and_sgr_mouse ... ok
+test terminal_input::tests::parses_ctrl_shift_v_from_kitty_and_modify_other_keys ... ok
+test terminal_input::tests::parses_kitty_shift_enter_and_ctrl_shift_c ... ok
+test terminal_input::tests::parses_modify_other_keys_shift_enter_split_across_reads ... ok
+test terminal_input::tests::parses_shift_tab_from_csi_z ... ok
+test terminal_input::tests::parses_split_mouse_click_and_shift_drag ... ok
+test terminal_input::tests::paste_preserves_split_escape_after_timeout ... ok
+test tool_denials_take_priority_in_any_order ... ok
+test tools::full_access_security_tests::full_access_absolute_path_is_not_workspace_scoped_but_plan_is ... ok
+test tools::full_access_security_tests::obvious_privilege_escalation_is_denied_before_approval ... ok
+test tools::tests::absolute_and_relative_patch_names_share_staged_file ... ok
+test tools::tests::apply_patch_checks_entire_batch_before_writing ... ok
+test shell_terminal::tests::real_pty_and_non_pty_mode ... ok
+test terminal::json_schema_response ... ok
+usage: accordcode update [-h] [--target TARGET] [--manifest MANIFEST]
+                         [--binary BINARY] [--json] [--check | --apply]
+
+options:
+  -h, --help           show this help message and exit
+  --target TARGET
+  --manifest MANIFEST
+  --binary BINARY
+  --json
+  --check
+  --apply, --update
+test platform::update::tests::rejects_digest_only_and_untrusted_arguments ... ok
+test tools::tests::bash_background_is_turn_local_and_collects_once ... ok
+test shell_terminal::tests::interactive_read_write_wait_cross_turn_scope_and_cancel ... ok
+test tools::tests::bash_hides_host_runtime_sockets ... ok
+test tools::tests::cancelled_tool_does_not_write ... ok
+test tools::tests::checked_text_write_refuses_raced_existing_link_and_changed_content ... ok
+test tools::tests::deny_rules_match_absolute_relative_and_move_destination ... ok
+test tools::tests::destructive_command_detection_covers_deletion_and_safe_commands ... ok
+test tools::tests::edit_file_creates_new_file_and_requires_empty_old_string_for_creation ... ok
+test tools::tests::edit_rejects_escape_and_symlink ... ok
+test tools::tests::bash_timeout_covers_inherited_output_pipes ... ok
+test tools::tests::lsp_supports_diagnostics_and_navigation ... ok
+test tools::tests::permission_wildcards_handle_unicode_and_repeated_stars ... ok
+test tools::tests::read_file_image_is_scoped_and_keeps_bytes_out_of_text ... ok
+test tools::tests::read_file_notebook_pages_sources_and_preserves_raw_access ... ok
+test tools::tests::read_file_pages_and_reports_actual_end ... ok
+test tools::tests::read_file_ranges_edit_exact_and_miss_report ... ok
+test tools::tests::rejects_system_workspace_roots ... ok
+test tools::tests::glob_grep_todo_and_read_only_mode ... ok
+test tools::tests::search_ignores_gitignore_secrets_and_symlinks_with_native_and_rg ... ok
+test tools::tests::bash_workspace_mount_is_writable_and_neighbors_are_not ... ok
+test tools::tests::strict_terminal_schema_validates_before_approval ... ok
+test tools::tests::write_delete_and_move_file_operations ... ok
+test tools::tests::write_tool_permissions_and_descriptions ... ok
+test tools::tests::write_tools_reject_escapes_symlinks_and_traversal ... ok
+test tools::web_search_tests::formats_valid_results_and_rejects_invalid_response ... ok
+test tools::web_search_tests::search_is_registered ... ok
+test tools::web_search_tests::skips_invalid_search_results_before_applying_limit ... ok
+test tui::attachment_render_tests::sent_images_hide_paths_and_keep_numbering ... ok
+test tui::attachment_render_tests::unfinished_image_marker_stays_visible ... ok
+test tui::tests::access_modes_cycle_and_build_prompts ... ok
+test tui::tests::action_errors_and_file_types_survive_folding ... ok
+test tools::tests::sandbox_checks_native_tools_and_additional_roots ... ok
+test tui::tests::attached_images_have_short_labels_and_backspace_removes_one ... ok
+test tui::tests::base64_and_selection_text_work_on_logical_lines ... ok
+test tui::tests::chat_palette_filters_prefixes_and_exact_commands ... ok
+test tui::tests::archive_hides_sessions_without_losing_metadata_or_history ... ok
+test tui::tests::clear_command_preserves_paused_queue_from_chat_and_council ... ok
+test platform::remote::tests::remote_errors_do_not_echo_authorization_or_retry_mutations ... ok
+test tui::tests::clear_shortcut_preserves_paused_queue_until_explicit_discard ... ok
+test tools::tests::strict_data_tools_pagination_and_ambiguous_edits ... ok
+test tui::tests::clicking_arrows_expands_and_collapses_reasoning_and_tool_blocks ... ok
+test tui::tests::collect_streams_reasoning_metrics_and_tool_events_into_transcript ... ok
+test tui::tests::clicking_permission_palette_and_mode_buttons_works ... ok
+test tui::tests::clicking_context_opens_reported_usage ... ok
+test tui::tests::copy_command_reports_absent_reply_and_appears_in_palette ... ok
+test tui::tests::council_failed_start_preserves_both_editors ... ok
+test tui::tests::council_keys_leave_chat_history_and_draft_intact ... ok
+test tui::tests::council_multiline_input_preserves_pasted_lines ... ok
+test tui::tests::council_output_explains_cancelled_run_and_shows_last_plan ... ok
+test tui::tests::ctrl_c_interrupts_waiting_input_and_preserves_other_events ... ok
+test tui::tests::council_progress_identifies_active_and_completed_phases ... ok
+test tui::tests::council_workspace_shows_four_agents_and_output ... ok
+test tui::tests::council_transcript_shows_reasoning_and_collapsible_tools ... ok
+test tui::tests::ctrl_c_quits_with_draft_or_dialog_and_cancels_running_response ... ok
+test tui::tests::diff_panel_selects_files_with_keyboard ... ok
+test tui::tests::empty_chat_shows_mascot_without_welcome_block ... ok
+test tui::tests::custom_command_palette_and_queue_use_expanded_prompt ... ok
+test tui::tests::footer_cost_requires_provider_prices_and_complete_usage ... ok
+test tui::tests::failed_queued_request_returns_ahead_of_remaining_queue_and_preserves_draft ... ok
+test tui::tests::graphemes_preserve_mouse_and_wrap_positions ... ok
+test tui::tests::failed_request_does_not_grow_full_queue_on_repeated_retry ... ok
+test tui::tests::footer_shows_session_spend_and_status_reports_it ... ok
+test tui::tests::help_scrolls_on_small_terminals_and_resets_when_reopened ... ok
+test tui::tests::inline_code_and_wide_characters_wrap_to_width ... ok
+test tools::tests::bash_truncates_and_cancellation_kills_process_group ... ok
+test tui::tests::failed_request_keeps_queue_edit_target ... ok
+test tui::tests::incomplete_snapshot_warns_about_rewind ... ok
+test tui::tests::image_attachment_is_atomic_when_input_is_full ... ok
+test tui::tests::invalid_queue_edit_keeps_text_for_correction ... ok
+test tui::tests::invalid_queue_prompt_preserves_order_draft_and_history ... ok
+test tui::tests::memory_errors_preserve_existing_content_and_editor ... ok
+test tui::tests::metrics_and_command_output_render_cleanly ... ok
+test tui::tests::metrics_click_preserves_draft_behind_history ... ok
+test tui::tests::mouse_selection_uses_logical_lines_and_commands_mutate_session ... ok
+test tui::tests::model_picker_filters_by_provider_and_model ... ok
+test tui::tests::narrow_dialogs_keep_actions_and_dismissal ... ok
+test tui::tests::paste_targets_the_active_editor_and_respects_dialogs ... ok
+test tui::tests::queue_click_edits_without_overwriting_draft ... ok
+test tui::tests::queue_command_replaces_and_removes_individual_messages ... ok
+test tui::tests::queued_autocontinuation_pauses_when_queue_command_is_being_edited ... ok
+test tui::tests::narrow_queue_rows_fit_and_expose_removal ... ok
+test tui::tests::mouse_selection_covers_header_footer_and_clickable_rows ... ok
+test tui::tests::queued_autocontinuation_preserves_a_regular_draft ... ok
+test tui::tests::queued_autocontinuation_preserves_history_draft ... ok
+test tui::tests::relative_time_and_fuzzy_matching_work ... ok
+test tui::tests::reminder_messages_render_inline_code_and_fences ... ok
+test tui::tests::queued_messages_pause_on_error_and_can_be_discarded ... ok
+test tui::tests::reasoning_command_and_footer_show_actual_fallback ... ok
+test tui::tests::queued_message_previews_hide_image_paths ... ok
+test tui::tests::reasoning_headers_do_not_invent_token_counts ... ok
+test tui::tests::session_browser_archive_restore_controls ... ok
+test tui::tests::session_names_and_pins_survive_reload ... ok
+test tui::tests::resumed_session_restores_its_prompt_history ... ok
+test platform::remote::tests::reconnect_resumes_from_last_event_id ... ok
+test tui::tests::session_picker_filters_previews_and_resumes ... ok
+test tui::tests::streaming_character_count_is_cumulative_across_small_chunks ... ok
+test tui::tests::session_preview_shows_spend_and_council_phases ... ok
+test tui::tests::sidebar_selects_saved_session_and_preserves_chat_draft ... ok
+test tui::tests::user_messages_render_full_width_background ... ok
+test tui::tests::wraps_text_at_words_and_keeps_prefix_space ... ok
+test tui::tui_layout::tests::keeps_short_text_and_handles_long_paths ... ok
+test tui::tui_layout::tests::responsive_hints_drop_low_priority_items_at_narrow_widths ... ok
+test tui::tui_layout::tests::truncates_by_display_width_without_splitting_utf8 ... ok
+test tui_connections::advanced_tests::advanced_fields_toggle_by_mouse_and_keyboard_without_losing_values ... ok
+test tui_connections::advanced_tests::narrow_connection_hints_keep_complete_actions ... ok
+test tui::tests::sidebar_toggle_preserves_draft_and_handles_small_screens ... ok
+test tui_input::tests::attachment_highlight_wraps_and_excludes_plain_text ... ok
+test tui_input::tests::edit_and_move_cursor_at_char_boundaries ... ok
+test tui::tests::sidebar_keeps_cursor_in_chat_composer ... ok
+test tui_input::tests::graphemes_are_atomic_at_wrap_and_delete ... ok
+test tui_input::tests::image_labels_keep_paths_and_delete_atomically ... ok
+test tui_input::tests::navigation_preserves_attachment_with_spaces ... ok
+test tui_input::tests::paste_filters_controls_and_respects_limit ... ok
+test tui_input::tests::paste_preserves_cr_and_crlf_line_breaks_with_byte_limit ... ok
+test tui_input::tests::visual_layout_wraps_and_tracks_cursor ... ok
+test tui::tests::sidebar_wheel_does_not_scroll_chat_and_active_reply_blocks_switch ... ok
+test tui_input::tests::word_and_line_shortcuts ... ok
+test tui_theme::accepts_extended_shortcuts_and_formats_labels ... ok
+test tui_theme::custom_ui_maps_colors_and_preserves_interrupt ... ok
+test tui_theme::preserves_distinct_theme_colors ... ok
+test tui_theme::palettes_have_readable_surfaces ... ok
+test tui_theme::rejects_reserved_and_conflicting_shortcuts ... ok
+test web_fetch::tests::accepts_text_and_rejects_binary ... ok
+test web_fetch::tests::rejects_internal_addresses ... ok
+test web_fetch::tests::validates_urls ... ok
+test web_fetch::tests::inert_markdown_conversion ... ok
+test tui::tests::usage_distinguishes_reported_and_estimated_tokens ... ok
+test workspace_tools::tests::batch_denies_entire_request_not_just_one_file ... ok
+test workspace_tools::tests::batch_actual_dispatch_numbered_pages_and_partial_errors ... ok
+test workspace_tools::tests::file_stat_exact_hash_binary_metadata_and_limit ... ok
+test workspace_tools::tests::bounded_batch_and_no_notebook_output ... ok
+test workspace_tools::tests::git_denies_includes_filters_paths_and_non_file_diff ... ok
+test workspace_tools::tests::outline_actual_dispatch_and_continuation ... ok
+test workspace_tools::tests::project_scope_secret_symlink_hardlink_cancellation ... ok
+test web_fetch::tests::retrieves_text_and_rejects_private_destinations ... ok
+test web_fetch::tests::redirect_destination_is_returned_for_independent_validation ... ok
+test workspace_tools::tests::regex_actual_dispatch_respects_case_glob_ignores_and_read_denies ... ok
+test tui::tests::trust_prompt_accept_saves_directory_and_decline_quits ... ok
+test workspace_tools::tests::real_git_fixed_argv_on_owned_fixture_status_summary_diff_and_history ... ok
+test platform::harness::tests::actual_manager_and_private_pty_fixture ... ok
+test workspace_tools::tests::schema_rejects_malformed_or_effectful_arguments ... ok
+test workspace_tools::tests::git_real_dispatch_sandbox_success_or_explicit_fail_closed ... ok
+test tools::tests::bash_background_stops_when_turn_ends ... ok
+test agent::tests::hook_timeout_kills_children ... ok
+
+test result: ok. 327 passed; 0 failed; 2 ignored; 0 measured; 5 filtered out; finished in 1.45s
+
+     Running tests/background.rs (<workspace>/target-integrated/debug/deps/background-eee64dbf9aeedc88)
+
+running 2 tests
+test task_help_lists_public_operations_without_creating_storage ... ok
+test retry_without_a_connection_keeps_prompt_workspace_and_log ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/core_loopback.rs (<workspace>/target-integrated/debug/deps/core_loopback-cb89af57279d5d84)
+
+running 1 test
+test detached_retry_scout_and_council ... ignored, requires Linux bubblewrap, python3, timeout and /usr/bin/secret-tool mount point
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/extensions_backend.rs (<workspace>/target-integrated/debug/deps/extensions_backend-43933787885943a6)
+
+running 10 tests
+test explicit_mcp_probe_lists_tools_only_after_owner_request ... ignored, requires Linux Bubblewrap with working nested namespaces and Python 3
+test concurrent_plugin_install_and_mcp_updates_do_not_publish_partial_state ... ok
+test skill_deletion_never_follows_a_replaced_symlink_or_hardlink ... ok
+test standalone_skill_delete_checks_identity_revision_and_preserves_resources ... ok
+test malicious_plugin_manifests_and_symlinks_cannot_escape_import_or_removal ... ok
+test interrupted_plugin_transactions_recover_and_unsafe_storage_fails_closed ... ok
+test mcp_configuration_health_and_confirmed_removal_are_durable_and_passive ... ok
+test every_standalone_skill_root_supports_safe_concurrent_deletion ... ok
+test plugin_lifecycle_requires_confirmation_and_never_executes_imported_code ... ok
+test all_extension_management_routes_require_owner_and_restricted_servers_cannot_mutate ... ok
+
+test result: ok. 9 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/platform_extensions.rs (<workspace>/target-integrated/debug/deps/platform_extensions-e0bf5e399a45064c)
+
+running 2 tests
+test desktop_extension_mutations_are_disabled_in_read_only_workspace ... ok
+test desktop_extensions_and_usage_are_real_and_admin_only ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/platform_server.rs (<workspace>/target-integrated/debug/deps/platform_server-6cca707604c76378)
+
+running 1 test
+test server_health_auth_web_devices_and_limits ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+     Running tests/providers.rs (<workspace>/target-integrated/debug/deps/providers-861e428678ecdcd9)
+
+running 5 tests
+test discovery_does_not_run_clients_or_trust_project_executables ... ok
+test credentials_paths_flags_and_invalid_resumes_are_rejected_before_launch ... ok
+test native_launch_approvals_deltas_usage_and_explicit_resume ... ok
+test cancellation_timeout_and_stale_decisions_interrupt_the_right_client ... ok
+test malformed_truncated_and_hung_clients_do_not_replay ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.14s
+
+     Running unittests src/lib.rs (<workspace>/target-integrated/debug/deps/accordcode_claude_bridge-39bb695ac855993d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/council_session.rs (<workspace>/target-integrated/debug/deps/council_session-f5b3cc2ac027dbc7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/lifecycle.rs (<workspace>/target-integrated/debug/deps/lifecycle-a75d57a001f99f14)
+
+running 6 tests
+test inherited_terminal_foreground_and_attributes_are_restored ... ignored, explicit opt-in: requires a controlling terminal
+test installed_claude_uses_gateway_native_read_instructions_skills_and_hooks ... ignored, explicit opt-in: starts the separately installed Claude with only mock upstream and temporary config
+test failed_launch_and_reserved_settings_do_not_leave_gateway_running ... ok
+test child_process_environment_is_scoped_settings_private_and_resources_are_removed ... ok
+test dropping_run_future_stops_child_and_gateway ... ok
+test cancellation_reaps_child_kills_descendants_and_cleans_private_settings ... ok
+
+test result: ok. 4 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.05s
+
+     Running unittests src/lib.rs (<workspace>/target-integrated/debug/deps/accordcode_connections-d9d2f376ff5016c0)
+
+running 4 tests
+test store::tests::lock_open_detects_regular_file_replacement ... ok
+test store::tests::backup_finalizer_cleans_up_after_post_link_error ... ok
+test store::tests::restore_rechecks_parent_symlinks_after_read ... ok
+test secrets::tests::helper_uses_pipes_and_redacts_errors ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/storage.rs (<workspace>/target-integrated/debug/deps/storage-0f2d44833d7ed9f2)
+
+running 32 tests
+test backup_rejects_fifo_parent_without_blocking ... ok
+test conditional_connection_edit_keeps_key_and_rejects_stale_updates ... ok
+test chatgpt_host_identifier_is_stable_across_reopen_and_never_follows_a_symlink ... ok
+test delete_observes_leases_from_other_store_instances ... ok
+test corrupt_unknown_versions_and_live_cleanup_references_are_not_overwritten ... ok
+test basic_refresh_keeps_extended_metadata_only_for_unchanged_models ... ok
+test failed_rotation_keeps_the_original_key ... ok
+test chatgpt_registration_records_are_scoped_nonexportable_and_unusable_as_api_keys ... ok
+test metadata_backup_rejects_symlinks_and_invalid_documents ... ok
+test catalog_is_atomic_survives_restart_and_invalidates_on_endpoint_change ... ok
+test cleanup_failures_are_explicit_and_survive_restart ... ok
+test metadata_backup_preserves_cleanup_and_restore_target ... ok
+test metadata_backup_rejects_custom_headers ... ok
+test legacy_user_agent_metadata_remains_backup_compatible ... ok
+test metadata_failure_after_key_write_recovers_using_the_journal ... ok
+test metadata_backup_round_trip_needs_rekey ... ok
+test metadata_write_failure_preserves_the_previous_file_and_does_not_write_keys ... ok
+test missing_and_unavailable_keys_do_not_break_metadata_edits ... ok
+test edits_rotation_and_active_tasks_keep_independent_snapshots ... ok
+test references_cannot_be_shared_or_changed_without_a_new_key ... ok
+test restore_observes_leases_from_other_store_instances ... ok
+test restore_rejects_fifo_without_blocking ... ok
+test multiple_sessions_share_storage_and_private_files_are_required ... ok
+test independent_connections_restart_defaults_and_redaction ... ok
+test restore_rejects_a_symlinked_parent_directory ... ok
+test sign_out_detaches_key_before_failed_cleanup_and_keeps_inflight_snapshot ... ok
+test unavailable_store_never_persists_plaintext_and_partial_writes_are_recoverable ... ok
+test preview_skips_conflicts_rejects_stale_targets_and_isolates_shared_vault ... ok
+test validates_urls_models_protocols_profiles_and_keys_without_echoing_inputs ... ok
+test selected_connection_survives_restart_and_clears_on_delete ... ok
+test overrides_survive_restart_and_merge_without_crossing_connections ... ok
+test chatgpt_refresh_lock_serializes_only_the_same_registration_across_instances ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running unittests src/lib.rs (<workspace>/target-integrated/debug/deps/accordcode_council-c3d15fef1f03b21c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/persistence.rs (<workspace>/target-integrated/debug/deps/persistence-9f013c9c1ce6279b)
+
+running 2 tests
+test restores_uncertain_and_confirmed_handoffs_with_the_same_id ... ok
+test saves_checkpoint_and_rejects_bad_version_after_reopening ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rounds.rs (<workspace>/target-integrated/debug/deps/rounds-a010860620207655)
+
+running 4 tests
+test live_deltas_precede_committed_answers ... ok
+test parallel_stages_pause_on_leader_failure_and_resume_from_checkpoint ... ok
+test cancel_drops_every_active_request ... ok
+test deadline_drops_pending_requests ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (<workspace>/target-integrated/debug/deps/accordcode_domain-29d6f50e0dbed22e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contracts.rs (<workspace>/target-integrated/debug/deps/contracts-167db473d6bfb62b)
+
+running 5 tests
+test cancellation_is_shared_and_a_bad_request_is_rejected ... ok
+test council_rejects_duplicate_members_and_an_external_leader ... ok
+test identifiers_reject_paths_at_the_json_boundary ... ok
+test connection_json_contains_a_reference_and_defaults_the_client_profile ... ok
+test stream_json_preserves_tool_fragments_finish_and_errors ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (<workspace>/target-integrated/debug/deps/accordcode_gateway-0f86f418accd96a4)
+
+running 50 tests
+test anthropic::tests::explicit_terminal_output_count_including_zero_is_authoritative ... ok
+test anthropic::tests::absent_final_output_usage_never_reuses_start_or_intermediate_count ... ok
+test headers::tests::compatibility_profiles_keep_accordcode_identity_and_custom_overrides ... ok
+test headers::tests::records_redacted_effective_headers_of_last_request ... ok
+test headers::tests::retired_labels_are_inert_but_genuine_custom_headers_are_preserved ... ok
+test deepseek_replay::tests::alternate_reasoning_shape_never_exposes_raw_text_or_fakes_a_receipt ... ok
+test deepseek_replay::tests::owner_preview_is_opt_in_exact_and_blocks_split_credentials ... ok
+test deepseek_replay::tests::preview_does_not_change_exact_same_turn_replay ... ok
+test deepseek_replay::tests::exact_live_reasoning_replayed_only_in_assistant_wire_body ... ok
+test openai_responses::plan_tests::plan_body_excludes_preview_forbidden_fields_and_namespaces_tools ... ok
+test oauth::tests::headless_code_is_bound_to_verifier_and_invalid_input_stays_local ... ok
+test openai_responses::plan_tests::plan_sse_namespaced_tools_and_completed_event ... ok
+test deepseek_replay::tests::invalid_partial_oversized_or_credential_echo_traces_fail_closed ... ok
+test openai_responses::plan_tests::plan_stream_rejects_incomplete_unauthorized_namespace_and_quota_failure ... ok
+test deepseek_replay::tests::missing_or_modified_history_falls_back_without_any_replay ... ok
+test probe::tests::model_endpoints_try_base_then_root_v1 ... ok
+test private::tests::private_stream_checks_across_text_blocks_and_omits_sensitive_payloads ... ok
+test probe::tests::parses_model_context_limits_safely ... ok
+test probe::tests::parses_data_and_models_formats_and_free_pricing ... ok
+test probe::tests::catalog_requires_explicit_units_and_keeps_unknowns ... ok
+test probe::tests::plan_failures_distinguish_auth_quota_and_temporary_unavailability ... ok
+test probe::tests::plan_catalog_only_exposes_visible_slugs_in_provider_order ... ok
+test deepseek_replay::tests::provider_model_account_and_scope_changes_never_receive_old_reasoning ... ok
+test probe::tests::plan_profile_cannot_change_origin_or_headers ... ok
+test siwc::tests::scope_and_refresh_replacement_are_atomic_and_account_isolated ... ok
+test siwc::tests::validates_discovery_origin_and_encodes_form ... ok
+test siwc::tests::rejects_wrong_state_duplicate_keys_denial_and_wrong_registration ... ok
+test deepseek_replay::tests::reasoning_replay_budget_is_bounded_across_many_successful_calls ... ok
+test probe::tests::discovery_redacts_custom_headers_and_preserves_anthropic_version ... ok
+test sse::tests::every_byte_split_multiline_bom_and_crlf ... ok
+test transport::tests::anthropic_stream_emits_thinking_and_ignores_signature_delta ... ok
+test transport::tests::chat_and_responses_usage_preserve_cached_input_tokens_and_reasoning ... ok
+test transport::tests::arguments_before_identity_and_nested_duplicates ... ok
+test transport::tests::chat_stream_emits_reasoning_and_accepts_repeated_identical_usage ... ok
+test transport::tests::chat_tools_stream_before_finish_and_count_cache_writes ... ok
+test transport::tests::responses_streams_reasoning_summary_without_exposing_encrypted_reasoning ... ok
+test transport::tests::duplicate_tool_ids_bad_arguments_and_missing_usage_fail ... ok
+test transport::tests::streaming_read_deadline_separates_first_token_idle_and_request_limits ... ok
+test transport::tests::responses_validate_final_aggregate_and_normalize_token_limit ... ok
+test transport::tests::tool_error_results_are_encoded_for_every_protocol ... ok
+test transport::tests::unsupported_capabilities_and_provider_errors_are_explicit ... ok
+test siwc::tests::localhost_grant_uses_matching_verifier_and_single_callback ... ok
+test transport::tests::unfinished_streams_json_and_utf8_fail_without_finished ... ok
+test transport::tests::valid_events_before_bad_utf8_are_independent_of_chunk_boundaries ... ok
+test oauth::tests::localhost_pkce_callback_exchanges_only_with_the_mock_and_returns_secret ... ok
+test oauth::tests::invalid_state_and_duplicate_codes_never_reach_exchange ... ok
+test siwc::tests::mock_token_transport_does_not_follow_redirects_and_parses_rotation ... ok
+test probe::tests::plan_catalog_http_fixture_isolates_selected_bearer_and_never_switches_after_rejection ... ok
+test siwc::tests::verifies_signature_issuer_audience_nonce_expiry_and_identity ... ok
+test transport::tests::all_protocols_preserve_tools_usage_and_every_byte_boundary ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+     Running tests/profiles.rs (<workspace>/target-integrated/debug/deps/profiles-df56f15ec552df76)
+
+running 1 test
+test normalized_and_native_support_are_independent ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/server.rs (<workspace>/target-integrated/debug/deps/server-b2b8872d18d2548f)
+
+running 7 tests
+test client_disconnect_before_upstream_headers_cancels_pending_request ... ok
+test interrupted_native_sse_is_not_replayed_or_reported_as_complete ... ok
+test disconnect_and_shutdown_close_upstream_and_release_active_lease ... ok
+test two_connections_preserve_native_body_headers_and_tools_sse_without_key_mix ... ok
+test count_tokens_is_native_and_upstream_errors_redirects_are_redacted ... ok
+test authentication_routes_models_and_openai_conversion_fail_before_upstream ... ok
+test clean_http_eof_without_message_stop_and_native_timeout_are_errors ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+     Running tests/transports.rs (<workspace>/target-integrated/debug/deps/transports-4d96c6871cbd3960)
+
+running 20 tests
+test catalog_commit_rejects_profile_model_selection_changed_during_fetch ... ok
+test changing_provider_with_high_reasoning_falls_back_to_auto ... ok
+test official_deepseek_chat_supports_tool_followups_without_breaking_other_providers ... ok
+test invalid_requests_and_content_type_fail_explicitly ... ok
+test interrupted_tool_only_output_is_never_replayed ... ok
+test model_overrides_limit_generation_and_reject_unsupported_inputs_before_http ... ok
+test openrouter_connection_stores_key_only_in_vault_and_pins_api_base ... ok
+test preflight_cancel_sink_failure_and_cancel_after_text_do_not_replay ... ok
+test redirects_never_send_credentials_to_another_origin ... ok
+test fallback_only_after_transient_http_rejection ... ok
+test router_relogin_requires_current_official_profile_and_preserves_selection ... ok
+test delayed_discovery_cannot_replace_new_limits_or_rotated_credentials ... ok
+test refresh_catalog_updates_metadata_without_replacing_manual_models ... ok
+test pasted_chat_endpoint_and_model_check_use_exact_routes ... ok
+test partial_output_errors_eof_and_disconnect_never_replay ... ok
+test http_errors_are_redacted_and_retry_is_bounded_before_output ... ok
+test rotation_keeps_request_snapshot_through_retry_then_uses_new_key ... ok
+test three_wire_protocols_encode_history_headers_and_verified_profiles_without_emulation ... ok
+test timeout_and_cancel_stop_io_release_lease_and_have_one_terminal ... ok
+test blocking_secret_read_does_not_block_request_timeout_or_cancellation ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+
+     Running unittests src/lib.rs (<workspace>/target-integrated/debug/deps/accordcode_providers-9aa93f98a6c19f49)
+
+running 23 tests
+test claude::tests::rejects_foreign_stream_before_init_on_resume ... ok
+test claude::tests::rejects_wrong_session_and_hides_error_text ... ok
+test claude::tests::deduplicates_content_and_keeps_token_and_cost_scopes_separate ... ok
+test codex::tests::model_mismatch_stops_before_turn_start ... ok
+test claude::tests::prevents_replay_and_reports_native_retries ... ok
+test claude::tests::approves_once_without_exposing_or_modifying_original_input ... ok
+test claude::tests::deny_cancel_and_unsupported_requests_fail_closed ... ok
+test codex::tests::mismatched_resume_fails_before_prompt_and_errors_are_sanitized ... ok
+test codex::tests::native_retry_and_usage_are_reports_only ... ok
+test codex::tests::patch_prompt_uses_all_targets_and_no_diff ... ok
+test opencode::tests::ambiguous_model_and_foreign_completion_are_rejected ... ok
+test codex::tests::scopes_stream_and_never_replays_deltas_or_command_output ... ok
+test opencode::tests::explicit_model_must_be_advertised_and_confirmed_before_prompt ... ok
+test codex::tests::preserves_id_type_and_forgets_resolved_prompts ... ok
+test codex::tests::refuses_opaque_grants_or_cross_turn_prompts ... ok
+test opencode::tests::cancellations_answer_outstanding_permissions ... ok
+test opencode::tests::execute_requires_the_presented_directory_and_no_hidden_arguments ... ok
+test opencode::tests::rejects_wrong_responses_and_sanitizes_auth_errors ... ok
+test opencode::tests::one_shot_decisions_preserve_numeric_and_string_request_ids ... ok
+test opencode::tests::reports_only_sanitized_updates_distinguishing_session_and_turn_usage ... ok
+test opencode::tests::resume_requires_support_and_filters_loaded_history ... ok
+test opencode::tests::unsupported_permissions_and_foreign_sessions_fail_closed ... ok
+test output::tests::split_markers_are_masked_and_regular_text_streams ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/api.rs (<workspace>/target-integrated/debug/deps/api-5d56a3591fb63e93)
+
+running 5 tests
+test split_key_reflection_is_withheld_even_on_success_sse ... ok
+test cancellation_while_stream_is_open_is_terminal ... ok
+test saved_profiles_discover_overrides_and_stream_all_three_api_protocols ... ok
+test retries_rejections_once_but_never_replays_partial_output ... ok
+test retired_ua_is_never_sent_and_custom_ua_still_reaches_provider ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+   Doc-tests accordcode_claude_bridge
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests accordcode_connections
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests accordcode_council
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests accordcode_domain
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests accordcode_gateway
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests accordcode_providers
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

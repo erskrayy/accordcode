@@ -88,7 +88,8 @@
           <button id="task-archive" type="button" data-ui>Archive</button>
         </div>
         <button id="settings-fallback" type="button" data-page="work" data-ui hidden title="Settings" aria-label="Settings"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M7 3l1-2h4l1 2 3 1 2 3-1 3 1 3-2 3-3 1-1 2H8l-1-2-3-1-2-3 1-3-1-3 2-3z"/><circle cx="10" cy="10" r="3"/></svg></button>
-        <button id="details" title="Environment" aria-label="Toggle environment" aria-pressed="false"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="M14 3v14"/></svg></button>
+        <a id="browser-open" class="native" href="accordcode://browser" data-ui title="Browser" aria-label="Browser" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M2 10h16M10 2a12 12 0 0 1 0 16M10 2a12 12 0 0 0 0 16"/></svg></a>
+        <button id="details" title="Task details" aria-label="Toggle task details" aria-pressed="false"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="M14 3v14"/></svg></button>
         <div class="native controls"><a href="accordcode://minimize" aria-label="Minimize">−</a><a href="accordcode://maximize" aria-label="Maximize">□</a><a href="accordcode://close" aria-label="Close">×</a></div>
       </header>
       <div class="conversation">
@@ -144,7 +145,7 @@
         <div class="options">
           <button type="button" id="add-open" popovertarget="add-menu" aria-label="Add" title="Add" data-ui><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg></button>
           <div class="popup" id="add-menu" popover role="dialog" aria-label="Add">
-            <h3 data-ui>Add</h3><a id="add-folder" class="native" href="accordcode://project" data-ui>Open folder</a>
+            <h3 data-ui>Add</h3><a id="add-browser" class="native" href="accordcode://browser" data-ui hidden>Browser</a><a id="add-folder" class="native" href="accordcode://project" data-ui>Open folder</a>
             <button type="button" id="attach" aria-label="Insert text file" title="Insert text file (32 KiB per prompt)" data-ui><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M7 11l5-5a2 2 0 1 1 3 3l-7 7a4 4 0 0 1-6-6l8-8"/></svg><span data-ui>Insert text file</span></button>
             <button type="button" id="add-plan" data-ui>Plan · read only</button>
             <button type="button" id="add-instructions" data-ui>Add instructions</button>
@@ -153,6 +154,7 @@
             <button id="add-skills" type="button" data-ui>Skills &amp; commands</button>
             <button id="add-mcp" type="button" data-ui>MCP servers</button>
           </div>
+          <a id="composer-project" href="accordcode://project" class="native composer-project" data-ui title="Change folder…" aria-label="Project" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h6l2 3h8v10H2z"/></svg><span id="composer-project-name">Project</span></a>
           <span class="mode-control"><button type="button" id="mode-open" class="composer-picker" popovertarget="mode-menu" aria-haspopup="dialog" aria-controls="mode-menu" aria-expanded="false" aria-label="Mode" data-ui>
             <span id="mode-label"></span><span id="mode-readout" aria-hidden="true"></span>
             <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg>
@@ -187,23 +189,23 @@
       </div>
       <aside id="environment">
         <div id="environment-resize" class="panel-resize" role="separator" aria-label="Resize environment" aria-orientation="vertical" aria-valuemin="240" aria-valuenow="286" aria-valuemax="360" tabindex="0" data-ui></div>
-        <section class="inspector-heading"><h3>Environment</h3>
-          <p>Local</p><p id="session-meta"></p><p id="branch-details" hidden></p>
-          <a class="native" href="accordcode://project">Open another project…</a>
+        <section class="inspector-heading">
+          <h3 data-ui>Changes</h3>
+          <div id="git-inspector"></div>
+          <p id="branch-details" hidden></p>
+          <div id="changes">No diffs in this task</div>
         </section>
-        <section><h3>Connections</h3><p id="connection-summary"></p>
-          <a class="native" href="accordcode://connections">Manage connections…</a>
-          <a class="native" href="accordcode://clients">Local clients…</a>
-        </section>
-        <section><h3>Usage</h3>
-      <div id="stats-bar" class="stats-bar">
-        <span id="cost-stat">Cost: —</span>
-        <span id="context-stat">Context: —</span>
-        <span id="status-stat">Ready</span>
-      </div>
-
-        </section>
-        <section><h3>Changes</h3><div id="changes">No diffs in this task</div></section>
+        <section><h3 data-ui>Results</h3><div id="inspector-results"></div></section>
+        <section><h3 data-ui>Subagents</h3><div id="inspector-agents"></div></section>
+        <section><div class="inspector-section-head"><h3 data-ui>Sources</h3><button type="button" id="inspector-add-source" data-ui title="Insert text file" aria-label="Insert text file"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg></button></div><div id="inspector-sources"></div></section>
+        <details id="inspector-usage"><summary data-ui>Usage</summary>
+          <div id="stats-bar" class="stats-bar">
+            <span id="cost-stat">Cost: —</span>
+            <span id="context-stat">Context: —</span>
+            <span id="status-stat">Ready</span>
+          </div>
+        </details>
+        <div hidden><p id="session-meta"></p><p id="connection-summary"></p></div>
       </aside>
     </main>
   </div>

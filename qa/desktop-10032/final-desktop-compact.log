@@ -1,0 +1,173 @@
+Chromium 159.0.8154.112
+ok 1 320x390 compact desktop active
+ok 2 320x390 never adopts touch mode
+ok 3 320x390 no horizontal overflow
+ok 4 320x390 slim topbar
+ok 5 320x390 session title still visible
+ok 6 #open-sidebar is reachable inside viewport
+ok 7 #task-menu-open is reachable inside viewport
+ok 8 #details is reachable inside viewport
+ok 9 .controls a:last-child is reachable inside viewport
+ok 10 #prompt-input is reachable inside viewport
+ok 11 #send-btn is reachable inside viewport
+ok 12 #add-open is reachable inside viewport
+ok 13 #model-open is reachable inside viewport
+ok 14 #mode-open is reachable inside viewport
+ok 15 #context-open is reachable inside viewport
+ok 16 #voice-input is reachable inside viewport
+ok 17 320x390 composer options one compact row
+ok 18 320x390 conversation owns remaining height
+ok 19 320x390 model and mode no oversized touch targets
+ok 20 320x390 selected model still readable
+ok 21 320x390 selected permission mode still readable
+ok 22 320x390 keyboard focus remains a subtle inset outline
+ok 23 #mode-menu is reachable inside viewport
+ok 24 320x390 compact mode changes actual selection
+ok 25 #model-menu is reachable inside viewport
+ok 26 320x390 actual selected model changed exactly once
+ok 27 320x390 long prompt scrolls within bounded input
+ok 28 320x390 long draft still leaves usable transcript
+ok 29 320x390 long draft no overflow
+ok 30 #send-btn is reachable inside viewport
+ok 31 320x390 duplicate sidebar settings removed
+ok 32 #account-menu is reachable inside viewport
+ok 33 320x390 profile Settings and Ctrl+, work without JS errors
+ok 34 360x420 compact desktop active
+ok 35 360x420 never adopts touch mode
+ok 36 360x420 no horizontal overflow
+ok 37 360x420 slim topbar
+ok 38 360x420 session title still visible
+ok 39 #open-sidebar is reachable inside viewport
+ok 40 #task-menu-open is reachable inside viewport
+ok 41 #details is reachable inside viewport
+ok 42 .controls a:last-child is reachable inside viewport
+ok 43 #prompt-input is reachable inside viewport
+ok 44 #send-btn is reachable inside viewport
+ok 45 #add-open is reachable inside viewport
+ok 46 #model-open is reachable inside viewport
+ok 47 #mode-open is reachable inside viewport
+ok 48 #context-open is reachable inside viewport
+ok 49 #voice-input is reachable inside viewport
+ok 50 360x420 composer options one compact row
+ok 51 360x420 conversation owns remaining height
+ok 52 360x420 model and mode no oversized touch targets
+ok 53 360x420 selected model still readable
+ok 54 360x420 selected permission mode still readable
+ok 55 360x420 keyboard focus remains a subtle inset outline
+ok 56 #mode-menu is reachable inside viewport
+ok 57 360x420 compact mode changes actual selection
+ok 58 #model-menu is reachable inside viewport
+ok 59 360x420 actual selected model changed exactly once
+ok 60 360x420 long prompt scrolls within bounded input
+ok 61 360x420 long draft still leaves usable transcript
+ok 62 360x420 long draft no overflow
+ok 63 #send-btn is reachable inside viewport
+ok 64 360x420 duplicate sidebar settings removed
+ok 65 #account-menu is reachable inside viewport
+ok 66 360x420 profile Settings and Ctrl+, work without JS errors
+ok 67 400x480 compact desktop active
+ok 68 400x480 never adopts touch mode
+ok 69 400x480 no horizontal overflow
+ok 70 400x480 slim topbar
+ok 71 400x480 session title still visible
+ok 72 #open-sidebar is reachable inside viewport
+ok 73 #task-menu-open is reachable inside viewport
+ok 74 #details is reachable inside viewport
+ok 75 .controls a:last-child is reachable inside viewport
+ok 76 #prompt-input is reachable inside viewport
+ok 77 #send-btn is reachable inside viewport
+ok 78 #add-open is reachable inside viewport
+ok 79 #model-open is reachable inside viewport
+ok 80 #mode-open is reachable inside viewport
+ok 81 #context-open is reachable inside viewport
+ok 82 #voice-input is reachable inside viewport
+ok 83 400x480 composer options one compact row
+ok 84 400x480 conversation owns remaining height
+ok 85 400x480 model and mode no oversized touch targets
+ok 86 400x480 selected model still readable
+ok 87 400x480 selected permission mode still readable
+ok 88 400x480 keyboard focus remains a subtle inset outline
+ok 89 #mode-menu is reachable inside viewport
+ok 90 400x480 compact mode changes actual selection
+ok 91 #model-menu is reachable inside viewport
+ok 92 400x480 actual selected model changed exactly once
+ok 93 400x480 long prompt scrolls within bounded input
+ok 94 400x480 long draft still leaves usable transcript
+ok 95 400x480 long draft no overflow
+ok 96 #send-btn is reachable inside viewport
+ok 97 400x480 duplicate sidebar settings removed
+ok 98 #account-menu is reachable inside viewport
+ok 99 400x480 profile Settings and Ctrl+, work without JS errors
+ok 100 520x360 compact desktop active
+ok 101 520x360 never adopts touch mode
+ok 102 520x360 no horizontal overflow
+ok 103 520x360 slim topbar
+ok 104 520x360 session title still visible
+ok 105 #open-sidebar is reachable inside viewport
+ok 106 #task-menu-open is reachable inside viewport
+ok 107 #details is reachable inside viewport
+ok 108 .controls a:last-child is reachable inside viewport
+ok 109 #prompt-input is reachable inside viewport
+ok 110 #send-btn is reachable inside viewport
+ok 111 #add-open is reachable inside viewport
+ok 112 #model-open is reachable inside viewport
+ok 113 #mode-open is reachable inside viewport
+ok 114 #context-open is reachable inside viewport
+ok 115 #voice-input is reachable inside viewport
+ok 116 520x360 composer options one compact row
+ok 117 520x360 conversation owns remaining height
+ok 118 520x360 model and mode no oversized touch targets
+ok 119 520x360 selected model still readable
+ok 120 520x360 selected permission mode still readable
+ok 121 520x360 keyboard focus remains a subtle inset outline
+ok 122 #mode-menu is reachable inside viewport
+ok 123 520x360 compact mode changes actual selection
+ok 124 #model-menu is reachable inside viewport
+ok 125 520x360 actual selected model changed exactly once
+ok 126 520x360 long prompt scrolls within bounded input
+ok 127 520x360 long draft still leaves usable transcript
+ok 128 520x360 long draft no overflow
+ok 129 #send-btn is reachable inside viewport
+ok 130 520x360 duplicate sidebar settings removed
+ok 131 #account-menu is reachable inside viewport
+ok 132 520x360 profile Settings and Ctrl+, work without JS errors
+ok 133 720x300 compact desktop active
+ok 134 720x300 never adopts touch mode
+ok 135 720x300 no horizontal overflow
+ok 136 720x300 slim topbar
+ok 137 720x300 session title still visible
+ok 138 #open-sidebar is reachable inside viewport
+ok 139 #task-menu-open is reachable inside viewport
+ok 140 #details is reachable inside viewport
+ok 141 .controls a:last-child is reachable inside viewport
+ok 142 #prompt-input is reachable inside viewport
+ok 143 #send-btn is reachable inside viewport
+ok 144 #add-open is reachable inside viewport
+ok 145 #model-open is reachable inside viewport
+ok 146 #mode-open is reachable inside viewport
+ok 147 #context-open is reachable inside viewport
+ok 148 #voice-input is reachable inside viewport
+ok 149 720x300 composer options one compact row
+ok 150 720x300 conversation owns remaining height
+ok 151 720x300 model and mode no oversized touch targets
+ok 152 720x300 selected model still readable
+ok 153 720x300 selected permission mode still readable
+ok 154 720x300 keyboard focus remains a subtle inset outline
+ok 155 #mode-menu is reachable inside viewport
+ok 156 720x300 compact mode changes actual selection
+ok 157 #model-menu is reachable inside viewport
+ok 158 720x300 actual selected model changed exactly once
+ok 159 720x300 long prompt scrolls within bounded input
+ok 160 720x300 long draft still leaves usable transcript
+ok 161 720x300 long draft no overflow
+ok 162 #send-btn is reachable inside viewport
+ok 163 720x300 duplicate sidebar settings removed
+ok 164 #account-menu is reachable inside viewport
+ok 165 720x300 profile Settings and Ctrl+, work without JS errors
+ok 166 wide desktop not compact
+ok 167 wide desktop compact density
+ok 168 wide profile remains only sidebar settings entry
+ok 169 wide to compact transition
+ok 170 compact to wide restores desktop
+ok 171 resizing clean
+171 compact desktop checks passed

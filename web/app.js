@@ -55,6 +55,15 @@
     stopBtn: $("stop-btn"),
   };
 
+  const questionUI=globalThis.AccordQuestion?.create({
+    api,
+    active:(sid,pid)=>state.admin && state.streaming && !state.disconnected &&
+      state.currentSession?.id===sid && state.currentPrompt===pid,
+    status:value=>{el.statusStat.textContent=value},
+    scroll:scrollToBottom,
+    text:t,
+  });
+
   function escapeHtml(value) {
     return String(value == null ? "" : value)
       .replaceAll("&", "&amp;")
@@ -159,16 +168,18 @@
   function responseStatsText(metric) {
     if (!metric) return "";
     const fields = [];
+    // Compact summary: preserve measured quantities without displaying protocol jargon.
     if (!metric.estimated && measured(metric.text_tokens_per_second))
-      fields.push(exactRate(metric.text_tokens_per_second) + " " + t("output tok/s"));
+      fields.push(exactRate(metric.text_tokens_per_second) + " " + t("tok/s"));
     else if (!metric.estimated && measured(metric.tps))
-      fields.push(exactRate(metric.tps) + " " + t("output tok/s (request avg)"));
+      fields.push(exactRate(metric.tps) + " " + t("tok/s"));
     else if (measured(metric.local_chars_per_second))
       fields.push(exactRate(metric.local_chars_per_second) + " " + t("chars/s"));
-    if (measured(metric.observed_ttft_ms))
-      fields.push("TTFT " + metric.observed_ttft_ms + " " + t("ms"));
+    if (countValue(metric.request_elapsed_ms))
+      fields.push(metric.request_elapsed_ms < 1000 ? metric.request_elapsed_ms + " " + t("ms") :
+        String(metric.request_elapsed_ms / 1000) + " " + t("s"));
     if (!fields.length && countValue(metric.local_output_chars))
-      fields.push(formatTokens(metric.local_output_chars) + " " + t("output characters"));
+      fields.push(formatTokens(metric.local_output_chars) + " " + t("characters"));
     return fields.join(" · ");
   }
   function decorateThinking(details, metric = null, liveRate = null, active = false) {
@@ -199,7 +210,7 @@
     for (const [key,label] of [["input_tokens","Input tokens"],["output_tokens","Output tokens"],
       ["reasoning_tokens","Reasoning tokens"],["cached_input_tokens","Cached input"],
       ["cache_write_tokens","Cache write tokens"],["local_input_bytes","Local input bytes"],
-      ["local_output_chars","Local output characters"],["request_elapsed_ms","Request duration (ms)"],["decode_ms","Decode time (ms)"]]) {
+      ["local_output_chars","Local output characters"],["request_elapsed_ms","Request duration (ms)"],["observed_ttft_ms","First response delay (ms)"],["decode_ms","Decode time (ms)"]]) {
       if (countValue(metric?.[key]) && (!metric.estimated || key.startsWith("local_") || key.endsWith("_ms"))) fields.push([t(label),formatTokens(metric[key])]);
     }
     if (measured(metric?.local_chars_per_second)) fields.push([t("Local output speed"),exactRate(metric.local_chars_per_second)+" "+t("chars/s")]);
@@ -211,6 +222,11 @@
       stats.append(document.createElement("summary"), document.createElement("dl")); container.append(stats);
     }
     stats.querySelector("summary").textContent = label;
+    const rateDescription = !metric?.estimated && measured(metric?.text_tokens_per_second) ? t("Measured output token rate")
+      : !metric?.estimated && measured(metric?.tps) ? t("Average output token rate over the request")
+      : measured(metric?.local_chars_per_second) ? t("Measured character rate") : "";
+    stats.querySelector("summary").title = [rateDescription,
+      countValue(metric?.request_elapsed_ms) ? t("Total request duration") : ""].filter(Boolean).join(" · ");
     const dl=stats.querySelector("dl"); dl.replaceChildren();
     for (const [name,val] of fields) {
       const dt=document.createElement("dt"),dd=document.createElement("dd"); dt.textContent=name;dd.textContent=val;dl.append(dt,dd);
@@ -319,6 +335,7 @@
   }
 
   function showAuth(message) {
+    questionUI?.clear();
     el.authError.textContent = message || "";
     el.authScreen.hidden = false;
     el.appShell.hidden = true;
@@ -401,14 +418,15 @@
     const locked = state.pending || state.streaming;
     const readOnly = !!task?.archived || !!state.disconnected || !!task?.council;
     el.promptInput.readOnly = readOnly || state.pending;
-    $("insert-line").disabled = el.promptInput.readOnly;
+    $("insert-line").disabled = $("inspector-add-source").disabled = el.promptInput.readOnly;
     el.newChat.disabled = locked;
     $("model-open").disabled = el.modelSelect.disabled = el.modeSelect.disabled = $("mode-open").disabled = locked || readOnly;
     if (locked || readOnly) {
       for (const id of ["model-menu", "mode-menu"]) { const popup = $(id); if (popupIsOpen(popup)) hidePopup(popup); }
     }
     updateSendButton();
-    if (locked || readOnly) hideSlash();
+    if (el.promptInput.readOnly) hideSlash();
+    else if (!$("slash-menu").hidden || el.promptInput.value.startsWith("/")) drawSlash(false);
     el.sendBtn.hidden = state.streaming;
     el.stopBtn.hidden = !state.streaming;
     $("fork").disabled = $("task-fork").disabled = locked || !task;
@@ -429,6 +447,7 @@
   }
 
   function setBusy(busy) {
+    if (!busy) questionUI?.clear();
     state.streaming = busy;
     updateControls();
     el.statusStat.textContent = t(busy ? "Generating…" : state.currentSession?.archived ? "Archived task" : "Ready");
@@ -761,6 +780,7 @@
       view.active=!!running&&key===running.prompt_id;
       renderTurn(view);
     });
+    updateInspector();
     scrollToBottom();
   }
 
@@ -1130,6 +1150,7 @@
 
   async function openSession(id, keepComposer = false, verifiedDetail = null) {
     const detail = verifiedDetail || await api(`/sessions/${encodeURIComponent(id)}`);
+    questionUI?.clear();
     const oldId = state.currentSession?.id;
     const oldMode = el.modeSelect.value;
     const recovery = state.disconnected;
@@ -1176,6 +1197,7 @@
     if (detail.running) {
       setBusy(true);
       streamPrompt(id, detail.running.prompt_id);
+      questionUI?.restore(detail,turnView(detail.running.prompt_id).actions);
     } else {
       setBusy(false);
     }
@@ -1307,6 +1329,7 @@
               await openSession(sessionId, false, detail);
               return;
             }
+            questionUI?.restore(detail,view.actions);
           }
           const response = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/events?since=${lastId}`, {
             headers: {Authorization: `Bearer ${state.token}`, Accept: "text/event-stream", "Last-Event-ID": String(lastId)},
@@ -1343,6 +1366,7 @@
     const view=turnView(promptId);
     view.active=type!=="finished";
     const target=view.actions;
+    if(questionUI?.handle(type,data,sessionId,promptId,target))return;
     const callMap=view.calls;
     const keyFor=id=>{
       if(Number.isSafeInteger(data.response_index))return data.response_index+":"+id;
@@ -1407,7 +1431,7 @@
       const tool=existing||{id:data.id,key,name:data.name,status:"running"};
       Object.assign(tool,{name:data.name,description:data.description,input:data.input,target});
       if(tool.status==="unconfirmed")tool.status="running";
-      callMap.set(key,tool);upsertToolCard(tool,target);
+      callMap.set(key,tool);upsertToolCard(tool,target);updateInspector();
       renderTurn(view);
     } else if (type === "tool_output") {
       const tool=callMap.get(keyFor(data.id));
@@ -1522,6 +1546,10 @@
     event.preventDefault();
     const command = (!$("slash-menu").hidden && matchingSlash()[slashSelected]) || slashCandidates().find(item => item.name === el.promptInput.value.trim());
     if (command) { runSlash(command); return; }
+    if (state.streaming && /^\/[a-z-]+$/i.test(el.promptInput.value.trim())) {
+      $("feedback").textContent = t("This command is unavailable while generating.");
+      return;
+    }
     return exclusive(submitPrompt);
   }
 
@@ -1555,7 +1583,7 @@
     try {
       const started = await api(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
         method: "POST",
-        body: { text, mode },
+        body: { text, mode, ...(state.admin && questionUI ? {question_ui:true} : {}) },
       });
       if (!state.token) return;
       if (state.prefs.scroll_on_send !== false) state.followOutput = true;
@@ -1575,7 +1603,7 @@
         setBusy(false);
         reportError(error);
       }
-    } finally { el.promptInput.readOnly = false; }
+    } finally { updateControls(); }
   }
 
   async function stopGeneration() {
@@ -1603,7 +1631,8 @@
     root.dataset.highContrast = String(!!prefs.high_contrast);
     root.style.setProperty("--code-size", `${prefs.code_font_size || 13}px`);
     document.documentElement.dataset.transcript = prefs.transcript;
-    document.documentElement.style.setProperty('--size', `${prefs.font_size}px`);
+    const fontSize=Number(prefs.font_size);
+    root.style.setProperty("--size", `${Number.isFinite(fontSize) && fontSize>=13 && fontSize<=19 ? fontSize : 14}px`);
     window.setLanguage(prefs.language);
     if (!state.currentMessages.length) el.sessionTitle.textContent = state.detail?.session?.first_message || t('New task');
     if (previous.show_environment !== prefs.show_environment && state.currentMessages.length) {
@@ -1920,28 +1949,17 @@
     if (!state.streaming) syncModes();
     const folder = $("folder");
     if (popupIsOpen(projectPopup)) renderProjectMenu();
-    if (folder && info.workspace) { folder.title = info.workspace; folder.textContent = info.workspace.split("/").pop() || "/"; }
-    const branch = $("branch-open");
-    const panel = $("branch-panel");
-    const details = $("branch-details");
-    if (!branch || !panel) return;
-    branch.hidden = !info.git;
-    panel.replaceChildren();
-    if (details) { details.textContent = ""; details.hidden = !info.git; }
-    if (!info.git) return;
-    branch.textContent = info.git.branch;
-    branch.title = info.git.branch;
-    const label = document.createElement("strong"); label.textContent = info.git.branch;
-    const path = document.createElement("p"); path.textContent = info.workspace;
-    const summary = document.createElement("p");
-    summary.textContent = t(info.git.dirty ? "Uncommitted changes" : "Clean working tree") + (info.git.additions == null || info.git.deletions == null ? "" : " · +" + info.git.additions + " / −" + info.git.deletions);
-    if (details) details.textContent = label.textContent + " · " + summary.textContent;
-    panel.append(label,path,summary);
-    const copy = document.createElement("button"); copy.type="button";copy.textContent=t("Copy branch");
-    copy.onclick=async()=>{try{await navigator.clipboard.writeText(info.git.branch);copy.textContent=t("Copied");}catch(error){reportError(error);}};
-    const refresh=document.createElement("button");refresh.type="button";refresh.textContent=t("Refresh");
-    refresh.onclick=()=>loadWorkspace().catch(reportError);
-    panel.append(copy,refresh);
+    if (folder && info.workspace) { folder.title = info.workspace; folder.textContent = info.workspace.split("/").pop() || "/"; $("composer-project-name").textContent=folder.textContent; $("composer-project").title=info.workspace; }
+    globalThis.AccordGit?.install({api, branch:$("branch-open"), panel:$("branch-panel"), details:$("branch-details"), hidePopup});
+    globalThis.AccordGit?.update(info.git);
+    const review=$("git-inspector");review.replaceChildren();
+    if (info.git && !info.git.unavailable && info.git.repository!==false) {
+      const open=document.createElement("button");open.type="button";open.className="inspector-git-open";
+      open.textContent=t("Review changes");
+      open.onclick=()=>globalThis.AccordGit?.openReview();
+      review.append(open);
+    }
+
   }
   async function suggestEdit(name, content, instruction) {
     if (!el.modelSelect.value) throw new Error(t("No models configured"));
@@ -1961,6 +1979,7 @@
       $('fork').hidden = $('profile').hidden = !state.admin;
       $('settings-fallback').hidden = !state.admin;
       $('project-open').hidden = !state.admin;
+      $('browser-open').hidden = $('add-browser').hidden = $('composer-project').hidden = !state.admin || !document.body.classList.contains('desktop');
       if ($("plugins-open")) $("plugins-open").hidden = !state.admin;
       if (state.admin) {
         await loadPreferences().catch(reportError);
@@ -2016,6 +2035,7 @@
     await boot();
   });
   el.logout.addEventListener("click", () => {
+    questionUI?.clear();
     if (state.streamAbort) state.streamAbort.abort();
     state.token = "";
     sessionStorage.removeItem(TOKEN_KEY);
@@ -2101,26 +2121,29 @@
     }
   }
   function slashCandidates() {
-    if (state.pending || state.streaming || state.disconnected || state.currentSession?.archived || el.promptInput.readOnly) return [];
+    if (state.pending || state.disconnected || state.currentSession?.archived || el.promptInput.readOnly) return [];
+    const idle = !state.streaming;
     return [
-      ["/plan", "Plan · read only", () => setMode("plan"), modeAvailable("plan")],
-      ["/new", "New task", () => el.newChat.click(), !el.newChat.disabled],
-      ["/compact", "Compact history", () => exclusive(compactCurrentSession), state.admin && !!state.currentSession && !state.currentSession.council],
-      ["/auto", "Auto · safe local edits", () => setMode("auto"), modeAvailable("auto")],
-      ["/model", "Model", () => $("model-open").click(), !el.modelSelect.disabled],
-      ["/permissions", "Permissions", () => { if (!popupIsOpen(modePopup)) modeTrigger.click(); }, !el.modeSelect.disabled],
+      ["/stop", "Stop", stopGeneration, state.streaming],
+      ["/plan", "Plan · read only", () => setMode("plan"), idle && modeAvailable("plan")],
+      ["/new", "New task", () => el.newChat.click(), idle && !el.newChat.disabled],
+      ["/compact", "Compact history", () => exclusive(compactCurrentSession), idle && state.admin && !!state.currentSession && !state.currentSession.council],
+      ["/auto", "Auto · safe local edits", () => setMode("auto"), idle && modeAvailable("auto")],
+      ["/model", "Model", () => $("model-open").click(), idle && !el.modelSelect.disabled],
+      ["/permissions", "Permissions", () => { if (!popupIsOpen(modePopup)) modeTrigger.click(); }, idle && !el.modeSelect.disabled],
       ["/context", "Context", () => { const popup = $("context-panel"); if (!popupIsOpen(popup)) document.querySelector('[popovertarget="context-panel"]').click(); }, true],
       ["/diff", "View diff", revealEnvironment, !!state.currentSession],
-      ["/cost", "Cost", revealEnvironment, !!state.currentSession],
-      ["/status", "Environment", revealEnvironment, true],
+      ["/browser", "Browser", () => $("browser-open").click(), state.admin && document.body.classList.contains("desktop")],
+      ["/cost", "Cost", () => { revealEnvironment(); $("inspector-usage").open = true; }, !!state.currentSession],
+      ["/status", "Task details", revealEnvironment, true],
       ["/sessions", "Search tasks", () => { openSidebar(); $("search").focus(); }, true],
-      ["/fork", "Fork this session", () => $("fork").click(), state.admin && !!state.currentSession && !$("fork").disabled],
-      ["/config", "Settings", () => settingsPage("work"), state.admin],
+      ["/fork", "Fork this session", () => $("fork").click(), idle && state.admin && !!state.currentSession && !$("fork").disabled],
+      ["/config", "Settings", () => settingsPage("work"), idle && state.admin],
       ["/help", "Shortcuts", () => settingsPage("help"), state.admin],
-      ["/connections", "Connections", () => settingsPage("connections"), state.admin],
-      ["/plugins", "Plugins", () => settingsPage("plugins"), state.admin],
-      ["/skills", "Skills & commands", () => settingsPage("skills"), state.admin],
-      ["/hooks", "Hooks", () => settingsPage("hooks"), state.admin],
+      ["/connections", "Connections", () => settingsPage("connections"), idle && state.admin],
+      ["/plugins", "Plugins", () => settingsPage("plugins"), idle && state.admin],
+      ["/skills", "Skills & commands", () => settingsPage("skills"), idle && state.admin],
+      ["/hooks", "Hooks", () => settingsPage("hooks"), idle && state.admin],
     ].filter(item => item[3]).map(([name,label,run]) => ({name,label,run}));
   }
   function matchingSlash() {
@@ -2296,6 +2319,7 @@
       await openSession(fork.id);
   });
   $("attach").onclick = () => { if (!el.promptInput.readOnly) { hidePopup(addPopup); $("file").click(); } };
+  $("inspector-add-source").onclick = () => { if (!el.promptInput.readOnly) $("file").click(); };
   $("add-plan").onclick = () => { if (modeAvailable("plan")) { hidePopup(addPopup); setMode("plan"); } };
   $("add-instructions").onclick = () => { if (!el.promptInput.readOnly) { hidePopup(addPopup); $("instructions").click(); } };
   for (const [id,page] of [["add-plugins","plugins"],["add-skills","skills"],["add-mcp","mcp"]]) $(id).onclick=()=>{ if(state.admin){hidePopup(addPopup);settingsPage(page);} };
@@ -2385,12 +2409,57 @@
       const jump = document.createElement("button");
       jump.textContent = t("View diff") + ' ' + (i + 1);
       jump.onclick = () => {
-        const panel = diff.closest("details");
-        if (panel) panel.open = true;
+        for (let node=diff.parentElement; node && node!==el.messages; node=node.parentElement)
+          if (node.tagName==="DETAILS") node.open=true;
         diff.scrollIntoView({block: "center"});
       };
       $("changes").appendChild(jump);
     });
+    updateInspector();
+  }
+
+  function updateInspector() {
+    const sourceList=$("inspector-sources"), resultList=$("inspector-results"), agentList=$("inspector-agents");
+    if (!sourceList || !resultList || !agentList) return;
+    const sources=new Map(), results=new Map(), agents=[];
+    const attachPattern=/^Attachment: ([^\r\n]{1,250})$/gm;
+    for (const msg of state.currentMessages) {
+      if (msg.role !== "user" || typeof msg.content !== "string") continue;
+      for (const match of msg.content.matchAll(attachPattern)) sources.set(match[1],null);
+    }
+    for (const view of turnViews.values()) for (const tool of view.calls.values()) {
+      if (tool.name === "scout") agents.push(tool);
+      if (tool.status !== "done") continue;
+      const card=Array.from(view.actions.querySelectorAll(".tool-card")).find(n=>n.dataset.toolKey===(tool.key||tool.id));
+      const input=tool.input||{};
+      if (["read_file","read_files","read_image"].includes(tool.name)) {
+        const paths=[input.path,...(Array.isArray(input.files)?input.files.map(f=>typeof f==="string"?f:f?.path):[])];
+        for (const path of paths) if (typeof path==="string"&&path.length<=1000) sources.set(path,card);
+      }
+      if (["write_file","edit_file","move_file","apply_patch"].includes(tool.name)) {
+        const paths=[input.path,input.to,input.destination];
+        for (const path of paths) if (typeof path==="string"&&path.length<=1000) results.set(path,card);
+      }
+    }
+    const showList=(container,items,empty)=>{
+      container.replaceChildren();
+      if (!items.size) { const note=document.createElement("p");note.textContent=t(empty);container.append(note);return; }
+      for (const [path,card] of [...items].slice(-30).reverse()) {
+        const row=document.createElement(card?"button":"span");row.className="inspector-file-row";
+        row.textContent=path;row.title=path;
+        if(card){row.type="button";row.onclick=()=>{for(let node=card;node&&node!==el.messages;node=node.parentElement)if(node.tagName==="DETAILS")node.open=true;card.scrollIntoView({block:"center"});};}
+        container.append(row);
+      }
+    };
+    showList(sourceList,sources,"No sources");
+    showList(resultList,results,"No results yet");
+    agentList.replaceChildren();
+    const note=document.createElement("p");
+    const running=agents.filter(a=>a.status==="running"||a.status==="pending").length;
+    const done=agents.filter(a=>a.status==="done").length;
+    const failed=agents.filter(a=>a.status==="error").length;
+    note.textContent=agents.length ? [running? t("Running…")+": "+running:"",done?t("Done")+": "+done:"",failed?t("Failed")+": "+failed:""].filter(Boolean).join(" · ") : t("No subagents");
+    agentList.append(note);
   }
 
   function layout(active, opened = false) {
@@ -2493,11 +2562,13 @@
   const workspace = sessionStorage.getItem("workspace");
   if (workspace) {
     $("folder").textContent = workspace.split("/").pop() || "/";
+    $("composer-project-name").textContent = $("folder").textContent;
     el.sessionMeta.textContent = workspace;
   }
   if (hashParams.get("desktop") === "1") sessionStorage.setItem("desktop", "1");
   if (sessionStorage.getItem("desktop")) {
-    document.querySelector(".nav").hidden = false;
+    // The same native actions remain in project, Add and account menus.
+    document.querySelector(".nav").hidden = true;
     document.body.classList.add("desktop");
     el.logout.hidden = true;
     window.addEventListener("focus", () => {
@@ -2518,6 +2589,6 @@
 
   // Exposed for lightweight Node-based unit checks without a browser.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { escapeHtml, highlightCode, renderCodeBlock, renderToolDescription, renderToolInput, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt, parseSseStream, isReasoningNotice, toolCategory };
+    module.exports = { responseStatsText, escapeHtml, highlightCode, renderCodeBlock, renderToolDescription, renderToolInput, renderMarkdown, renderDiff, handleEvent, updateStats, fitsPrompt, parseSseStream, isReasoningNotice, toolCategory };
   }
 })();

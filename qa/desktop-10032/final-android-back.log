@@ -1,0 +1,89 @@
+ok 1 (320, 640) exact raw counts
+ok 2 spoken exact counts
+ok 3 narrow exact counts vs wide native display
+ok 4 48px context hit target
+ok 5 context opened
+ok 6 Back closes context only
+ok 7 Back closes Add
+ok 8 Back closes model picker
+ok 9 Back closes mode
+ok 10 Back dismisses project drawer
+ok 11 Back dismisses details
+ok 12 Back cancels rename dialog
+ok 13 slash command visible
+ok 14 Back dismisses slash without running command
+ok 15 slash draft retained
+ok 16 system and explicit navigation request draft confirmation
+ok 17 draft remains untouched
+ok 18 inactive session draft also protected
+ok 19 no transient UI or draft allows returning
+ok 20 back handling never submits or stops tasks
+ok 21 no JS errors ((320, 640), fallback=False)
+ok 22 (393, 800) exact raw counts
+ok 23 spoken exact counts
+ok 24 narrow exact counts vs wide native display
+ok 25 48px context hit target
+ok 26 context opened
+ok 27 Back closes context only
+ok 28 Back closes Add
+ok 29 Back closes model picker
+ok 30 Back closes mode
+ok 31 Back dismisses project drawer
+ok 32 Back dismisses details
+ok 33 Back cancels rename dialog
+ok 34 slash command visible
+ok 35 Back dismisses slash without running command
+ok 36 slash draft retained
+ok 37 system and explicit navigation request draft confirmation
+ok 38 draft remains untouched
+ok 39 inactive session draft also protected
+ok 40 no transient UI or draft allows returning
+ok 41 back handling never submits or stops tasks
+ok 42 no JS errors ((393, 800), fallback=False)
+ok 43 (650, 410) exact raw counts
+ok 44 spoken exact counts
+ok 45 narrow exact counts vs wide native display
+ok 46 context opened
+ok 47 Back closes context only
+ok 48 Back closes Add
+ok 49 Back closes model picker
+ok 50 Back closes mode
+ok 51 Back dismisses project drawer
+ok 52 Back dismisses details
+ok 53 Back cancels rename dialog
+ok 54 slash command visible
+ok 55 Back dismisses slash without running command
+ok 56 slash draft retained
+ok 57 system and explicit navigation request draft confirmation
+ok 58 draft remains untouched
+ok 59 inactive session draft also protected
+ok 60 no transient UI or draft allows returning
+ok 61 back handling never submits or stops tasks
+ok 62 no JS errors ((650, 410), fallback=False)
+ok 63 (393, 800) exact raw counts
+ok 64 spoken exact counts
+ok 65 narrow exact counts vs wide native display
+ok 66 48px context hit target
+ok 67 context opened
+ok 68 Back closes context only
+ok 69 Back closes Add
+ok 70 Back closes model picker
+ok 71 Back closes mode
+ok 72 Back dismisses project drawer
+ok 73 Back dismisses details
+ok 74 Back cancels rename dialog
+ok 75 slash command visible
+ok 76 Back dismisses slash without running command
+ok 77 slash draft retained
+ok 78 system and explicit navigation request draft confirmation
+ok 79 draft remains untouched
+ok 80 inactive session draft also protected
+ok 81 no transient UI or draft allows returning
+ok 82 back handling never submits or stops tasks
+ok 83 no JS errors ((393, 800), fallback=True)
+ok 84 estimated used tokens never shown as exact
+ok 85 unknown count and exact limit accessible
+ok 86 Back during streaming dismisses menu
+ok 87 Back does not stop streaming
+ok 88 only explicit send registered
+88 Android navigation and exact-context checks passed

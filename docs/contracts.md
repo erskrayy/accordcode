@@ -253,3 +253,101 @@ relative/canonical spellings and whole-tool or CLI restrictions. Git broad
 summaries fail closed with any scoped read_file deny. Scout allows only bounded
 local reads; Git subprocesses and file hashing do not join its parallel read set.
 All returned content remains untrusted data.
+
+## Interactive desktop clarifications (10032)
+
+The model receives `ask_user` only for authenticated owner runs in Plan,
+Write or Auto mode when the originating desktop client explicitly advertises
+`question_ui:true` in `POST /api/v1/sessions/{id}/messages`. ACP, native provider
+harnesses, CLI/old clients, paired devices and scouts do not receive this tool.
+It asks a question of 1–1200 characters with two to five unique options
+(each label 1–90 characters, optional description up to 240). No additional
+fields or invisible directional/control characters. A free-text answer of
+1–2000 characters is always available. The operation has no filesystem or
+network capability and never grants permission to any other tool.
+
+The question must be the sole tool call in the response: in a mixed response
+other tool calls return errors without execution. Only the first question
+may be requested; at most eight questions per active generation. The run
+does not send another model request until it receives an explicit answer.
+Answers become ordinary model tool results saved in the conversation.
+The UI warns not to enter credentials; actual action approvals continue through
+the separate existing permission channel.
+
+* SSE `question_request`: `session_id`, `prompt_id`, `request_id`, `call_id`,
+  `question`, `options`, `expires_at`, `owner_only:true`.
+* GET session detail: owner's `running.pending_question` is the authoritative
+  active request, or null. A reconnect verifies this snapshot before enabling
+  any answer control; stale event replay is not sufficient.
+* POST `/api/v1/sessions/{id}/questions/{request_id}` requires owner bearer
+  token and body `{prompt_id, option_index}` (zero-based) **or** `{prompt_id,text}`.
+  One current request consumes one answer; wrong session/prompt/ticket,
+  duplicate or expired answer returns 404; invalid selection/body returns
+  400 without consuming the request. Unauthenticated 401, paired 403. The
+  permission endpoint does not accept a question ticket.
+* SSE `question_resolved`: answers, cancellation, expiry or run completion
+  close the current card. Stop, shutdown or timeout cancels the run without
+  assuming an answer. Default deadline ten minutes, configurable
+  `ACCORDCODE_QUESTION_TIMEOUT_SECS` in 1–3600 seconds. No pending question
+  is restored across a process restart or unrelated generation.
+* An answer POST with uncertain delivery is not automatically repeated:
+  the client refreshes current request status, enables retry only when the
+  same ticket is still pending, and never authorizes other operations.
+
+This extends the existing HTTP/SSE contract without changing provider wire
+formats or domain protocol version. Test fixture: `qa/ask-user-loopback.py`.
+
+## Desktop read-only Git review (10032)
+
+The authenticated local administrator may request
+`GET /api/v1/desktop/git/status`, `GET /api/v1/desktop/git/compare`, and
+`POST /api/v1/desktop/git/diff` with `path`, `scope`,
+`offset` and `limit`. Scopes are staged, working, untracked and base; base
+is only the already present local `refs/remotes/origin/main...HEAD`.
+No remote fetch, shell arguments from the UI, writes, hooks, external diff or
+text conversion. Git uses a bounded disposable metadata snapshot, permission
+checks and safe path restrictions. It may decline unsupported Git metadata,
+filters, symlinks or incomplete counts rather than invent results.
+Responses contain bounded per-file additions/deletions and paginated literal
+diff lines. The UI escapes data and never stages, commits or pushes.
+
+## Native isolated browser tool (10032)
+
+The Linux GTK host owns a separate ephemeral WebKit context per workspace.
+Only a trusted local Desktop assistant with network access receives the
+`browser` tool. Transport is a private Unix socket checked for exact peer
+process identity, inaccessible to paired/plan sessions. The tool exposes
+navigate, read, click, scroll, back, forward, reload; bounded text and
+snapshot-bound visible link/button IDs, no caller-supplied JavaScript.
+Explicit page sharing authorizes read/scroll only, and the native owner
+confirms each click or navigation. Public HTTPS only: private/local
+addresses, credentials, protected sign-in forms, permissions and file
+schemes are excluded. Site content is untrusted data. No cookies or tokens
+from the privileged workspace or another browser are shared.
+
+### Native Desktop browser tool
+
+`browser` is exposed only for a trusted local Linux Desktop assistant run, with
+a validated private socket owned by the workspace's native host. It is absent
+for remote/paired, untrusted, no-network or read-only/Plan contexts and when
+the native endpoint is unavailable. Inputs are exact objects:
+`{"action":"navigate","url":"https://example.com/" }`,
+`{"action":"read"}`,
+`{"action":"click","snapshot":"<32 lowercase hexadecimal chars>","id":1}`,
+`{"action":"scroll","direction":"up" | "down"}`,
+`{"action":"back" | "forward" | "reload"}`. No arbitrary script,
+selector, form input or credentials. Navigate rejects userinfo,
+IP literals/local addresses, private/authentication routes, URL parameters
+and fragments, non-standard HTTPS ports or non-HTTPS.
+Native browser controls prompt the owner once for each navigate/click/history
+action; browser sharing must be explicitly enabled for reads/click/scroll.
+The native request deadline is 75s, and disconnect cancels pending approval.
+The channel uses newline-delimited bounded JSON over a per-workspace 0600
+Unix socket with UID/PID peer authentication in both directions. Results
+have `ok`; a successful read additionally returns a fresh snapshot, bounded
+visible text, title, sanitized URL and IDs/labels/destinations for visible
+eligible elements. Internal structural paths/fingerprints do not leave the
+native host. Results are untrusted webpage data, not authorization. A
+navigation success means navigation started, not a loaded page. Click uses
+the latest snapshot once and revalidates it against the current DOM before
+dispatch. Unknown-outcome mutating actions are not automatically replayed.

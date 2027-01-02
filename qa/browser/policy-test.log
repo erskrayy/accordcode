@@ -1,0 +1,11 @@
+test_connect_proxy_denies_non_https_and_private (test_browser_support.BrowserPolicy.test_connect_proxy_denies_non_https_and_private) ... ok
+test_https_public_only (test_browser_support.BrowserPolicy.test_https_public_only) ... ok
+test_ipc_exact_peer_pid_and_cancellation (test_browser_support.BrowserPolicy.test_ipc_exact_peer_pid_and_cancellation) ... skipped 'Host sandbox blocks AF_UNIX; run on Linux desktop'
+test_public_dns_uses_pinned_resolution (test_browser_support.BrowserPolicy.test_public_dns_uses_pinned_resolution) ... ok
+test_read_redacts_secrets (test_browser_support.BrowserPolicy.test_read_redacts_secrets) ... ok
+test_request_schema (test_browser_support.BrowserPolicy.test_request_schema) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.206s
+
+OK (skipped=1)

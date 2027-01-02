@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::config::AppConfig;
 
-pub const TOOL_NAMES: [&str; 22] = [
+pub const TOOL_NAMES: [&str; 23] = [
     "lsp",
     "scout",
     "read_file",
@@ -30,6 +30,7 @@ pub const TOOL_NAMES: [&str; 22] = [
     "grep",
     "bash",
     "ssh_remote",
+    crate::native_browser::NAME,
     "todo_write",
     "web_search",
     "web_fetch",
@@ -97,6 +98,7 @@ impl ToolOutcome {
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
+        crate::native_browser::definition(),
         ToolDefinition { name:"mcp_list".into(), description:"List tools offered by an explicitly configured local MCP server. Launch requires one-time approval.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["server"],"properties":{"server":{"type":"string"}}}) },
         ToolDefinition { name:"mcp_call".into(), description:"Call an MCP tool using its discovered name and input schema. Every launch and operation requires one-time approval.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["server","tool"],"properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}}}) },
 
@@ -346,6 +348,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 
 pub fn description_for(name: &str, input: &Value) -> String {
     match name {
+        "browser" => format!("Native browser: {}", input["action"].as_str().unwrap_or("?")),
         "mcp_list" | "mcp_call" => format!("MCP {name}: {input}"),
         "read_file" => format!(
             "{} {}",
@@ -799,6 +802,7 @@ fn wildcard_match(pattern: &str, value: &str) -> bool {
 
 /// Validate file/search/task/web contracts before approval or execution.
 pub(crate) fn validate_data_tool(name: &str, input: &Value) -> Result<(), String> {
+    if name == crate::native_browser::NAME { return crate::native_browser::validate(input); }
     if !matches!(
         name,
         "read_file"
@@ -966,6 +970,13 @@ pub async fn execute(
         "bash" => bash(runtime, input, cancellation).await,
         "ssh_remote" => {
             ToolOutcome::error("Host SSH requires an explicit one-time local-owner approval")
+        }
+        "browser" => {
+            if runtime.read_only || !config.is_directory_trusted(&runtime.root) {
+                ToolOutcome::error("Browser control requires a trusted local Desktop workspace")
+            } else {
+                crate::native_browser::execute(input, cancellation).await
+            }
         }
         "web_search" => web_search(input, cancellation).await,
         "web_fetch" => {
@@ -1488,7 +1499,9 @@ impl ToolAccess {
     }
 
     pub fn blocked(&self, tool: &str) -> Option<&'static str> {
-        if tool == "ssh_remote"
+        if tool == crate::native_browser::NAME && (self.no_network || self.read_only() || !self.desktop_environment || !crate::native_browser::available()) {
+            Some("Browser control is available only in the trusted local Desktop process, not paired, read-only or no-network sessions")
+        } else if tool == "ssh_remote"
             && (self.no_network
                 || self.read_only()
                 || !(self.desktop_environment || self.host_environment || self.full_access))

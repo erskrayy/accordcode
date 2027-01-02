@@ -33,10 +33,13 @@ LINUX = "linux-install-manifest-v2.json"
 CLI_MANIFEST = "manifest-v2.json"
 RELEASE_SUMS = "SHA256SUMS-v2"
 MAX_SIZE = 128 << 20
-FIXED = {"accordcode", "revision", "Cargo.toml", "desktop/desktop.py",
+LEGACY_FIXED = {"accordcode", "revision", "Cargo.toml", "desktop/desktop.py",
          "desktop/native_clients.py", "desktop/native_rpc.py", "desktop/update_check.py",
          "desktop/release_client.py", "assets/accordcode-logo.png", "assets/accordcode-logo.svg",
          "scripts/install.sh", "LICENSE"}
+BROWSER_FILES = {"desktop/browser_panel.py", "desktop/browser_support.py"}
+FIXED = LEGACY_FIXED | BROWSER_FILES
+BROWSER_MIN_BUILD = 10032
 EXTRAS = {"release_client.py", "release.cdx.json", "provenance.json", RELEASE_SUMS}
 REPO = "https://github.com/erskrayy/accordcode.git"
 BUNDLE_SHIM = (b'#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname -- "$0")"\n'
@@ -277,7 +280,8 @@ def unpack(archive, root, work):
     """Strict USTAR subset. Bound decompression before parsing any extensions."""
     out = work / "bundle"
     out.mkdir()
-    required = FIXED | {"SHA256SUMS", "install.sh"}
+    required = LEGACY_FIXED | {"SHA256SUMS", "install.sh"}
+    permitted = required | BROWSER_FILES
     seen = set()
     with gzip.open(archive, "rb") as data:
         remaining = (256 << 20) + 65536
@@ -300,7 +304,7 @@ def unpack(archive, root, work):
                 require(name in ("", "desktop", "assets", "scripts") and item.size == 0, "Invalid directory")
                 continue
             remaining -= (item.size + 511) // 512 * 512
-            require(name in required and remaining >= 0 and item.size <= MAX_SIZE, "Unexpected/oversize file")
+            require(name in permitted and remaining >= 0 and item.size <= MAX_SIZE, "Unexpected/oversize file")
             dest = out / name
             dest.parent.mkdir(exist_ok=True)
             with dest.open("xb") as f:
@@ -312,8 +316,10 @@ def unpack(archive, root, work):
                     left -= len(block)
             require(data.read(-item.size % 512) == bytes(-item.size % 512), "Invalid tar padding")
     require(required <= seen, "Incomplete Linux bundle")
+    browser_members = seen & BROWSER_FILES
+    require(not browser_members or browser_members == BROWSER_FILES, "Incomplete browser modules")
     require(read(out / "install.sh", 4096) == BUNDLE_SHIM, "Unexpected bundle installer entry point")
-    expected = "".join(f"{digest(out / rel)}  {rel}\n" for rel in sorted(FIXED))
+    expected = "".join(f"{digest(out / rel)}  {rel}\n" for rel in sorted(LEGACY_FIXED | browser_members))
     require(read(out / "SHA256SUMS", 4096) == expected.encode(), "Bundle member checksum mismatch")
     return out
 
@@ -326,6 +332,8 @@ def identity(root, m, target):
             and type(details["build"]) is int and details["build"] == m["build"]
             and read(root / "revision", 41) == (m["revision"] + "\n").encode(),
             "Bundle build identity mismatch")
+    require(m["build"] < BROWSER_MIN_BUILD or all((root / rel).is_file() for rel in BROWSER_FILES),
+            "Browser modules required for this build")
     require(digest(root / "accordcode") == m["artifacts"][target]["sha256"]
             and (root / "accordcode").stat().st_size == m["artifacts"][target]["size"]
             and digest(root / "desktop/release_client.py") == m["artifacts"]["release_client.py"]["sha256"],
@@ -699,7 +707,9 @@ def matched(args, source):
                 (stage / "release.json").write_text(json.dumps(candidate, sort_keys=True))
             engine(stage / "accordcode", v, m)
             if not args.cli_only:
-                for rel in sorted(FIXED):
+                present_browser = {rel for rel in BROWSER_FILES if (root / rel).is_file()}
+                require(not present_browser or present_browser == BROWSER_FILES, "Incomplete browser modules")
+                for rel in sorted(LEGACY_FIXED | present_browser):
                     if not rel.startswith(("desktop/", "assets/")):
                         continue
                     if args.source and rel == "desktop/release_client.py" and not (root / rel).exists():

@@ -1,0 +1,12 @@
+test_isolated_view_share_and_click (test_native_browser_ui.BrowserUI.test_isolated_view_share_and_click) ... <workspace>/accordcode/desktop/browser_panel.py:106: DeprecationWarning: WebKit2.WebContext.set_network_proxy_settings is deprecated
+  self.context.set_network_proxy_settings(
+<workspace>/accordcode/desktop/browser_panel.py:110: DeprecationWarning: WebKit2.WebContext.set_tls_errors_policy is deprecated
+  self.context.set_tls_errors_policy(WebKit2.TLSErrorsPolicy.FAIL)
+
+** (python3 -m unittest:11): WARNING **: 06:26:10.654: webkit_settings_set_enable_hyperlink_auditing() is deprecated and does nothing.
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.416s
+
+OK

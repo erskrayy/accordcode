@@ -1,0 +1,77 @@
+Chromium 159.0.8154.112
+ok 1 #mode-menu fits viewport
+ok 2 1280-desktop-native mode a11y expanded
+ok 3 1280-desktop-native shows permitted read-only Plan and available Auto
+ok 4 1280-desktop-native selected mode check
+ok 5 1280-desktop-native compact desktop row
+ok 6 1280-desktop-native keyboard selects real permission option
+ok 7 1280-desktop-native focus restored
+ok 8 1280-desktop-native selection retained on reopen
+ok 9 1280-desktop-native home and down navigate to confirm
+ok 10 #model-menu fits viewport
+ok 11 1280-desktop-native model a11y expanded
+ok 12 1280-desktop-native selected model check
+ok 13 1280-desktop-native real model search
+ok 14 1280-desktop-native model arrow navigation
+ok 15 1280-desktop-native escape dismisses and restores focus
+ok 16 1280-desktop-native unchanged model selection does not send and no runtime errors
+ok 17 1280-desktop-native outside click dismisses
+ok 18 nonselected model sends exact existing identity once
+ok 19 #mode-menu fits viewport
+ok 20 600-desktop-native mode a11y expanded
+ok 21 600-desktop-native shows permitted read-only Plan and available Auto
+ok 22 600-desktop-native selected mode check
+ok 23 600-desktop-native compact desktop row
+ok 24 600-desktop-native keyboard selects real permission option
+ok 25 600-desktop-native focus restored
+ok 26 600-desktop-native selection retained on reopen
+ok 27 600-desktop-native home and down navigate to confirm
+ok 28 #model-menu fits viewport
+ok 29 600-desktop-native model a11y expanded
+ok 30 600-desktop-native selected model check
+ok 31 600-desktop-native real model search
+ok 32 600-desktop-native model arrow navigation
+ok 33 600-desktop-native escape dismisses and restores focus
+ok 34 600-desktop-native unchanged model selection does not send and no runtime errors
+ok 35 600-desktop-native outside click dismisses
+ok 36 #mode-menu fits viewport
+ok 37 320-touch-native mode a11y expanded
+ok 38 320-touch-native shows permitted read-only Plan and available Auto
+ok 39 320-touch-native selected mode check
+ok 40 320-touch-native touch targets
+ok 41 320-touch-native keyboard selects real permission option
+ok 42 320-touch-native focus restored
+ok 43 320-touch-native selection retained on reopen
+ok 44 320-touch-native home and down navigate to confirm
+ok 45 #model-menu fits viewport
+ok 46 320-touch-native model a11y expanded
+ok 47 320-touch-native selected model check
+ok 48 320-touch-native real model search
+ok 49 320-touch-native model arrow navigation
+ok 50 320-touch-native escape dismisses and restores focus
+ok 51 320-touch-native unchanged model selection does not send and no runtime errors
+ok 52 320-touch-native outside click dismisses
+ok 53 #mode-menu fits viewport
+ok 54 393-touch-fallback mode a11y expanded
+ok 55 393-touch-fallback shows permitted read-only Plan and available Auto
+ok 56 393-touch-fallback selected mode check
+ok 57 393-touch-fallback touch targets
+ok 58 393-touch-fallback keyboard selects real permission option
+ok 59 393-touch-fallback focus restored
+ok 60 393-touch-fallback selection retained on reopen
+ok 61 393-touch-fallback home and down navigate to confirm
+ok 62 #model-menu fits viewport
+ok 63 393-touch-fallback model a11y expanded
+ok 64 393-touch-fallback selected model check
+ok 65 393-touch-fallback real model search
+ok 66 393-touch-fallback model arrow navigation
+ok 67 393-touch-fallback escape dismisses and restores focus
+ok 68 393-touch-fallback unchanged model selection does not send and no runtime errors
+ok 69 393-touch-fallback outside click dismisses
+ok 70 policy choices exact: Plan · read only, Ask · Full, Auto · Full
+ok 71 policy menu opens without a request or JS error
+ok 72 policy choices exact: Plan · read only
+ok 73 policy menu opens without a request or JS error
+ok 74 policy choices exact: Plan · read only, Confirm edits
+ok 75 policy menu opens without a request or JS error
+75 picker checks passed

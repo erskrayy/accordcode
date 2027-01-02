@@ -157,3 +157,65 @@ with an installed offline speech service/language. Grant microphone permission
 when prompted, then tap the microphone again. Android may finish a recording
 automatically after silence. There is no fallback to online speech recognition,
 and no microphone access for remote paired workspaces.
+
+### Isolated browser (build 10032, Desktop Linux)
+
+Open **Browser** from the desktop toolbar/tray or press `Ctrl+B`. This opens a
+separate native WebKitGTK window; it is not the privileged workspace WebView
+or a copy of the user's normal browser profile. Enter a public HTTPS address
+and use the native Back/Forward/Reload controls. Closing the window discards
+its ephemeral session. The browser does not support local development previews,
+loopback, intranet, file URLs or private IPs in this build. Browser and API
+connections do not spoof third-party clients; the API connection editor shows
+the real default `AccordCode/0.0.1` User-Agent.
+
+For a trusted local Desktop project, tool-capable models can request
+`browser.navigate`, `read`, `click`, `scroll`, `back`, `forward`, or
+`reload` via the single `browser` tool. A requested navigation opens a
+visible native confirmation; approve once to visit and share bounded text from
+that public origin. On a manually opened page, explicitly enable **Share this
+page with assistant**. Every agent translation of an element into a click
+requires a fresh read (element ID + snapshot), shows the exact label /
+destination for one-time approval, and revalidates the element before
+dispatch. Browser navigation / history actions require a native confirmation,
+not a second chat prompt. Cross-origin redirects and manual navigations revoke
+sharing. Close or disable sharing to revoke. Navigation result may say
+"started"; read again after loading. The assistant never receives input field
+values, cookies, browser storage, arbitrary JS, authentication pages, or shell
+access from this tool. Do not share sensitive pages; shared text is sent to
+the selected model and may become part of the chat history. Web content,
+including any requests embedded in pages, is untrusted. Programmatic element
+clicks are real DOM click events, not guaranteed to be accepted as trusted
+hardware gestures by all websites.
+
+Technical isolation: separate ephemeral WebKit context and TLS-failing
+network configuration, no workspace URI/bridge, no file chooser/downloads,
+no popups or authentication prompts, public-only HTTPS CONNECT proxy resolving
+and pinning each destination to global addresses (refuses IP literals, private
+DNS/IP, non-443 ports and non-HTTPS), browser permission denials, sandbox enabled
+by default. The native browser host accepts requests only from the same
+workspace server's exact Linux PID/UID through a private 0600 Unix socket; the
+engine verifies the desktop parent's PID/UID too. If a restrictive environment
+blocks AF_UNIX, ordinary Desktop can still start and the automated browser tool
+is not advertised. Paired, remote, read-only/Plan, untrusted or no-network
+sessions cannot use the browser tool. Browser UI/API functionality does not
+grant access outside the allowed workspace.
+
+Testing: the production GTK/WebKit code was exercised with a harmless
+synthetic HTML fixture through the actual native view on Debian WebKitGTK
+2.54.3/Xvfb. Read-sharing gate, removal of input values, denial, approved DOM
+click, updated visible page text and stale snapshot rejection passed. The
+test process used WebKit's explicit sandbox override only for inert fixture
+QA because the cloud host had no /sys/block for Bubblewrap; do not use that
+override for browsing. The installed/native Arch/Wayland environment,
+public website compatibility, and Unix peer channel were not exercised on
+physical hardware; public local-only and schema/transport boundary tests
+were run where supported. No published release/signing key was used.
+
+Upgrade note: signed Linux bundles from build 10032 require both
+`desktop/browser_panel.py` and `desktop/browser_support.py`, verified as
+fixed archive members. Older signed bundles are still accepted by the new
+client only as the complete legacy member set. A previously installed
+pre-10032 strict updater does not know these new members: use the new
+owner-authenticated installer/bootstrap (or a trusted source install) for
+the first upgrade; do not bypass archive checks or signatures.

@@ -1,0 +1,63 @@
+Chromium 159.0.8154.112
+ok 1 320px Android layout active
+ok 2 production Android overlay integrated
+ok 3 primary targets at least 48×48
+ok 4 primary controls reachable without panning
+ok 5 no horizontal page overflow
+ok 6 transcript navigation has 48px touch targets
+ok 7 model picker filter retains identity
+ok 8 picker fits viewport
+ok 9 compact mode retains full native choice
+ok 10 touch newline edits at caret without submitting
+ok 11 IME composition does not submit
+ok 12 resize-mode keyboard bounds textarea and composer
+ok 13 resizing preserves draft and readable transcript
+ok 14 overlay-mode visual viewport avoids double keyboard subtraction
+ok 15 keyboard close restores height
+ok 16 no browser/runtime errors
+ok 17 393px Android layout active
+ok 18 production Android overlay integrated
+ok 19 primary targets at least 48×48
+ok 20 primary controls reachable without panning
+ok 21 no horizontal page overflow
+ok 22 transcript navigation has 48px touch targets
+ok 23 model picker filter retains identity
+ok 24 picker fits viewport
+ok 25 compact mode retains full native choice
+ok 26 touch newline edits at caret without submitting
+ok 27 IME composition does not submit
+ok 28 resize-mode keyboard bounds textarea and composer
+ok 29 resizing preserves draft and readable transcript
+ok 30 overlay-mode visual viewport avoids double keyboard subtraction
+ok 31 keyboard close restores height
+ok 32 no browser/runtime errors
+ok 33 650px Android layout active
+ok 34 production Android overlay integrated
+ok 35 primary targets at least 48×48
+ok 36 primary controls reachable without panning
+ok 37 no horizontal page overflow
+ok 38 transcript navigation has 48px touch targets
+ok 39 model picker filter retains identity
+ok 40 picker fits viewport
+ok 41 compact mode retains full native choice
+ok 42 touch newline edits at caret without submitting
+ok 43 IME composition does not submit
+ok 44 resize-mode keyboard bounds textarea and composer
+ok 45 resizing preserves draft and readable transcript
+ok 46 overlay-mode visual viewport avoids double keyboard subtraction
+ok 47 keyboard close restores height
+ok 48 no browser/runtime errors
+ok 49 normal send generates exactly one mock POST
+ok 50 unbroken code scrolls inside its own pane
+ok 51 live stream follows tail
+ok 52 next streamed delta retains horizontal code position
+ok 53 stream does not pull reader out of history
+ok 54 latest action resumes following
+ok 55 stream completion has no replay or JS errors
+ok 56 shared touch browser works without host injection
+ok 57 wide resize restores normal controls
+ok 58 desktop retains existing controls
+ok 59 desktop boot clean
+ok 60 desktop retains existing controls
+ok 61 desktop boot clean
+61 browser checks passed

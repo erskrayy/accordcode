@@ -21,7 +21,7 @@ def captures(page,name):
 W="/projects/accordcode"
 TITLES=["Group the command history","Check keyboard navigation","Refine the model picker"]
 METRIC={"input_tokens":1123,"output_tokens":91,"cached_input_tokens":0,"local_input_bytes":5120,"local_output_chars":197,
-        "text_tokens_per_second":18.125,"observed_ttft_ms":373,"local_chars_per_second":31.875,"calculated_cost_usd":0.00001234}
+        "text_tokens_per_second":18.125,"observed_ttft_ms":373,"request_elapsed_ms":1640,"local_chars_per_second":31.875,"calculated_cost_usd":0.00001234}
 def boot(browser,web=WEB,size=(1360,840),lang="en",theme="dark",variant="default"):
     ctx=browser.new_context(viewport={"width":size[0],"height":size[1]},reduced_motion="reduce",service_workers="block")
     p=ctx.new_page(); p.set_default_timeout(4000);errors=[]
@@ -46,7 +46,7 @@ def boot(browser,web=WEB,size=(1360,840),lang="en",theme="dark",variant="default
     def route(r):
         if not r.request.url.startswith(ORIGIN+"/"): errors.append(r.request.url);return r.abort()
         path=urlsplit(r.request.url).path
-        if path=="/app.js":return r.fulfill(content_type="application/javascript",body="\n;".join((web/n).read_text() for n in ("language.js","settings.js","app.js")))
+        if path=="/app.js":return r.fulfill(content_type="application/javascript",body="\n;".join((web/n).read_text() for n in ("language.js","settings.js","git.js","question.js","app.js")))
         if path in ("/","/index.html","/styles.css"):
             return r.fulfill(path=web/("index.html" if path=="/" else path[1:]))
         values={"/devices/me":{"role":"admin"}, "/desktop/preferences":{"username":"Erskrayy","preferences":prefs},
@@ -78,7 +78,7 @@ def run(b,before):
     captures(p,"home-dark")
     p.locator("#resume-list button").first.click();p.locator(".turn-answer").wait_for()
     check(p.locator(".turn-tool-group").count()==1 and p.locator(".turn-tool-group details").first.is_hidden(),"compact expandable activity")
-    check(p.locator(".response-stats summary").inner_text()=="18.125 output tok/s · TTFT 373 ms","measured stream rate and milliseconds preserved")
+    check(p.locator(".response-stats summary").inner_text()=="18.125 tok/s · 1.64 s","compact measured token rate and total duration")
     captures(p,"chat-dark")
     p.locator("#add-open").click();captures(p,"add-menu")
     check(p.locator("#attach").is_visible() and p.locator("#add-skills").is_visible(),"plus menu contains real attachment and extension routes")
@@ -100,7 +100,7 @@ def run(b,before):
     check(p.locator("#mode-menu :focus").count()==1,"permission menu keyboard focus")
     captures(p,"permission-picker");p.keyboard.press("Escape")
     p.locator("#project-open").click();check(p.locator("#project-current-path").inner_text()==W,"project menu retains actual path");p.keyboard.press("Escape")
-    p.locator("#details").click();check(p.locator("#cost-stat").inner_text()=="Calculated cost: $0.00001234","inspector distinguishes calculated cost")
+    p.locator("#details").click();p.locator("#inspector-usage summary").click();check(p.locator("#cost-stat").inner_text()=="Calculated cost: $0.00001234","inspector distinguishes calculated cost")
     captures(p,"environment");p.locator("#details").click()
     p.locator("#profile").click();captures(p,"profile");p.locator("#settings-open").click()
     p.locator('#settings-nav [data-page="appearance"]').click()

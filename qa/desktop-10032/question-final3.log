@@ -1,0 +1,7 @@
+PASS choice, exact run/session, auth, invalid/duplicate answers, no mixed-batch effects, SSE
+PASS explicit free text answer reaches next real agent turn
+PASS Stop closes question and prevents continuation
+PASS expiry closes ticket and stops run without making a choice
+PASS old/unsupported clients receive no ask_user schema
+PASS all desktop loopback scenarios
+PASS actual served desktop Web UI → real model question → explicit radio/custom reply → real next request

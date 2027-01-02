@@ -6,6 +6,10 @@ pub const APP_JS: &str = concat!(
     "\n;",
     include_str!("../../../../web/settings.js"),
     "\n;",
+    include_str!("../../../../web/git.js"),
+    "\n;",
+    include_str!("../../../../web/question.js"),
+    "\n;",
     include_str!("../../../../web/app.js")
 );
-pub const STYLES_CSS: &str = include_str!("../../../../web/styles.css");
+pub const STYLES_CSS: &str = concat!(include_str!("../../../../web/styles.css"), "\n", include_str!("../../../../web/question.css"), "\n", include_str!("../../../../web/git.css"));

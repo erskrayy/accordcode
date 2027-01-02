@@ -1,5 +1,12 @@
 (() => {
   const ru = new Map(Object.entries({
+    "tok/s":"ток/с", "s":"с", "Task details":"Детали задачи", "Toggle task details":"Показать детали задачи",
+    "Browser":"Браузер", "Review changes":"Просмотреть изменения", "Results":"Результаты", "Subagents":"Субагенты", "Sources":"Источники",
+    "No sources":"Нет источников", "No results yet":"Пока нет результатов",
+    "No subagents":"Нет субагентов", "This command is unavailable while generating.":"Эта команда недоступна во время генерации.",
+    "First response delay (ms)":"Задержка первого ответа (мс)", "Measured output token rate":"Измеренная скорость токенов",
+    "Average output token rate over the request":"Средняя скорость токенов за запрос", "Measured character rate":"Измеренная скорость символов", "Total request duration":"Общее время запроса",
+
     "Add":"Добавить", "Workspace":"Рабочая область", "Extensions":"Расширения", "Voice input":"Голосовой ввод", "Stop voice recording":"Остановить запись", "Cancel transcription":"Отменить распознавание", "Voice input unavailable":"Голосовой ввод недоступен", "Voice input is available only in the native client.":"Голосовой ввод доступен только в приложении.", "Voice result not inserted into a different or locked task.":"Запись не вставлена в другую или заблокированную задачу.",
 
     "ms": "мс", "output characters": "симв. вывода", "Input tokens":"Входные токены", "Output tokens":"Выходные токены",
@@ -32,7 +39,7 @@
     "Task unavailable in this folder": "Задача недоступна в этой папке",
     "Cancel": "Отмена", "Save": "Сохранить", "Save failed": "Ошибка сохранения", "Saving…": "Сохранение…",
     "Appearance": "Оформление", "Default mode": "Режим по умолчанию", "Send with Enter": "Отправлять по Enter",
-    "Show environment in wide windows": "Показывать окружение в широких окнах",
+    "Show task details in wide windows": "Показывать детали задачи в широких окнах",
     "Theme": "Тема", "Dark": "Тёмная", "Light": "Светлая", "Dim": "Приглушённая", "Font size": "Размер шрифта",
     "Transcript": "Переписка", "Normal": "Обычная", "Compact": "Компактная", "Expanded": "Подробная",
     "Folder": "Папка", "Local instructions": "Локальные инструкции", "Trusted": "Доверенные", "Disabled": "Отключены", "Sandbox": "Песочница",
@@ -239,7 +246,7 @@
     "Deny": "Запретить",
     "Choose whether a new task starts in read-only planning or confirm-edits mode.": "Начинать задачу с планирования или с подтверждения правок.",
     "Send a message with Enter; Shift+Enter inserts a new line.": "Enter отправляет сообщение, Shift+Enter добавляет строку.",
-    "Show project and context information beside a conversation.": "Показывать проект и контекст рядом с перепиской.",
+    "Show changes, results, agents and sources beside a conversation.": "Показывать изменения, результаты, агентов и источники рядом с перепиской.",
     "Match your operating system or choose a fixed color scheme.": "Использовать тему системы или выбрать постоянную.",
     "Language of the interface. Your messages remain unchanged.": "Язык интерфейса. Ваши сообщения не меняются.",
     "Set the base text size throughout the interface.": "Базовый размер текста во всём интерфейсе.",
